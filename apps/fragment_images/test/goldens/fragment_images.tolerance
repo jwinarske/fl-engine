@@ -1,0 +1,15 @@
+# fragment_images.png, rendered by the stock engine's flutter_tester with
+# Impeller, against fl-engine's frame through emblema's runtime effects, both
+# at DPR 2 on lavapipe. Percent of pixels allowed to differ in any channel,
+# and by more than 32.
+#
+# Nearest sampling, magnified and clamped at the edge (cells 1 and 3),
+# matches to the level. Linear magnified, the mip chain minified, both
+# images blended and the swapped pair (2, 5, 6, 8) differ by one level, a
+# rounding apart. The base level minified (4) differs by up to 7: one-texel
+# stripes read linearly between two texels turn a coordinate's last bits
+# into a level or so. The turned circle (7) differs on its anti-aliased
+# edge.
+# Measured 2026-11-28, lavapipe: 19.501% differ, 0.011% by more than 32.
+differ 25.0
+differ_over_32 0.1

@@ -1,0 +1,14 @@
+name: fragment_images
+description: fl-engine test program. A FragmentShader sampling images at each FilterQuality, drawn as an emblema runtime effect (the FragmentProgram plan's step 6).
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  shaders:
+    - shaders/samples.frag

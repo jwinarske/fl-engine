@@ -36,6 +36,7 @@ mod platform;
 pub mod pointer;
 mod runtime_stage;
 mod semantics;
+mod spirv_images;
 pub mod system;
 mod text;
 pub mod text_input;
