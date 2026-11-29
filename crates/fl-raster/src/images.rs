@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
 
-use emblema::{Context, Extent2D, Image, PixelFormat};
-use fl_ui::ImageData;
+use emblema::{Context, Extent2D, Image, PixelFormat, RuntimeProgram};
+use fl_ui::{FragmentProgram, ImageData};
 
 use crate::RasterError;
 
@@ -33,6 +33,13 @@ pub struct GpuImages {
     /// image written in place while the size holds; a dma-buf's buffers,
     /// each imported once.
     textures: HashMap<i64, Texture>,
+    /// The fragment programs registered with the device, by asset key, and
+    /// the id emblema gave each (plan step 4). Bounded by the bundle's
+    /// shader assets: a program is registered once per asset, and again only
+    /// when a hot reload loads that asset with different code. emblema keeps
+    /// a pipeline per program it is given and gives no way to forget one, so
+    /// a replaced program's stays until the device goes.
+    programs: HashMap<String, (Arc<FragmentProgram>, u32)>,
     bytes: u64,
     _raster_thread: PhantomData<*const ()>,
 }
@@ -85,6 +92,7 @@ impl Default for GpuImages {
         GpuImages {
             map: HashMap::new(),
             textures: HashMap::new(),
+            programs: HashMap::new(),
             bytes: 0,
             _raster_thread: PhantomData,
         }
@@ -183,6 +191,36 @@ impl GpuImages {
             self.bytes -= e.bytes;
             ctx.destroy_image(e.image);
         }
+    }
+
+    /// Registers `program`'s effect with the device, unless its asset's is
+    /// already. A program with no effect (one that samples images) is left:
+    /// it is refused where it is drawn.
+    pub(crate) fn register_program(
+        &mut self,
+        ctx: &mut Context,
+        program: &Arc<FragmentProgram>,
+    ) -> Result<(), RasterError> {
+        let Ok(effect) = &program.effect else {
+            return Ok(());
+        };
+        if self.program_id(program).is_some() {
+            return Ok(());
+        }
+        let id = ctx.register_program(&RuntimeProgram {
+            spirv: effect.spirv.clone(),
+            glsl_es: effect.glsl_es.clone(),
+        })?;
+        self.programs
+            .insert(program.asset.clone(), (Arc::clone(program), id));
+        Ok(())
+    }
+
+    /// The id `program` is drawn with, if its asset's effect is registered:
+    /// the same program, or one a hot reload loaded with the same code.
+    pub(crate) fn program_id(&self, program: &Arc<FragmentProgram>) -> Option<u32> {
+        let (had, id) = self.programs.get(&program.asset)?;
+        (Arc::ptr_eq(had, program) || had.effect == program.effect).then_some(*id)
     }
 
     /// Destroys every image, for when the device goes.
@@ -391,6 +429,11 @@ impl<'a> Slots<'a> {
             s.glyphs = GlyphPass::Draw { glyphs, first: 0 };
         }
         s
+    }
+
+    /// The id `program` is drawn with this frame, if it was registered.
+    pub(crate) fn program(&self, program: &Arc<FragmentProgram>) -> Option<u32> {
+        self.gpu.program_id(program)
     }
 
     /// The slot `data` is drawn from this frame, and its size in texels.

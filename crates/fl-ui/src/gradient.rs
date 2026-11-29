@@ -253,16 +253,6 @@ pub(crate) extern "C" fn init_sweep(
     });
 }
 
-/// The gradient a paint's objects list holds as its shader, if that is
-/// what it holds.
-///
-/// # Safety
-/// The isolate is current with an API scope open; `shader` is a live handle.
-pub(crate) unsafe fn gradient_of(shader: sys::Dart_Handle) -> Option<Arc<Gradient>> {
-    // SAFETY: per this function's contract.
-    unsafe { gradient_of_field(peer::field(shader)?) }
-}
-
 /// The gradient a `Shader` wrapper holds, by its native field.
 ///
 /// # Safety

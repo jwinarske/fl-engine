@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use fl_dart_ffi::{args, guard, peer, sys};
 
 use crate::color_filter::{self, ColorFilter};
-use crate::gradient::{gradient_of, gradient_of_field, Gradient};
-use crate::image::{image_of, image_shader_of, image_shader_of_field, ImageData, ImageShader};
+use crate::gradient::{gradient_of_field, Gradient};
+use crate::image::{image_of, image_shader_of_field, ImageData, ImageShader};
 use crate::image_filter::{self, ImageFilter};
 use crate::path::{self, Path, RRect};
 use crate::vertices::Vertices;
@@ -205,8 +205,8 @@ pub struct Paint {
     /// A blur mask filter: its `BlurStyle` index and sigma.
     pub mask_blur: Option<(i32, f32)>,
     pub invert_colors: bool,
-    /// A shader other than an image shader or a gradient is set, or a
-    /// color or image filter that kept no filter.
+    /// A shader other than an image shader, a gradient or a fragment shader
+    /// is set, or a color or image filter that kept no filter.
     pub objects: bool,
     pub shader: Option<Shader>,
     pub color_filter: Option<Arc<ColorFilter>>,
@@ -218,6 +218,9 @@ pub struct Paint {
 pub enum Shader {
     Image(Arc<ImageShader>),
     Gradient(Arc<Gradient>),
+    /// A `FragmentShader`, with its uniforms as they were when the paint was
+    /// read.
+    Fragment(Arc<crate::fragment::FragmentDraw>),
 }
 
 impl Default for Paint {
@@ -448,8 +451,8 @@ pub(crate) unsafe fn paint(objects: sys::Dart_Handle, data: sys::Dart_Handle) ->
 
 /// A paint's objects list, `[shader, colorFilter, imageFilter]`
 /// (painting.dart `_kShaderIndex` and on): the shader, if it is an image
-/// shader or a gradient, the color and image filters, and whether anything
-/// else is set.
+/// shader, a gradient or a fragment shader, the color and image filters, and
+/// whether anything else is set.
 ///
 /// # Safety
 /// As [`fl_dart_ffi::args::bytes`].
@@ -471,9 +474,8 @@ unsafe fn paint_objects(objects: sys::Dart_Handle) -> PaintObjects {
                 continue;
             }
             let read = match i {
-                0 => image_shader_of(h)
-                    .map(Shader::Image)
-                    .or_else(|| gradient_of(h).map(Shader::Gradient))
+                0 => peer::field(h)
+                    .and_then(|f| shader_of_field(f))
                     .map(|s| o.shader = Some(s)),
                 1 => color_filter::of(h).map(|f| o.color_filter = Some(f)),
                 2 => image_filter::of(h).map(|f| o.image_filter = Some(f)),
@@ -486,7 +488,7 @@ unsafe fn paint_objects(objects: sys::Dart_Handle) -> PaintObjects {
 }
 
 /// The shader a `Shader` wrapper holds, by its native field, if it is one
-/// fl-ui reads: an image shader or a gradient.
+/// fl-ui reads: an image shader, a gradient or a fragment shader.
 ///
 /// # Safety
 /// `field` is a native field fl-ui attached, or null.
@@ -496,6 +498,7 @@ pub(crate) unsafe fn shader_of_field(field: *mut c_void) -> Option<Shader> {
         image_shader_of_field(field)
             .map(Shader::Image)
             .or_else(|| gradient_of_field(field).map(Shader::Gradient))
+            .or_else(|| crate::fragment::draw_of_field(field).map(Shader::Fragment))
     }
 }
 

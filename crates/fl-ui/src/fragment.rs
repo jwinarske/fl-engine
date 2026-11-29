@@ -7,8 +7,11 @@
 //! stage gives both the same uniforms. Its uniform list is the engine's on
 //! Vulkan, where the non-sampler uniforms are one `Struct` with named fields.
 //!
-//! Drawing with a fragment shader is not wired up yet: a paint holding one
-//! draws as if it held no shader.
+//! A paint holding a shader carries a [`FragmentDraw`]: the program and the floats
+//! the shader held when the paint was read, laid out as its block (decision
+//! D4). A program is adapted to emblema's effect interface when it loads
+//! ([`crate::effect`]), so one that cannot run fails where the app sees it.
+//! One that samples images loads but is not drawn yet (plan step 6).
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
@@ -17,13 +20,14 @@ use std::sync::Arc;
 use fl_dart_ffi::{args, guard, peer, sys};
 
 use crate::buffer::load_asset;
+use crate::effect::{self, Effect};
 use crate::image::{image_of, ImageData};
 use crate::runtime_stage::{self, Backend, Stage, UniformType};
 
 /// The most floats a program's uniform block may take: emblema's
 /// `RUNTIME_FLOATS`, the paint block every effect shares. fl-raster checks
 /// the two agree.
-pub const RUNTIME_FLOATS: usize = 64;
+pub const RUNTIME_FLOATS: usize = 52;
 
 /// The most images a program may sample: emblema's `MAX_EFFECT_TEXTURES`.
 /// fl-raster checks the two agree.
@@ -32,13 +36,35 @@ pub const RUNTIME_IMAGES: usize = 4;
 /// The stage every program is read from.
 const BACKEND: Backend = Backend::Vulkan;
 
-/// A loaded program: its asset key and the stage the raster side draws.
+/// A loaded program: its asset key, the stage it was read from, and the
+/// effect emblema runs it as.
 #[derive(Debug)]
 pub struct Program {
-    // Read when the raster side registers it, once per asset (plan step 4).
-    #[allow(dead_code)]
+    /// What the raster side registers it under, once per asset.
     pub asset: String,
     pub(crate) stage: Stage,
+    /// The effect, or why it is not drawn: a program that samples images
+    /// loads, since every native but a draw works for it, and is refused
+    /// where it is drawn.
+    pub effect: Result<Effect, String>,
+}
+
+/// What a paint with a fragment shader draws: the program, and the shader's
+/// uniforms as they were when the paint was read, laid out as the program's
+/// block. Copied there, as the engine copies them at each draw call, so a
+/// `setFloat` between two draws gives two pictures (decision D4).
+#[derive(Debug)]
+pub struct FragmentDraw {
+    pub program: Arc<Program>,
+    /// The block's floats, padding included: what emblema's effect reads.
+    pub uniforms: Vec<f32>,
+}
+
+impl PartialEq for FragmentDraw {
+    /// The same program and the same floats.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.program, &other.program) && self.uniforms == other.uniforms
+    }
 }
 
 /// The `FragmentProgram` peer: the object itself, weakly, so that
@@ -129,8 +155,6 @@ impl Floats {
 
 /// The `FragmentShader` peer.
 struct ShaderPeer {
-    // Read when a paint draws with the shader (plan step 4).
-    #[allow(dead_code)]
     program: Arc<Program>,
     floats: Arc<Floats>,
     float_count: usize,
@@ -244,10 +268,17 @@ fn load(key: &str) -> Result<Loaded, String> {
             "Asset '{key}' samples {samplers} images; fl-engine runs at most {RUNTIME_IMAGES}."
         ));
     }
+    let effect = if samplers > 0 {
+        Err("a fragment shader that samples images (not drawn yet)".to_owned())
+    } else {
+        Ok(effect::adapt(&stage.shader)
+            .map_err(|e| format!("Asset '{key}' cannot run on fl-engine: {e}"))?)
+    };
     Ok(Loaded {
         program: Program {
             asset: key.to_owned(),
             stage,
+            effect,
         },
         float_count: usize::try_from(dart_bytes.div_ceil(4)).unwrap_or(usize::MAX),
         sampler_count: samplers,
@@ -510,6 +541,31 @@ pub(crate) extern "C" fn shader_validate_image_filter(s: *mut c_void) -> bool {
     })
 }
 
+/// What a paint holding the shader whose native field is `field` draws, if
+/// it is a fragment shader: its uniforms as they are now.
+///
+/// # Safety
+/// `field` is a native field fl-ui attached, or null; on the mutator thread,
+/// as every native is, so Dart is not writing the floats meanwhile.
+pub(crate) unsafe fn draw_of_field(field: *mut c_void) -> Option<Arc<FragmentDraw>> {
+    // SAFETY: per this function's contract.
+    unsafe {
+        peer::with::<ShaderPeer, _>(field, |sp| {
+            let floats: Vec<f32> = sp.floats.0[..sp.float_count]
+                .iter()
+                // SAFETY: as Floats::set: on the mutator thread, in a call.
+                .map(|cell| *cell.get())
+                .collect();
+            let uniforms = runtime_stage::expand(&sp.program.stage.uniforms, &floats)?;
+            Some(Arc::new(FragmentDraw {
+                program: Arc::clone(&sp.program),
+                uniforms,
+            }))
+        })
+    }
+    .flatten()
+}
+
 /// `Void Function(Pointer<Void>)`.
 pub(crate) extern "C" fn shader_dispose(s: *mut c_void) {
     guard((), || {
@@ -548,6 +604,22 @@ mod tests {
             assert_eq!((ink.float_count, ink.sampler_count), (28, 0));
             let stretch = load("shaders/stretch_effect.iplr").unwrap();
             assert_eq!((stretch.float_count, stretch.sampler_count), (6, 1));
+        });
+    }
+
+    /// A program reading only floats loads as an emblema effect; one that
+    /// samples an image loads without one, and says why where it is drawn.
+    #[test]
+    fn a_float_only_program_loads_as_an_effect_and_one_that_samples_waits() {
+        with_fixtures(|| {
+            for name in ["shaders/time.iplr", "shaders/ink_sparkle.iplr"] {
+                let effect = load(name).unwrap().program.effect;
+                assert!(effect.is_ok(), "{name}: {effect:?}");
+            }
+            for name in ["shaders/layout.iplr", "shaders/stretch_effect.iplr"] {
+                let why = load(name).unwrap().program.effect.unwrap_err();
+                assert!(why.contains("samples images"), "{name}: {why}");
+            }
         });
     }
 

@@ -26,6 +26,7 @@ fl-input = { workspace = true }
 fl-text = { workspace = true }
 fl-dart-ffi = { workspace = true }
 i_overlay = { workspace = true }
+naga = { workspace = true, features = ["spv-in", "spv-out", "glsl-out", "compact"] }
 # A dma-buf texture's descriptors: duplicated, identified and waited on.
 rustix = { workspace = true }
 

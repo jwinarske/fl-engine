@@ -753,6 +753,17 @@ fn shadows_matches_its_golden() {
     matches_golden_at("shadows", (1200, 900), 3);
 }
 
+/// The FragmentProgram plan's step 4: one fragment shader drawn eight ways,
+/// against flutter_tester's golden with Impeller. Its uniforms pad as std140
+/// does, and it colors by `FlutterFragCoord()`, so a cell drawn under a
+/// transform, a clip, a layer, a tessellated shape or perspective says
+/// whether the program was handed the draw's own position.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn fragment_shader_matches_its_golden() {
+    matches_golden_at("fragment_shader", (1600, 1200), 2);
+}
+
 /// The natives no other app reaches, one cell each, against their golden.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
@@ -893,24 +904,20 @@ fn text_draws_no_fallback_glyph() {
 
 /// Natives no app reaches yet, and the M3 stage whose programs will.
 const NOT_YET: &[(&str, &str)] = &[
-    // Loaded but not yet drawn: apps/fragment_shader comes with drawing
-    // them (the FragmentProgram plan's step 4).
-    ("FragmentProgram::Create", "a fragment shader drawn"),
-    ("FragmentProgram::initFromAsset", "a fragment shader drawn"),
-    ("ReusableFragmentShader::Create", "a fragment shader drawn"),
+    // A fragment shader that samples an image loads but is refused where it
+    // is drawn, until images are (the FragmentProgram plan's step 6).
     (
         "ReusableFragmentShader::SetImageSampler",
-        "a fragment shader drawn",
+        "a fragment shader that samples an image",
     ),
     (
         "ReusableFragmentShader::ValidateSamplers",
-        "a fragment shader drawn",
+        "a fragment shader that samples an image",
     ),
     (
         "ReusableFragmentShader::ValidateImageFilter",
-        "a fragment shader drawn",
+        "a fragment shader that samples an image",
     ),
-    ("ReusableFragmentShader::Dispose", "a fragment shader drawn"),
     // Refused when drawn (fl-raster names them), so no app here can use
     // one yet; docs/wonderous.md.
     ("ImageFilter::initMatrix", "a matrix image filter"),
@@ -924,7 +931,7 @@ const NOT_YET: &[(&str, &str)] = &[
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn every_native_is_called_by_an_app() {
-    let runs: [(&str, &[&str]); 20] = [
+    let runs: [(&str, &[&str]); 21] = [
         ("colored_box", &[]),
         ("shapes", &["--frames", "1"]),
         ("material", &[]),
@@ -945,6 +952,7 @@ fn every_native_is_called_by_an_app() {
         ("masks_and_meshes", &["1600x1200@2", "--frames", "1"]),
         ("path_ops", &["1600x1200@2", "--frames", "1"]),
         ("textures", &["1600x1200@2", "--frames", "1"]),
+        ("fragment_shader", &["1600x1200@2", "--frames", "1"]),
     ];
     let mut called = std::collections::BTreeSet::new();
     for (name, opts) in runs {

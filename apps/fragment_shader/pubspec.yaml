@@ -1,0 +1,14 @@
+name: fragment_shader
+description: fl-engine test program. dart:ui's FragmentProgram and FragmentShader, drawn as emblema runtime effects (the FragmentProgram plan's step 4).
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  shaders:
+    - shaders/cells.frag
