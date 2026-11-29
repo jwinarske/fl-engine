@@ -8,12 +8,12 @@ A Flutter engine in Rust, for embedded Linux. It runs the `libapp.so` the Flutte
 
 ![blend_modes: the stock engine's frame, fl-engine's, and the difference](docs/images/compare-blend_modes.png)
 
-17 of the apps here are checked against the stock engine: flutter_tester with Impeller renders the golden, fl-engine renders the same app at the same size, and CI compares the two frames pixel by pixel.
+19 of the apps here are checked against the stock engine: flutter_tester with Impeller renders the golden, fl-engine renders the same app at the same size, and CI compares the two frames pixel by pixel.
 
 ## What runs
 
 * [Wonderous](https://github.com/gskinnerTeam/flutter-wonderous-app): every screen but its videos, and on a Raspberry Pi 4's touch panel over KMS ([docs/wonderous.md](docs/wonderous.md))
-* Those 17 apps: shapes, paths and path ops, text, images, gradients, the blend modes, color and image filters, shadows, masks and meshes, textures, fragment shaders, Material, and input
+* Those 19 apps: shapes, paths and path ops, text, images, gradients, the blend modes, color and image filters, shadows, masks and meshes, textures, fragment shaders and the images they sample, fragment shaders as image filters, Material, and input
 * Input: keys, text input, mouse, touch, touchpad and scrolling, from the seat's devices or a script
 * Dart: AOT and JIT, dart:io (HTTPS included), isolates, FFI both directions, Dart plugins and the desktop texture registrar
 * x86_64, aarch64 and riscv64. Boards: Raspberry Pi 4 and 5, VisionFive 2
@@ -29,6 +29,12 @@ A Flutter engine in Rust, for embedded Linux. It runs the `libapp.so` the Flutte
 | First frame, Pi 4, the same | 1.1 s; 37 ms after `fl-dart prepare`; 24 ms after `fl-dart prepare --assets` |
 
 The first-frame rows are `apps/fragment_shader` at 1600x1200, DPR 2, with Mesa's and fl-engine's caches emptied before each run.
+
+## On a Pi 5
+
+`apps/filter_showcase`: four fragment shaders as `ImageFilter.shader`, animated over one scene, on a Raspberry Pi 5's HDMI display over KMS (v3dv), captured by `fl-dart run-app --kms --capture`.
+
+![filter_showcase on a Raspberry Pi 5](docs/images/filter-showcase-pi5.png)
 
 ## Against the stock engine
 
