@@ -44,7 +44,7 @@ Left, the stock engine's golden; middle, fl-engine's frame; right, every pixel t
 
 * A window: frames go to KMS or to a PNG, with no Wayland or X11 backend
 * Platform views, and so Wonderous's videos, which need a web view
-* `ImageFilter.shader` and `ImageFilter.matrix`; `Isolate.spawnUri`
+* `ImageFilter.matrix`, and `ImageFilter.shader` as a backdrop filter or in a composition; `Isolate.spawnUri`
 * A published release
 
 Status: milestones 1 to 4 done (the VM, dart:ui, images and text, input and KMS); now Wonderous and the rest of dart:ui. [CHANGELOG.md](CHANGELOG.md) has what landed since.

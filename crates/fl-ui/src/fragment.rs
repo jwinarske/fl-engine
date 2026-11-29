@@ -47,6 +47,10 @@ pub struct Program {
     pub(crate) stage: Stage,
     /// The effect, or why it is not drawn.
     pub effect: Result<Effect, String>,
+    /// The effect built to run as `ImageFilter.shader`, its first uniform
+    /// the input's size; or why the program cannot be one, which is no
+    /// reason it cannot be a paint's shader.
+    pub filter: Result<Effect, String>,
 }
 
 /// What a paint with a fragment shader draws: the program, and the shader's
@@ -281,7 +285,8 @@ fn load(key: &str) -> Result<Loaded, String> {
             "Asset '{key}' samples {samplers} images; fl-engine runs at most {RUNTIME_IMAGES}."
         ));
     }
-    let effect = effect::adapt(&stage.shader, block_floats as usize)
+    let filter = effect::adapt(&stage.shader, block_floats as usize, true);
+    let effect = effect::adapt(&stage.shader, block_floats as usize, false)
         .map_err(|e| format!("Asset '{key}' cannot run on fl-engine: {e}"))?;
     if effect.images != samplers {
         return Err(format!(
@@ -296,6 +301,7 @@ fn load(key: &str) -> Result<Loaded, String> {
             asset: key.to_owned(),
             stage,
             effect,
+            filter,
         },
         float_count: usize::try_from(dart_bytes.div_ceil(4)).unwrap_or(usize::MAX),
         sampler_count: samplers,

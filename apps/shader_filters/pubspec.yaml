@@ -1,0 +1,14 @@
+name: shader_filters
+description: fl-engine test program. ImageFilter.shader on a layer, a save layer, a paint and a backdrop, drawn as emblema runtime image filters (the FragmentProgram plan's step 6).
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  shaders:
+    - shaders/ripple.frag

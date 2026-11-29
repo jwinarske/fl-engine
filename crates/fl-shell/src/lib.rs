@@ -67,6 +67,12 @@ pub fn prepare(s: &mut HandleScope<'_>, view: &ViewConfig) -> Result<(), DartErr
     let id = s.new_int(IMPLICIT_VIEW_ID);
     s.set_field(ui, "_implicitViewId", id)?;
 
+    // What the engine sets when Impeller draws (dart_ui.cc), which is what
+    // fl-engine's frames are matched against: ImageFilter.shader throws
+    // without it, and isShaderFilterSupported reads it.
+    let impeller = s.new_bool(true)?;
+    s.set_field(ui, "_impellerEnabled", impeller)?;
+
     add_view(s, view)?;
 
     // One locale: language, country, script, variant.
