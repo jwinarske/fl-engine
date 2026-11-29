@@ -1412,7 +1412,7 @@ fn draw_shader_mask(
         filter_quality: *quality,
         ..Paint::default()
     };
-    let paint = paint_of(&paint, slots)?;
+    let paint = paint_of(&paint, slots, canvas.transform())?;
     canvas.save();
     canvas.translate(*l, *t);
     let drawn = canvas
@@ -1531,21 +1531,19 @@ fn replay_op(
             canvas.save_layer(Layer::opacity(1.0).with_color_filter(color_filter_of(filter)?));
         }
         LayerOp::PushImageFilter { filter, dx, dy } => {
-            let filter =
-                image_filter_of(filter.as_deref().ok_or_else(|| undecoded("image"))?, slots)?;
+            let filter = filter.as_deref().ok_or_else(|| undecoded("image"))?;
             canvas.translate(*dx as f32, *dy as f32);
-            canvas.save_layer_filtered(Layer::opacity(1.0), None, &filter)?;
+            let filter = image_filter_of(filter, slots, canvas.transform())?;
+            save_layer_with(canvas, Layer::opacity(1.0), None, filter)?;
         }
         LayerOp::PushBackdropFilter { filter, blend_mode } => {
-            let filter = image_filter_of(
-                filter.as_deref().ok_or_else(|| undecoded("backdrop"))?,
-                slots,
-            )?;
-            let layer = Layer::opacity(1.0).with_blend(blend_of(*blend_mode)?);
+            let filter = filter.as_deref().ok_or_else(|| undecoded("backdrop"))?;
             // The region under the current clip, as the engine's backdrop
             // filter layer filters it: unbounded, emblema filters the whole
             // frame and composites it into the layer as such.
             let region = canvas.local_clip_bounds();
+            let filter = backdrop_filter_of(filter, slots, canvas.transform(), region)?;
+            let layer = Layer::opacity(1.0).with_blend(blend_of(*blend_mode)?);
             canvas.save_layer_backdrop(layer, Some(region), &filter)?;
         }
         LayerOp::AddPicture { dx, dy, picture } => {
@@ -1645,7 +1643,8 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
             let layer = layer_of(paint)?;
             match (&paint.image_filter, bounds) {
                 (Some(f), b) => {
-                    canvas.save_layer_filtered(layer, b.map(rect), &image_filter_of(f, slots)?)?;
+                    let filter = image_filter_of(f, slots, canvas.transform())?;
+                    save_layer_with(canvas, layer, b.map(rect), filter)?;
                 }
                 (None, Some(b)) => {
                     canvas.save_layer_bounds(layer, rect(*b));
@@ -1692,7 +1691,7 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
         },
         Draw::ClipPath { path, .. } => clip_to(canvas, path)?,
         Draw::Paint(p) => {
-            canvas.draw_paint(&paint_of(p, slots)?)?;
+            canvas.draw_paint(&paint_of(p, slots, canvas.transform())?)?;
         }
         Draw::Color { color, blend_mode } => {
             let [r, g, b, a] = *color;
@@ -1705,13 +1704,17 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
                 style: Style::Stroke,
                 ..paint.clone()
             };
-            canvas.draw_line(vec2(*from), vec2(*to), &paint_of(&paint, slots)?)?;
+            canvas.draw_line(
+                vec2(*from),
+                vec2(*to),
+                &paint_of(&paint, slots, canvas.transform())?,
+            )?;
         }
         Draw::Rect { ltrb, paint } => {
-            canvas.draw_rect(rect(*ltrb), &paint_of(paint, slots)?)?;
+            canvas.draw_rect(rect(*ltrb), &paint_of(paint, slots, canvas.transform())?)?;
         }
         Draw::RRect { rrect, paint } => {
-            let paint = paint_of(paint, slots)?;
+            let paint = paint_of(paint, slots, canvas.transform())?;
             match shape_of(rrect) {
                 RRectShape::Rect(bounds) => canvas.draw_rect(bounds, &paint)?,
                 RRectShape::Oval(bounds) => canvas.draw_oval(bounds, &paint)?,
@@ -1730,24 +1733,28 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
                 radii(outer),
                 rect(inner.ltrb),
                 radii(inner),
-                &paint_of(paint, slots)?,
+                &paint_of(paint, slots, canvas.transform())?,
             )?;
         }
         Draw::Oval { ltrb, paint } => {
-            canvas.draw_oval(rect(*ltrb), &paint_of(paint, slots)?)?;
+            canvas.draw_oval(rect(*ltrb), &paint_of(paint, slots, canvas.transform())?)?;
         }
         Draw::Circle {
             center,
             radius,
             paint,
         } => {
-            canvas.draw_circle(vec2(*center), *radius, &paint_of(paint, slots)?)?;
+            canvas.draw_circle(
+                vec2(*center),
+                *radius,
+                &paint_of(paint, slots, canvas.transform())?,
+            )?;
         }
         Draw::Path { path, paint } => {
             // A path with a non-finite point draws nothing, as in Skia.
             let path = path_of(path);
             if path.is_finite() {
-                canvas.draw_path(&path, &paint_of(paint, slots)?)?;
+                canvas.draw_path(&path, &paint_of(paint, slots, canvas.transform())?)?;
             }
         }
         Draw::Picture(p) => draw_picture(canvas, p, slots)?,
@@ -1784,8 +1791,14 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
             quality,
         } => {
             let (slot, size) = slots.slot(image)?;
-            let p = image_paint(paint, EPaint::image(slot, rect(*dst)), *quality, slots)?
-                .with_source_pixels(rect(*src), size);
+            let p = image_paint(
+                paint,
+                EPaint::image(slot, rect(*dst)),
+                *quality,
+                slots,
+                canvas.transform(),
+            )?
+            .with_source_pixels(rect(*src), size);
             canvas.draw_rect(rect(*dst), &p)?;
         }
         Draw::ImageNine {
@@ -1799,7 +1812,13 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
             // paint's alpha fades each piece, as upstream's nine image
             // rectangles with the one paint (jwinarske/emblema#231).
             let (slot, size) = slots.slot(image)?;
-            let p = image_paint(paint, EPaint::image(slot, rect(*dst)), *quality, slots)?;
+            let p = image_paint(
+                paint,
+                EPaint::image(slot, rect(*dst)),
+                *quality,
+                slots,
+                canvas.transform(),
+            )?;
             canvas.draw_image_nine(slot, size, rect(*center), rect(*dst), &p)?;
         }
         Draw::Vertices {
@@ -1823,7 +1842,7 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
             } else {
                 paint
             };
-            let mut p = paint_of(source, slots)?;
+            let mut p = paint_of(source, slots, canvas.transform())?;
             // An image read at texture coordinates is sampled at them, in
             // the image's unit square: through the shader's matrix and the
             // image's size here, not a shader transform, which a mesh refuses.
@@ -1882,6 +1901,7 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
                 EPaint::image(slot, Rect::new(0.0, 0.0, 1.0, 1.0)),
                 *quality,
                 slots,
+                canvas.transform(),
             )?
             .with_tint_blend(tint);
             canvas.draw_atlas(&sprites, size, &p)?;
@@ -1928,13 +1948,14 @@ fn image_paint(
     base: EPaint,
     quality: i32,
     slots: &Slots,
+    ctm: Transform2D,
 ) -> Result<EPaint, RasterError> {
     if let Some(what) = unmapped(p) {
         return Err(RasterError::Unsupported(what));
     }
     // The paint's alpha as its opacity, which survives the shader a
     // nine-slice puts in place of this one.
-    let paint = with_image_filter(with_color_filter(with_mask(base, p), p)?, p, slots)?
+    let paint = with_image_filter(with_color_filter(with_mask(base, p), p)?, p, slots, ctm)?
         .with_sampling(sampling_of(quality))
         .with_opacity(p.color[3]);
     Ok(paint
@@ -2107,7 +2128,7 @@ fn draw_glyphs(
     } else {
         glyphs.positioned(transform, run, origin)
     };
-    let p = paint_of(paint, slots)?;
+    let p = paint_of(paint, slots, canvas.transform())?;
     match quads {
         // A pass a page: the glyphs on the cache, then those this frame put
         // on overflow pages. One color over the run, so under srcOver the
@@ -2325,9 +2346,20 @@ fn color_filter_of(f: &fl_ui::ColorFilter) -> Result<ColorFilter, RasterError> {
 /// morphology's radii are in the space it is used in, as emblema takes them.
 /// A blur's tile mode is left to emblema, which chooses its edges by what
 /// the filter is applied to, as the engine's dynamic tile mode does (decal
-/// for a layer, mirror for a backdrop). Refused by name: a blur's bounds, a
-/// matrix, and a fragment shader that samples images besides its input.
-fn image_filter_of(f: &fl_ui::ImageFilter, slots: &Slots) -> Result<ImageFilter, RasterError> {
+/// for a layer, mirror for a backdrop). A matrix is stated in the space it
+/// is used in and emblema moves an image in device pixels, so it is
+/// conjugated by `ctm`, the transform in force, as Impeller's
+/// MatrixFilterContents does (`entity transform * matrix * inverse`). Its
+/// filter quality is not read: emblema resamples a moved layer linearly,
+/// which is what Impeller's low, medium and high come to over a layer's
+/// texture, which has no mip levels; none, nearest, is drawn linear too.
+/// Refused by name: a blur's bounds, a matrix under a singular transform,
+/// and a fragment shader that samples images besides its input.
+fn image_filter_of(
+    f: &fl_ui::ImageFilter,
+    slots: &Slots,
+    ctm: Transform2D,
+) -> Result<ImageFilter, RasterError> {
     let unsupported = |what: &str| Err(RasterError::Unsupported(what.into()));
     match f {
         fl_ui::ImageFilter::Blur {
@@ -2347,11 +2379,19 @@ fn image_filter_of(f: &fl_ui::ImageFilter, slots: &Slots) -> Result<ImageFilter,
             radius_x: *radius_x,
             radius_y: *radius_y,
         }),
-        fl_ui::ImageFilter::Matrix { .. } => unsupported("a matrix image filter"),
+        fl_ui::ImageFilter::Matrix { matrix, .. } => {
+            let Some(inverse) = ctm.inverse() else {
+                return unsupported("a matrix image filter under a singular transform");
+            };
+            let m = Transform2D::from_column_major_4x4(&matrix.map(|v| v as f32));
+            Ok(ImageFilter::Matrix {
+                transform: ctm * m * inverse,
+            })
+        }
         fl_ui::ImageFilter::Color(c) => Ok(ImageFilter::Color(color_filter_of(c)?)),
         fl_ui::ImageFilter::Compose { outer, inner, .. } => Ok(ImageFilter::compose(
-            image_filter_of(outer, slots)?,
-            image_filter_of(inner, slots)?,
+            image_filter_of(outer, slots, ctm)?,
+            image_filter_of(inner, slots, ctm)?,
         )),
         fl_ui::ImageFilter::Shader(None) => unsupported("a disposed shader's image filter"),
         fl_ui::ImageFilter::Shader(Some(d)) => {
@@ -2379,10 +2419,90 @@ fn image_filter_of(f: &fl_ui::ImageFilter, slots: &Slots) -> Result<ImageFilter,
     }
 }
 
+/// A layer filtered by `filter`. A matrix moves the finished layer, which
+/// emblema states on the layer rather than as a filter.
+fn save_layer_with(
+    canvas: &mut Canvas,
+    layer: Layer,
+    bounds: Option<Rect>,
+    filter: ImageFilter,
+) -> Result<(), RasterError> {
+    match (filter, bounds) {
+        (ImageFilter::Matrix { transform }, Some(b)) => {
+            canvas.save_layer_bounds(layer.with_matrix(transform), b);
+        }
+        (ImageFilter::Matrix { transform }, None) => {
+            canvas.save_layer(layer.with_matrix(transform));
+        }
+        (filter, bounds) => {
+            canvas.save_layer_filtered(layer, bounds, &filter)?;
+        }
+    }
+    Ok(())
+}
+
+/// A backdrop's filter, which is `image_filter_of` but for a matrix.
+///
+/// Impeller moves a backdrop by the matrix conjugated by the transform's
+/// basis alone, not its translation (`Canvas::SaveLayer` sets the backdrop
+/// filter's effect transform to `transform.Basis()`), and about one of two
+/// origins (`CalculateSubpassTransform`): with no translation in the
+/// transform the snapshot's own translation is applied after the matrix, so
+/// it turns about the parent pass's origin, which this takes to be the
+/// frame's; with one, before it, so about the layer's, the top left of the
+/// clip in device pixels, rounded out as a subpass's coverage is.
+fn backdrop_filter_of(
+    f: &fl_ui::ImageFilter,
+    slots: &Slots,
+    ctm: Transform2D,
+    region: Rect,
+) -> Result<ImageFilter, RasterError> {
+    let fl_ui::ImageFilter::Matrix { matrix, .. } = f else {
+        return image_filter_of(f, slots, ctm);
+    };
+    let Some(affine) = ctm.to_affine() else {
+        return Err(RasterError::Unsupported(
+            "a matrix backdrop filter under a perspective transform".into(),
+        ));
+    };
+    let basis = Transform2D::from(Affine2::from_mat2(affine.matrix2));
+    let Some(inverse) = basis.inverse() else {
+        return Err(RasterError::Unsupported(
+            "a matrix backdrop filter under a singular transform".into(),
+        ));
+    };
+    let m = Transform2D::from_column_major_4x4(&matrix.map(|v| v as f32));
+    let moved = basis * m * inverse;
+    let transform = if affine.translation == Vec2::ZERO {
+        moved
+    } else {
+        let corners = [
+            Vec2::new(region.left, region.top),
+            Vec2::new(region.right, region.top),
+            Vec2::new(region.left, region.bottom),
+            Vec2::new(region.right, region.bottom),
+        ]
+        .map(|p| affine.transform_point2(p));
+        let origin = corners
+            .iter()
+            .fold(Vec2::splat(f32::INFINITY), |o, p| o.min(*p))
+            .floor();
+        Transform2D::from(Affine2::from_translation(origin))
+            * moved
+            * Transform2D::from(Affine2::from_translation(-origin))
+    };
+    Ok(ImageFilter::Matrix { transform })
+}
+
 /// `paint` with `p`'s image filter, if it has one.
-fn with_image_filter(paint: EPaint, p: &Paint, slots: &Slots) -> Result<EPaint, RasterError> {
+fn with_image_filter(
+    paint: EPaint,
+    p: &Paint,
+    slots: &Slots,
+    ctm: Transform2D,
+) -> Result<EPaint, RasterError> {
     Ok(match &p.image_filter {
-        Some(f) => paint.with_image_filter(image_filter_of(f, slots)?),
+        Some(f) => paint.with_image_filter(image_filter_of(f, slots, ctm)?),
         None => paint,
     })
 }
@@ -2395,7 +2515,8 @@ fn with_color_filter(paint: EPaint, p: &Paint) -> Result<EPaint, RasterError> {
     })
 }
 
-fn paint_of(p: &Paint, slots: &mut Slots) -> Result<EPaint, RasterError> {
+/// `p` as emblema's paint, drawn under `ctm`, which its image filter needs.
+fn paint_of(p: &Paint, slots: &mut Slots, ctm: Transform2D) -> Result<EPaint, RasterError> {
     if let Some(what) = unmapped(p) {
         return Err(RasterError::Unsupported(what));
     }
@@ -2426,7 +2547,7 @@ fn paint_of(p: &Paint, slots: &mut Slots) -> Result<EPaint, RasterError> {
         })),
     };
     Ok(
-        with_image_filter(with_color_filter(with_mask(paint, p), p)?, p, slots)?
+        with_image_filter(with_color_filter(with_mask(paint, p), p)?, p, slots, ctm)?
             .with_blend(blend_of(p.blend_mode)?)
             .with_anti_alias(p.anti_alias),
     )
@@ -2613,7 +2734,11 @@ mod tests {
             ..Paint::default()
         };
         assert!(matches!(
-            paint_of(&out_of_range, &mut Slots::new(&GpuImages::default())),
+            paint_of(
+                &out_of_range,
+                &mut Slots::new(&GpuImages::default()),
+                Transform2D::IDENTITY
+            ),
             Err(RasterError::Unsupported(_))
         ));
         let p3 = Paint {
@@ -2621,7 +2746,11 @@ mod tests {
             ..Paint::default()
         };
         assert!(matches!(
-            paint_of(&p3, &mut Slots::new(&GpuImages::default())),
+            paint_of(
+                &p3,
+                &mut Slots::new(&GpuImages::default()),
+                Transform2D::IDENTITY
+            ),
             Err(RasterError::Unsupported(_))
         ));
         let shader = Paint {
@@ -2629,10 +2758,19 @@ mod tests {
             ..Paint::default()
         };
         assert!(matches!(
-            paint_of(&shader, &mut Slots::new(&GpuImages::default())),
+            paint_of(
+                &shader,
+                &mut Slots::new(&GpuImages::default()),
+                Transform2D::IDENTITY
+            ),
             Err(RasterError::Unsupported(_))
         ));
-        assert!(paint_of(&Paint::default(), &mut Slots::new(&GpuImages::default())).is_ok());
+        assert!(paint_of(
+            &Paint::default(),
+            &mut Slots::new(&GpuImages::default()),
+            Transform2D::IDENTITY
+        )
+        .is_ok());
     }
 
     #[test]

@@ -775,14 +775,25 @@ fn fragment_images_matches_its_golden() {
 }
 
 /// The FragmentProgram plan's step 6, its second half: `ImageFilter.shader`
-/// on a layer, tinted, on a save layer's paint, on a circle's paint and
-/// under a transform, against flutter_tester's golden with Impeller. Its
-/// wave's period is a fraction of the input's height, so a frame says how
-/// large each input was.
+/// on a layer, tinted, on a save layer's paint, on a circle's paint, on a
+/// clipped backdrop and under a transform, against flutter_tester's golden
+/// with Impeller. Its wave's period is a fraction of the input's height, so
+/// a frame says how large each input was.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn shader_filters_matches_its_golden() {
     matches_golden_at("shader_filters", (1600, 1200), 2);
+}
+
+/// `ImageFilter.matrix` on a layer, magnified, on a save layer's paint, on a
+/// draw's paint, under a transform and on a backdrop, against
+/// flutter_tester's golden with Impeller. The matrix turns and nudges what
+/// it is handed in the cell's own space, so a frame says which space each
+/// was moved in.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn matrix_filters_matches_its_golden() {
+    matches_golden_at("matrix_filters", (1600, 1200), 2);
 }
 
 /// The FragmentProgram plan's step 5: `fl-dart prepare --assets` finds a
@@ -960,9 +971,6 @@ const NOT_YET: &[(&str, &str)] = &[
         "ReusableFragmentShader::ValidateSamplers",
         "a debug build of an app with a fragment shader",
     ),
-    // Refused when drawn (fl-raster names them), so no app here can use
-    // one yet; docs/wonderous.md.
-    ("ImageFilter::initMatrix", "a matrix image filter"),
 ];
 
 /// Exit criterion 5: every native fl-ui implements is called by one of the
@@ -972,7 +980,7 @@ const NOT_YET: &[(&str, &str)] = &[
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn every_native_is_called_by_an_app() {
-    let runs: [(&str, &[&str]); 23] = [
+    let runs: [(&str, &[&str]); 24] = [
         ("colored_box", &[]),
         ("shapes", &["--frames", "1"]),
         ("material", &[]),
@@ -996,6 +1004,7 @@ fn every_native_is_called_by_an_app() {
         ("fragment_shader", &["1600x1200@2", "--frames", "1"]),
         ("fragment_images", &["1600x1200@2", "--frames", "1"]),
         ("shader_filters", &["1600x1200@2", "--frames", "1"]),
+        ("matrix_filters", &["1600x1200@2", "--frames", "1"]),
     ];
     let mut called = std::collections::BTreeSet::new();
     for (name, opts) in runs {

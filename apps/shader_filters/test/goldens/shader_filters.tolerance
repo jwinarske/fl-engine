@@ -4,14 +4,12 @@
 # any channel, and by more than 32.
 #
 # Each cell's ripple has the same period as the stock engine's, so each
-# filter was handed an input of the same size, and the save layer, whose
-# bounds are given, matches to its edges. What differs is a pixel's width
-# at the edges of the ImageFiltered cells' inputs: emblema bounds a layer
-# by its geometry, the anti-aliasing fringe included, where Impeller bounds
-# it by the shapes, so the ripple there clamps to a transparent texel where
-# the stock engine's clamps to a stripe. And the circle drawn with the
-# filter on its paint differs on its edge.
-# Measured 2026-11-28, lavapipe, emblema with 0.4.5's layer culling fix:
-# 0.353% differ, 0.176% by more than 32.
-differ 1.0
-differ_over_32 0.3
+# filter was handed an input of the same size: a layer's input is exactly
+# its content's pixels (emblema 0.4.6), and the backdrop's is the whole
+# frame behind it, as Impeller wraps the parent pass. What differs is the
+# circle drawn with the filter on its paint, along the ripple's edge, and a
+# level here and there where the two resample a stripe's edge.
+# Measured 2026-11-29, lavapipe, emblema 0.4.6: 0.255% differ, 0.040% by
+# more than 32.
+differ 0.5
+differ_over_32 0.1

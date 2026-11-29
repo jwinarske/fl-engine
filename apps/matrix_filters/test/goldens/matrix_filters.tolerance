@@ -1,0 +1,14 @@
+# matrix_filters.png, rendered by the stock engine's flutter_tester with
+# Impeller, against fl-engine's frame through emblema's layer matrix, both at
+# DPR 2 on lavapipe. Percent of pixels allowed to differ in any channel, and
+# by more than 32.
+#
+# Every cell is turned and nudged to the same place as the stock engine's,
+# so each matrix was applied in the same space: conjugated by the transform
+# in force, and for the backdrop by its basis alone, about the frame's
+# origin. What differs is resampling, a level or two along each turned
+# edge, where the two engines' linear filters round differently.
+# Measured 2026-11-29, lavapipe, emblema 0.4.6: 1.231% differ, 0.017% by
+# more than 32.
+differ 2.0
+differ_over_32 0.1
