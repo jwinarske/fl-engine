@@ -8,12 +8,12 @@ A Flutter engine in Rust, for embedded Linux. It runs the `libapp.so` the Flutte
 
 ![blend_modes: the stock engine's frame, fl-engine's, and the difference](docs/images/compare-blend_modes.png)
 
-19 of the apps here are checked against the stock engine: flutter_tester with Impeller renders the golden, fl-engine renders the same app at the same size, and CI compares the two frames pixel by pixel.
+20 of the apps here are checked against the stock engine: flutter_tester with Impeller renders the golden, fl-engine renders the same app at the same size, and CI compares the two frames pixel by pixel.
 
 ## What runs
 
 * [Wonderous](https://github.com/gskinnerTeam/flutter-wonderous-app): every screen but its videos, and on a Raspberry Pi 4's touch panel over KMS ([docs/wonderous.md](docs/wonderous.md))
-* Those 19 apps: shapes, paths and path ops, text, images, gradients, the blend modes, color and image filters, shadows, masks and meshes, textures, fragment shaders and the images they sample, fragment shaders as image filters, Material, and input
+* Those 20 apps: shapes, paths and path ops, text, images, gradients, the blend modes, color and image filters, shadows, masks and meshes, textures, fragment shaders and the images they sample, fragment shaders as image filters, matrix image filters, Material, and input
 * Input: keys, text input, mouse, touch, touchpad and scrolling, from the seat's devices or a script
 * Dart: AOT and JIT, dart:io (HTTPS included), isolates, FFI both directions, Dart plugins and the desktop texture registrar
 * x86_64, aarch64 and riscv64. Boards: Raspberry Pi 4 and 5, VisionFive 2
@@ -50,7 +50,8 @@ Left, the stock engine's golden; middle, fl-engine's frame; right, every pixel t
 
 * A window: frames go to KMS or to a PNG, with no Wayland or X11 backend
 * Platform views, and so Wonderous's videos, which need a web view
-* `ImageFilter.matrix`, and `ImageFilter.shader` as a backdrop filter or in a composition; `Isolate.spawnUri`
+* `ImageFilter.shader` composed after another filter, which Impeller re-rasterizes; `ImageFilter.matrix` inside a composition, and at `FilterQuality.none`, drawn linear; `Isolate.spawnUri`
+* On purpose: an `ImageFilter.shader` layer under `Opacity` is drawn at that opacity, where Impeller drops it
 * A published release
 
 Status: milestones 1 to 4 done (the VM, dart:ui, images and text, input and KMS); now Wonderous and the rest of dart:ui. [CHANGELOG.md](CHANGELOG.md) has what landed since.

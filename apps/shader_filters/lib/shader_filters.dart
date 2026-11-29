@@ -37,6 +37,15 @@ class ShaderFilterCells extends StatelessWidget {
       CustomPaint(size: const Size(180, 180), painter: _Layered(_ripple(wave: 0.05))),
       // A paint's own filter, on one circle.
       CustomPaint(size: const Size(180, 180), painter: _Filtered(_ripple(wave: 0.08))),
+      // A backdrop: the stripes under it, filtered, inside a clip. The
+      // program is handed the whole frame behind it, as Impeller hands it,
+      // so its ripple's period is a fraction of the frame's height.
+      ClipRect(
+        child: Stack(fit: StackFit.expand, children: [
+          pattern,
+          BackdropFilter(filter: _ripple(wave: 0.03), child: const SizedBox.expand()),
+        ]),
+      ),
       // Under a scale and a translation.
       Transform(
         transform: Matrix4.identity()

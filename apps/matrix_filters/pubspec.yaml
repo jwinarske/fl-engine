@@ -1,0 +1,11 @@
+name: matrix_filters
+description: fl-engine test program. ImageFilter.matrix on a layer, a save layer, a paint and a backdrop, drawn through emblema's layer matrix.
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
