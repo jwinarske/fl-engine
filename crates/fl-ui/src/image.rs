@@ -695,16 +695,6 @@ pub(crate) extern "C" fn image_shader_dispose(s: *mut c_void) {
     });
 }
 
-/// The image shader a paint's objects list holds as its shader, if that is
-/// what it holds.
-///
-/// # Safety
-/// The isolate is current with an API scope open; `shader` is a live handle.
-pub(crate) unsafe fn image_shader_of(shader: sys::Dart_Handle) -> Option<Arc<ImageShader>> {
-    // SAFETY: per this function's contract.
-    unsafe { image_shader_of_field(peer::field(shader)?) }
-}
-
 /// The image shader a `Shader` wrapper holds, by its native field.
 ///
 /// # Safety

@@ -451,13 +451,18 @@ fn record<'a>(
     }
     images.sweep(ctx);
     let mut found = Vec::new();
+    let mut programs = Vec::new();
     for op in &scene.ops {
         if let LayerOp::AddPicture { picture, .. } = op {
             images_in(picture, &mut found);
+            programs_in(picture, &mut programs);
         }
     }
     for image in &found {
         images.upload(ctx, image)?;
+    }
+    for program in &programs {
+        images.register_program(ctx, program)?;
     }
     textures(ctx, images, scene, settle)?;
     // The first replay finds and rasterizes the frame's glyphs; the atlas
@@ -697,6 +702,26 @@ fn images_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
         }
         if let Some(Shader::Image(shader)) = paint_in(d).and_then(|p| p.shader.as_ref()) {
             out.push(Arc::clone(&shader.image));
+        }
+    }
+}
+
+/// Every fragment program `picture`'s paints draw with, its nested
+/// pictures' included, into `out`.
+fn programs_in(picture: &Picture, out: &mut Vec<Arc<fl_ui::FragmentProgram>>) {
+    for d in &picture.draws {
+        let paint = match d {
+            Draw::Picture(p) => {
+                programs_in(p, out);
+                continue;
+            }
+            Draw::Glyphs { paint, .. } | Draw::Vertices { paint, .. } => Some(paint),
+            d => paint_in(d),
+        };
+        if let Some(Shader::Fragment(f)) = paint.and_then(|p| p.shader.as_ref()) {
+            if !out.iter().any(|p| Arc::ptr_eq(p, &f.program)) {
+                out.push(Arc::clone(&f.program));
+            }
         }
     }
 }
@@ -2119,8 +2144,8 @@ fn unmapped(p: &Paint) -> Option<String> {
     }
     if p.objects {
         return Some(
-            "a shader other than ImageShader or Gradient, an image filter, or a color filter \
-             that did not decode"
+            "a shader other than ImageShader, Gradient or FragmentShader, an image filter, or \
+             a color filter that did not decode"
                 .into(),
         );
     }
@@ -2219,6 +2244,7 @@ fn paint_of(p: &Paint, slots: &mut Slots) -> Result<EPaint, RasterError> {
     let base = match &p.shader {
         Some(Shader::Image(s)) => shader_paint(s, p.filter_quality, slots)?.with_opacity(a),
         Some(Shader::Gradient(g)) => gradients::gradient_paint(g, a)?,
+        Some(Shader::Fragment(f)) => fragment_paint(f, slots)?,
         None => EPaint::fill(Color::srgb(r, g, b, a)),
     };
     let paint = match p.style {
@@ -2243,6 +2269,26 @@ fn paint_of(p: &Paint, slots: &mut Slots) -> Result<EPaint, RasterError> {
             .with_blend(blend_of(p.blend_mode)?)
             .with_anti_alias(p.anti_alias),
     )
+}
+
+/// A paint drawing with a fragment shader: the program's effect over the
+/// floats the paint captured.
+///
+/// The paint's alpha is not applied, as the stock engine does not apply it:
+/// Impeller's `Paint::CreateContents` sets the opacity factor on a
+/// `RuntimeEffectContents`, and `RuntimeEffectContents::Render` never reads
+/// it.
+fn fragment_paint(f: &fl_ui::FragmentDraw, slots: &Slots) -> Result<EPaint, RasterError> {
+    if let Err(why) = &f.program.effect {
+        return Err(RasterError::Unsupported(why.clone()));
+    }
+    let id = slots.program(&f.program).ok_or_else(|| {
+        RasterError::Unsupported(format!(
+            "a fragment program not registered ({})",
+            f.program.asset
+        ))
+    })?;
+    Ok(EPaint::runtime_effect(id, f.uniforms.clone()))
 }
 
 /// `paint` with `p`'s blur mask filter, if it has one.

@@ -1,0 +1,14 @@
+# fragment_shader.png, rendered by the stock engine's flutter_tester with
+# Impeller, against fl-engine's frame through emblema's runtime effects, both
+# at DPR 2 on lavapipe. Percent of pixels allowed to differ in any channel,
+# and by more than 32.
+#
+# Every cell's colors agree: the program is handed the draw's own position
+# under a transform, a clip, a layer, a tessellated circle and perspective,
+# its padded uniforms reach it, and the paint's alpha is ignored as Impeller
+# ignores it. What differs is a level here and there inside the cells, where
+# the sine rounds a pixel apart, and the anti-aliased edges of the circle,
+# the rounded rectangle, the turned square and the one in perspective.
+# Measured 2026-11-28, lavapipe: 0.920% differ, 0.022% by more than 32.
+differ 2.0
+differ_over_32 0.1

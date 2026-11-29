@@ -437,8 +437,6 @@ impl<'a> Table<'a> {
     }
 }
 
-// Used when a paint draws with a fragment shader (plan step 4).
-#[cfg_attr(not(test), allow(dead_code))]
 /// Expands the floats Dart wrote into the uniform block's layout, as
 /// `RuntimeEffectContents::EmplaceUniform` does for each non-sampler
 /// uniform: a uniform with a padding layout takes one float per `Float`

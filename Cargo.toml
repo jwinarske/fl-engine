@@ -47,7 +47,12 @@ trybuild = "1"
 # path_op): the paths flattened, the result's edges lines. Pure Rust, MIT or
 # Apache-2.0; without its rayon feature.
 i_overlay = { version = "9.2", default-features = false }
-# emblema 0.4.3, from the registry. 0.3.0 was the first release with what dart:ui
+# A FragmentProgram's Vulkan stage read and written again as an emblema
+# effect (fl-ui's effect): SPIR-V in, SPIR-V and GLSL ES out. The version
+# emblema's shader build already brings into the tree, so it is not a second
+# copy. MIT or Apache-2.0.
+naga = { version = "23", default-features = false }
+# emblema 0.4.4, from the registry. 0.3.0 was the first release with what dart:ui
 # needs of it (blend and tile modes numbered as upstream, a shader's local
 # transform, per-axis tile modes, a glyph key's subpixel bucket, pipelines
 # built ahead of the first frame) and ten-bit scanout under its own fourcc.
@@ -78,9 +83,11 @@ i_overlay = { version = "9.2", default-features = false }
 # 0.4.2 leaves lavapipe's advanced blend ops unused, which made every varying
 # flat: CI's advanced modes are blended in the shader, as on the boards.
 # 0.4.3 samples an imported dma-buf, which a dma-buf texture is.
-emblema = { version = "0.4.3", default-features = false }
-emblema-hal = "0.4.3"
-emblema-present-drm = "0.4.3"
+# 0.4.4 hands a runtime effect its position in the draw's own space, which a
+# FragmentProgram's `FlutterFragCoord()` is, in 52 floats where it had 64.
+emblema = { version = "0.4.4", default-features = false }
+emblema-hal = "0.4.4"
+emblema-present-drm = "0.4.4"
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }
