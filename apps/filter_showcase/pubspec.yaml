@@ -1,0 +1,14 @@
+name: filter_showcase
+description: fl-engine example. Four animated ImageFilter.shader effects over one scene, drawn as emblema runtime image filters.
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+flutter:
+  shaders:
+    - shaders/ripple.frag
+    - shaders/chroma.frag
+    - shaders/pixelate.frag
+    - shaders/crt.frag
