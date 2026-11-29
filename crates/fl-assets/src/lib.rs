@@ -133,6 +133,53 @@ impl Bundle {
         Ok(real)
     }
 
+    /// The keys of the bundle's compiled shaders, sorted: every `.frag` file
+    /// whose first eight bytes carry impellerc's `IPLR` identifier, which is
+    /// what `flutter build` writes a `shaders:` entry as, under its own key.
+    ///
+    /// Found by walking the bundle rather than by `AssetManifest.bin`, which
+    /// lists a shader as it lists any asset; the identifier is what marks one
+    /// either way. Only the eight bytes are read. Symlinks are not followed,
+    /// so the walk stays inside the bundle, and a bundle deeper than 32
+    /// directories or larger than 100,000 entries is walked no further.
+    pub fn runtime_stages(&self) -> Vec<String> {
+        const MAX_DEPTH: usize = 32;
+        const MAX_ENTRIES: usize = 100_000;
+        let mut found = Vec::new();
+        let mut entries = 0usize;
+        let mut dirs = vec![(self.root.clone(), 0usize)];
+        while let Some((dir, depth)) = dirs.pop() {
+            let Ok(read) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                entries += 1;
+                if entries > MAX_ENTRIES {
+                    found.sort();
+                    return found;
+                }
+                let path = entry.path();
+                let Ok(meta) = entry.file_type() else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    if depth < MAX_DEPTH {
+                        dirs.push((path, depth + 1));
+                    }
+                } else if meta.is_file()
+                    && path.extension().is_some_and(|e| e == "frag")
+                    && is_runtime_stage(&path)
+                {
+                    if let Some(key) = path.strip_prefix(&self.root).ok().and_then(|k| k.to_str()) {
+                        found.push(key.replace(std::path::MAIN_SEPARATOR, "/"));
+                    }
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
     /// The font families `FontManifest.json` declares, in order. No manifest
     /// is no fonts. Only names and asset keys: the bytes are read when a
     /// family is first used, not before `main`.
@@ -324,6 +371,17 @@ pub fn parse_font_manifest(bytes: &[u8]) -> Result<Vec<FontFamily>, AssetError> 
         .collect()
 }
 
+/// Whether the file at `path` starts as an impellerc flatbuffer does: a
+/// root offset, then `IPLR`.
+fn is_runtime_stage(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 8];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && &head[4..] == b"IPLR"
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -351,6 +409,24 @@ mod tests {
             b.load("fonts/none.ttf"),
             Err(AssetError::NotFound(_))
         ));
+    }
+
+    /// Only a `.frag` that is a compiled shader is one: not another file
+    /// with the identifier, and not a `.frag` that is still source.
+    #[test]
+    fn runtime_stages_are_the_compiled_shaders() {
+        let (dir, b) = bundle("stages");
+        let iplr = b"\x0c\0\0\0IPLR rest";
+        std::fs::create_dir_all(dir.join("shaders/deep")).unwrap();
+        std::fs::write(dir.join("shaders/a.frag"), iplr).unwrap();
+        std::fs::write(dir.join("shaders/deep/b.frag"), iplr).unwrap();
+        std::fs::write(dir.join("shaders/source.frag"), b"#version 460 core").unwrap();
+        std::fs::write(dir.join("shaders/short.frag"), b"IPLR").unwrap();
+        std::fs::write(dir.join("shaders/c.bin"), iplr).unwrap();
+        assert_eq!(
+            b.runtime_stages(),
+            ["shaders/a.frag", "shaders/deep/b.frag"]
+        );
     }
 
     #[test]

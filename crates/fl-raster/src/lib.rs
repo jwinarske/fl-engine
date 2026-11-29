@@ -605,6 +605,67 @@ impl Offscreen {
         Ok(())
     }
 
+    /// Builds the pipelines `programs` draw with, ahead of the frames that
+    /// draw them, and keeps them as [`Offscreen::prepare`] does. emblema
+    /// builds a runtime effect's pipeline at the first draw that names it
+    /// and offers no other way, so each is drawn once offscreen in each
+    /// format a frame goes to: alone, which is a pass at one sample; beside
+    /// an antialiased path, which multisamples it; and under a clip written
+    /// to the stencil. A program that cannot be drawn (one that samples
+    /// images) is skipped. How many were drawn.
+    pub fn prepare_programs(
+        &mut self,
+        programs: &[Arc<fl_ui::FragmentProgram>],
+    ) -> Result<usize, RasterError> {
+        let mut drawn = 0;
+        for program in programs {
+            if program.effect.is_err() {
+                continue;
+            }
+            let device = &mut self.device;
+            device.images.register_program(&mut device.ctx, program)?;
+            let Some(id) = device.images.program_id(program) else {
+                continue;
+            };
+            let paint = EPaint::runtime_effect(id, vec![0.0; fl_ui::RUNTIME_FLOATS]);
+            let extent = Extent2D::new(4, 4);
+            let square = Rect::new(0.0, 0.0, 4.0, 4.0);
+            for format in [
+                PixelFormat::Rgba8Unorm,
+                PixelFormat::Bgra8Unorm,
+                PixelFormat::Rgb10A2Unorm,
+            ] {
+                // A format the device will not render to is one no frame
+                // here goes to either.
+                let Ok(mut surface) = device.ctx.create_surface(extent, format) else {
+                    continue;
+                };
+                for setting in 0..3 {
+                    let mut canvas = Canvas::new(extent);
+                    canvas.clear(Color::TRANSPARENT);
+                    if setting == 2 {
+                        canvas.clip_out_rect(Rect::new(0.0, 0.0, 0.0, 0.0))?;
+                    }
+                    if setting >= 1 {
+                        let mut triangle = PathBuilder::new();
+                        triangle
+                            .move_to(Vec2::new(0.0, 0.0))
+                            .line_to(Vec2::new(2.0, 0.0))
+                            .line_to(Vec2::new(0.0, 2.0))
+                            .close();
+                        canvas.draw_path(&triangle.build(), &EPaint::fill(Color::WHITE))?;
+                    }
+                    canvas.draw_rect(square, &paint)?;
+                    device.ctx.draw(&mut surface, &canvas.finish())?;
+                }
+                device.ctx.destroy_surface(surface);
+            }
+            drawn += 1;
+        }
+        self.device.save_pipelines();
+        Ok(drawn)
+    }
+
     /// Takes the pipelines a run before kept in `path`
     /// ([`compiled::default_path`]) and keeps there what this one builds,
     /// written by [`Offscreen::prepare`]: for a driver that keeps nothing it

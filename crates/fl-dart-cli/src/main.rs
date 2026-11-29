@@ -9,6 +9,8 @@
 //! fl-dart app-cycle libapp.so <n> [run-app options]
 //!                                       # leak harness: n app lifecycles
 //! fl-dart cycle <program> <n>            # leak harness: n isolate lifecycles
+//! fl-dart prepare [--assets DIR]          # build pipelines ahead of any app,
+//!                                       # and a bundle's fragment programs'
 //! ```
 //!
 //! Exit codes follow the standalone `dart` tool: 0 on success, 254 when the
@@ -28,8 +30,12 @@ fn main() -> ExitCode {
     std::hint::black_box(&ffi::KEEP);
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() == 1 && args[0] == "prepare" {
-        return prepare();
+    if args.first().map(String::as_str) == Some("prepare") {
+        return match args.as_slice() {
+            [_] => prepare(None),
+            [_, flag, dir] if flag == "--assets" => prepare(Some(std::path::Path::new(dir))),
+            _ => usage(),
+        };
     }
     let (cmd, path, rest) = match args.as_slice() {
         [cmd, path, rest @ ..] => (cmd.as_str(), path.as_str(), rest),
@@ -79,17 +85,53 @@ fn main() -> ExitCode {
 /// (m3-status.md, first-use compiles). On a VisionFive 2, whose driver
 /// keeps nothing and compiles for each format, 13.9 s for what an app's
 /// first frames draw with, kept in the pipelines file (m4-status.md).
-fn prepare() -> ExitCode {
+///
+/// With `--assets`, an app's bundle: each fragment program in it is loaded
+/// and drawn once, so the pipeline its first draw would build is built here
+/// (the FragmentProgram plan's step 5). A program that does not load is
+/// named and left for the app to report.
+fn prepare(assets: Option<&std::path::Path>) -> ExitCode {
     let started = std::time::Instant::now();
+    let programs = match assets.map(fl_assets::Bundle::open).transpose() {
+        Ok(Some(bundle)) => {
+            let keys = bundle.runtime_stages();
+            fl_ui::set_asset_bundle(Some(std::sync::Arc::new(bundle)));
+            let loaded: Vec<_> = keys
+                .iter()
+                .filter_map(|key| match fl_ui::load_fragment_program(key) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        eprintln!("fl-dart: prepare: {e}");
+                        None
+                    }
+                })
+                .collect();
+            fl_ui::set_asset_bundle(None);
+            loaded
+        }
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            eprintln!("fl-dart: prepare: assets: {e}");
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
     let made = fl_raster::Offscreen::new(1, 1).and_then(|mut t| {
         if let Some(path) = fl_raster::compiled::default_path() {
             t.keep_pipelines(path);
         }
-        t.prepare()
+        t.prepare()?;
+        t.prepare_programs(&programs)
     });
     match made {
-        Ok(()) => {
-            println!("prepared in {} ms", started.elapsed().as_millis());
+        Ok(drawn) => {
+            if assets.is_some() {
+                println!(
+                    "prepared in {} ms, {drawn} fragment program(s)",
+                    started.elapsed().as_millis()
+                );
+            } else {
+                println!("prepared in {} ms", started.elapsed().as_millis());
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -117,7 +159,7 @@ fn usage() -> ExitCode {
         "libapp.so"
     };
     eprintln!(
-        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare"
+        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR]"
     );
     ExitCode::from(64)
 }

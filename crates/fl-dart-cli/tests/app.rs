@@ -764,6 +764,35 @@ fn fragment_shader_matches_its_golden() {
     matches_golden_at("fragment_shader", (1600, 1200), 2);
 }
 
+/// The FragmentProgram plan's step 5: `fl-dart prepare --assets` finds a
+/// bundle's compiled shaders and builds the pipelines their first draws
+/// would, keeping them in the pipelines file. fragment_shader's bundle holds
+/// its own program and the two Material ships; the one that samples an
+/// image is not drawn yet. The cache is the test's, not the user's.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn prepare_builds_a_bundle_s_fragment_programs() {
+    let app = build_app("fragment_shader");
+    let cache = common::out_dir().join("prepare-cache");
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).unwrap();
+    let o = common::fl_dart_cmd()
+        .env("XDG_CACHE_HOME", &cache)
+        .arg("prepare")
+        .arg("--assets")
+        .arg(app.with_extension("assets"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains(", 2 fragment program(s)"), "{out}");
+    assert!(
+        cache.join("fl-engine/pipelines").is_file(),
+        "no pipelines kept under {}",
+        cache.display()
+    );
+}
+
 /// The natives no other app reaches, one cell each, against their golden.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
