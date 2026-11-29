@@ -49,7 +49,10 @@ pub use color_filter::ColorFilter;
 pub use compositing::{Clip, LayerOp, Scene};
 pub use effect::Effect;
 pub use fl_text::font::live_faces;
-pub use fragment::{FragmentDraw, Program as FragmentProgram, RUNTIME_FLOATS, RUNTIME_IMAGES};
+pub use fragment::{
+    load_program as load_fragment_program, FragmentDraw, Program as FragmentProgram,
+    RUNTIME_FLOATS, RUNTIME_IMAGES,
+};
 pub use gradient::{Gradient, GradientKind};
 pub use image::{
     awaiting_decodes, clear_image_sink, set_image_sink, set_max_image_pixels, ImageData,

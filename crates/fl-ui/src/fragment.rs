@@ -285,6 +285,13 @@ fn load(key: &str) -> Result<Loaded, String> {
     })
 }
 
+/// The program at `key` in the bundle set, loaded as `initFromAsset` loads
+/// it, or the message it would throw. For `fl-dart prepare`, which builds a
+/// bundle's programs before any app draws them.
+pub fn load_program(key: &str) -> Result<Arc<Program>, String> {
+    load(key).map(|l| Arc::new(l.program))
+}
+
 /// `_uniformInfo`: one `Map<String, Object>` per uniform, with the keys the
 /// engine's `ConvertUniformDescriptionToMap` gives.
 ///
