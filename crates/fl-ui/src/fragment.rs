@@ -11,7 +11,9 @@
 //! the shader held when the paint was read, laid out as its block (decision
 //! D4). A program is adapted to emblema's effect interface when it loads
 //! ([`crate::effect`]), so one that cannot run fails where the app sees it.
-//! One that samples images loads but is not drawn yet (plan step 6).
+//! The images a shader samples go with the draw, each with the filter
+//! quality `setImageSampler` was given, which the draw's floats carry to
+//! the adapted program (plan step 6).
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
@@ -43,9 +45,7 @@ pub struct Program {
     /// What the raster side registers it under, once per asset.
     pub asset: String,
     pub(crate) stage: Stage,
-    /// The effect, or why it is not drawn: a program that samples images
-    /// loads, since every native but a draw works for it, and is refused
-    /// where it is drawn.
+    /// The effect, or why it is not drawn.
     pub effect: Result<Effect, String>,
 }
 
@@ -56,14 +56,29 @@ pub struct Program {
 #[derive(Debug)]
 pub struct FragmentDraw {
     pub program: Arc<Program>,
-    /// The block's floats, padding included: what emblema's effect reads.
+    /// The block's floats, padding included, and after them the images'
+    /// filter qualities: what emblema's effect reads.
     pub uniforms: Vec<f32>,
+    /// The images it samples, in `setImageSampler`'s order; `None` for one
+    /// never set, which the engine draws as nothing at all.
+    pub images: Vec<Option<Arc<ImageData>>>,
 }
 
 impl PartialEq for FragmentDraw {
-    /// The same program and the same floats.
+    /// The same program, floats and images.
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.program, &other.program) && self.uniforms == other.uniforms
+        Arc::ptr_eq(&self.program, &other.program)
+            && self.uniforms == other.uniforms
+            && self.images.len() == other.images.len()
+            && self
+                .images
+                .iter()
+                .zip(&other.images)
+                .all(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                })
     }
 }
 
@@ -162,8 +177,6 @@ struct ShaderPeer {
 }
 
 /// An image a shader samples, and the filter quality it was set with.
-// Read when images are drawn (plan step 6).
-#[allow(dead_code)]
 struct Sampler {
     image: Arc<ImageData>,
     quality: i32,
@@ -268,12 +281,16 @@ fn load(key: &str) -> Result<Loaded, String> {
             "Asset '{key}' samples {samplers} images; fl-engine runs at most {RUNTIME_IMAGES}."
         ));
     }
-    let effect = if samplers > 0 {
-        Err("a fragment shader that samples images (not drawn yet)".to_owned())
-    } else {
-        Ok(effect::adapt(&stage.shader)
-            .map_err(|e| format!("Asset '{key}' cannot run on fl-engine: {e}"))?)
-    };
+    let effect = effect::adapt(&stage.shader, block_floats as usize)
+        .map_err(|e| format!("Asset '{key}' cannot run on fl-engine: {e}"))?;
+    if effect.images != samplers {
+        return Err(format!(
+            "Asset '{key}' cannot run on fl-engine: it lists {samplers} samplers and samples \
+             {} images",
+            effect.images
+        ));
+    }
+    let effect = Ok(effect);
     Ok(Loaded {
         program: Program {
             asset: key.to_owned(),
@@ -563,10 +580,25 @@ pub(crate) unsafe fn draw_of_field(field: *mut c_void) -> Option<Arc<FragmentDra
                 // SAFETY: as Floats::set: on the mutator thread, in a call.
                 .map(|cell| *cell.get())
                 .collect();
-            let uniforms = runtime_stage::expand(&sp.program.stage.uniforms, &floats)?;
+            let mut uniforms = runtime_stage::expand(&sp.program.stage.uniforms, &floats)?;
+            if let Ok(Effect {
+                sampling: Some(at), ..
+            }) = &sp.program.effect
+            {
+                // FilterQuality's index: none, low, medium, high.
+                uniforms.resize(at + 4, 0.0);
+                for (i, s) in sp.samplers.iter().enumerate() {
+                    uniforms[at + i] = s.as_ref().map_or(0, |s| s.quality.clamp(0, 3)) as f32;
+                }
+            }
             Some(Arc::new(FragmentDraw {
                 program: Arc::clone(&sp.program),
                 uniforms,
+                images: sp
+                    .samplers
+                    .iter()
+                    .map(|s| s.as_ref().map(|s| Arc::clone(&s.image)))
+                    .collect(),
             }))
         })
     }
@@ -614,18 +646,23 @@ mod tests {
         });
     }
 
-    /// A program reading only floats loads as an emblema effect; one that
-    /// samples an image loads without one, and says why where it is drawn.
+    /// Every fixture loads as an emblema effect, and one that samples
+    /// images has its qualities placed after its block.
     #[test]
-    fn a_float_only_program_loads_as_an_effect_and_one_that_samples_waits() {
+    fn every_program_loads_as_an_effect_its_qualities_after_its_block() {
         with_fixtures(|| {
-            for name in ["shaders/time.iplr", "shaders/ink_sparkle.iplr"] {
-                let effect = load(name).unwrap().program.effect;
-                assert!(effect.is_ok(), "{name}: {effect:?}");
-            }
-            for name in ["shaders/layout.iplr", "shaders/stretch_effect.iplr"] {
-                let why = load(name).unwrap().program.effect.unwrap_err();
-                assert!(why.contains("samples images"), "{name}: {why}");
+            for (name, images, sampling) in [
+                ("shaders/time.iplr", 0, None),
+                ("shaders/ink_sparkle.iplr", 0, None),
+                ("shaders/layout.iplr", 2, Some(36)),
+                ("shaders/stretch_effect.iplr", 1, Some(8)),
+            ] {
+                let effect = load(name).unwrap().program.effect.unwrap();
+                assert_eq!(
+                    (effect.images, effect.sampling),
+                    (images, sampling),
+                    "{name}"
+                );
             }
         });
     }

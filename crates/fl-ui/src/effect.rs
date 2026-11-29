@@ -10,13 +10,21 @@
 //! their offsets: the floats fl-ui packs are already in its std140 layout
 //! ([`crate::runtime_stage::expand`]).
 //!
+//! A program that samples images has them split from their samplers first,
+//! on the SPIR-V words ([`crate::spirv_images`]), since naga does not read
+//! impellerc's combined image-samplers. Its images then move to the
+//! bindings emblema's effects read: the first at binding 0 of group 0, the
+//! one sampler they share at 1, the rest from 2.
+//!
 //! naga reads the SPIR-V, the four changes are made in its IR, and both of
 //! emblema's payloads are written from the result: SPIR-V for Vulkan and
 //! GLSL ES 300 for GLES. The GLSL block is named after its struct, so the
 //! struct is renamed `Paint` for GLES to find `Paint_block_0Fragment`, and
-//! given the `std140` layout emblema's own build gives its shaders.
+//! given the `std140` layout emblema's own build gives its shaders. naga
+//! names the GLSL sampler for an image after the image's binding,
+//! `_group_0_binding_N_fs`, which is the name emblema's GLES backend binds.
 
-use naga::{AddressSpace, Binding, ResourceBinding, ShaderStage};
+use naga::{AddressSpace, Binding, ResourceBinding, ShaderStage, TypeInner};
 
 /// The entry point emblema builds an effect's pipeline with.
 const ENTRY: &str = "fs_main";
@@ -37,16 +45,38 @@ const IMPELLERC_BLOCK: ResourceBinding = ResourceBinding {
 /// to, and impellerc's `_fragCoord` is read from.
 const LOCAL: u32 = 3;
 
+/// The binding the shared sampler takes in emblema's effect layout.
+const SAMPLER: ResourceBinding = ResourceBinding {
+    group: 0,
+    binding: 1,
+};
+
+/// The binding emblema gives the `index`th image an effect samples: zero,
+/// then two upward, the sampler holding one (emblema's `image_binding`).
+fn image_binding(index: usize) -> ResourceBinding {
+    ResourceBinding {
+        group: 0,
+        binding: if index == 0 { 0 } else { index as u32 + 1 },
+    }
+}
+
 /// An effect, in the two forms emblema registers one in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effect {
     pub spirv: Vec<u32>,
     pub glsl_es: String,
+    /// How many images it samples, in `setImageSampler`'s order.
+    pub images: usize,
+    /// The float in its block where the images' filter qualities go, one
+    /// per image; `None` where it samples none.
+    pub sampling: Option<usize>,
 }
 
 /// `spirv`, impellerc's Vulkan stage, as an emblema effect; or why it cannot
-/// be one.
-pub fn adapt(spirv: &[u8]) -> Result<Effect, String> {
+/// be one. `block_floats` is the size of its uniform block in floats.
+pub fn adapt(spirv: &[u8], block_floats: usize) -> Result<Effect, String> {
+    let split = crate::spirv_images::split(spirv, block_floats)?;
+    let bytes: Vec<u8> = split.words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let options = naga::front::spv::Options {
         // A fragment stage writes no position, so there is nothing to flip,
         // and the module should come back out as it went in.
@@ -54,7 +84,7 @@ pub fn adapt(spirv: &[u8]) -> Result<Effect, String> {
         strict_capabilities: false,
         block_ctx_dump_prefix: None,
     };
-    let mut module = naga::front::spv::parse_u8_slice(spirv, &options)
+    let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
         .map_err(|e| format!("its SPIR-V could not be read: {e}"))?;
 
     let fragments = module
@@ -90,6 +120,8 @@ pub fn adapt(spirv: &[u8]) -> Result<Effect, String> {
     // The block. A uniform global anywhere else, or a second one, is not
     // impellerc's shape and would read from a binding nothing fills.
     let mut block = None;
+    let mut images = Vec::new();
+    let mut samplers = Vec::new();
     for (handle, global) in module.global_variables.iter() {
         match (global.space, &global.binding) {
             (AddressSpace::Uniform, Some(b)) if *b == IMPELLERC_BLOCK => {
@@ -103,8 +135,13 @@ pub fn adapt(spirv: &[u8]) -> Result<Effect, String> {
                     b.group, b.binding
                 ));
             }
-            (AddressSpace::Handle, _) => {
-                return Err("it samples images, which fl-engine does not draw yet".to_owned());
+            (AddressSpace::Handle, Some(b)) => match module.types[global.ty].inner {
+                TypeInner::Image { .. } => images.push((b.binding, handle)),
+                TypeInner::Sampler { .. } => samplers.push(handle),
+                _ => return Err("it declares a resource that is not an image".to_owned()),
+            },
+            (AddressSpace::Handle, None) => {
+                return Err("it declares an image with no binding".to_owned());
             }
             _ => {}
         }
@@ -117,6 +154,21 @@ pub fn adapt(spirv: &[u8]) -> Result<Effect, String> {
         let mut renamed = module.types[ty].clone();
         renamed.name = Some("Paint".to_owned());
         module.types.replace(ty, renamed);
+    }
+
+    if images.len() != split.images || samplers.len() > 1 {
+        return Err(format!(
+            "its images did not split as expected ({} images, {} samplers)",
+            images.len(),
+            samplers.len()
+        ));
+    }
+    images.sort_by_key(|(binding, _)| *binding);
+    for (index, (_, handle)) in images.iter().enumerate() {
+        module.global_variables.get_mut(*handle).binding = Some(image_binding(index));
+    }
+    for handle in samplers {
+        module.global_variables.get_mut(handle).binding = Some(SAMPLER);
     }
 
     naga::compact::compact(&mut module);
@@ -139,7 +191,12 @@ pub fn adapt(spirv: &[u8]) -> Result<Effect, String> {
     )
     .map_err(|e| format!("its SPIR-V could not be written: {e}"))?;
     let glsl_es = glsl(&module, &info)?;
-    Ok(Effect { spirv, glsl_es })
+    Ok(Effect {
+        spirv,
+        glsl_es,
+        images: split.images,
+        sampling: split.sampling,
+    })
 }
 
 /// The fragment stage as GLSL ES 300, as emblema's build writes its own: by
@@ -183,14 +240,41 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::runtime_stage::{self, Backend};
+    use crate::runtime_stage::{self, Backend, UniformType};
 
-    fn vulkan_stage(name: &str) -> Vec<u8> {
+    /// A fixture's Vulkan stage adapted, as a load adapts it.
+    fn adapted(name: &str) -> Result<Effect, String> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/shaders")
             .join(name);
         let mut stages = runtime_stage::decode(&std::fs::read(path).unwrap()).unwrap();
-        stages.take(Backend::Vulkan).unwrap().shader
+        let stage = stages.take(Backend::Vulkan).unwrap();
+        let block: u64 = stage
+            .uniforms
+            .iter()
+            .filter(|u| u.kind != UniformType::SampledImage)
+            .map(|u| u.gpu_size())
+            .sum();
+        adapt(&stage.shader, block.div_ceil(4) as usize)
+    }
+
+    /// The globals of what was written, read back.
+    fn globals(spirv: &[u32]) -> Vec<(AddressSpace, Option<ResourceBinding>, String)> {
+        let bytes: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let back = naga::front::spv::parse_u8_slice(&bytes, &naga::front::spv::Options::default())
+            .unwrap();
+        back.global_variables
+            .iter()
+            .filter(|(_, g)| g.space != AddressSpace::Private)
+            .map(|(_, g)| {
+                let kind = match back.types[g.ty].inner {
+                    TypeInner::Image { .. } => "image",
+                    TypeInner::Sampler { .. } => "sampler",
+                    _ => "block",
+                };
+                (g.space, g.binding.clone(), kind.to_owned())
+            })
+            .collect()
     }
 
     /// The adapted module has emblema's interface, read back from what was
@@ -198,7 +282,7 @@ mod tests {
     #[test]
     fn a_float_only_program_takes_emblema_s_interface() {
         for name in ["time.iplr", "ink_sparkle.iplr"] {
-            let effect = adapt(&vulkan_stage(name)).unwrap();
+            let effect = adapted(name).unwrap();
             let bytes: Vec<u8> = effect.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
             let back =
                 naga::front::spv::parse_u8_slice(&bytes, &naga::front::spv::Options::default())
@@ -241,13 +325,58 @@ mod tests {
         }
     }
 
-    /// A program that samples is refused by name until images are drawn
-    /// (plan step 6), not translated into one that reads unbound textures.
+    /// A program that samples has its images at emblema's bindings, beside
+    /// the one sampler they share, and on GLES under the names emblema's
+    /// backend binds; validated by spirv-val where the host has it.
     #[test]
-    fn a_program_that_samples_is_refused() {
-        for name in ["layout.iplr", "stretch_effect.iplr"] {
-            let e = adapt(&vulkan_stage(name)).unwrap_err();
-            assert!(e.contains("images") || e.contains("SPIR-V"), "{name}: {e}");
+    fn a_program_that_samples_takes_emblema_s_image_bindings() {
+        for (name, images) in [("layout.iplr", 2), ("stretch_effect.iplr", 1)] {
+            let effect = adapted(name).unwrap();
+            assert_eq!(effect.images, images, "{name}");
+            let mut found = globals(&effect.spirv);
+            found.sort_by_key(|(_, b, _)| b.as_ref().map(|b| (b.group, b.binding)));
+            let mut expected = vec![(AddressSpace::Handle, Some(image_binding(0)), "image")];
+            expected.push((AddressSpace::Handle, Some(SAMPLER), "sampler"));
+            if images > 1 {
+                expected.push((AddressSpace::Handle, Some(image_binding(1)), "image"));
+            }
+            expected.push((AddressSpace::Uniform, Some(PAINT), "block"));
+            let found: Vec<_> = found
+                .iter()
+                .map(|(s, b, k)| (*s, b.clone(), k.as_str()))
+                .collect();
+            assert_eq!(found, expected, "{name}");
+
+            for i in 0..images {
+                let binding = image_binding(i).binding;
+                let sampler = format!("uniform highp sampler2D _group_0_binding_{binding}_fs;");
+                assert!(
+                    effect.glsl_es.contains(&sampler),
+                    "{name}: {sampler}\n{}",
+                    effect.glsl_es
+                );
+            }
+            assert!(
+                effect.glsl_es.contains("textureGrad("),
+                "{name}: a gradient sample"
+            );
+
+            let path =
+                std::env::temp_dir().join(format!("fl-ui-{}-{name}.spv", std::process::id()));
+            let bytes: Vec<u8> = effect.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(&path, bytes).unwrap();
+            if let Ok(out) = std::process::Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.1"])
+                .arg(&path)
+                .output()
+            {
+                assert!(
+                    out.status.success(),
+                    "{name}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            let _ = std::fs::remove_file(&path);
         }
     }
 }

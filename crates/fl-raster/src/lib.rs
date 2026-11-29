@@ -611,8 +611,9 @@ impl Offscreen {
     /// and offers no other way, so each is drawn once offscreen in each
     /// format a frame goes to: alone, which is a pass at one sample; beside
     /// an antialiased path, which multisamples it; and under a clip written
-    /// to the stencil. A program that cannot be drawn (one that samples
-    /// images) is skipped. How many were drawn.
+    /// to the stencil. One that samples images is drawn with none, so it
+    /// reads emblema's placeholder: the pipeline is the same. A program that
+    /// cannot be drawn is skipped. How many were drawn.
     pub fn prepare_programs(
         &mut self,
         programs: &[Arc<fl_ui::FragmentProgram>],
@@ -763,6 +764,14 @@ fn images_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
         }
         if let Some(Shader::Image(shader)) = paint_in(d).and_then(|p| p.shader.as_ref()) {
             out.push(Arc::clone(&shader.image));
+        }
+        // A fragment shader's images, from every paint one can be on.
+        let paint = match d {
+            Draw::Glyphs { paint, .. } | Draw::Vertices { paint, .. } => Some(paint),
+            d => paint_in(d),
+        };
+        if let Some(Shader::Fragment(f)) = paint.and_then(|p| p.shader.as_ref()) {
+            out.extend(f.images.iter().flatten().cloned());
         }
     }
 }
@@ -2339,7 +2348,7 @@ fn paint_of(p: &Paint, slots: &mut Slots) -> Result<EPaint, RasterError> {
 /// Impeller's `Paint::CreateContents` sets the opacity factor on a
 /// `RuntimeEffectContents`, and `RuntimeEffectContents::Render` never reads
 /// it.
-fn fragment_paint(f: &fl_ui::FragmentDraw, slots: &Slots) -> Result<EPaint, RasterError> {
+fn fragment_paint(f: &fl_ui::FragmentDraw, slots: &mut Slots) -> Result<EPaint, RasterError> {
     if let Err(why) = &f.program.effect {
         return Err(RasterError::Unsupported(why.clone()));
     }
@@ -2349,7 +2358,17 @@ fn fragment_paint(f: &fl_ui::FragmentDraw, slots: &Slots) -> Result<EPaint, Rast
             f.program.asset
         ))
     })?;
-    Ok(EPaint::runtime_effect(id, f.uniforms.clone()))
+    // A sampler never set: the engine draws the shape as transparent black
+    // (`SolidColorContents`, from `paint.cc`), where a debug build's assert
+    // would have stopped the app first.
+    if f.images.iter().any(Option::is_none) {
+        return Ok(EPaint::fill(Color::TRANSPARENT));
+    }
+    let mut images = Vec::with_capacity(f.images.len());
+    for image in f.images.iter().flatten() {
+        images.push(slots.slot(image)?.0);
+    }
+    Ok(EPaint::runtime_effect(id, f.uniforms.clone()).with_effect_images(&images))
 }
 
 /// `paint` with `p`'s blur mask filter, if it has one.

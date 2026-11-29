@@ -764,11 +764,21 @@ fn fragment_shader_matches_its_golden() {
     matches_golden_at("fragment_shader", (1600, 1200), 2);
 }
 
+/// The FragmentProgram plan's step 6: a fragment shader sampling two
+/// images, against flutter_tester's golden with Impeller. Each filter
+/// quality is in it: nearest and linear magnified, the base level and the
+/// mip chain minified, the edge clamp, and nearest under a rotation.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn fragment_images_matches_its_golden() {
+    matches_golden_at("fragment_images", (1600, 1200), 2);
+}
+
 /// The FragmentProgram plan's step 5: `fl-dart prepare --assets` finds a
 /// bundle's compiled shaders and builds the pipelines their first draws
 /// would, keeping them in the pipelines file. fragment_shader's bundle holds
-/// its own program and the two Material ships; the one that samples an
-/// image is not drawn yet. The cache is the test's, not the user's.
+/// its own program and the two Material ships, one of which samples an
+/// image. The cache is the test's, not the user's.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn prepare_builds_a_bundle_s_fragment_programs() {
@@ -785,7 +795,7 @@ fn prepare_builds_a_bundle_s_fragment_programs() {
         .unwrap();
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(out.contains(", 2 fragment program(s)"), "{out}");
+    assert!(out.contains(", 3 fragment program(s)"), "{out}");
     assert!(
         cache.join("fl-engine/pipelines").is_file(),
         "no pipelines kept under {}",
@@ -933,19 +943,17 @@ fn text_draws_no_fallback_glyph() {
 
 /// Natives no app reaches yet, and the M3 stage whose programs will.
 const NOT_YET: &[(&str, &str)] = &[
-    // A fragment shader that samples an image loads but is refused where it
-    // is drawn, until images are (the FragmentProgram plan's step 6).
-    (
-        "ReusableFragmentShader::SetImageSampler",
-        "a fragment shader that samples an image",
-    ),
+    // Called only by an assert in Paint.shader's setter, and the apps here
+    // are built for release.
     (
         "ReusableFragmentShader::ValidateSamplers",
-        "a fragment shader that samples an image",
+        "a debug build of an app with a fragment shader",
     ),
+    // Called by ImageFilter.shader alone (the FragmentProgram plan's step 6,
+    // its second half).
     (
         "ReusableFragmentShader::ValidateImageFilter",
-        "a fragment shader that samples an image",
+        "a fragment shader image filter",
     ),
     // Refused when drawn (fl-raster names them), so no app here can use
     // one yet; docs/wonderous.md.
@@ -960,7 +968,7 @@ const NOT_YET: &[(&str, &str)] = &[
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn every_native_is_called_by_an_app() {
-    let runs: [(&str, &[&str]); 21] = [
+    let runs: [(&str, &[&str]); 22] = [
         ("colored_box", &[]),
         ("shapes", &["--frames", "1"]),
         ("material", &[]),
@@ -982,6 +990,7 @@ fn every_native_is_called_by_an_app() {
         ("path_ops", &["1600x1200@2", "--frames", "1"]),
         ("textures", &["1600x1200@2", "--frames", "1"]),
         ("fragment_shader", &["1600x1200@2", "--frames", "1"]),
+        ("fragment_images", &["1600x1200@2", "--frames", "1"]),
     ];
     let mut called = std::collections::BTreeSet::new();
     for (name, opts) in runs {

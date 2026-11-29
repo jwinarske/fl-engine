@@ -194,8 +194,8 @@ impl GpuImages {
     }
 
     /// Registers `program`'s effect with the device, unless its asset's is
-    /// already. A program with no effect (one that samples images) is left:
-    /// it is refused where it is drawn.
+    /// already. A program with no effect is left: it is refused where it is
+    /// drawn.
     pub(crate) fn register_program(
         &mut self,
         ctx: &mut Context,
