@@ -774,6 +774,17 @@ fn fragment_images_matches_its_golden() {
     matches_golden_at("fragment_images", (1600, 1200), 2);
 }
 
+/// The FragmentProgram plan's step 6, its second half: `ImageFilter.shader`
+/// on a layer, tinted, on a save layer's paint, on a circle's paint and
+/// under a transform, against flutter_tester's golden with Impeller. Its
+/// wave's period is a fraction of the input's height, so a frame says how
+/// large each input was.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn shader_filters_matches_its_golden() {
+    matches_golden_at("shader_filters", (1600, 1200), 2);
+}
+
 /// The FragmentProgram plan's step 5: `fl-dart prepare --assets` finds a
 /// bundle's compiled shaders and builds the pipelines their first draws
 /// would, keeping them in the pipelines file. fragment_shader's bundle holds
@@ -949,16 +960,9 @@ const NOT_YET: &[(&str, &str)] = &[
         "ReusableFragmentShader::ValidateSamplers",
         "a debug build of an app with a fragment shader",
     ),
-    // Called by ImageFilter.shader alone (the FragmentProgram plan's step 6,
-    // its second half).
-    (
-        "ReusableFragmentShader::ValidateImageFilter",
-        "a fragment shader image filter",
-    ),
     // Refused when drawn (fl-raster names them), so no app here can use
     // one yet; docs/wonderous.md.
     ("ImageFilter::initMatrix", "a matrix image filter"),
-    ("ImageFilter::initShader", "a fragment shader image filter"),
 ];
 
 /// Exit criterion 5: every native fl-ui implements is called by one of the
@@ -968,7 +972,7 @@ const NOT_YET: &[(&str, &str)] = &[
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn every_native_is_called_by_an_app() {
-    let runs: [(&str, &[&str]); 22] = [
+    let runs: [(&str, &[&str]); 23] = [
         ("colored_box", &[]),
         ("shapes", &["--frames", "1"]),
         ("material", &[]),
@@ -991,6 +995,7 @@ fn every_native_is_called_by_an_app() {
         ("textures", &["1600x1200@2", "--frames", "1"]),
         ("fragment_shader", &["1600x1200@2", "--frames", "1"]),
         ("fragment_images", &["1600x1200@2", "--frames", "1"]),
+        ("shader_filters", &["1600x1200@2", "--frames", "1"]),
     ];
     let mut called = std::collections::BTreeSet::new();
     for (name, opts) in runs {

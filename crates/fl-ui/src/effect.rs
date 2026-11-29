@@ -74,8 +74,10 @@ pub struct Effect {
 
 /// `spirv`, impellerc's Vulkan stage, as an emblema effect; or why it cannot
 /// be one. `block_floats` is the size of its uniform block in floats.
-pub fn adapt(spirv: &[u8], block_floats: usize) -> Result<Effect, String> {
-    let split = crate::spirv_images::split(spirv, block_floats)?;
+/// `filter` builds it to run as `ImageFilter.shader`, its first uniform the
+/// input's size ([`crate::spirv_images::split`]).
+pub fn adapt(spirv: &[u8], block_floats: usize, filter: bool) -> Result<Effect, String> {
+    let split = crate::spirv_images::split(spirv, block_floats, filter)?;
     let bytes: Vec<u8> = split.words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let options = naga::front::spv::Options {
         // A fragment stage writes no position, so there is nothing to flip,
@@ -244,6 +246,11 @@ mod tests {
 
     /// A fixture's Vulkan stage adapted, as a load adapts it.
     fn adapted(name: &str) -> Result<Effect, String> {
+        adapted_as(name, false)
+    }
+
+    /// The same, built as a paint's shader or as an image filter.
+    fn adapted_as(name: &str, filter: bool) -> Result<Effect, String> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/shaders")
             .join(name);
@@ -255,7 +262,7 @@ mod tests {
             .filter(|u| u.kind != UniformType::SampledImage)
             .map(|u| u.gpu_size())
             .sum();
-        adapt(&stage.shader, block.div_ceil(4) as usize)
+        adapt(&stage.shader, block.div_ceil(4) as usize, filter)
     }
 
     /// The globals of what was written, read back.
@@ -378,5 +385,51 @@ mod tests {
             }
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    /// As an image filter, a program reads its input's size where it read
+    /// its first uniform: one more size query than its paint build makes,
+    /// which reads the uniform. Material's stretch_effect is one, run by the
+    /// framework as ImageFilter.shader for Android's overscroll.
+    #[test]
+    fn a_filter_build_reads_its_input_s_size_for_its_first_uniform() {
+        let paint = adapted_as("stretch_effect.iplr", false).unwrap();
+        let filter = adapted_as("stretch_effect.iplr", true).unwrap();
+        let sizes = |e: &Effect| {
+            e.glsl_es
+                .matches("textureSize(_group_0_binding_0_fs")
+                .count()
+        };
+        assert_eq!(sizes(&filter), sizes(&paint) + 1, "{}", filter.glsl_es);
+        assert_eq!(
+            (filter.images, filter.sampling),
+            (paint.images, paint.sampling)
+        );
+
+        let path = std::env::temp_dir().join(format!("fl-ui-{}-filter.spv", std::process::id()));
+        let bytes: Vec<u8> = filter.spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&path, bytes).unwrap();
+        if let Ok(out) = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1"])
+            .arg(&path)
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A program with no image has no input, and one whose first uniform is
+    /// not a vec2 has nowhere for the size: neither is an image filter.
+    #[test]
+    fn a_filter_needs_an_image_and_a_vec2_first() {
+        let e = adapted_as("time.iplr", true).unwrap_err();
+        assert!(e.contains("no image"), "{e}");
+        let e = adapted_as("layout.iplr", true).unwrap_err();
+        assert!(e.contains("not a vec2"), "{e}");
     }
 }

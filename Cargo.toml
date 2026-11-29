@@ -52,7 +52,7 @@ i_overlay = { version = "9.2", default-features = false }
 # emblema's shader build already brings into the tree, so it is not a second
 # copy. MIT or Apache-2.0.
 naga = { version = "23", default-features = false }
-# emblema 0.4.4, from the registry. 0.3.0 was the first release with what dart:ui
+# emblema 0.4.5, from the registry. 0.3.0 was the first release with what dart:ui
 # needs of it (blend and tile modes numbered as upstream, a shader's local
 # transform, per-axis tile modes, a glyph key's subpixel bucket, pipelines
 # built ahead of the first frame) and ten-bit scanout under its own fourcc.
@@ -85,9 +85,11 @@ naga = { version = "23", default-features = false }
 # 0.4.3 samples an imported dma-buf, which a dma-buf texture is.
 # 0.4.4 hands a runtime effect its position in the draw's own space, which a
 # FragmentProgram's `FlutterFragCoord()` is, in 52 floats where it had 64.
-emblema = { version = "0.4.4", default-features = false }
-emblema-hal = "0.4.4"
-emblema-present-drm = "0.4.4"
+# 0.4.5 culls a narrowed layer's hidden draws before it narrows, where they
+# took pixels from an `ImageFiltered` layer's input that nothing covered.
+emblema = { version = "0.4.5", default-features = false }
+emblema-hal = "0.4.5"
+emblema-present-drm = "0.4.5"
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }

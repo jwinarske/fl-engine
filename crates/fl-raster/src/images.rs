@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
 
 use emblema::{Context, Extent2D, Image, PixelFormat, RuntimeProgram};
-use fl_ui::{FragmentProgram, ImageData};
+use fl_ui::{Effect, FragmentProgram, ImageData};
 
 use crate::RasterError;
 
@@ -38,8 +38,10 @@ pub struct GpuImages {
     /// shader assets: a program is registered once per asset, and again only
     /// when a hot reload loads that asset with different code. emblema keeps
     /// a pipeline per program it is given and gives no way to forget one, so
-    /// a replaced program's stays until the device goes.
-    programs: HashMap<String, (Arc<FragmentProgram>, u32)>,
+    /// a replaced program's stays until the device goes. A program used as
+    /// `ImageFilter.shader` is registered a second time, its filter build,
+    /// under its asset key and [`Use::Filter`].
+    programs: HashMap<(String, Use), (Arc<FragmentProgram>, u32)>,
     bytes: u64,
     _raster_thread: PhantomData<*const ()>,
 }
@@ -193,18 +195,19 @@ impl GpuImages {
         }
     }
 
-    /// Registers `program`'s effect with the device, unless its asset's is
-    /// already. A program with no effect is left: it is refused where it is
-    /// drawn.
+    /// Registers `program`'s effect for `use_` with the device, unless its
+    /// asset's is already. A program with no effect for that use is left: it
+    /// is refused where it is drawn.
     pub(crate) fn register_program(
         &mut self,
         ctx: &mut Context,
         program: &Arc<FragmentProgram>,
+        use_: Use,
     ) -> Result<(), RasterError> {
-        let Ok(effect) = &program.effect else {
+        let Ok(effect) = use_.effect(program) else {
             return Ok(());
         };
-        if self.program_id(program).is_some() {
+        if self.program_id(program, use_).is_some() {
             return Ok(());
         }
         let id = ctx.register_program(&RuntimeProgram {
@@ -212,15 +215,16 @@ impl GpuImages {
             glsl_es: effect.glsl_es.clone(),
         })?;
         self.programs
-            .insert(program.asset.clone(), (Arc::clone(program), id));
+            .insert((program.asset.clone(), use_), (Arc::clone(program), id));
         Ok(())
     }
 
-    /// The id `program` is drawn with, if its asset's effect is registered:
-    /// the same program, or one a hot reload loaded with the same code.
-    pub(crate) fn program_id(&self, program: &Arc<FragmentProgram>) -> Option<u32> {
-        let (had, id) = self.programs.get(&program.asset)?;
-        (Arc::ptr_eq(had, program) || had.effect == program.effect).then_some(*id)
+    /// The id `program` is drawn with for `use_`, if its asset's effect is
+    /// registered: the same program, or one a hot reload loaded with the
+    /// same code.
+    pub(crate) fn program_id(&self, program: &Arc<FragmentProgram>, use_: Use) -> Option<u32> {
+        let (had, id) = self.programs.get(&(program.asset.clone(), use_))?;
+        (Arc::ptr_eq(had, program) || use_.effect(had) == use_.effect(program)).then_some(*id)
     }
 
     /// Destroys every image, for when the device goes.
@@ -431,9 +435,10 @@ impl<'a> Slots<'a> {
         s
     }
 
-    /// The id `program` is drawn with this frame, if it was registered.
-    pub(crate) fn program(&self, program: &Arc<FragmentProgram>) -> Option<u32> {
-        self.gpu.program_id(program)
+    /// The id `program` is drawn with for `use_` this frame, if it was
+    /// registered.
+    pub(crate) fn program(&self, program: &Arc<FragmentProgram>, use_: Use) -> Option<u32> {
+        self.gpu.program_id(program, use_)
     }
 
     /// The slot `data` is drawn from this frame, and its size in texels.
@@ -628,6 +633,23 @@ mod tests {
         assert!(!images.has_texture(7));
         for b in buffers {
             producer.destroy_texture(b.texture);
+        }
+    }
+}
+
+/// What a fragment program is drawn as: a paint's shader, or
+/// `ImageFilter.shader`, which is built apart ([`FragmentProgram::filter`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Use {
+    Paint,
+    Filter,
+}
+
+impl Use {
+    fn effect(self, program: &FragmentProgram) -> &Result<Effect, String> {
+        match self {
+            Use::Paint => &program.effect,
+            Use::Filter => &program.filter,
         }
     }
 }

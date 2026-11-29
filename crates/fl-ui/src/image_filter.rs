@@ -14,6 +14,7 @@ use std::sync::Arc;
 use fl_dart_ffi::{args, guard, peer, sys};
 
 use crate::color_filter::{self, ColorFilter};
+use crate::fragment::FragmentDraw;
 
 /// An image filter, in dart:ui's terms.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,8 +46,11 @@ pub enum ImageFilter {
         inner: Arc<ImageFilter>,
         depth: usize,
     },
-    /// `ImageFilter.shader`: a fragment program, which fl-ui does not run.
-    Shader,
+    /// `ImageFilter.shader`: the shader's program, floats and images as they
+    /// were when the filter was made, as the engine copies them then
+    /// (`ReusableFragmentShader::as_image_filter`). Its first image is the
+    /// input and is not set; `None` for a shader already disposed.
+    Shader(Option<Arc<FragmentDraw>>),
 }
 
 type Peer = Option<Arc<ImageFilter>>;
@@ -204,12 +208,15 @@ pub(crate) extern "C" fn init_compose(f: *mut c_void, outer: *mut c_void, inner:
     });
 }
 
-/// `Void Function(Pointer<Void>, Pointer<Void> shader)`: kept as what it
-/// is, for the raster side to refuse by name.
-pub(crate) extern "C" fn init_shader(f: *mut c_void, _shader: *mut c_void) {
+/// `Void Function(Pointer<Void>, Pointer<Void> shader)`.
+pub(crate) extern "C" fn init_shader(f: *mut c_void, shader: *mut c_void) {
     guard((), || {
-        // SAFETY: f is the receiver's native field.
-        unsafe { set("initShader", f, Some(ImageFilter::Shader)) };
+        // SAFETY: shader is the argument's native field, on the mutator
+        // thread; f is the receiver's.
+        unsafe {
+            let draw = crate::fragment::draw_of_field(shader);
+            set("initShader", f, Some(ImageFilter::Shader(draw)));
+        }
     });
 }
 

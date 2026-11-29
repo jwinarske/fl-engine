@@ -40,7 +40,7 @@ pub mod scanout;
 
 pub use glyphs::Glyphs;
 pub use images::GpuImages;
-use images::{GlyphPass, Slots};
+use images::{GlyphPass, Slots, Use};
 
 /// Why a frame was not drawn.
 #[derive(Debug)]
@@ -453,16 +453,25 @@ fn record<'a>(
     let mut found = Vec::new();
     let mut programs = Vec::new();
     for op in &scene.ops {
-        if let LayerOp::AddPicture { picture, .. } = op {
-            images_in(picture, &mut found);
-            programs_in(picture, &mut programs);
+        match op {
+            LayerOp::AddPicture { picture, .. } => {
+                images_in(picture, &mut found);
+                programs_in(picture, &mut programs);
+            }
+            LayerOp::PushImageFilter {
+                filter: Some(f), ..
+            }
+            | LayerOp::PushBackdropFilter {
+                filter: Some(f), ..
+            } => filter_programs_in(f, &mut programs),
+            _ => {}
         }
     }
     for image in &found {
         images.upload(ctx, image)?;
     }
-    for program in &programs {
-        images.register_program(ctx, program)?;
+    for (program, use_) in &programs {
+        images.register_program(ctx, program, *use_)?;
     }
     textures(ctx, images, scene, settle)?;
     // The first replay finds and rasterizes the frame's glyphs; the atlas
@@ -613,22 +622,33 @@ impl Offscreen {
     /// an antialiased path, which multisamples it; and under a clip written
     /// to the stencil. One that samples images is drawn with none, so it
     /// reads emblema's placeholder: the pipeline is the same. A program that
-    /// cannot be drawn is skipped. How many were drawn.
+    /// can be `ImageFilter.shader` is also run over a layer, as its filter
+    /// build. A program that cannot be drawn either way is skipped. How many
+    /// were drawn.
     pub fn prepare_programs(
         &mut self,
         programs: &[Arc<fl_ui::FragmentProgram>],
     ) -> Result<usize, RasterError> {
         let mut drawn = 0;
         for program in programs {
-            if program.effect.is_err() {
+            let device = &mut self.device;
+            let mut ids = [None; 2];
+            for (i, use_) in [Use::Paint, Use::Filter].into_iter().enumerate() {
+                device
+                    .images
+                    .register_program(&mut device.ctx, program, use_)?;
+                ids[i] = device.images.program_id(program, use_);
+            }
+            if ids == [None, None] {
                 continue;
             }
-            let device = &mut self.device;
-            device.images.register_program(&mut device.ctx, program)?;
-            let Some(id) = device.images.program_id(program) else {
-                continue;
-            };
-            let paint = EPaint::runtime_effect(id, vec![0.0; fl_ui::RUNTIME_FLOATS]);
+            let floats = vec![0.0; fl_ui::RUNTIME_FLOATS];
+            let paint = ids[0].map(|id| EPaint::runtime_effect(id, floats.clone()));
+            // As ImageFilter.shader: a layer, and the program run over it.
+            let filter = ids[1].map(|program| ImageFilter::Runtime {
+                program,
+                uniforms: floats.clone(),
+            });
             let extent = Extent2D::new(4, 4);
             let square = Rect::new(0.0, 0.0, 4.0, 4.0);
             for format in [
@@ -642,6 +662,9 @@ impl Offscreen {
                     continue;
                 };
                 for setting in 0..3 {
+                    let Some(paint) = &paint else {
+                        break;
+                    };
                     let mut canvas = Canvas::new(extent);
                     canvas.clear(Color::TRANSPARENT);
                     if setting == 2 {
@@ -656,7 +679,15 @@ impl Offscreen {
                             .close();
                         canvas.draw_path(&triangle.build(), &EPaint::fill(Color::WHITE))?;
                     }
-                    canvas.draw_rect(square, &paint)?;
+                    canvas.draw_rect(square, paint)?;
+                    device.ctx.draw(&mut surface, &canvas.finish())?;
+                }
+                if let Some(filter) = &filter {
+                    let mut canvas = Canvas::new(extent);
+                    canvas.clear(Color::TRANSPARENT);
+                    canvas.save_layer_filtered(Layer::opacity(1.0), Some(square), filter)?;
+                    canvas.draw_rect(square, &EPaint::fill(Color::WHITE))?;
+                    canvas.restore();
                     device.ctx.draw(&mut surface, &canvas.finish())?;
                 }
                 device.ctx.destroy_surface(surface);
@@ -776,9 +807,12 @@ fn images_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
     }
 }
 
-/// Every fragment program `picture`'s paints draw with, its nested
-/// pictures' included, into `out`.
-fn programs_in(picture: &Picture, out: &mut Vec<Arc<fl_ui::FragmentProgram>>) {
+/// A fragment program and what it is drawn as.
+type ProgramUse = (Arc<fl_ui::FragmentProgram>, Use);
+
+/// Every fragment program `picture`'s paints draw with, as a shader or an
+/// image filter, its nested pictures' included, into `out`.
+fn programs_in(picture: &Picture, out: &mut Vec<ProgramUse>) {
     for d in &picture.draws {
         let paint = match d {
             Draw::Picture(p) => {
@@ -788,11 +822,36 @@ fn programs_in(picture: &Picture, out: &mut Vec<Arc<fl_ui::FragmentProgram>>) {
             Draw::Glyphs { paint, .. } | Draw::Vertices { paint, .. } => Some(paint),
             d => paint_in(d),
         };
-        if let Some(Shader::Fragment(f)) = paint.and_then(|p| p.shader.as_ref()) {
-            if !out.iter().any(|p| Arc::ptr_eq(p, &f.program)) {
-                out.push(Arc::clone(&f.program));
-            }
+        let Some(paint) = paint else {
+            continue;
+        };
+        if let Some(Shader::Fragment(f)) = &paint.shader {
+            add_program(out, &f.program, Use::Paint);
         }
+        if let Some(filter) = &paint.image_filter {
+            filter_programs_in(filter, out);
+        }
+    }
+}
+
+/// Every fragment program `filter` runs, its compositions' included.
+fn filter_programs_in(filter: &fl_ui::ImageFilter, out: &mut Vec<ProgramUse>) {
+    match filter {
+        fl_ui::ImageFilter::Shader(Some(d)) => add_program(out, &d.program, Use::Filter),
+        fl_ui::ImageFilter::Compose { outer, inner, .. } => {
+            filter_programs_in(outer, out);
+            filter_programs_in(inner, out);
+        }
+        _ => {}
+    }
+}
+
+fn add_program(out: &mut Vec<ProgramUse>, program: &Arc<fl_ui::FragmentProgram>, use_: Use) {
+    if !out
+        .iter()
+        .any(|(p, u)| Arc::ptr_eq(p, program) && *u == use_)
+    {
+        out.push((Arc::clone(program), use_));
     }
 }
 
@@ -1472,12 +1531,16 @@ fn replay_op(
             canvas.save_layer(Layer::opacity(1.0).with_color_filter(color_filter_of(filter)?));
         }
         LayerOp::PushImageFilter { filter, dx, dy } => {
-            let filter = image_filter_of(filter.as_deref().ok_or_else(|| undecoded("image"))?)?;
+            let filter =
+                image_filter_of(filter.as_deref().ok_or_else(|| undecoded("image"))?, slots)?;
             canvas.translate(*dx as f32, *dy as f32);
             canvas.save_layer_filtered(Layer::opacity(1.0), None, &filter)?;
         }
         LayerOp::PushBackdropFilter { filter, blend_mode } => {
-            let filter = image_filter_of(filter.as_deref().ok_or_else(|| undecoded("backdrop"))?)?;
+            let filter = image_filter_of(
+                filter.as_deref().ok_or_else(|| undecoded("backdrop"))?,
+                slots,
+            )?;
             let layer = Layer::opacity(1.0).with_blend(blend_of(*blend_mode)?);
             // The region under the current clip, as the engine's backdrop
             // filter layer filters it: unbounded, emblema filters the whole
@@ -1582,7 +1645,7 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
             let layer = layer_of(paint)?;
             match (&paint.image_filter, bounds) {
                 (Some(f), b) => {
-                    canvas.save_layer_filtered(layer, b.map(rect), &image_filter_of(f)?)?;
+                    canvas.save_layer_filtered(layer, b.map(rect), &image_filter_of(f, slots)?)?;
                 }
                 (None, Some(b)) => {
                     canvas.save_layer_bounds(layer, rect(*b));
@@ -1721,7 +1784,7 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
             quality,
         } => {
             let (slot, size) = slots.slot(image)?;
-            let p = image_paint(paint, EPaint::image(slot, rect(*dst)), *quality)?
+            let p = image_paint(paint, EPaint::image(slot, rect(*dst)), *quality, slots)?
                 .with_source_pixels(rect(*src), size);
             canvas.draw_rect(rect(*dst), &p)?;
         }
@@ -1736,7 +1799,7 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
             // paint's alpha fades each piece, as upstream's nine image
             // rectangles with the one paint (jwinarske/emblema#231).
             let (slot, size) = slots.slot(image)?;
-            let p = image_paint(paint, EPaint::image(slot, rect(*dst)), *quality)?;
+            let p = image_paint(paint, EPaint::image(slot, rect(*dst)), *quality, slots)?;
             canvas.draw_image_nine(slot, size, rect(*center), rect(*dst), &p)?;
         }
         Draw::Vertices {
@@ -1818,6 +1881,7 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
                 paint,
                 EPaint::image(slot, Rect::new(0.0, 0.0, 1.0, 1.0)),
                 *quality,
+                slots,
             )?
             .with_tint_blend(tint);
             canvas.draw_atlas(&sprites, size, &p)?;
@@ -1859,13 +1923,18 @@ fn tile_of(i: i32) -> Result<TileMode, RasterError> {
 /// An image draw's paint: `base` sampled at `quality`, with the paint's
 /// alpha, blend, edges and mask filter. The paint's color is otherwise
 /// unused, as Skia draws an image.
-fn image_paint(p: &Paint, base: EPaint, quality: i32) -> Result<EPaint, RasterError> {
+fn image_paint(
+    p: &Paint,
+    base: EPaint,
+    quality: i32,
+    slots: &Slots,
+) -> Result<EPaint, RasterError> {
     if let Some(what) = unmapped(p) {
         return Err(RasterError::Unsupported(what));
     }
     // The paint's alpha as its opacity, which survives the shader a
     // nine-slice puts in place of this one.
-    let paint = with_image_filter(with_color_filter(with_mask(base, p), p)?, p)?
+    let paint = with_image_filter(with_color_filter(with_mask(base, p), p)?, p, slots)?
         .with_sampling(sampling_of(quality))
         .with_opacity(p.color[3]);
     Ok(paint
@@ -2257,8 +2326,8 @@ fn color_filter_of(f: &fl_ui::ColorFilter) -> Result<ColorFilter, RasterError> {
 /// A blur's tile mode is left to emblema, which chooses its edges by what
 /// the filter is applied to, as the engine's dynamic tile mode does (decal
 /// for a layer, mirror for a backdrop). Refused by name: a blur's bounds, a
-/// matrix, and a fragment shader.
-fn image_filter_of(f: &fl_ui::ImageFilter) -> Result<ImageFilter, RasterError> {
+/// matrix, and a fragment shader that samples images besides its input.
+fn image_filter_of(f: &fl_ui::ImageFilter, slots: &Slots) -> Result<ImageFilter, RasterError> {
     let unsupported = |what: &str| Err(RasterError::Unsupported(what.into()));
     match f {
         fl_ui::ImageFilter::Blur {
@@ -2281,17 +2350,39 @@ fn image_filter_of(f: &fl_ui::ImageFilter) -> Result<ImageFilter, RasterError> {
         fl_ui::ImageFilter::Matrix { .. } => unsupported("a matrix image filter"),
         fl_ui::ImageFilter::Color(c) => Ok(ImageFilter::Color(color_filter_of(c)?)),
         fl_ui::ImageFilter::Compose { outer, inner, .. } => Ok(ImageFilter::compose(
-            image_filter_of(outer)?,
-            image_filter_of(inner)?,
+            image_filter_of(outer, slots)?,
+            image_filter_of(inner, slots)?,
         )),
-        fl_ui::ImageFilter::Shader => unsupported("a fragment shader image filter"),
+        fl_ui::ImageFilter::Shader(None) => unsupported("a disposed shader's image filter"),
+        fl_ui::ImageFilter::Shader(Some(d)) => {
+            if let Err(why) = &d.program.filter {
+                return Err(RasterError::Unsupported(format!(
+                    "{} as an image filter: {why}",
+                    d.program.asset
+                )));
+            }
+            // emblema's filter pass binds the layer alone.
+            if d.images.len() > 1 {
+                return unsupported("an ImageFilter.shader that samples images besides its input");
+            }
+            let program = slots.program(&d.program, Use::Filter).ok_or_else(|| {
+                RasterError::Unsupported(format!(
+                    "a fragment program not registered ({})",
+                    d.program.asset
+                ))
+            })?;
+            Ok(ImageFilter::Runtime {
+                program,
+                uniforms: d.uniforms.clone(),
+            })
+        }
     }
 }
 
 /// `paint` with `p`'s image filter, if it has one.
-fn with_image_filter(paint: EPaint, p: &Paint) -> Result<EPaint, RasterError> {
+fn with_image_filter(paint: EPaint, p: &Paint, slots: &Slots) -> Result<EPaint, RasterError> {
     Ok(match &p.image_filter {
-        Some(f) => paint.with_image_filter(image_filter_of(f)?),
+        Some(f) => paint.with_image_filter(image_filter_of(f, slots)?),
         None => paint,
     })
 }
@@ -2335,7 +2426,7 @@ fn paint_of(p: &Paint, slots: &mut Slots) -> Result<EPaint, RasterError> {
         })),
     };
     Ok(
-        with_image_filter(with_color_filter(with_mask(paint, p), p)?, p)?
+        with_image_filter(with_color_filter(with_mask(paint, p), p)?, p, slots)?
             .with_blend(blend_of(p.blend_mode)?)
             .with_anti_alias(p.anti_alias),
     )
@@ -2352,7 +2443,7 @@ fn fragment_paint(f: &fl_ui::FragmentDraw, slots: &mut Slots) -> Result<EPaint, 
     if let Err(why) = &f.program.effect {
         return Err(RasterError::Unsupported(why.clone()));
     }
-    let id = slots.program(&f.program).ok_or_else(|| {
+    let id = slots.program(&f.program, Use::Paint).ok_or_else(|| {
         RasterError::Unsupported(format!(
             "a fragment program not registered ({})",
             f.program.asset

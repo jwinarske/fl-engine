@@ -176,7 +176,13 @@ struct Combined {
 /// filter quality the draw gives; unchanged if it samples nothing.
 /// `block_floats` is how many floats its uniform block holds, which the
 /// qualities go after.
-pub(crate) fn split(spirv: &[u8], block_floats: usize) -> Result<Split, String> {
+///
+/// With `filter`, the program is built to run as `ImageFilter.shader`:
+/// Impeller writes the input's size, in pixels, over the first uniform, a
+/// `vec2`, when it runs the filter (`RuntimeEffectFilterContents`), so each
+/// read of that uniform here reads the size of the first image, which is the
+/// input. emblema's filter pass is the size of its input, texel for pixel.
+pub(crate) fn split(spirv: &[u8], block_floats: usize, filter: bool) -> Result<Split, String> {
     let (mut header, insts) = parse(spirv)?;
     let mut ids = Ids(header[3]);
 
@@ -187,7 +193,9 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize) -> Result<Split, String> 
     let mut bindings: HashMap<u32, (Option<u32>, Option<u32>)> = HashMap::new(); // id -> (set, binding)
     let mut blocks: Vec<u32> = Vec::new(); // struct types decorated Block
     let mut variables: Vec<(u32, u32, u32)> = Vec::new(); // (var, pointer type, storage)
-    let mut structs: HashMap<u32, usize> = HashMap::new(); // struct -> member count
+    let mut structs: HashMap<u32, Vec<u32>> = HashMap::new(); // struct -> member types
+    let mut int_types: Vec<u32> = Vec::new();
+    let mut int_constants: HashMap<u32, u32> = HashMap::new(); // id -> value
     let mut float32 = None;
     let mut int32 = None;
     let mut sampler_type = None;
@@ -199,7 +207,15 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize) -> Result<Split, String> 
         match inst.op {
             OP_EXT_INST_IMPORT if literal_string(&a[1..]) == "GLSL.std.450" => glsl = Some(a[0]),
             OP_TYPE_FLOAT if a.get(1) == Some(&32) => float32 = Some(a[0]),
-            OP_TYPE_INT if a.get(1..3) == Some(&[32, 1]) => int32 = Some(a[0]),
+            OP_TYPE_INT => {
+                int_types.push(a[0]);
+                if a.get(1..3) == Some(&[32, 1]) {
+                    int32 = Some(a[0]);
+                }
+            }
+            OP_CONSTANT if int_types.contains(&a[0]) => {
+                int_constants.insert(a[1], a[2]);
+            }
             OP_TYPE_VECTOR => {
                 vectors.insert((a[1], a[2]), a[0]);
             }
@@ -211,7 +227,7 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize) -> Result<Split, String> 
                 sampled_image_of.insert(a[0], a[1]);
             }
             OP_TYPE_STRUCT => {
-                structs.insert(a[0], a.len() - 1);
+                structs.insert(a[0], a[1..].to_vec());
             }
             OP_TYPE_POINTER => {
                 pointers.insert(a[0], (a[1], a[2]));
@@ -259,6 +275,9 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize) -> Result<Split, String> 
         } else if image_types.contains_key(&pointee) || Some(pointee) == sampler_type {
             return Err("it declares an image or sampler apart from a sampler2D".to_owned());
         }
+    }
+    if filter && combined.is_empty() {
+        return Err("it samples no image, so has no input to filter".to_owned());
     }
     if combined.is_empty() {
         return Ok(Split {
@@ -420,9 +439,15 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize) -> Result<Split, String> 
             let &(_, block) = pointers
                 .get(&ty)
                 .ok_or("its uniform block has no pointer type")?;
-            let count = *structs
+            let members = structs
                 .get(&block)
                 .ok_or("its uniform block is not a struct")?;
+            let count = members.len();
+            if filter && members.first() != vectors.get(&(float32, 2)) {
+                return Err(
+                    "its first uniform is not a vec2, which an image filter's size is".to_owned(),
+                );
+            }
             if !blocks.contains(&block) {
                 return Err("its uniform block is not decorated Block".to_owned());
             }
@@ -436,6 +461,9 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize) -> Result<Split, String> 
                 ],
             ));
             (var, (block, count))
+        }
+        None if filter => {
+            return Err("it has no uniforms, so no vec2 for an image filter's size".to_owned());
         }
         None => {
             let (block, pointer, var) = (ids.next(), ids.next(), ids.next());
@@ -497,6 +525,9 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize) -> Result<Split, String> 
     // Which loaded sampled image comes from which loaded image, and of
     // which of the program's images.
     let mut sampled: HashMap<u32, (u32, usize)> = HashMap::new();
+    // With `filter`, the pointers into the first uniform, and the indices
+    // after it: none for the vec2, one for a component.
+    let mut size_pointers: HashMap<u32, Vec<u32>> = HashMap::new();
     // The decorations go just before the first declaration, after every
     // other decoration.
     let first_declaration = insts
@@ -569,6 +600,44 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize) -> Result<Split, String> 
                     OP_VARIABLE,
                     vec![image_pointer[&c.image_type], a[1], a[2]],
                 ));
+            }
+            OP_ACCESS_CHAIN
+                if filter
+                    && a[2] == block_var
+                    && a.get(3).and_then(|c| int_constants.get(c)) == Some(&0) =>
+            {
+                let rest = a[4..]
+                    .iter()
+                    .map(|c| int_constants.get(c).copied())
+                    .collect::<Option<Vec<u32>>>()
+                    .ok_or("it indexes its first uniform by a value not constant")?;
+                if rest.len() > 1 {
+                    return Err("it reads into its first uniform past a component".to_owned());
+                }
+                size_pointers.insert(a[1], rest);
+                out.push(inst.clone());
+            }
+            OP_LOAD if size_pointers.contains_key(&a[2]) => {
+                // The input's size, where the uniform was read.
+                let first = &combined[0];
+                let (image, size) = (ids.next(), ids.next());
+                out.push(Inst::new(OP_LOAD, vec![first.image_type, image, first.var]));
+                out.push(Inst::new(
+                    OP_IMAGE_QUERY_SIZE_LOD,
+                    vec![v2int, size, image, zero_int],
+                ));
+                match size_pointers[&a[2]].as_slice() {
+                    [] => out.push(Inst::new(OP_CONVERT_S_TO_F, vec![a[0], a[1], size])),
+                    [component] => {
+                        let sizef = ids.next();
+                        out.push(Inst::new(OP_CONVERT_S_TO_F, vec![v2float, sizef, size]));
+                        out.push(Inst::new(
+                            OP_COMPOSITE_EXTRACT,
+                            vec![a[0], a[1], sizef, *component],
+                        ));
+                    }
+                    _ => unreachable!("refused at the access chain"),
+                }
             }
             OP_LOAD if index_of.contains_key(&a[2]) => {
                 let c = &combined[index_of[&a[2]]];
@@ -677,8 +746,11 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize) -> Result<Split, String> 
                 // word is checked; a literal that happens to equal one is
                 // refused too, which errs on the side of saying so.
                 if i > first_function
-                    && a.iter()
-                        .any(|w| index_of.contains_key(w) || sampled.contains_key(w))
+                    && a.iter().any(|w| {
+                        index_of.contains_key(w)
+                            || sampled.contains_key(w)
+                            || size_pointers.contains_key(w)
+                    })
                 {
                     return Err(format!(
                         "it uses a sampler2D in a way fl-engine does not adapt (opcode {})",
