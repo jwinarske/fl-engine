@@ -1,42 +1,53 @@
 # fl-engine
 
-Rust port of the Flutter engine for embedded Linux.
+[![CI](https://github.com/jwinarske/fl-engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jwinarske/fl-engine/actions/workflows/ci.yml)
+[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
+[![MSRV 1.94.1](https://img.shields.io/badge/MSRV-1.94.1-orange)](rust-toolchain.toml)
 
-Status: milestone 4 (input). A Flutter app's libapp.so, drawn and given input, with no display server.
+A Flutter engine in Rust, for embedded Linux. It runs the `libapp.so` the Flutter tooling builds, on a board with no display server, and draws dart:ui through [emblema](https://github.com/jwinarske/emblema), a Rust renderer for Vulkan and GLES.
 
-* AOT and JIT runtimes
-* Runs libapp.so from the Flutter tooling
-* FFI both directions: Dart to Rust, Rust to Dart from any thread
-* dart:ui drawn by emblema (Vulkan): shapes, images, text. Frames checked against the stock engine's
+![blend_modes: the stock engine's frame, fl-engine's, and the difference](docs/images/compare-blend_modes.png)
+
+17 of the apps here are checked against the stock engine: flutter_tester with Impeller renders the golden, fl-engine renders the same app at the same size, and CI compares the two frames pixel by pixel.
+
+## What runs
+
+* [Wonderous](https://github.com/gskinnerTeam/flutter-wonderous-app): every screen but its videos, and on a Raspberry Pi 4's touch panel over KMS ([docs/wonderous.md](docs/wonderous.md))
+* Those 17 apps: shapes, paths and path ops, text, images, gradients, the blend modes, color and image filters, shadows, masks and meshes, textures, fragment shaders, Material, and input
 * Input: keys, text input, mouse, touch, touchpad and scrolling, from the seat's devices or a script
-* KMS on a board: display, seat, input devices and the mouse cursor through drmkit
-* Tested on x86_64, on aarch64 and riscv64 under qemu, and on a Raspberry Pi 5 and a VisionFive 2
+* Dart: AOT and JIT, dart:io (HTTPS included), isolates, FFI both directions, Dart plugins and the desktop texture registrar
+* x86_64, aarch64 and riscv64. Boards: Raspberry Pi 4 and 5, VisionFive 2
 
-## Crates
+## Numbers
 
-* fl-dart-sys - bindings to the Dart embedding API, links a prebuilt VM
-* fl-dart-vm - safe layer: Vm, Isolate, scopes, handles, ports, snapshots
-* fl-dart-ffi - native binding layer: symbol tables, peers on native-field wrappers
-* fl-ui - dart:ui natives
-* fl-shell - embedder: views and the runtime hooks a framework isolate needs
-* fl-input - the input boundary: events as data, what a source delivers them through, and the Linux embedder's pointer managers, key path and text input, with the platform's input method and clipboard behind traits
-* fl-input-script - scripted input source, for CI and tests
-* fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
-* fl-raster - dart:ui scenes drawn by emblema
-* fl-dart-cli - `fl-dart` binary
-* xtask - `cargo xtask bindgen`, `cargo xtask fetch-prebuilt`
+| | |
+|---|---|
+| `fl-dart`, release, x86_64 | 10.4 MB; 7.35 MB without TLS, the image decoders and ICU's dictionaries |
+| On the target | No C++ runtime: the Dart VM, ICU, BoringSSL and libc++ are linked in |
+| Display | No display server: KMS, with seatd or a console login |
+| First frame, Pi 5, empty shader caches | 272 ms; 9.3 ms after `fl-dart prepare`; 6.0 ms after `fl-dart prepare --assets` |
+| First frame, Pi 4, the same | 1.1 s; 37 ms after `fl-dart prepare`; 24 ms after `fl-dart prepare --assets` |
 
-Isolate thread affinity, enter/exit pairing and handle lifetime are compile errors when misused. See `crates/fl-dart-vm/tests/compile_fail`.
+The first-frame rows are `apps/fragment_shader` at 1600x1200, DPR 2, with Mesa's and fl-engine's caches emptied before each run.
 
-## Dart VM
+## Against the stock engine
 
-Built from dart-lang/sdk at a pinned revision, consumed as a prebuilt static archive. Cargo does not build C++.
+Left, the stock engine's golden; middle, fl-engine's frame; right, every pixel that differs, in red as bright as the difference, over the golden faded. Drawn by `tools/readme-images/compose.py` from the app lane's frames on lavapipe.
 
-* Pin: Dart 3.13.7 (`416e33b0`), the `dart_revision` in Flutter stable's engine DEPS
-* Targets: x86_64 (jit, aot, jit-asan, jit-tsan), aarch64 (aot), riscv64 (aot); `aot-nossl` for each, `aot` with dart:io built without secure sockets
-* One archive per target/mode: VM, dart:io embedder, ICU, zlib, BoringSSL, libc++. No C++ runtime needed on target
-* Built by `.github/workflows/dart-prebuilt.yml` (`tools/dart-prebuilt/build.sh`), published as a release
-* Downloads are checked against `third_party/dart-prebuilt/<version>/SHA256SUMS`
+![gradients](docs/images/compare-gradients.png)
+
+![fragment_shader](docs/images/compare-fragment_shader.png)
+
+![text](docs/images/compare-text.png)
+
+## Not yet
+
+* A window: frames go to KMS or to a PNG, with no Wayland or X11 backend
+* Platform views, and so Wonderous's videos, which need a web view
+* `ImageFilter.shader` and `ImageFilter.matrix`; `Isolate.spawnUri`
+* A published release
+
+Status: milestones 1 to 4 done (the VM, dart:ui, images and text, input and KMS); now Wonderous and the rest of dart:ui. [CHANGELOG.md](CHANGELOG.md) has what landed since.
 
 ## Build
 
@@ -174,6 +185,32 @@ On the board:
 * POSIX sh; `fl-dart` depends on nothing else on the board, `fl-dart-kms` on the four libraries
 * MANIFEST holds the commit and every file's sha256
 * Under qemu (FL_DART_TEST_RUNNER) RSS is reported, not asserted: qemu-user keeps about 39 kB per guest thread
+
+## Crates
+
+* fl-dart-sys - bindings to the Dart embedding API, links a prebuilt VM
+* fl-dart-vm - safe layer: Vm, Isolate, scopes, handles, ports, snapshots
+* fl-dart-ffi - native binding layer: symbol tables, peers on native-field wrappers
+* fl-ui - dart:ui natives
+* fl-shell - embedder: views and the runtime hooks a framework isolate needs
+* fl-input - the input boundary: events as data, what a source delivers them through, and the Linux embedder's pointer managers, key path and text input, with the platform's input method and clipboard behind traits
+* fl-input-script - scripted input source, for CI and tests
+* fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
+* fl-raster - dart:ui scenes drawn by emblema
+* fl-dart-cli - `fl-dart` binary
+* xtask - `cargo xtask bindgen`, `cargo xtask fetch-prebuilt`
+
+Isolate thread affinity, enter/exit pairing and handle lifetime are compile errors when misused. See `crates/fl-dart-vm/tests/compile_fail`.
+
+## Dart VM
+
+Built from dart-lang/sdk at a pinned revision, consumed as a prebuilt static archive. Cargo does not build C++.
+
+* Pin: Dart 3.13.7 (`416e33b0`), the `dart_revision` in Flutter stable's engine DEPS
+* Targets: x86_64 (jit, aot, jit-asan, jit-tsan), aarch64 (aot), riscv64 (aot); `aot-nossl` for each, `aot` with dart:io built without secure sockets
+* One archive per target/mode: VM, dart:io embedder, ICU, zlib, BoringSSL, libc++. No C++ runtime needed on target
+* Built by `.github/workflows/dart-prebuilt.yml` (`tools/dart-prebuilt/build.sh`), published as a release
+* Downloads are checked against `third_party/dart-prebuilt/<version>/SHA256SUMS`
 
 ## Docs
 
