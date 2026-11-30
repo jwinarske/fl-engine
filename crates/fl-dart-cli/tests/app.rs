@@ -753,6 +753,31 @@ fn shadows_matches_its_golden() {
     matches_golden_at("shadows", (1200, 900), 3);
 }
 
+/// build.sh compiles an app's shaders with fl-shader, put in the Flutter
+/// release's cache as its impellerc: each holds the Vulkan stage alone,
+/// where the stock impellerc writes SkSL and GLES stages beside it. The
+/// golden tests that follow draw what fl-shader wrote.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT"]
+fn an_app_s_shaders_are_compiled_by_fl_shader() {
+    let app = build_app("fragment_shader");
+    let shaders = app.with_extension("assets").join("shaders");
+    let mut found = 0;
+    for entry in std::fs::read_dir(&shaders).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            fl_shader::iplr::backends(&bytes),
+            ["vulkan"],
+            "{}",
+            path.display()
+        );
+        found += 1;
+    }
+    // cells, and Material's ink_sparkle and stretch_effect.
+    assert_eq!(found, 3, "{}", shaders.display());
+}
+
 /// The FragmentProgram plan's step 4: one fragment shader drawn eight ways,
 /// against flutter_tester's golden with Impeller. Its uniforms pad as std140
 /// does, and it colors by `FlutterFragCoord()`, so a cell drawn under a

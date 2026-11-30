@@ -151,6 +151,29 @@ pub fn read_vulkan(bytes: &[u8]) -> Option<Stage> {
     })
 }
 
+/// The backends an IPLR file holds a stage for, in the schema's order:
+/// impellerc writes one for each target it is asked for, fl-shader the
+/// Vulkan one alone. Empty if the bytes are not an IPLR file.
+pub fn backends(bytes: &[u8]) -> Vec<&'static str> {
+    const NAMES: [&str; 5] = ["sksl", "metal", "opengles", "opengles3", "vulkan"];
+    if bytes.get(4..8) != Some(IDENTIFIER) {
+        return Vec::new();
+    }
+    let Some(pos) = u32_at(bytes, 0) else {
+        return Vec::new();
+    };
+    let root = Table {
+        buf: bytes,
+        pos: pos as usize,
+    };
+    NAMES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| root.table(*i).is_some())
+        .map(|(_, n)| *n)
+        .collect()
+}
+
 enum F {
     U8(u8),
     U32(u32),

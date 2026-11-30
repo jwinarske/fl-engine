@@ -513,6 +513,7 @@ dependencies = [
  "fl-input-script",
  "fl-platform-kms",
  "fl-raster",
+ "fl-shader",
  "fl-shell",
  "fl-ui",
  "png",

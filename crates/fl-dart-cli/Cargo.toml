@@ -63,6 +63,8 @@ emblema-hal = { workspace = true }
 
 [dev-dependencies]
 png = "0.18"
+# Reads which stages a built app's shaders carry.
+fl-shader = { workspace = true }
 
 [lints]
 workspace = true
