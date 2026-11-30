@@ -14,20 +14,25 @@ Names are `<origin>__<name>.frag`:
   `engine/src/flutter/impeller/fixtures/<name>.frag`, those that include
   `flutter/runtime_effect.glsl`.
 - `fixture__`: fl-ui's `tests/shaders`, Material's `ink_sparkle` and
-  `stretch_effect` among them.
+  `stretch_effect` among them, and fl-shader's own: `sampler_functions` and
+  `sampler_order_through_functions`, which take what naga does not read as
+  glslang does (a `sampler2D` passed to a function, `const in` parameters, a
+  global initialized from a uniform, a uniform array's `length()`).
 - `<app>__`: the shaders of fl-engine's apps in `apps/<app>/shaders`.
 
 Flutter's files are under its BSD-3-Clause license,
 [LICENSE-flutter](../../LICENSE-flutter).
 
 Each `.iplr` is the pinned SDK's impellerc (3.47.8) with the one stage
-fl-shader writes:
+fl-shader writes. `tools/flutter-app/build.sh` puts fl-shader in the
+release's cache as `impellerc`, keeping the stock one as `impellerc.stock`,
+which is the one to run:
 
 ```sh
 I=.flutter/bin/cache/artifacts/engine/linux-x64
 C=crates/fl-shader/tests/corpus
 for f in $C/*.frag; do
-  $I/impellerc --runtime-stage-vulkan --iplr --sl=${f%.frag}.iplr \
+  $I/impellerc.stock --runtime-stage-vulkan --iplr --sl=${f%.frag}.iplr \
     --spirv=/tmp/x.spirv --input=$f --input-type=frag \
     --include=$C --include=$I/shader_lib
 done
