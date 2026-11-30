@@ -1,3 +1,9 @@
+// Derived in part from Flutter's impeller/compiler/compiler.cc (the uniform
+// buffer limit, CheckHasMultipleReturnsInMain and its warning, word for word),
+// types.cc and utilities.cc (EntryPointFunctionNameFromSourceName,
+// ConvertToEntrypointName), Copyright 2013 The Flutter Authors. Used under the
+// BSD-3-Clause license in crates/fl-shader/LICENSE-flutter.
+
 //! fl-shader: a Flutter fragment shader compiled to the IPLR runtime stage
 //! fl-engine loads, in impellerc's place, in Rust.
 //!
@@ -13,6 +19,11 @@
 //! into GLSL naga's front end reads (`rewrite`), and naga's SPIR-V is
 //! given impellerc's interface after (`spirv`); the uniform table is
 //! impellerc's reflection, ported (`reflect`).
+//!
+//! Parts are derived from Flutter's impellerc, which is Copyright 2013 The
+//! Flutter Authors under the BSD-3-Clause license; each such file says so,
+//! and the license is `LICENSE-flutter` beside this crate's manifest. So
+//! are the shaders of the test corpus and `shader_lib/`.
 
 mod include;
 pub mod iplr;

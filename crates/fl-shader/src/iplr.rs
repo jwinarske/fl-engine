@@ -1,3 +1,8 @@
+// Derived in part from Flutter's impeller/runtime_stage/runtime_stage.fbs and
+// runtime_stage_types.fbs (the IPLR schema) and
+// impeller/compiler/runtime_stage_data.cc, Copyright 2013 The Flutter Authors.
+// Used under the BSD-3-Clause license in crates/fl-shader/LICENSE-flutter.
+
 //! IPLR, impellerc's runtime stages flatbuffer (`runtime_stage.fbs`,
 //! format version 2): a writer for the Vulkan stage fl-shader makes, and a
 //! reader for the uniforms of any stage, which the parity tests compare.

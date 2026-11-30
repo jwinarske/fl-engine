@@ -1,3 +1,8 @@
+// Derived in part from Flutter's impeller/compiler/reflector.cc
+// (GenerateRuntimeStageData, ReadStructMembers, GetArrayStride) and
+// uniform_sorter.cc, Copyright 2013 The Flutter Authors. Used under the
+// BSD-3-Clause license in crates/fl-shader/LICENSE-flutter.
+
 //! A runtime stage's uniforms as impellerc reflects them for Vulkan
 //! (`reflector.cc`: `GenerateRuntimeStageData` and `ReadStructMembers`),
 //! from the declared uniforms and the offsets naga laid the block out at.

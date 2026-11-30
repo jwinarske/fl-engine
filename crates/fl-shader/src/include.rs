@@ -1,3 +1,8 @@
+// Derived in part from Flutter's impeller/compiler/includer.cc (the search
+// order and the names a depfile gives includes), Copyright 2013 The Flutter
+// Authors. Used under the BSD-3-Clause license in
+// crates/fl-shader/LICENSE-flutter.
+
 //! `#include`, resolved as impellerc's Includer resolves it: the working
 //! directory first, then each `--include` directory in order. glslang
 //! includes a file each time it is named, so include guards work as written.
