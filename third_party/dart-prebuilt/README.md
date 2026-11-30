@@ -10,6 +10,7 @@ holding what cargo needs to link the VM and nothing cargo would have to build.
   lib/<target-triple>/<mode>/ fetched, never committed (mode: jit | aot | aot-nossl,
                               and jit-asan | jit-tsan for the sanitizer lanes)
     link.txt                  what to link, in order -- see below
+    NOTICES                   the licenses of what the archive carries -- see below
     *.a
   snapshots/                  fetched: platform dill and any VM snapshot blobs
   bin/host/gen_snapshot       fetched
@@ -23,6 +24,16 @@ are not: they are per target and per mode, and the pipeline that produces them
 (`tools/dart-prebuilt/build.sh`, run by `.github/workflows/dart-prebuilt.yml`)
 is the source of record. `SHA256SUMS`, checked in beside `VERSION` once a
 release is published and reviewed, is what `cargo xtask fetch-prebuilt` trusts.
+
+## `NOTICES`
+
+The archive is the Dart VM with what it links: ICU, zlib, BoringSSL (not in
+`aot-nossl`), double-conversion and the rest, and libc++ and libc++abi. Their
+licenses ask that a binary built with them reproduce their notices, so a
+product that ships `fl-dart` ships this file with it. The pipeline writes it
+from the dependencies GN lists for the target it built, one license per
+`third_party` directory after the Dart SDK's own, and fails when one has no
+license file.
 
 ## `link.txt`
 

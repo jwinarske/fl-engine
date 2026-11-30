@@ -257,3 +257,9 @@ what it derives from at its top, and the licenses are in
 | Flutter engine | 2013 The Flutter Authors | `fl-input`'s keys, text input and pointers (the Linux embedder's, with their tests); `fl-ui`'s pointer packet converter, runtime stage reader and fragment programs; `fl-text`'s font and style handling in part; `fl-shader`'s reflection, IPLR, includes and entry points, its test corpus and `shader_lib/` | [LICENSE-flutter](LICENSES/LICENSE-flutter) |
 | Skia | Google Inc. | `fl-text`'s paragraph layout, line breaking, painting, queries and shaping (SkParagraph, SkShaper, SkUnicode) | [LICENSE-skia](LICENSES/LICENSE-skia) |
 | Dart SDK | 2012, the Dart project authors | the embedding headers in `third_party/dart-prebuilt/<version>/include`, `fl-dart-sys`'s bindings generated from them, and the patches in `tools/dart-prebuilt/patches` | [LICENSE-dart](LICENSES/LICENSE-dart) |
+
+`fl-dart` links the Dart VM statically, and with it ICU, zlib, BoringSSL,
+libc++ and the VM's other dependencies. Their licenses come with the VM, in
+the `NOTICES` file beside the library under
+`third_party/dart-prebuilt/<version>/lib/<target>/<mode>/`: a product that
+ships `fl-dart` ships that file.
