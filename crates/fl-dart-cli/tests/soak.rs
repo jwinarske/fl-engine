@@ -354,6 +354,8 @@ fn soak(name: &'static str, cycles: u32, per_cycle: u64, opts: &[&str], draw: bo
 ///   or so before it evicts; 300 cycles put the tenth past that, as the
 ///   warm-up it is
 /// * gif: 16 frames a cycle of four animations decoded frame by frame
+/// * fragment_wide: a program loaded, three shaders made and an image
+///   uploaded each cycle, 300 programs, drawn from emblema's effect block
 /// * text_churn: 100 frames a cycle of text never the same, 10,000 in all;
 ///   the atlas evicts, stays within its limit, and so do the placements
 ///   kept beside it
@@ -387,6 +389,7 @@ fn app_cycles_stay_flat() {
         soak("text", 300, 2, &["1600x1200@2"], true),
         soak("counter", 300, 2, &with_fonts(&["1200x900@3"]), true),
         soak("gif", 20, 16, &["400x300", "--frames", "16"], true),
+        soak("fragment_wide", 300, 2, &["800x600"], true),
         soak(
             "text_churn",
             100,

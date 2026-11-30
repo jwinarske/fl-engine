@@ -799,6 +799,17 @@ fn fragment_images_matches_its_golden() {
     matches_golden_at("fragment_images", (1600, 1200), 2);
 }
 
+/// A fragment shader with 72 floats of uniforms, past the 52 a draw's
+/// material block holds, and an image, against flutter_tester's golden with
+/// Impeller. Its floats come from emblema's effect block, three draws packed
+/// one after another, so a float that does not arrive, or a draw that reads
+/// another's, is a band that is wrong.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn fragment_wide_matches_its_golden() {
+    matches_golden_at("fragment_wide", (1600, 1200), 2);
+}
+
 /// The FragmentProgram plan's step 6, its second half: `ImageFilter.shader`
 /// on a layer, tinted, on a save layer's paint, on a circle's paint, on a
 /// clipped backdrop and under a transform, against flutter_tester's golden
@@ -1005,7 +1016,7 @@ const NOT_YET: &[(&str, &str)] = &[
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn every_native_is_called_by_an_app() {
-    let runs: [(&str, &[&str]); 24] = [
+    let runs: [(&str, &[&str]); 25] = [
         ("colored_box", &[]),
         ("shapes", &["--frames", "1"]),
         ("material", &[]),
@@ -1028,6 +1039,7 @@ fn every_native_is_called_by_an_app() {
         ("textures", &["1600x1200@2", "--frames", "1"]),
         ("fragment_shader", &["1600x1200@2", "--frames", "1"]),
         ("fragment_images", &["1600x1200@2", "--frames", "1"]),
+        ("fragment_wide", &["1600x1200@2", "--frames", "1"]),
         ("shader_filters", &["1600x1200@2", "--frames", "1"]),
         ("matrix_filters", &["1600x1200@2", "--frames", "1"]),
     ];

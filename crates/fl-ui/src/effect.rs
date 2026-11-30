@@ -3,7 +3,7 @@
 //!
 //! impellerc writes a fragment module whose uniforms are one block at set 0,
 //! binding 64, and whose `FlutterFragCoord()` is an input at location 0.
-//! emblema's effect pipelines bind the paint block at group 1, binding 0, and
+//! emblema's effect pipelines bind the effect block at group 1, binding 1, and
 //! hand an effect its position in the draw's own space at location 3
 //! (emblema 0.4.4's `local` varying), which is what Impeller's
 //! `runtime_effect.vert` passes as `_fragCoord`. The block's members keep
@@ -19,7 +19,7 @@
 //! naga reads the SPIR-V, the four changes are made in its IR, and both of
 //! emblema's payloads are written from the result: SPIR-V for Vulkan and
 //! GLSL ES 300 for GLES. The GLSL block is named after its struct, so the
-//! struct is renamed `Paint` for GLES to find `Paint_block_0Fragment`, and
+//! struct is renamed `Effect` for GLES to find `Effect_block_<N>Fragment`, and
 //! given the `std140` layout emblema's own build gives its shaders. naga
 //! names the GLSL sampler for an image after the image's binding,
 //! `_group_0_binding_N_fs`, which is the name emblema's GLES backend binds.
@@ -29,10 +29,11 @@ use naga::{AddressSpace, Binding, ResourceBinding, ShaderStage, TypeInner};
 /// The entry point emblema builds an effect's pipeline with.
 const ENTRY: &str = "fs_main";
 
-/// Where emblema binds the paint block, which an effect's uniforms are.
-const PAINT: ResourceBinding = ResourceBinding {
+/// Where emblema binds the effect block, which an effect's uniforms are:
+/// up to `RUNTIME_FLOATS`, packed at each effect's own length (emblema 0.4.7).
+const EFFECT: ResourceBinding = ResourceBinding {
     group: 1,
-    binding: 0,
+    binding: 1,
 };
 
 /// The descriptor set impellerc puts a runtime stage's uniform block in for
@@ -150,11 +151,11 @@ pub fn adapt(spirv: &[u8], block_floats: usize, filter: bool) -> Result<Effect, 
     }
     if let Some(handle) = block {
         let global = module.global_variables.get_mut(handle);
-        global.binding = Some(PAINT);
-        global.name = Some("paint".to_owned());
+        global.binding = Some(EFFECT);
+        global.name = Some("effect".to_owned());
         let ty = global.ty;
         let mut renamed = module.types[ty].clone();
-        renamed.name = Some("Paint".to_owned());
+        renamed.name = Some("Effect".to_owned());
         module.types.replace(ty, renamed);
     }
 
@@ -202,7 +203,7 @@ pub fn adapt(spirv: &[u8], block_floats: usize, filter: bool) -> Result<Effect, 
 }
 
 /// The fragment stage as GLSL ES 300, as emblema's build writes its own: by
-/// naga, with the paint block given `std140`, which GLSL ES 3.00 can only say
+/// naga, with the effect block given `std140`, which GLSL ES 3.00 can only say
 /// by qualifier and naga writes only beside a binding that version lacks.
 fn glsl(module: &naga::Module, info: &naga::valid::ModuleInfo) -> Result<String, String> {
     let options = naga::back::glsl::Options {
@@ -228,12 +229,12 @@ fn glsl(module: &naga::Module, info: &naga::valid::ModuleInfo) -> Result<String,
     )
     .and_then(|mut w| w.write().map(|_| ()))
     .map_err(|e| format!("its GLSL could not be written: {e}"))?;
-    const DECLARATION: &str = "\nuniform Paint_block_";
+    const DECLARATION: &str = "\nuniform Effect_block_";
     match out.matches(DECLARATION).count() {
         // No uniforms at all, which is a program, if a dull one.
         0 => Ok(out),
-        1 => Ok(out.replace(DECLARATION, "\nlayout(std140) uniform Paint_block_")),
-        n => Err(format!("its GLSL declares {n} paint blocks")),
+        1 => Ok(out.replace(DECLARATION, "\nlayout(std140) uniform Effect_block_")),
+        n => Err(format!("its GLSL declares {n} effect blocks")),
     }
 }
 
@@ -316,12 +317,12 @@ mod tests {
                 .filter(|(_, g)| g.space == AddressSpace::Uniform)
                 .map(|(_, g)| g.binding.clone())
                 .collect();
-            assert_eq!(blocks, [Some(PAINT)], "{name}: the uniform block");
+            assert_eq!(blocks, [Some(EFFECT)], "{name}: the uniform block");
 
             assert!(
                 effect
                     .glsl_es
-                    .contains("\nlayout(std140) uniform Paint_block_0Fragment"),
+                    .contains("\nlayout(std140) uniform Effect_block_0Fragment"),
                 "{name}: the block GLES binds by name"
             );
             assert!(
@@ -347,7 +348,7 @@ mod tests {
             if images > 1 {
                 expected.push((AddressSpace::Handle, Some(image_binding(1)), "image"));
             }
-            expected.push((AddressSpace::Uniform, Some(PAINT), "block"));
+            expected.push((AddressSpace::Uniform, Some(EFFECT), "block"));
             let found: Vec<_> = found
                 .iter()
                 .map(|(s, b, k)| (*s, b.clone(), k.as_str()))
@@ -510,7 +511,7 @@ mod tests {
                     (AddressSpace::Handle, Some(image_binding(0)), "image"),
                     (AddressSpace::Handle, Some(SAMPLER), "sampler"),
                     (AddressSpace::Handle, Some(image_binding(1)), "image"),
-                    (AddressSpace::Uniform, Some(PAINT), "block"),
+                    (AddressSpace::Uniform, Some(EFFECT), "block"),
                 ],
                 "filter: {filter}"
             );

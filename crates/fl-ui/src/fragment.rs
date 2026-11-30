@@ -31,9 +31,9 @@ use crate::image::{image_of, ImageData};
 use crate::runtime_stage::{self, Backend, Stage, UniformType};
 
 /// The most floats a program's uniform block may take: emblema's
-/// `RUNTIME_FLOATS`, the paint block every effect shares. fl-raster checks
-/// the two agree.
-pub const RUNTIME_FLOATS: usize = 52;
+/// `RUNTIME_FLOATS`, the effect block's size, which is impellerc's limit.
+/// fl-raster checks the two agree.
+pub const RUNTIME_FLOATS: usize = 1552;
 
 /// The most images a program may sample: emblema's `MAX_EFFECT_TEXTURES`.
 /// fl-raster checks the two agree.

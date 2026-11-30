@@ -1,0 +1,14 @@
+name: fragment_wide
+description: fl-engine test program. A FragmentShader with 72 floats of uniforms and an image, drawn as an emblema runtime effect from the effect block.
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  shaders:
+    - shaders/wide.frag

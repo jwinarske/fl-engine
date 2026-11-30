@@ -200,7 +200,7 @@ jobs:
       # the framework sees, and scroll's where each scroll leaves its list.
       - name: Goldens
         run: |
-          for app in shapes material natives images shadows metrics breaks text counter gif gradients fragment_shader fragment_images shader_filters matrix_filters keys text_field pointer scroll; do
+          for app in shapes material natives images shadows metrics breaks text counter gif gradients fragment_shader fragment_images fragment_wide shader_filters matrix_filters keys text_field pointer scroll; do
             (cd "apps/$app" && "$FLUTTER_ROOT/bin/flutter" test --enable-impeller)
           done
       - name: Apps
@@ -222,7 +222,7 @@ jobs:
           out=target/tmp/dart/captures
           mkdir -p "$out"
           cp target/tmp/dart/apps/*.png "$out/" || true
-          for app in shapes material natives images shadows text counter gif gradients fragment_shader fragment_images shader_filters matrix_filters; do
+          for app in shapes material natives images shadows text counter gif gradients fragment_shader fragment_images fragment_wide shader_filters matrix_filters; do
             cp "apps/$app/test/goldens/$app.png" "$out/$app-golden.png"
           done
           cp apps/counter/test/goldens/counter_tapped.png "$out/counter_tapped-golden.png"
