@@ -1,3 +1,7 @@
+// Derived in part from Skia's modules/skparagraph/src/ParagraphImpl.cpp,
+// ParagraphBuilderImpl.cpp, Run.cpp and OneLineShaper.cpp, Copyright Google
+// Inc. Used under the BSD-3-Clause license in LICENSES/LICENSE-skia.
+
 //! The paragraph: SkParagraph's `ParagraphImpl`, `ParagraphBuilderImpl`,
 //! `Run`, `Cluster` and `OneLineShaper`, ported to keep its rules (brief M3
 //! D1). Text is held as UTF-8, as SkParagraph holds it; the dart:ui facing

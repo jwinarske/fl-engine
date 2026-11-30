@@ -21,7 +21,7 @@ Names are `<origin>__<name>.frag`:
 - `<app>__`: the shaders of fl-engine's apps in `apps/<app>/shaders`.
 
 Flutter's files are under its BSD-3-Clause license,
-[LICENSE-flutter](../../LICENSE-flutter), which also covers the parts of
+[LICENSE-flutter](../../../../LICENSES/LICENSE-flutter), which also covers the parts of
 fl-shader derived from impellerc.
 
 Each `.iplr` is the pinned SDK's impellerc (3.47.8) with the one stage

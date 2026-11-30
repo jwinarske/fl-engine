@@ -1,3 +1,9 @@
+// Derived in part from Flutter's lib/ui/text/paragraph_builder.cc and
+// paragraph_builder_skia.cc, Copyright 2013 The Flutter Authors. Used under the
+// BSD-3-Clause license in LICENSES/LICENSE-flutter.
+// Derived in part from Skia's modules/skparagraph, Copyright Google Inc. Used
+// under the BSD-3-Clause license in LICENSES/LICENSE-skia.
+
 //! Text and paragraph styles: what `ParagraphBuilder` is given, decoded from
 //! dart:ui's encodings (text.dart `_encodeTextStyle`, `_encodeParagraphStyle`,
 //! `_encodeStrut`) as the engine decodes them (paragraph_builder.cc), with

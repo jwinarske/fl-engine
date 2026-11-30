@@ -1,3 +1,8 @@
+// Derived in part from Flutter's
+// shell/platform/linux/fl_key_channel_responder.cc and fl_key_event_channel.cc,
+// Copyright 2013 The Flutter Authors. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-flutter.
+
 //! The legacy `flutter/keyevent` message (D2), in the GTK shape the
 //! framework's `RawKeyEventDataLinux` reads: `fl_key_channel_responder` and
 //! `fl_key_event_channel`, ported. The whole channel is here, to go when

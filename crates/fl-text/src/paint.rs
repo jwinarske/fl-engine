@@ -1,3 +1,7 @@
+// Derived in part from Skia's modules/skparagraph/src/TextLine.cpp and
+// Decorations.cpp, Copyright Google Inc. Used under the BSD-3-Clause license
+// in LICENSES/LICENSE-skia.
+
 //! What a laid out paragraph paints: SkParagraph's `TextLine::paint` and
 //! `Decorations`, as the operations Flutter's `DisplayListParagraphPainter`
 //! records with Impeller on: rects for backgrounds, glyph runs for text and

@@ -1,3 +1,7 @@
+// Derived in part from Flutter's shell/platform/linux/fl_pointer_manager.cc,
+// fl_scrolling_manager.cc and fl_touch_manager.cc, Copyright 2013 The Flutter
+// Authors. Used under the BSD-3-Clause license in LICENSES/LICENSE-flutter.
+
 //! Pointers from a mouse, a wheel, a touchpad and a touch screen, made
 //! into what the framework is told (brief M4 §2, D1): the Linux embedder's
 //! `fl_pointer_manager`, `fl_scrolling_manager` and `fl_touch_manager`

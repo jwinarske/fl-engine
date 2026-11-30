@@ -1,3 +1,7 @@
+// Derived in part from Flutter's lib/ui/painting/fragment_program.cc and
+// fragment_shader.cc, Copyright 2013 The Flutter Authors. Used under the
+// BSD-3-Clause license in LICENSES/LICENSE-flutter.
+
 //! `FragmentProgram` and `FragmentShader`: a `.frag` asset loaded, and the
 //! uniforms an app sets on one, as `lib/ui/painting/fragment_program.cc` and
 //! `fragment_shader.cc` keep them.

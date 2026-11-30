@@ -1,3 +1,6 @@
+// Derived in part from Skia's modules/skparagraph/src/TextLine.cpp, Copyright
+// Google Inc. Used under the BSD-3-Clause license in LICENSES/LICENSE-skia.
+
 //! A laid out line: SkParagraph's `TextLine`. Lines live in the paragraph
 //! and refer to its runs and clusters by index, so what needs both is a
 //! function of the paragraph and a line index.

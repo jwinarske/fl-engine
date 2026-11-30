@@ -1,3 +1,7 @@
+// Derived in part from Flutter's impeller/runtime_stage/runtime_stage.cc,
+// runtime_stage.fbs and runtime_stage_types.fbs, Copyright 2013 The Flutter
+// Authors. Used under the BSD-3-Clause license in LICENSES/LICENSE-flutter.
+
 //! impellerc's runtime stages: the `IPLR` flatbuffer a `.frag` asset holds,
 //! read as `impeller/runtime_stage/runtime_stage.cc` reads it.
 //!

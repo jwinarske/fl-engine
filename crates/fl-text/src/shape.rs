@@ -1,3 +1,7 @@
+// Derived in part from Skia's modules/skshaper/src/SkShaper_harfbuzz.cpp,
+// Copyright Google Inc. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-skia.
+
 //! Shaping one stretch of text in one typeface, as SkShaper's HarfBuzz
 //! shaper does it for SkParagraph (`ShapeDontWrapOrReorder`): the font
 //! scaled to its size in 16.16 fixed point, clusters monotone by character,

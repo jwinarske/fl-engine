@@ -1,3 +1,7 @@
+// Derived in part from Flutter's
+// shell/platform/linux/fl_mouse_cursor_handler.cc, Copyright 2013 The Flutter
+// Authors. Used under the BSD-3-Clause license in LICENSES/LICENSE-flutter.
+
 //! The mouse cursor (brief M4 §2, D8): what the framework asks for on
 //! `flutter/mousecursor`, and the platform that shows it.
 
