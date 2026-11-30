@@ -433,6 +433,62 @@ mod tests {
         assert!(e.contains("not a vec2"), "{e}");
     }
 
+    /// Every program in fl-shader's corpus, compiled by fl-shader, loads as
+    /// it would from impellerc: wherever impellerc's own build of it adapts,
+    /// as a paint's shader or as a filter, fl-shader's does too, with the
+    /// images the stage lists. impellerc's programs with a `mat2` uniform
+    /// do not adapt (naga refuses their column stride); fl-shader's must.
+    #[test]
+    fn fl_shader_s_programs_load_wherever_impellerc_s_do() {
+        let corpus =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fl-shader/tests/corpus");
+        let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fl-shader/shader_lib");
+        let mut frags: Vec<_> = std::fs::read_dir(&corpus)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "frag"))
+            .collect();
+        frags.sort();
+        let adapt_stage = |bytes: &[u8], filter: bool| {
+            let mut stages = runtime_stage::decode(bytes).unwrap();
+            let stage = stages.take(Backend::Vulkan).unwrap();
+            let samplers = stage
+                .uniforms
+                .iter()
+                .filter(|u| u.kind == UniformType::SampledImage)
+                .count();
+            let block: u64 = stage
+                .uniforms
+                .iter()
+                .filter(|u| u.kind != UniformType::SampledImage)
+                .map(|u| u.gpu_size())
+                .sum();
+            adapt(&stage.shader, block.div_ceil(4) as usize, filter).map(|e| (e.images, samplers))
+        };
+        let mut failures = Vec::new();
+        for frag in &frags {
+            let name = frag.file_stem().unwrap().to_string_lossy().into_owned();
+            let ours = fl_shader::compile(frag, &[corpus.clone(), lib.clone()]).unwrap();
+            let theirs = std::fs::read(frag.with_extension("iplr")).unwrap();
+            for filter in [false, true] {
+                let mine = adapt_stage(&ours.iplr, filter);
+                let reference = adapt_stage(&theirs, filter);
+                match (&mine, &reference) {
+                    (Ok((images, samplers)), _) if images != samplers => failures.push(format!(
+                        "{name} (filter {filter}): {images} images, {samplers} samplers listed"
+                    )),
+                    (Err(e), Ok(_)) => failures.push(format!("{name} (filter {filter}): {e}")),
+                    (Err(e), Err(_)) if !filter => {
+                        failures.push(format!("{name}: {e}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(frags.len() >= 124);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     /// A sampler declared before the first float uniform puts impellerc's
     /// block at binding 65, between the samplers at 64 and 66. It is the
     /// block all the same: both builds find it and take emblema's

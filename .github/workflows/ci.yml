@@ -56,7 +56,7 @@ jobs:
       - run: cargo test -p fl-dart-ffi --features aot --test compile_fail
       # The packet converter stays on the UI thread (brief M4 exit criterion 6).
       - run: cargo test -p fl-ui --features aot --test compile_fail
-      - run: cargo test -p fl-text -p fl-image -p fl-assets -p fl-input -p fl-input-script
+      - run: cargo test -p fl-text -p fl-image -p fl-assets -p fl-input -p fl-input-script -p fl-shader
       # The image decoders are features: fl-image with none and with each
       # alone, a format left out refused by name, and fl-dart without them.
       - name: Image formats left out

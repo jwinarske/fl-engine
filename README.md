@@ -205,6 +205,7 @@ On the board:
 * fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
 * fl-raster - dart:ui scenes drawn by emblema
 * fl-dart-cli - `fl-dart` binary
+* fl-shader - a Flutter fragment shader compiled to the IPLR runtime stage fl-engine loads, in Rust on naga, to stand in for the engine's `impellerc`. Its uniform tables match impellerc's over Flutter's own FragmentProgram fixtures (`crates/fl-shader/tests/corpus`); it is not yet what `flutter build` runs
 * xtask - `cargo xtask bindgen`, `cargo xtask fetch-prebuilt`
 
 Isolate thread affinity, enter/exit pairing and handle lifetime are compile errors when misused. See `crates/fl-dart-vm/tests/compile_fail`.

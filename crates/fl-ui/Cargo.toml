@@ -32,6 +32,8 @@ rustix = { workspace = true }
 
 [dev-dependencies]
 trybuild = { workspace = true }
+# Its corpus compiled and loaded here, so what it writes is what this loads.
+fl-shader = { workspace = true }
 
 [lints]
 workspace = true

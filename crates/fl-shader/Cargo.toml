@@ -1,0 +1,27 @@
+[package]
+name = "fl-shader"
+description = "Compiles a Flutter fragment shader to the IPLR runtime stage fl-engine loads, in impellerc's place"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# Installed as `impellerc` where the flutter tool looks for it.
+[[bin]]
+name = "fl-shader"
+path = "src/main.rs"
+
+[dependencies]
+# naga's GLSL front end and SPIR-V writer; the workspace's version, which
+# fl-ui reads the result with.
+naga = { workspace = true, features = ["glsl-in", "spv-out"] }
+# naga's own GLSL preprocessor, run first so the rewrite sees tokens with
+# macros expanded and inactive branches gone. BSD-3-Clause.
+pp-rs = "0.2"
+
+[lints]
+workspace = true
