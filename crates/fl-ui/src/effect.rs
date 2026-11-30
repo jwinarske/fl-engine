@@ -35,11 +35,11 @@ const PAINT: ResourceBinding = ResourceBinding {
     binding: 0,
 };
 
-/// Where impellerc puts the uniform block of a runtime stage for Vulkan.
-const IMPELLERC_BLOCK: ResourceBinding = ResourceBinding {
-    group: 0,
-    binding: 64,
-};
+/// The descriptor set impellerc puts a runtime stage's uniform block in for
+/// Vulkan. Its binding is 64, the base, unless a sampler is declared before
+/// the first float uniform: bindings go in declaration order and the block
+/// takes the place of its first member, so it can be any of them.
+const IMPELLERC_SET: u32 = 0;
 
 /// The location emblema's shared vertex stage writes the draw-space position
 /// to, and impellerc's `_fragCoord` is read from.
@@ -126,7 +126,7 @@ pub fn adapt(spirv: &[u8], block_floats: usize, filter: bool) -> Result<Effect, 
     let mut samplers = Vec::new();
     for (handle, global) in module.global_variables.iter() {
         match (global.space, &global.binding) {
-            (AddressSpace::Uniform, Some(b)) if *b == IMPELLERC_BLOCK => {
+            (AddressSpace::Uniform, Some(b)) if b.group == IMPELLERC_SET => {
                 if block.replace(handle).is_some() {
                     return Err("it has two uniform blocks".to_owned());
                 }
@@ -431,5 +431,33 @@ mod tests {
         assert!(e.contains("no image"), "{e}");
         let e = adapted_as("layout.iplr", true).unwrap_err();
         assert!(e.contains("not a vec2"), "{e}");
+    }
+
+    /// A sampler declared before the first float uniform puts impellerc's
+    /// block at binding 65, between the samplers at 64 and 66. It is the
+    /// block all the same: both builds find it and take emblema's
+    /// interface, the images in their declaration order.
+    #[test]
+    fn a_block_after_a_sampler_is_found_at_its_binding() {
+        for filter in [false, true] {
+            let effect = adapted_as("samplers_first.iplr", filter).unwrap();
+            assert_eq!(effect.images, 2, "filter: {filter}");
+            let mut found = globals(&effect.spirv);
+            found.sort_by_key(|(_, b, _)| b.as_ref().map(|b| (b.group, b.binding)));
+            let found: Vec<_> = found
+                .iter()
+                .map(|(s, b, k)| (*s, b.clone(), k.as_str()))
+                .collect();
+            assert_eq!(
+                found,
+                [
+                    (AddressSpace::Handle, Some(image_binding(0)), "image"),
+                    (AddressSpace::Handle, Some(SAMPLER), "sampler"),
+                    (AddressSpace::Handle, Some(image_binding(1)), "image"),
+                    (AddressSpace::Uniform, Some(PAINT), "block"),
+                ],
+                "filter: {filter}"
+            );
+        }
     }
 }

@@ -13,6 +13,8 @@ $I/impellerc --sksl --runtime-stage-gles --runtime-stage-gles3 \
 - `time.frag`: a vec2 and a float, the usual background shader.
 - `layout.frag`: uniforms whose std140 layout pads (a vec3, a vec3 array, a
   mat3) and two samplers between them.
+- `samplers_first.frag`: a sampler declared before any float uniform, which
+  puts impellerc's uniform block at binding 65 rather than 64.
 - `ink_sparkle.frag`, `stretch_effect.frag`: Flutter's Material shaders,
   copied from the pinned SDK (`packages/flutter/lib/src/material/shaders/`),
   which every app bundle carries.

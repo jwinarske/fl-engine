@@ -48,11 +48,14 @@ const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_FUNCTION: u16 = 54;
 const OP_VARIABLE: u16 = 59;
 const OP_LOAD: u16 = 61;
+const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_COMPOSITE_INSERT: u16 = 82;
 const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
@@ -65,6 +68,9 @@ const OP_F_DIV: u16 = 136;
 const OP_VECTOR_TIMES_SCALAR: u16 = 142;
 const OP_DPDX: u16 = 207;
 const OP_DPDY: u16 = 208;
+const OP_LOOP_MERGE: u16 = 246;
+const OP_SELECTION_MERGE: u16 = 247;
+const OP_SWITCH: u16 = 251;
 
 const CAPABILITY_IMAGE_QUERY: u32 = 50;
 const STORAGE_UNIFORM_CONSTANT: u32 = 0;
@@ -88,7 +94,9 @@ const F_MIX: u32 = 46;
 const STEP: u32 = 48;
 
 /// Where impellerc puts a runtime stage's uniform block, and so where one
-/// made here for a program that has none goes.
+/// made here for a program that has none goes. impellerc's own is at 64
+/// unless a sampler is declared before the first float uniform, so it is
+/// found by its set alone.
 const BLOCK_SET: u32 = 0;
 const BLOCK_BINDING: u32 = 64;
 
@@ -170,6 +178,43 @@ struct Combined {
     var: u32,
     image_type: u32,
     binding: u32,
+}
+
+/// The words of an instruction inside a function that can be ids: all but
+/// those its opcode defines as literals. A literal is a number, not a
+/// reference, so one that equals a sampled image's id is no use of it; an
+/// extended instruction's number (`Step` is 48) does so by chance.
+fn operand_ids(op: u16, a: &[u32]) -> Vec<u32> {
+    let (keep, from) = match op {
+        // Result type, result, set; then the instruction's number.
+        OP_EXT_INST => (3, 4),
+        // Result type, result, composite; then indices.
+        OP_COMPOSITE_EXTRACT => (3, a.len()),
+        // Result type, result, object, composite; then indices.
+        OP_COMPOSITE_INSERT => (4, a.len()),
+        // Result type, result, two vectors; then components.
+        OP_VECTOR_SHUFFLE => (4, a.len()),
+        // Merge block (and continue target); then control masks.
+        OP_SELECTION_MERGE => (1, a.len()),
+        OP_LOOP_MERGE => (2, a.len()),
+        // Result type, result, pointer; then memory operands.
+        OP_LOAD => (3, a.len()),
+        // Pointer, object; then memory operands.
+        OP_STORE => (2, a.len()),
+        _ => (a.len(), a.len()),
+    };
+    let mut ids: Vec<u32> = a[..keep.min(a.len())].to_vec();
+    ids.extend_from_slice(a.get(from..).unwrap_or(&[]));
+    if op == OP_SWITCH {
+        // Selector, default; then (literal, label) pairs.
+        ids = a
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| *k < 2 || k % 2 == 1)
+            .map(|(_, w)| *w)
+            .collect();
+    }
+    ids
 }
 
 /// `spirv` with its images split from their samplers and sampled at the
@@ -312,7 +357,9 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize, filter: bool) -> Result<S
     // The block the qualities go in: impellerc's, or one made here.
     let block_var = variables.iter().find(|&&(var, _, storage)| {
         storage == STORAGE_UNIFORM
-            && bindings.get(&var) == Some(&(Some(BLOCK_SET), Some(BLOCK_BINDING)))
+            && bindings
+                .get(&var)
+                .is_some_and(|&(set, binding)| set == Some(BLOCK_SET) && binding.is_some())
     });
     // A vec4's std140 alignment.
     let quality_offset = block_floats.div_ceil(4) * 4;
@@ -742,11 +789,12 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize, filter: bool) -> Result<S
             _ => {
                 // Any other use of a combined variable or of a sampled
                 // image loaded from one is a shape this pass does not know.
-                // A result id is never one of these, so every operand
-                // word is checked; a literal that happens to equal one is
-                // refused too, which errs on the side of saying so.
+                // A result id is never one of these, so every word that
+                // can be an id is checked; one an unknown opcode holds as a
+                // literal is checked too, which errs on the side of saying
+                // so.
                 if i > first_function
-                    && a.iter().any(|w| {
+                    && operand_ids(inst.op, a).iter().any(|w| {
                         index_of.contains_key(w)
                             || sampled.contains_key(w)
                             || size_pointers.contains_key(w)
@@ -776,4 +824,42 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize, filter: bool) -> Result<S
         images: combined.len(),
         sampling: Some(quality_offset),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The words a check for uses of a sampled image looks at: never a
+    /// literal an opcode defines, which is a number that can equal an id.
+    #[test]
+    fn literal_operands_are_not_read_as_ids() {
+        // %r = OpExtInst %float %glsl Step %a %b: 48 is Step, not an id.
+        assert_eq!(
+            operand_ids(OP_EXT_INST, &[1, 2, 3, STEP, 5, 6]),
+            [1, 2, 3, 5, 6]
+        );
+        // %r = OpCompositeExtract %float %v 48
+        assert_eq!(operand_ids(OP_COMPOSITE_EXTRACT, &[1, 2, 3, 48]), [1, 2, 3]);
+        // %r = OpCompositeInsert %v4 %x %v 48
+        assert_eq!(
+            operand_ids(OP_COMPOSITE_INSERT, &[1, 2, 3, 4, 48]),
+            [1, 2, 3, 4]
+        );
+        // %r = OpVectorShuffle %v2 %a %b 0 48
+        assert_eq!(
+            operand_ids(OP_VECTOR_SHUFFLE, &[1, 2, 3, 4, 0, 48]),
+            [1, 2, 3, 4]
+        );
+        // OpLoopMerge %merge %continue 48; OpSelectionMerge %merge 48
+        assert_eq!(operand_ids(OP_LOOP_MERGE, &[1, 2, 48]), [1, 2]);
+        assert_eq!(operand_ids(OP_SELECTION_MERGE, &[1, 48]), [1]);
+        // %r = OpLoad %t %p Aligned 48; OpStore %p %o Aligned 48
+        assert_eq!(operand_ids(OP_LOAD, &[1, 2, 3, 2, 48]), [1, 2, 3]);
+        assert_eq!(operand_ids(OP_STORE, &[1, 2, 2, 48]), [1, 2]);
+        // OpSwitch %sel %default 48 %l1 7 %l2
+        assert_eq!(operand_ids(OP_SWITCH, &[1, 2, 48, 3, 7, 4]), [1, 2, 3, 4]);
+        // Anything else: every word.
+        assert_eq!(operand_ids(OP_F_ADD, &[1, 2, 48, 4]), [1, 2, 48, 4]);
+    }
 }
