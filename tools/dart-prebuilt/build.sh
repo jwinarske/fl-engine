@@ -305,12 +305,11 @@ license_of() {
     cat "$file"
   done
 } > "$lib/NOTICES"
-case "$mode" in
-  aot-nossl) ! grep -qx 'third_party/boringssl' < <(printf '%s\n' "${deps[@]}") \
-    || die "$mode lists BoringSSL among its dependencies" ;;
-  *) grep -qx 'third_party/boringssl' < <(printf '%s\n' "${deps[@]}") \
-    || die "$mode does not list BoringSSL among its dependencies" ;;
-esac
+# ICU is the shim's own dependency, in every mode: a list without it is a
+# gn output this parse no longer reads. BoringSSL is listed in aot-nossl too,
+# rightly: the archive holds its objects, which a link of fl-dart leaves out.
+grep -qx 'third_party/icu' < <(printf '%s\n' "${deps[@]}") \
+  || die "gn's dependencies of //fl_dart:fl_dart_$base, as read, have no ICU: ${deps[*]}"
 echo "build.sh: NOTICES for: Dart SDK ${deps[*]}"
 
 name="fl-dart-prebuilt-$version-$target-$mode"

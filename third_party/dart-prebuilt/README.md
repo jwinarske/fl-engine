@@ -27,8 +27,10 @@ release is published and reviewed, is what `cargo xtask fetch-prebuilt` trusts.
 
 ## `NOTICES`
 
-The archive is the Dart VM with what it links: ICU, zlib, BoringSSL (not in
-`aot-nossl`), double-conversion and the rest, and libc++ and libc++abi. Their
+The archive is the Dart VM with what it links: ICU, zlib, BoringSSL,
+double-conversion and the rest, and libc++ and libc++abi. `aot-nossl` lists
+BoringSSL as well, since its archive holds BoringSSL's objects, though a link
+of `fl-dart` leaves them out. Their
 licenses ask that a binary built with them reproduce their notices, so a
 product that ships `fl-dart` ships this file with it. The pipeline writes it
 from the dependencies GN lists for the target it built, one license per
