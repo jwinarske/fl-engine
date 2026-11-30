@@ -246,3 +246,8 @@ Built from dart-lang/sdk at a pinned revision, consumed as a prebuilt static arc
 ## License
 
 BSD-3-Clause, see [LICENSE](LICENSE)
+
+`crates/fl-shader` is derived in part from Flutter's impellerc, and its test
+corpus and `shader_lib/` are Flutter's own files: those are Copyright 2013 The
+Flutter Authors, under the BSD-3-Clause license in
+[crates/fl-shader/LICENSE-flutter](crates/fl-shader/LICENSE-flutter).

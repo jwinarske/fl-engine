@@ -19,6 +19,15 @@
 //!   constant index used, as glslang sizes it.
 //! - An input or output without a location gets the next free one, as
 //!   glslang's automatic mapping gives it.
+//! - A function taking a `sampler2D` is copied for each uniform its calls
+//!   pass, the uniform in the parameter's place, so each image is loaded
+//!   where it is sampled, as inlining leaves impellerc's output.
+//! - `const` goes from parameters (`const in float x`), which naga does not
+//!   parse.
+//! - A global whose initializer reads a uniform is declared bare and
+//!   assigned at the start of `main()`, where glslang runs it; naga takes
+//!   constant initializers only.
+//! - A uniform array's `length()` is its declared size, a constant.
 //!
 //! Every token is written back on the line it came from, one line down for
 //! the `#version` written first, so naga's errors name the right line.
@@ -300,14 +309,17 @@ fn statements(t: &[Tok], src: &Resolved) -> Result<Vec<Stmt>, Error> {
     Ok(out)
 }
 
+/// A declarator: its name, the tokens of its `[...]`, and the range of its
+/// initializer's tokens.
+type Declarator = (String, Option<Vec<Tok>>, Option<(usize, usize)>);
+
 /// A global declaration's parts.
 struct Decl {
     /// `layout(...)` entries: name and value.
     layout: Vec<(String, Option<String>)>,
     qualifiers: Vec<String>,
     ty: String,
-    /// Each declarator: name, `[...]`, has an initializer.
-    names: Vec<(String, Option<Vec<Tok>>, bool)>,
+    names: Vec<Declarator>,
     /// A `{` follows the type: a block or struct.
     block: bool,
 }
@@ -377,9 +389,9 @@ fn parse_decl(t: &[Tok], start: usize, end: usize) -> Option<Decl> {
             array = Some(t[i + 1..close].to_vec());
             i = close + 1;
         }
-        let mut init = false;
+        let mut init = None;
         if t.get(i)?.is("=") {
-            init = true;
+            let from = i + 1;
             // Past the initializer, to the next top-level comma.
             while i < end - 1 && !t[i].is(",") {
                 if t[i].is("(") || t[i].is("[") || t[i].is("{") {
@@ -387,6 +399,7 @@ fn parse_decl(t: &[Tok], start: usize, end: usize) -> Option<Decl> {
                 }
                 i += 1;
             }
+            init = Some((from, i));
         }
         names.push((name, array, init));
         if t.get(i)?.is(",") {
@@ -445,11 +458,376 @@ struct Uniform {
     samplers: Vec<(String, Option<u32>)>,
 }
 
+/// The `(` and matching `)` of the parameter list of the function a
+/// statement defines or declares, and the function's name; `None` for a
+/// statement that is not one.
+fn signature(t: &[Tok], start: usize, end: usize) -> Option<(String, usize, usize)> {
+    let open = (start..end).find(|&i| t[i].is("("))?;
+    let name = t.get(open.checked_sub(1)?)?.ident()?.to_owned();
+    // A type before the name: a declaration, not a call or constructor.
+    t.get(open.checked_sub(2)?)?.ident()?;
+    let close = group(t, open, end)?;
+    Some((name, open, close))
+}
+
+/// `start..end` split at its top-level commas.
+fn split_args(t: &[Tok], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut from = start;
+    for (i, tok) in t.iter().enumerate().take(end).skip(start) {
+        if tok.is("(") || tok.is("[") || tok.is("{") {
+            depth += 1;
+        } else if tok.is(")") || tok.is("]") || tok.is("}") {
+            depth -= 1;
+        } else if tok.is(",") && depth == 0 {
+            out.push((from, i));
+            from = i + 1;
+        }
+    }
+    if from < end {
+        out.push((from, end));
+    }
+    out
+}
+
+/// A function with `sampler2D` parameters.
+struct SamplerFn {
+    /// Its statement.
+    start: usize,
+    end: usize,
+    open: usize,
+    close: usize,
+    /// Each parameter's tokens, and its name if it is a `sampler2D`.
+    params: Vec<((usize, usize), Option<String>)>,
+}
+
+/// What the rewrite works from: the tokens, with what naga cannot read of
+/// functions dealt with, and where each `sampler2D` is first used in the
+/// source as written.
+struct Normalized {
+    t: Vec<Tok>,
+    first_use: std::collections::HashMap<String, usize>,
+}
+
+/// Before the rewrite proper:
+///
+/// - `const` goes from parameters (`const in float x`), which naga does not
+///   parse and which changes no code.
+/// - A function taking a `sampler2D` is copied for each uniform passed to
+///   it, the parameter gone and the uniform used in its place, as calls
+///   through it are; naga has no `sampler2D` to pass, and fl-ui's loader
+///   wants each image loaded where it is sampled, which inlining gives
+///   impellerc's output.
+fn normalize(mut t: Vec<Tok>, src: &Resolved) -> Result<Normalized, Error> {
+    let stmts = statements(&t, src)?;
+    let mut sampler_uniforms: Vec<String> = Vec::new();
+    let mut uniform_stmts: Vec<(usize, usize)> = Vec::new();
+    for stmt in &stmts {
+        if let Stmt::Decl(start, end) = *stmt {
+            if let Some(d) = parse_decl(&t, start, end) {
+                if d.qualifiers.iter().any(|q| q == "uniform") {
+                    uniform_stmts.push((start, end));
+                    if d.ty == "sampler2D" {
+                        sampler_uniforms.extend(d.names.into_iter().map(|n| n.0));
+                    }
+                }
+            }
+        }
+    }
+    // First use, by token order in the source: glslang numbers a global's
+    // id where it is first referred to, and impellerc lists the samplers
+    // in that order.
+    let mut first_use = std::collections::HashMap::new();
+    for (i, tok) in t.iter().enumerate() {
+        if let Some(name) = tok.ident() {
+            if sampler_uniforms.iter().any(|s| s == name)
+                && !(i > 0 && t[i - 1].is("."))
+                && !uniform_stmts.iter().any(|&(s, e)| i >= s && i < e)
+            {
+                first_use.entry(name.to_owned()).or_insert(i);
+            }
+        }
+    }
+
+    // `const` out of every parameter list.
+    let mut drop = vec![false; t.len()];
+    for stmt in &stmts {
+        let (Stmt::Function(start, end) | Stmt::Decl(start, end)) = *stmt else {
+            continue;
+        };
+        if let Some((_, open, close)) = signature(&t, start, end) {
+            if matches!(stmt, Stmt::Function(..)) || t[end - 2].is(")") {
+                for (i, d) in drop.iter_mut().enumerate().take(close).skip(open + 1) {
+                    if t[i].is("const") {
+                        *d = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut i = 0;
+    t.retain(|_| {
+        i += 1;
+        !drop[i - 1]
+    });
+    normalize_samplers(t, src, first_use, &sampler_uniforms)
+}
+
+/// The copies of each function taking a `sampler2D`, one per tuple of
+/// uniforms its calls pass, in its place; calls made to the copies.
+fn normalize_samplers(
+    t: Vec<Tok>,
+    src: &Resolved,
+    first_use: std::collections::HashMap<String, usize>,
+    sampler_uniforms: &[String],
+) -> Result<Normalized, Error> {
+    let stmts = statements(&t, src)?;
+    let mut fns: Vec<(String, SamplerFn)> = Vec::new();
+    for stmt in &stmts {
+        let Stmt::Function(start, end) = *stmt else {
+            continue;
+        };
+        let Some((name, open, close)) = signature(&t, start, end) else {
+            continue;
+        };
+        let params: Vec<_> = split_args(&t, open + 1, close)
+            .into_iter()
+            .map(|(a, b)| {
+                let sampler = t[a..b].iter().any(|x| x.is("sampler2D"));
+                let name = sampler
+                    .then(|| t[a..b].iter().rev().find_map(Tok::ident).map(str::to_owned))
+                    .flatten();
+                ((a, b), name)
+            })
+            .collect();
+        if params.iter().any(|(_, n)| n.is_some()) {
+            fns.push((
+                name,
+                SamplerFn {
+                    start,
+                    end,
+                    open,
+                    close,
+                    params,
+                },
+            ));
+        }
+    }
+    if fns.is_empty() {
+        return Ok(Normalized { t, first_use });
+    }
+    let find = |name: &str| fns.iter().find(|(n, _)| n == name).map(|(_, f)| f);
+
+    // Each call to one of them in `body`: (function, the uniforms passed for
+    // its sampler parameters).
+    let calls = |body: &[Tok]| -> Result<Vec<(String, Vec<String>)>, Error> {
+        let mut out = Vec::new();
+        for i in 0..body.len() {
+            let Some(f) = body[i].ident().and_then(|n| find(n).map(|f| (n, f))) else {
+                continue;
+            };
+            if (i > 0 && body[i - 1].is(".")) || !body.get(i + 1).is_some_and(|x| x.is("(")) {
+                continue;
+            }
+            let close = group(body, i + 1, body.len()).ok_or_else(|| {
+                Error(format!(
+                    "{}: error: unbalanced call",
+                    src.locate(body[i].line)
+                ))
+            })?;
+            let args = split_args(body, i + 2, close);
+            let mut bound = Vec::new();
+            for (k, (_, sampler)) in f.1.params.iter().enumerate() {
+                if sampler.is_none() {
+                    continue;
+                }
+                let arg = args.get(k).map(|&(a, b)| &body[a..b]);
+                match arg {
+                    Some([x])
+                        if x.ident()
+                            .is_some_and(|n| sampler_uniforms.iter().any(|s| s == n)) =>
+                    {
+                        bound.push(x.text.clone())
+                    }
+                    _ => {
+                        return Err(Error(format!(
+                            "{}: error: '{}' takes a sampler2D, which must be passed a \
+                             sampler2D uniform by name",
+                            src.locate(body[i].line),
+                            f.0
+                        )))
+                    }
+                }
+            }
+            out.push((f.0.to_owned(), bound));
+        }
+        Ok(out)
+    };
+    let specialized = |f: &SamplerFn, bound: &[String]| -> Vec<Tok> {
+        // The body, each sampler parameter replaced by its uniform.
+        let names: Vec<&String> = f.params.iter().filter_map(|(_, n)| n.as_ref()).collect();
+        t[f.close + 1..f.end]
+            .iter()
+            .enumerate()
+            .map(|(k, x)| {
+                let field = k > 0 && t[f.close + k].is(".");
+                match x.ident().and_then(|n| names.iter().position(|p| *p == n)) {
+                    Some(p) if !field => Tok {
+                        text: bound[p].clone(),
+                        ..x.clone()
+                    },
+                    _ => x.clone(),
+                }
+            })
+            .collect()
+    };
+    let spec_name = |name: &str, bound: &[String]| format!("{name}_fl_{}", bound.join("_"));
+
+    // Every copy wanted, followed through the copies' own calls.
+    let mut wanted: Vec<(String, Vec<String>)> = Vec::new();
+    let mut queue: Vec<(String, Vec<String>)> = Vec::new();
+    for stmt in &stmts {
+        let (Stmt::Function(start, end) | Stmt::Decl(start, end)) = *stmt else {
+            continue;
+        };
+        if fns.iter().any(|(_, f)| f.start == start) {
+            continue;
+        }
+        queue.extend(calls(&t[start..end])?);
+    }
+    while let Some(call) = queue.pop() {
+        if wanted.contains(&call) {
+            continue;
+        }
+        if let Some(f) = find(&call.0) {
+            queue.extend(calls(&specialized(f, &call.1))?);
+        }
+        wanted.push(call);
+    }
+
+    // Calls in `body` made to their copies, the sampler arguments gone.
+    fn redirect(
+        body: &[Tok],
+        fns: &[(String, SamplerFn)],
+        spec_name: &dyn Fn(&str, &[String]) -> String,
+    ) -> Vec<Tok> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < body.len() {
+            let f = body[i]
+                .ident()
+                .and_then(|n| fns.iter().find(|(m, _)| m == n));
+            let call = f.is_some()
+                && !(i > 0 && body[i - 1].is("."))
+                && body.get(i + 1).is_some_and(|x| x.is("("));
+            let close = if call {
+                group(body, i + 1, body.len())
+            } else {
+                None
+            };
+            let (Some((name, f)), Some(close)) = (f, close) else {
+                out.push(body[i].clone());
+                i += 1;
+                continue;
+            };
+            let args = split_args(body, i + 2, close);
+            let bound: Vec<String> = f
+                .params
+                .iter()
+                .zip(&args)
+                .filter(|((_, n), _)| n.is_some())
+                .map(|(_, &(a, _))| body[a].text.clone())
+                .collect();
+            out.push(Tok {
+                text: spec_name(name, &bound),
+                ..body[i].clone()
+            });
+            out.push(body[i + 1].clone());
+            let mut first = true;
+            for ((_, n), &(a, b)) in f.params.iter().zip(&args) {
+                if n.is_some() {
+                    continue;
+                }
+                if !first {
+                    out.push(Tok {
+                        kind: Kind::Punct(Punct::Comma),
+                        text: ",".to_owned(),
+                        line: body[a].line,
+                    });
+                }
+                first = false;
+                out.extend(redirect(&body[a..b], fns, spec_name));
+            }
+            out.push(body[close].clone());
+            i = close + 1;
+        }
+        out
+    }
+
+    let mut out: Vec<Tok> = Vec::new();
+    let mut at = 0;
+    for stmt in &stmts {
+        let (start, end) = match *stmt {
+            Stmt::Function(s, e) | Stmt::Decl(s, e) => (s, e),
+            Stmt::Directive(i) => (i, i + 1),
+        };
+        out.extend_from_slice(&t[at..start]);
+        at = end;
+        let original = fns.iter().find(|(_, f)| f.start == start);
+        // A prototype of one goes; its copies are defined where it is.
+        let prototype = matches!(stmt, Stmt::Decl(..))
+            && signature(&t, start, end).is_some_and(|(n, _, _)| find(&n).is_some())
+            && t[end - 2].is(")");
+        if prototype {
+            continue;
+        }
+        let Some((name, f)) = original else {
+            out.extend(redirect(&t[start..end], &fns, &spec_name));
+            continue;
+        };
+        for (_, bound) in wanted.iter().filter(|(n, _)| n == name) {
+            // The header, its sampler parameters gone.
+            for (k, x) in t[f.start..f.open].iter().enumerate() {
+                if f.start + k == f.open - 1 {
+                    out.push(Tok {
+                        text: spec_name(name, bound),
+                        ..x.clone()
+                    });
+                } else {
+                    out.push(x.clone());
+                }
+            }
+            out.push(t[f.open].clone());
+            let mut first = true;
+            for ((a, b), n) in &f.params {
+                if n.is_some() {
+                    continue;
+                }
+                if !first {
+                    out.push(Tok {
+                        kind: Kind::Punct(Punct::Comma),
+                        text: ",".to_owned(),
+                        line: t[*a].line,
+                    });
+                }
+                first = false;
+                out.extend_from_slice(&t[*a..*b]);
+            }
+            out.push(t[f.close].clone());
+            out.extend(redirect(&specialized(f, bound), &fns, &spec_name));
+        }
+    }
+    out.extend_from_slice(&t[at..]);
+    Ok(Normalized { t: out, first_use })
+}
+
 pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
     let mut t = preprocess(src)?;
     // Precision qualifiers mean nothing to 4.60 core, and naga refuses them
     // on parameters; a precision statement goes with them.
     t.retain(|x| !PRECISION.contains(&x.text.as_str()) || x.kind != Kind::Ident);
+    let Normalized { t, first_use } = normalize(t, src)?;
     let stmts = statements(&t, src)?;
 
     let at = |i: usize| src.locate(t[i].line);
@@ -458,6 +836,8 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
     let mut locations: Vec<(usize, String)> = Vec::new(); // (stmt start, layout text)
     let mut used_locations = (Vec::new(), Vec::new()); // (in, out)
     let mut pending_locations: Vec<(usize, bool)> = Vec::new(); // (stmt start, is in)
+                                                                // Plain globals with initializers: (start, end, type, declarators).
+    let mut globals: Vec<(usize, usize, Decl)> = Vec::new();
 
     for (index, stmt) in stmts.iter().enumerate() {
         let Stmt::Decl(start, end) = *stmt else {
@@ -484,7 +864,7 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
                 samplers: Vec::new(),
             };
             for (name, array, init) in decl.names {
-                if init {
+                if init.is_some() {
                     return Err(Error(format!(
                         "{}: error: uniform '{name}' has an initializer",
                         at(start)
@@ -493,7 +873,8 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
                 if decl.ty == "sampler2D" {
                     if array.is_some() {
                         return Err(Error(format!(
-                            "{}: error: sampler2D arrays are not supported ('{name}')",
+                            "{}: error: '{name}' is an array of sampler2D; Flutter binds one \
+                             image per sampler2D uniform, so declare each on its own",
                             at(start)
                         )));
                     }
@@ -526,6 +907,11 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
             }
             dropped.push((start, end));
             uniforms.push(u);
+        } else if decl.qualifiers.is_empty()
+            && !decl.block
+            && decl.names.iter().any(|n| n.2.is_some())
+        {
+            globals.push((start, end, decl));
         } else if (has("in") || has("out")) && !decl.block {
             let is_in = has("in");
             let given = decl
@@ -589,6 +975,60 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
     };
     let block_binding = binding_of(None);
 
+    // A global whose initializer reads a uniform: glslang runs such an
+    // initializer at the start of main(), and naga takes only constant
+    // ones, so it is declared bare and assigned there.
+    let uniform_names: Vec<&str> = members
+        .iter()
+        .map(|(m, _)| m.name.as_str())
+        .chain(sampler_decls.iter().map(|s| s.0.as_str()))
+        .collect();
+    let mut replaced: Vec<(usize, String)> = Vec::new();
+    let mut assigned: Vec<(String, usize, usize)> = Vec::new();
+    for (start, end, decl) in &globals {
+        let reads_uniform = decl.names.iter().any(|(_, _, init)| {
+            init.is_some_and(|(a, b)| {
+                t[a..b].iter().enumerate().any(|(k, x)| {
+                    x.ident().is_some_and(|n| uniform_names.contains(&n))
+                        && !(k > 0 && t[a + k - 1].is("."))
+                })
+            })
+        });
+        if !reads_uniform {
+            continue;
+        }
+        dropped.push((*start, *end));
+        let mut bare = String::new();
+        for (name, array, init) in &decl.names {
+            let size = array.as_ref().map(|a| {
+                a.iter()
+                    .map(|x| x.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            match size {
+                Some(n) => bare.push_str(&format!("{} {name}[{n}]; ", decl.ty)),
+                None => bare.push_str(&format!("{} {name}; ", decl.ty)),
+            }
+            if let Some((a, b)) = init {
+                assigned.push((name.clone(), *a, *b));
+            }
+        }
+        replaced.push((*start, bare));
+    }
+    let main_body = stmts.iter().find_map(|s| match *s {
+        Stmt::Function(start, end) => signature(&t, start, end)
+            .filter(|(n, _, _)| n == "main")
+            .and_then(|(_, _, close)| (close..end).find(|&i| t[i].is("{"))),
+        _ => None,
+    });
+    if !assigned.is_empty() && main_body.is_none() {
+        return Err(Error(format!(
+            "{}: error: a global reads a uniform, and there is no main() to set it in",
+            src.locate(1)
+        )));
+    }
+
     // Uses: everything outside the uniform statements.
     let in_dropped = |i: usize| dropped.iter().any(|&(s, e)| i >= s && i < e);
     let sampler_names: Vec<&str> = sampler_decls.iter().map(|s| s.0.as_str()).collect();
@@ -633,12 +1073,8 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
         .map(|(m, _)| m.name.as_str())
         .collect();
 
-    // First use of each sampler, for the IPLR's order.
-    let first_use = |name: &str| {
-        (0..t.len())
-            .find(|&i| !in_dropped(i) && t[i].ident() == Some(name) && !(i > 0 && t[i - 1].is(".")))
-            .unwrap_or(usize::MAX)
-    };
+    // First use of each sampler in the source, for the IPLR's order.
+    let first_use = |name: &str| first_use.get(name).copied().unwrap_or(usize::MAX);
     // A sampler2D written anywhere but in a uniform's declaration is a
     // parameter or local of that type, which naga has none of.
     for i in 0..t.len() {
@@ -721,11 +1157,26 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
             w.at(tok.line);
             w.text(layout);
         }
+        if let Some((_, bare)) = replaced.iter().find(|(s, _)| *s == i) {
+            w.at(tok.line);
+            w.text(bare);
+        }
         if in_dropped(i) {
             i += 1;
             continue;
         }
         i = write_use(&t, i, &mut w, &sampler_names, &mat2s, &members, src)?;
+        if Some(i - 1) == main_body {
+            for (name, a, b) in &assigned {
+                w.text(name);
+                w.text("=");
+                let mut k = *a;
+                while k < *b {
+                    k = write_use(&t, k, &mut w, &sampler_names, &mat2s, &members, src)?;
+                }
+                w.text(";");
+            }
+        }
     }
     Ok(Rewritten {
         source: w.out,
@@ -754,6 +1205,27 @@ fn write_use(
     }
     let field = i > 0 && t[i - 1].is(".");
     if let (Some(name), false) = (tok.ident(), field) {
+        // A uniform array's `.length()`: its declared size, a constant,
+        // which naga does not take the length of a block member to be.
+        let length = [".", "length", "(", ")"]
+            .iter()
+            .enumerate()
+            .all(|(k, s)| t.get(i + 1 + k).is_some_and(|x| x.is(s)));
+        if length {
+            let size = members
+                .iter()
+                .find(|(m, _)| m.name == name)
+                .and_then(|(_, a)| a.as_ref());
+            if let Some(size) = size {
+                let n = size
+                    .iter()
+                    .map(|x| x.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                w.text(&format!("({n})"));
+                return Ok(i + 5);
+            }
+        }
         if samplers.contains(&name) {
             w.text(&format!("sampler2D({name}_flTex, {name}_flSmp)"));
             return Ok(i + 1);

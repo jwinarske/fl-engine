@@ -168,3 +168,35 @@ fn backends_names_the_stages_a_file_holds() {
     );
     assert!(fl_shader::iplr::backends(b"not a shader").is_empty());
 }
+
+/// A function taking a sampler2D is compiled once per uniform passed to
+/// it; anything else passed is named as the mistake it is.
+#[test]
+fn a_sampler_parameter_takes_a_uniform_by_name() {
+    let e = compile_source(
+        "param.frag",
+        "#version 460 core\nuniform vec2 uSize;\nuniform sampler2D uTex;\nout vec4 c;\n\
+         vec4 at(sampler2D t, vec2 p) { return texture(t, p); }\n\
+         void main() { c = at(uSize, vec2(0)) + at(uTex, vec2(1)); }\n",
+    )
+    .err()
+    .unwrap();
+    assert!(
+        e.0.contains("param.frag:6:") && e.0.contains("'at' takes a sampler2D"),
+        "{e}"
+    );
+}
+
+/// An array of sampler2D is refused with why: Flutter binds one image per
+/// sampler2D uniform.
+#[test]
+fn a_sampler_array_is_refused_with_why() {
+    let e = compile_source(
+        "array.frag",
+        "#version 460 core\nuniform sampler2D uTex[2];\nout vec4 c;\n\
+         void main() { c = texture(uTex[0], vec2(0)); }\n",
+    )
+    .err()
+    .unwrap();
+    assert!(e.0.contains("one image per sampler2D uniform"), "{e}");
+}
