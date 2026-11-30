@@ -111,6 +111,13 @@ Flutter app, through dart:ui. Built with the pinned Flutter release's compilers;
     tools/flutter-app/build.sh /path/to/flutter apps/colored_box out
     fl-dart run-app out/colored_box.so 800x600@2
 
+An app's shaders are compiled by fl-shader, not the engine's `impellerc`:
+`build.sh` builds it for the host and puts it where the flutter tool runs
+`impellerc` from (`bin/cache/artifacts/engine/linux-x64/impellerc` in the
+Flutter release given), keeping the stock one beside it as `impellerc.stock`.
+Each run puts it back if `flutter precache` has restored the stock one.
+`FL_SHADER=/path/to/fl-shader` takes one built elsewhere.
+
 `build.sh` also lays the app out as `flutter build linux` lays out a bundle,
 `out/colored_box/` with `lib/libapp.so` and `data/flutter_assets` (and the
 pubspec's `version.json`), and `run-app` takes the directory as well. A
@@ -205,7 +212,7 @@ On the board:
 * fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
 * fl-raster - dart:ui scenes drawn by emblema
 * fl-dart-cli - `fl-dart` binary
-* fl-shader - a Flutter fragment shader compiled to the IPLR runtime stage fl-engine loads, in Rust on naga, to stand in for the engine's `impellerc`. Its uniform tables match impellerc's over Flutter's own FragmentProgram fixtures (`crates/fl-shader/tests/corpus`); it is not yet what `flutter build` runs
+* fl-shader - a Flutter fragment shader compiled to the IPLR runtime stage fl-engine loads, in Rust on naga, to stand in for the engine's `impellerc`. Its uniform tables match impellerc's over Flutter's own FragmentProgram fixtures (`crates/fl-shader/tests/corpus`); `tools/flutter-app/build.sh` installs it as the Flutter release's `impellerc`
 * xtask - `cargo xtask bindgen`, `cargo xtask fetch-prebuilt`
 
 Isolate thread affinity, enter/exit pairing and handle lifetime are compile errors when misused. See `crates/fl-dart-vm/tests/compile_fail`.

@@ -154,3 +154,17 @@ fn a_return_beside_samplers_is_warned_of() {
         .warnings
         .is_empty());
 }
+
+/// fl-shader's file holds the Vulkan stage alone; impellerc's, built as
+/// `flutter build` asks for Linux, the others beside it.
+#[test]
+fn backends_names_the_stages_a_file_holds() {
+    let ours = fl_shader::compile(&corpus().join("fixture__time.frag"), &includes()).unwrap();
+    assert_eq!(fl_shader::iplr::backends(&ours.iplr), ["vulkan"]);
+    let stock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fl-ui/tests/shaders/time.iplr");
+    assert_eq!(
+        fl_shader::iplr::backends(&std::fs::read(stock).unwrap()),
+        ["sksl", "opengles", "opengles3", "vulkan"]
+    );
+    assert!(fl_shader::iplr::backends(b"not a shader").is_empty());
+}

@@ -29,6 +29,14 @@
 # (package_info_plus) finds the app's own files when fl-dart is copied into
 # the directory and run from there.
 #
+# The app's shaders are compiled by fl-shader (crates/fl-shader), which
+# stands in for the engine's impellerc: it is built for the host and put
+# where the flutter tool runs impellerc from, <flutter-root>/bin/cache/
+# artifacts/engine/linux-<host>/impellerc, the stock one kept beside it as
+# impellerc.stock. Each run checks the file in place is the one built, so a
+# `flutter precache` that put the stock one back is caught, not used.
+# FL_SHADER=<path> takes a fl-shader built some other way.
+#
 # The Flutter release must be the one that pins the VM (its DEPS
 # dart_revision equals third_party/dart-prebuilt/*/VERSION's revision);
 # anything else makes a snapshot fl-dart refuses by hash. Writes
@@ -50,6 +58,48 @@ case "$target" in
 esac
 
 cache="$flutter_root/bin/cache"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# fl-shader, as the host's impellerc. A host tool: built without the
+# caller's target, flags or toolchain (this runs under `cargo test`, and
+# under a cross or sanitizer build), in a target directory of its own.
+install_fl_shader() {
+  local host shader dir
+  case "$(uname -m)" in
+    x86_64) host=linux-x64 ;;
+    aarch64) host=linux-arm64 ;;
+    *) echo "build.sh: no Flutter host artifacts for $(uname -m)" >&2; exit 1 ;;
+  esac
+  shader="${FL_SHADER:-}"
+  if [[ -z "$shader" ]]; then
+    (cd "$repo" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u RUSTUP_TOOLCHAIN \
+      -u CARGO_BUILD_TARGET -u CARGO_TARGET_DIR \
+      cargo build --quiet --release -p fl-shader --target-dir "$repo/target/fl-shader")
+    shader="$repo/target/fl-shader/release/fl-shader"
+  fi
+  [[ -x "$shader" ]] || { echo "build.sh: no fl-shader at $shader" >&2; exit 1; }
+  dir="$cache/artifacts/engine/$host"
+  [[ -d "$dir" ]] || { echo "build.sh: $dir missing; run 'flutter precache --linux' at $flutter_root" >&2; exit 1; }
+  # The stock impellerc kept once, before the first install over it.
+  if [[ -f "$dir/impellerc" && ! -e "$dir/impellerc.stock" ]] &&
+    ! "$dir/impellerc" --help 2>/dev/null | grep -q fl-shader; then
+    cp -p "$dir/impellerc" "$dir/impellerc.stock"
+  fi
+  # In place by rename, so a build running the old one keeps it whole.
+  if ! cmp -s "$shader" "$dir/impellerc"; then
+    cp "$shader" "$dir/impellerc.part.$$"
+    chmod 0755 "$dir/impellerc.part.$$"
+    mv -f "$dir/impellerc.part.$$" "$dir/impellerc"
+  fi
+  local lib="$repo/crates/fl-shader/shader_lib/flutter/runtime_effect.glsl"
+  if ! cmp -s "$lib" "$dir/shader_lib/flutter/runtime_effect.glsl"; then
+    mkdir -p "$dir/shader_lib/flutter"
+    cp "$lib" "$dir/shader_lib/flutter/runtime_effect.glsl.part.$$"
+    mv -f "$dir/shader_lib/flutter/runtime_effect.glsl.part.$$" "$dir/shader_lib/flutter/runtime_effect.glsl"
+  fi
+}
+install_fl_shader
+
 dart="$cache/dart-sdk/bin/dartaotruntime"
 fes="$cache/dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot"
 (cd "$app" && "$flutter_root/bin/flutter" pub get >/dev/null)
