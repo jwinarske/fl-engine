@@ -16,7 +16,8 @@
 #
 # Writes <out-dir>/fl-dart-prebuilt-<version>-<target>-<mode>.tar.xz and a
 # .sha256 beside it. The tarball unpacks over third_party/dart-prebuilt/, in
-# the layout third_party/dart-prebuilt/README.md describes.
+# the layout third_party/dart-prebuilt/README.md describes, NOTICES (the
+# licenses of what the archive carries) beside the library.
 #
 # This is the one place C++ is compiled for fl-engine (brief §4.1). It needs
 # what a Dart SDK build needs -- depot_tools on PATH and a synced checkout --
@@ -266,6 +267,50 @@ system=dl
 system=pthread
 system=m
 LINK
+
+# NOTICES: the license of everything the archive carries, which a binary
+# linking it has to reproduce. The list is GN's, of what this target links,
+# so a mode without secure sockets names no BoringSSL and a pin that adds a
+# dependency adds its license. Each third_party directory is one entry, its
+# license at its top or in its src/; one with neither fails the build.
+gn="$sdk/buildtools/gn"
+[[ -x "$gn" ]] || gn="$(command -v gn)" || die "no gn in buildtools or on PATH"
+mapfile -t deps < <(cd "$sdk" && "$gn" desc "out/$conf" "//fl_dart:fl_dart_$base" deps --all \
+  | sed -n 's#^ *//\(\([^:]*/\)\{0,1\}third_party/[^/:]*\).*#\1#p' | sort -u)
+[[ ${#deps[@]} -gt 0 ]] || die "gn lists no third_party dependencies of //fl_dart:fl_dart_$base"
+# The toolchain's libc++ and libc++abi, when merged above, are LLVM's, under
+# the license of the checkout's copies of them.
+[[ -z "$own_cxx" ]] && deps+=(third_party/libcxx third_party/libcxxabi)
+mapfile -t deps < <(printf '%s\n' "${deps[@]}" | sort -u)
+license_of() {
+  local d
+  for d in "$sdk/$1" "$sdk/$1/src"; do
+    for f in LICENSE LICENSE.TXT LICENSE.txt LICENSE.md COPYING; do
+      [[ -f "$d/$f" ]] && { echo "$d/$f"; return; }
+    done
+  done
+  return 0
+}
+{
+  echo "The licenses of what lib/$target/$mode/libfl_dart_$base.a carries,"
+  echo "built from dart-lang/sdk at $revision."
+  for dep in . "${deps[@]}"; do
+    file="$(license_of "$dep")"
+    [[ -n "$file" ]] || die "no license file in $dep or $dep/src"
+    name="Dart SDK"
+    [[ "$dep" == . ]] || name="$dep"
+    printf '\n================================================================\n'
+    file_in_sdk="${file#"$sdk"/}"
+    printf '%s (%s)\n\n' "$name" "${file_in_sdk#./}"
+    cat "$file"
+  done
+} > "$lib/NOTICES"
+# ICU is the shim's own dependency, in every mode: a list without it is a
+# gn output this parse no longer reads. BoringSSL is listed in aot-nossl too,
+# rightly: the archive holds its objects, which a link of fl-dart leaves out.
+grep -qx 'third_party/icu' < <(printf '%s\n' "${deps[@]}") \
+  || die "gn's dependencies of //fl_dart:fl_dart_$base, as read, have no ICU: ${deps[*]}"
+echo "build.sh: NOTICES for: Dart SDK ${deps[*]}"
 
 name="fl-dart-prebuilt-$version-$target-$mode"
 # Deterministic tarball: the checksum names the content, not the build time.
