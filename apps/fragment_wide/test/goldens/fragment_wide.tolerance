@@ -1,0 +1,13 @@
+# fragment_wide.png, rendered by the stock engine's flutter_tester with
+# Impeller, against fl-engine's frame through emblema's runtime effects, both
+# at DPR 2 on lavapipe. Percent of pixels allowed to differ in any channel,
+# and by more than 32.
+#
+# The first row, the bands' colors alone, matches to the level: every float
+# of the 72 arrives, from the effect block. The second and third blend the
+# image in by each band's alpha, and a few of their bands differ by one
+# level, the blend's rounding.
+# Measured 2026-11-30, lavapipe: 3.767% differ, none by more than 32, every
+# difference one level.
+differ 6.0
+differ_over_32 0.1
