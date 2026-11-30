@@ -596,6 +596,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fl-shader"
+version = "0.1.0"
+dependencies = [
+ "naga",
+ "pp-rs",
+]
+
+[[package]]
 name = "fl-shell"
 version = "0.1.0"
 dependencies = [
@@ -625,6 +633,7 @@ dependencies = [
  "fl-dart-ffi",
  "fl-image",
  "fl-input",
+ "fl-shader",
  "fl-text",
  "i_overlay",
  "naga",
@@ -1104,6 +1113,7 @@ dependencies = [
  "indexmap",
  "log",
  "petgraph",
+ "pp-rs",
  "rustc-hash",
  "spirv",
  "termcolor",
@@ -1165,6 +1175,15 @@ dependencies = [
  "serde_core",
  "writeable",
  "zerovec",
+]
+
+[[package]]
+name = "pp-rs"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb458bb7f6e250e6eb79d5026badc10a3ebb8f9a15d1fff0f13d17c71f4d6dee"
+dependencies = [
+ "unicode-xid",
 ]
 
 [[package]]

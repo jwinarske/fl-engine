@@ -1,0 +1,182 @@
+//! `fl-shader`, installed as `impellerc` where the flutter tool runs it:
+//!
+//! ```text
+//! impellerc --sksl --runtime-stage-gles --runtime-stage-gles3 --runtime-stage-vulkan \
+//!   --iplr --sl=<out> --spirv=<out>.spirv --input=<shader.frag> --input-type=frag \
+//!   --include=<shader dir> --include=<impellerc dir>/shader_lib [--depfile=<d>]
+//! ```
+//!
+//! Only the Vulkan stage is written. The other targets are accepted and left
+//! out, since fl-engine reads the Vulkan stage on every backend. A flag it
+//! does not know is an error naming it, so a flutter tool that starts
+//! passing another fails here rather than compiling something different.
+//! stderr stays empty unless there is a warning: the flutter tool shows
+//! anything there in a "Shader Warning" box.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+#[derive(Default)]
+struct Args {
+    vulkan: bool,
+    iplr: bool,
+    sl: Option<PathBuf>,
+    spirv: Option<PathBuf>,
+    input: Option<PathBuf>,
+    input_type: Option<String>,
+    includes: Vec<PathBuf>,
+    depfile: Option<PathBuf>,
+}
+
+const USAGE: &str = "usage: fl-shader --runtime-stage-vulkan --iplr --sl=<out.iplr> \
+--spirv=<out.spirv> --input=<shader.frag> --input-type=frag [--include=<dir>]... \
+[--depfile=<out.d>] [--sksl] [--runtime-stage-gles] [--runtime-stage-gles3]";
+
+fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
+    let mut a = Args::default();
+    for arg in args {
+        let (flag, value) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        let path = || {
+            value
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("{flag} needs a value: {flag}=<path>"))
+        };
+        match flag {
+            "--runtime-stage-vulkan" => a.vulkan = true,
+            // Stages fl-engine does not read.
+            "--sksl" | "--runtime-stage-gles" | "--runtime-stage-gles3" => {}
+            "--iplr" => a.iplr = true,
+            "--sl" => a.sl = Some(path()?),
+            "--spirv" => a.spirv = Some(path()?),
+            "--input" => a.input = Some(path()?),
+            "--input-type" => a.input_type = value.map(str::to_owned),
+            "--include" => a.includes.push(path()?),
+            "--depfile" => a.depfile = Some(path()?),
+            _ => {
+                return Err(format!(
+                    "unknown flag {flag}; fl-shader takes the flags `flutter build` passes \
+                     impellerc for Linux"
+                ))
+            }
+        }
+    }
+    if !a.vulkan {
+        return Err("fl-shader writes only the Vulkan runtime stage: pass \
+                    --runtime-stage-vulkan"
+            .to_owned());
+    }
+    if !a.iplr {
+        return Err("fl-shader writes only IPLR: pass --iplr".to_owned());
+    }
+    if a.input_type.as_deref() != Some("frag") {
+        return Err("fl-shader compiles fragment shaders only: pass --input-type=frag".to_owned());
+    }
+    for (name, v) in [
+        ("--sl", &a.sl),
+        ("--spirv", &a.spirv),
+        ("--input", &a.input),
+    ] {
+        if v.is_none() {
+            return Err(format!("{name} is missing"));
+        }
+    }
+    Ok(a)
+}
+
+/// Writes `bytes` to `path` through a file beside it, so a reader never
+/// sees half of it, readable by all as impellerc leaves its output.
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut part = path.as_os_str().to_owned();
+    part.push(format!(".part{}", std::process::id()));
+    let part = PathBuf::from(part);
+    let fail = |e: std::io::Error| format!("could not write {}: {e}", path.display());
+    std::fs::write(&part, bytes).map_err(fail)?;
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644)).map_err(fail)?;
+    std::fs::rename(&part, path).map_err(fail)
+}
+
+fn run(a: &Args) -> Result<Vec<String>, String> {
+    let (Some(input), Some(sl), Some(spirv)) = (&a.input, &a.sl, &a.spirv) else {
+        return Err(USAGE.to_owned());
+    };
+    let out = fl_shader::compile(input, &a.includes).map_err(|e| e.0)?;
+    write(sl, &out.iplr)?;
+    write(spirv, &out.spirv)?;
+    if let Some(depfile) = &a.depfile {
+        // impellerc's: the output, then each include and the input.
+        let mut deps = out.included.clone();
+        deps.push(input.display().to_string());
+        let line = format!("{}: {}\n", sl.display(), deps.join(" "));
+        write(depfile, line.as_bytes())?;
+    }
+    Ok(out.warnings)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let parsed = match parse(args.into_iter()) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("fl-shader: {e}\n{USAGE}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(&parsed) {
+        Ok(warnings) => {
+            for w in warnings {
+                eprintln!("{w}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn args(s: &str) -> Result<Args, String> {
+        parse(s.split_whitespace().map(str::to_owned))
+    }
+
+    #[test]
+    fn the_flags_flutter_build_passes_are_taken() {
+        let a = args(
+            "--sksl --runtime-stage-gles --runtime-stage-gles3 --runtime-stage-vulkan --iplr \
+             --sl=out/a.frag --spirv=out/a.frag.spirv --input=shaders/a.frag --input-type=frag \
+             --include=shaders --include=lib/shader_lib --depfile=out/a.d",
+        )
+        .unwrap();
+        assert_eq!(a.includes.len(), 2);
+        assert_eq!(a.depfile.as_deref(), Some(Path::new("out/a.d")));
+    }
+
+    #[test]
+    fn an_unknown_flag_is_named() {
+        let e = args("--runtime-stage-vulkan --iplr --json").err().unwrap();
+        assert!(e.contains("--json"), "{e}");
+    }
+
+    #[test]
+    fn a_build_without_the_vulkan_stage_is_refused() {
+        let e = args("--sksl --iplr --sl=a --spirv=b --input=c --input-type=frag")
+            .err()
+            .unwrap();
+        assert!(e.contains("--runtime-stage-vulkan"), "{e}");
+    }
+}
