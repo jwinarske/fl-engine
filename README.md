@@ -247,7 +247,13 @@ Built from dart-lang/sdk at a pinned revision, consumed as a prebuilt static arc
 
 BSD-3-Clause, see [LICENSE](LICENSE)
 
-`crates/fl-shader` is derived in part from Flutter's impellerc, and its test
-corpus and `shader_lib/` are Flutter's own files: those are Copyright 2013 The
-Flutter Authors, under the BSD-3-Clause license in
-[crates/fl-shader/LICENSE-flutter](crates/fl-shader/LICENSE-flutter).
+Some of fl-engine is ported or copied from other projects, and that code
+stays under its project's BSD-3-Clause license. Each such source file names
+what it derives from at its top, and the licenses are in
+[LICENSES](LICENSES):
+
+| Upstream | Copyright | What in fl-engine | License |
+|---|---|---|---|
+| Flutter engine | 2013 The Flutter Authors | `fl-input`'s keys, text input and pointers (the Linux embedder's, with their tests); `fl-ui`'s pointer packet converter, runtime stage reader and fragment programs; `fl-text`'s font and style handling in part; `fl-shader`'s reflection, IPLR, includes and entry points, its test corpus and `shader_lib/` | [LICENSE-flutter](LICENSES/LICENSE-flutter) |
+| Skia | Google Inc. | `fl-text`'s paragraph layout, line breaking, painting, queries and shaping (SkParagraph, SkShaper, SkUnicode) | [LICENSE-skia](LICENSES/LICENSE-skia) |
+| Dart SDK | 2012, the Dart project authors | the embedding headers in `third_party/dart-prebuilt/<version>/include`, `fl-dart-sys`'s bindings generated from them, and the patches in `tools/dart-prebuilt/patches` | [LICENSE-dart](LICENSES/LICENSE-dart) |

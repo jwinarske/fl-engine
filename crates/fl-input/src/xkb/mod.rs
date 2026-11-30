@@ -1,3 +1,7 @@
+// Derived in part from Flutter's shell/platform/linux/fl_keyboard_manager.cc,
+// Copyright 2013 The Flutter Authors. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-flutter.
+
 //! Keys from an XKB keyboard, made into what the framework is told (brief
 //! M4 §2, §5, D2, D7): the Linux embedder's key path below GDK, ported.
 //! Every source with an XKB keymap shares it: the boards' devices, the

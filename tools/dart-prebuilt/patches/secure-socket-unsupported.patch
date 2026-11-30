@@ -1,3 +1,7 @@
+A change to the Dart SDK's runtime/bin/secure_socket_unsupported.cc, Copyright
+2012, the Dart project authors, under the BSD-3-Clause license in
+LICENSES/LICENSE-dart.
+
 diff --git a/runtime/bin/secure_socket_unsupported.cc b/runtime/bin/secure_socket_unsupported.cc
 index 1324d92..cfae5bd 100644
 --- a/runtime/bin/secure_socket_unsupported.cc

@@ -1,3 +1,7 @@
+// Derived in part from Flutter's shell/platform/common/text_input_model.cc,
+// Copyright 2013 The Flutter Authors. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-flutter.
+
 //! The text an input method edits (brief M4 §2): the engine's
 //! `TextInputModel` (`shell/platform/common/text_input_model.cc`) and its
 //! `TextRange`, ported. Offsets are UTF-16 code units, as the framework

@@ -1,3 +1,7 @@
+// Derived in part from Flutter's
+// shell/platform/linux/fl_key_embedder_responder.cc, Copyright 2013 The Flutter
+// Authors. Used under the BSD-3-Clause license in LICENSES/LICENSE-flutter.
+
 //! Which keys the framework has been told are down (D7): the Linux
 //! embedder's `fl_key_embedder_responder`, ported, its unit tests with it.
 //!

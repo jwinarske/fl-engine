@@ -2,7 +2,7 @@
 // buffer limit, CheckHasMultipleReturnsInMain and its warning, word for word),
 // types.cc and utilities.cc (EntryPointFunctionNameFromSourceName,
 // ConvertToEntrypointName), Copyright 2013 The Flutter Authors. Used under the
-// BSD-3-Clause license in crates/fl-shader/LICENSE-flutter.
+// BSD-3-Clause license in LICENSES/LICENSE-flutter.
 
 //! fl-shader: a Flutter fragment shader compiled to the IPLR runtime stage
 //! fl-engine loads, in impellerc's place, in Rust.
@@ -22,8 +22,8 @@
 //!
 //! Parts are derived from Flutter's impellerc, which is Copyright 2013 The
 //! Flutter Authors under the BSD-3-Clause license; each such file says so,
-//! and the license is `LICENSE-flutter` beside this crate's manifest. So
-//! are the shaders of the test corpus and `shader_lib/`.
+//! and the license is `LICENSES/LICENSE-flutter` at the repository's root.
+//! So are the shaders of the test corpus and `shader_lib/`.
 
 mod include;
 pub mod iplr;

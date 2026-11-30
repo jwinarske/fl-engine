@@ -1,3 +1,7 @@
+// Derived in part from Skia's modules/skparagraph/src/TextWrapper.cpp,
+// Copyright Google Inc. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-skia.
+
 //! Breaking the endless line into lines: SkParagraph's `TextWrapper`,
 //! clusters addressed by index where it holds pointers.
 

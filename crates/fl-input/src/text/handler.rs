@@ -1,3 +1,7 @@
+// Derived in part from Flutter's shell/platform/linux/fl_text_input_handler.cc,
+// Copyright 2013 The Flutter Authors. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-flutter.
+
 //! What becomes of a key the framework did not handle, and of what an
 //! input method makes of it (brief M4 §2, D6): the Linux embedder's
 //! `fl_text_input_handler.cc`, ported, with GTK's `GtkIMContext` behind

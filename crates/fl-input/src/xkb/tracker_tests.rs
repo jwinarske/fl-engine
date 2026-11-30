@@ -1,3 +1,8 @@
+// Derived in part from Flutter's
+// shell/platform/linux/fl_key_embedder_responder_test.cc, Copyright 2013 The
+// Flutter Authors. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-flutter.
+
 //! `fl_key_embedder_responder_test.cc`, ported: each case under its name,
 //! event for event. Converted by script from the embedder's file, so the
 //! comments are the embedder's.

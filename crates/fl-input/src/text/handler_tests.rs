@@ -1,3 +1,8 @@
+// Derived in part from Flutter's
+// shell/platform/linux/fl_text_input_handler_test.cc, Copyright 2013 The
+// Flutter Authors. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-flutter.
+
 //! `fl_text_input_handler_test.cc`'s cases: what the handler tells the
 //! framework for a key or an input method's signal. The cases that are
 //! GTK's alone (input purposes and hints, the widget's coordinates) have

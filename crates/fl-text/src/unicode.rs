@@ -1,3 +1,7 @@
+// Derived in part from Skia's modules/skunicode/src/SkUnicode_icu.cpp and
+// SkShaper's script run iterator, Copyright Google Inc. Used under the
+// BSD-3-Clause license in LICENSES/LICENSE-skia.
+
 //! What SkParagraph asks of SkUnicode (SkUnicode_icu.cpp), from the Unicode
 //! crates instead of ICU: per-code-unit flags, bidi regions and visual
 //! order, word boundaries, and the UTF-8/UTF-16 index maps.

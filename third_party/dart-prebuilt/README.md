@@ -15,6 +15,8 @@ holding what cargo needs to link the VM and nothing cargo would have to build.
   bin/host/gen_snapshot       fetched
 ```
 
+The headers are the Dart SDK's, Copyright 2012, the Dart project authors;
+the LICENSE file they name is [LICENSES/LICENSE-dart](../../LICENSES/LICENSE-dart).
 The headers are checked in so the bindings in `fl-dart-sys` can be regenerated
 and reviewed without fetching anything (`cargo xtask bindgen`). The libraries
 are not: they are per target and per mode, and the pipeline that produces them

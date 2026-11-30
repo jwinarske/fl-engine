@@ -1,3 +1,9 @@
+// Derived in part from Flutter's txt/src/txt/font_collection.cc, Copyright 2013
+// The Flutter Authors. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-flutter.
+// Derived in part from Skia's SkFontStyleSet::matchStyleCSS3, Copyright Google
+// Inc. Used under the BSD-3-Clause license in LICENSES/LICENSE-skia.
+
 //! The font collection, as txt's `FontCollection` orders its managers
 //! (font_collection.cc `GetFontManagerOrder`): fonts loaded at run time
 //! (`loadFontFromList`), then the bundle's (`FontManifest.json`), then the

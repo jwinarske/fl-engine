@@ -1,3 +1,7 @@
+// Derived in part from Flutter's shell/platform/linux/fl_keyboard_manager.cc
+// and fl_keyboard_layout.cc, Copyright 2013 The Flutter Authors. Used under the
+// BSD-3-Clause license in LICENSES/LICENSE-flutter.
+
 //! Logical keys a layout does not give by itself: `fl_keyboard_manager`'s
 //! `guarantee_layout` and `fl_keyboard_layout`, ported.
 //!

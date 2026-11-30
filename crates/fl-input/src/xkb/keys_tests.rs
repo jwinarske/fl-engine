@@ -1,3 +1,8 @@
+// Derived in part from Flutter's
+// shell/platform/linux/fl_keyboard_manager_test.cc and
+// fl_key_channel_responder_test.cc, Copyright 2013 The Flutter Authors. Used
+// under the BSD-3-Clause license in LICENSES/LICENSE-flutter.
+
 //! The embedder's tests of what is around the tracker, ported under their
 //! names: `fl_keyboard_manager_test.cc` (layouts, modifiers, pressed
 //! state), `fl_key_channel_responder_test.cc` (the legacy message). The

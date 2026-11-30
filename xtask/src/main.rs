@@ -74,6 +74,12 @@ fn bindgen() -> Result<(), String> {
     )
 }
 
+/// What the bindings carry over from the headers: their doc comments are
+/// the Dart SDK's text.
+const NOTICE: &str = "// Generated from the Dart SDK's embedding headers, Copyright 2012, the Dart
+// project authors. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-dart.";
+
 fn run_bindgen(
     header: &Path,
     out: &Path,
@@ -85,6 +91,7 @@ fn run_bindgen(
         .arg(header)
         .arg("-o")
         .arg(out)
+        .args(["--raw-line", NOTICE])
         .args(common)
         .args(extra)
         .arg("--")

@@ -1,3 +1,7 @@
+// Derived in part from Flutter's lib/ui/window/pointer_data_packet_converter.cc
+// and its unit tests, Copyright 2013 The Flutter Authors. Used under the
+// BSD-3-Clause license in LICENSES/LICENSE-flutter.
+
 //! Pointer packets (brief M4 §2): `PointerData` as `_unpackPointerDataPacket`
 //! reads it, an embedder event made into one as `FlutterEngineSendPointerEvent`
 //! makes it, and the engine's `PointerDataPacketConverter`, which makes the

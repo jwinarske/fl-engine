@@ -123,9 +123,12 @@ impl Compose {
     }
 }
 
-/// What a keysym of a sequence is shown as (`gtk_im_context_simple_get_
-/// preedit_string`): the compose key as a middle dot, a dead key as its
-/// accent standing alone, anything else as its character.
+/// What a keysym of a sequence is shown as, as GTK shows it
+/// (`gtk_im_context_simple_get_preedit_string`): the compose key as a
+/// middle dot, a dead key as its accent standing alone, anything else as
+/// its character. An accent standing alone is Unicode's spacing character
+/// for it, by the accent's name: U+0060 GRAVE ACCENT for `dead_grave`,
+/// U+02D8 BREVE for `dead_breve`, and so on.
 fn shown(keyval: u32) -> Option<char> {
     if keyval == keysym::MULTI_KEY {
         return Some('·');

@@ -1,3 +1,8 @@
+// Derived in part from Flutter's
+// shell/platform/linux/fl_pointer_manager_test.cc, fl_scrolling_manager_test.cc
+// and fl_touch_manager_test.cc, Copyright 2013 The Flutter Authors. Used under
+// the BSD-3-Clause license in LICENSES/LICENSE-flutter.
+
 //! `fl_pointer_manager_test.cc`, `fl_scrolling_manager_test.cc` and
 //! `fl_touch_manager_test.cc`, case for case under their names. Times are
 //! the tests' milliseconds.

@@ -1,3 +1,8 @@
+// Derived in part from Flutter's
+// shell/platform/common/text_input_model_unittests.cc, Copyright 2013 The
+// Flutter Authors. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-flutter.
+
 //! `text_input_model_unittests.cc`, converted case for case
 //! (scratch script; the engine's names kept, in snake case).
 

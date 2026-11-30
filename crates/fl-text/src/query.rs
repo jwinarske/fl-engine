@@ -1,3 +1,7 @@
+// Derived in part from Skia's modules/skparagraph/src/ParagraphImpl.cpp,
+// Copyright Google Inc. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-skia.
+
 //! What dart:ui asks of a laid out paragraph: its measures, and the
 //! queries `ParagraphImpl` answers, in UTF-16 as Flutter's engine passes
 //! them.
