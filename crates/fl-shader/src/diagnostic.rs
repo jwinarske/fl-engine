@@ -2,8 +2,15 @@
 // spirv_compiler.cc (the failure header, "Could not open input file." and
 // "Runtime stage information was nil.", word for word), Copyright 2013 The
 // Flutter Authors. Used under the BSD-3-Clause license in
-// LICENSES/LICENSE-flutter. The messages under the header are glslang's
-// wording, which impellerc passes through.
+// LICENSES/LICENSE-flutter.
+//
+// The messages under the header are glslang's wording, which impellerc
+// passes through: from glslang's MachineIndependent/ParseHelper.cpp,
+// linkValidate.cpp and preprocessor/Pp.cpp, Copyright (C) 2002-2005 3Dlabs
+// Inc. Ltd., (C) 2012-2016 LunarG, Inc., (C) 2015-2020 Google, Inc., and
+// (C) 2017, 2019 ARM Limited. Used under the BSD-3-Clause license in
+// LICENSES/LICENSE-glslang. Its "syntax error, unexpected ..." form is GNU
+// Bison's parser skeleton, which Bison's exception lets any work use.
 
 //! What fl-shader prints when it refuses a shader, in impellerc's words.
 //!
