@@ -36,6 +36,7 @@ mod platform;
 pub mod pointer;
 mod runtime_stage;
 mod semantics;
+mod snapshot;
 mod spirv_images;
 pub mod system;
 mod text;
@@ -57,7 +58,7 @@ pub use fragment::{
 pub use gradient::{Gradient, GradientKind};
 pub use image::{
     awaiting_decodes, clear_image_sink, set_image_sink, set_max_image_pixels, ImageData,
-    ImageShader,
+    ImageShader, Snapshot, TexelFormat,
 };
 pub use image_filter::ImageFilter;
 pub use mouse_cursor::set_mouse_cursor;
@@ -267,6 +268,8 @@ pub static NATIVES: &[Symbol] = &[
     fl_dart_ffi::symbol!("PictureRecorder::Create", 1, painting::recorder_create),
     fl_dart_ffi::symbol!("PictureRecorder::endRecording", 2, painting::recorder_end),
     fl_dart_ffi::symbol!("Picture::dispose", 1, painting::picture_dispose),
+    fl_dart_ffi::symbol!("Picture::toImage", 4, snapshot::picture_to_image),
+    fl_dart_ffi::symbol!("Picture::toImageSync", 5, snapshot::picture_to_image_sync),
     fl_dart_ffi::symbol!("Canvas::Create", 6, painting::canvas_create),
     fl_dart_ffi::symbol!("Canvas::save", 1, painting::save),
     fl_dart_ffi::symbol!(
@@ -350,6 +353,8 @@ pub static NATIVES: &[Symbol] = &[
     fl_dart_ffi::symbol!("SceneBuilder::addRetained", 2, compositing::add_retained),
     fl_dart_ffi::symbol!("SceneBuilder::build", 2, compositing::build),
     fl_dart_ffi::symbol!("Scene::dispose", 1, compositing::scene_dispose),
+    fl_dart_ffi::symbol!("Scene::toImage", 4, snapshot::scene_to_image),
+    fl_dart_ffi::symbol!("Scene::toImageSync", 4, snapshot::scene_to_image_sync),
     fl_dart_ffi::symbol!("EngineLayer::dispose", 1, compositing::layer_dispose),
     // text.dart, on fl-text
     fl_dart_ffi::symbol!("ParagraphBuilder::Create", 9, text::builder_create),

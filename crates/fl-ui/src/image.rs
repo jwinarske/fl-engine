@@ -27,15 +27,54 @@ use fl_image::{Done, Frames, Job, Limits, Raw, Source, Worker};
 use crate::buffer::Buffer;
 use crate::platform::{queue_persistent, queue_reply, wake_for_replies, Persistent, ReplyArg};
 
-/// A decoded image: premultiplied RGBA8, `width * height` pixels.
+/// An image: decoded, premultiplied RGBA8, `width * height` pixels; or a
+/// snapshot, a scene the raster thread draws the first time it meets it.
 ///
-/// The pixels are taken by the raster thread when it uploads them
-/// ([`ImageData::take_pixels`]), so a decoded image is not held twice. Two
-/// `ImageData` are equal only if they are the same one.
+/// A decoded image's pixels are taken by the raster thread when it uploads
+/// them ([`ImageData::take_pixels`]), so they are not held twice; a
+/// snapshot's scene is taken when it is drawn ([`ImageData::take_snapshot`]),
+/// so the pictures it holds go then. Two `ImageData` are equal only if they
+/// are the same one.
 pub struct ImageData {
     pub width: u32,
     pub height: u32,
+    /// What its texels hold.
+    pub format: TexelFormat,
     pixels: Mutex<Option<Vec<u8>>>,
+    snapshot: Mutex<Option<Snapshot>>,
+    is_snapshot: bool,
+}
+
+/// What an image's texels hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TexelFormat {
+    /// Premultiplied 8-bit RGBA: every decoded image, and a snapshot drawn
+    /// with `TargetPixelFormat.dontCare`.
+    Rgba8,
+    /// Four 32-bit floats: `TargetPixelFormat.rgbaFloat32`.
+    Rgba32Float,
+    /// One 32-bit float: `TargetPixelFormat.rFloat32`.
+    R32Float,
+}
+
+impl TexelFormat {
+    /// Bytes a texel takes.
+    pub fn bytes(self) -> usize {
+        match self {
+            TexelFormat::Rgba8 | TexelFormat::R32Float => 4,
+            TexelFormat::Rgba32Float => 16,
+        }
+    }
+}
+
+/// What a snapshot draws.
+#[derive(Debug)]
+pub enum Snapshot {
+    /// The scene, drawn at the image's size from its top left corner.
+    Scene(Arc<crate::compositing::Scene>),
+    /// Why it cannot be drawn: it draws as nothing, as upstream's deferred
+    /// image that failed does.
+    Failed(String),
 }
 
 impl ImageData {
@@ -43,18 +82,49 @@ impl ImageData {
         ImageData {
             width,
             height,
+            format: TexelFormat::Rgba8,
             pixels: Mutex::new(Some(pixels)),
+            snapshot: Mutex::new(None),
+            is_snapshot: false,
         }
     }
 
-    /// The pixels, once: the uploader's. `None` once taken.
+    /// A snapshot of `width` by `height` in `format`, drawn from `what`.
+    pub fn snapshot(width: u32, height: u32, format: TexelFormat, what: Snapshot) -> ImageData {
+        ImageData {
+            width,
+            height,
+            format,
+            pixels: Mutex::new(None),
+            snapshot: Mutex::new(Some(what)),
+            is_snapshot: true,
+        }
+    }
+
+    /// Whether this is a snapshot, drawn by the raster thread rather than
+    /// uploaded.
+    pub fn is_snapshot(&self) -> bool {
+        self.is_snapshot
+    }
+
+    /// The pixels, once: the uploader's. `None` once taken, and for a
+    /// snapshot.
     pub fn take_pixels(&self) -> Option<Vec<u8>> {
         self.pixels.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    /// The bytes the pixels take while held on this side.
-    fn size(&self) -> usize {
-        self.width as usize * self.height as usize * 4
+    /// What a snapshot draws, once: the raster thread's. `None` once taken,
+    /// and for a decoded image.
+    pub fn take_snapshot(&self) -> Option<Snapshot> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    /// The bytes it takes, here or on the device: what the Dart GC is told.
+    pub(crate) fn size(&self) -> usize {
+        self.width as usize * self.height as usize * self.format.bytes()
     }
 }
 
@@ -94,6 +164,14 @@ pub fn set_image_sink(sink: impl Fn(Arc<ImageData>) + Send + 'static) {
     *SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(sink));
 }
 
+/// Tells the sink of `image`, as a decode does, so a snapshot is drawn on
+/// the raster thread before the frame that draws it needs it.
+pub(crate) fn sink(image: &Arc<ImageData>) {
+    if let Some(sink) = SINK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        sink(Arc::clone(image));
+    }
+}
+
 /// Clears the sink [`set_image_sink`] set.
 pub fn clear_image_sink() {
     *SINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -108,6 +186,12 @@ static LIMITS: Mutex<Limits> = Mutex::new(Limits {
 /// Sets the most pixels an image may have, decoded or as a decode target.
 pub fn set_max_image_pixels(max_pixels: u64) {
     LIMITS.lock().unwrap_or_else(|e| e.into_inner()).max_pixels = max_pixels;
+}
+
+/// `width` by `height` held to the pixel limit every decode is: an error
+/// naming why, or nothing.
+pub(crate) fn check_size(width: u32, height: u32) -> Result<(), String> {
+    limits().check(width, height).map_err(|e| e.to_string())
 }
 
 fn limits() -> Limits {

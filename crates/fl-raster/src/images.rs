@@ -131,6 +131,11 @@ impl GpuImages {
             // A stale entry at a reused address.
             self.remove(ctx, k);
         }
+        // A snapshot is drawn, not uploaded: by `crate::draw_snapshots`, in
+        // the frame that first draws it.
+        if data.is_snapshot() {
+            return Ok(());
+        }
         let size = Extent2D::new(data.width, data.height);
         if size.width == 0 || size.height == 0 {
             return Err(RasterError::Unsupported("an image with no pixels".into()));
@@ -159,6 +164,57 @@ impl GpuImages {
                 bytes,
             },
         );
+        Ok(())
+    }
+
+    /// Whether `data` is a snapshot not drawn yet.
+    pub(crate) fn needs_drawing(&self, data: &Arc<ImageData>) -> bool {
+        data.is_snapshot()
+            && self
+                .map
+                .get(&key(data))
+                .is_none_or(|e| e.data.strong_count() == 0)
+    }
+
+    /// Keeps `image`, drawn for the snapshot `data`, as `data`'s: sampled as
+    /// `data`'s size, which it is drawn at unless the device's largest
+    /// texture is smaller; `bytes` is its device memory.
+    pub(crate) fn insert_drawn(
+        &mut self,
+        ctx: &mut Context,
+        data: &Arc<ImageData>,
+        image: Image,
+        bytes: u64,
+    ) {
+        let k = key(data);
+        // A stale entry at a reused address.
+        self.remove(ctx, k);
+        self.bytes += bytes;
+        self.map.insert(
+            k,
+            Entry {
+                data: Arc::downgrade(data),
+                image,
+                size: Extent2D::new(data.width, data.height),
+                bytes,
+            },
+        );
+    }
+
+    /// Keeps a snapshot that could not be drawn as one transparent texel,
+    /// sampled as `data`'s size: every draw of it draws nothing, as upstream's
+    /// deferred image that failed does, and no frame fails for it.
+    pub(crate) fn insert_failed(
+        &mut self,
+        ctx: &mut Context,
+        data: &Arc<ImageData>,
+    ) -> Result<(), RasterError> {
+        let mut image = ctx.create_image(Extent2D::new(1, 1), PixelFormat::Rgba8Unorm)?;
+        if let Err(e) = ctx.write_image(&mut image, &[0, 0, 0, 0]) {
+            ctx.destroy_image(image);
+            return Err(e.into());
+        }
+        self.insert_drawn(ctx, data, image, 4);
         Ok(())
     }
 
