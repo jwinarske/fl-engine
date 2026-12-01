@@ -100,6 +100,7 @@ fn report(args: &[&std::ffi::OsStr]) -> Report {
         .output()
         .unwrap();
     assert!(o.status.success(), "{o:?}");
+    common::assert_natives_resolved(&o);
     let line = String::from_utf8_lossy(&o.stdout).trim().to_owned();
     let values = line
         .split_whitespace()

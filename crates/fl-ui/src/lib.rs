@@ -471,9 +471,19 @@ pub static STUBS: &[(&str, &str)] = &[
 ];
 
 /// A resolver for dart:ui, for fl-dart-vm's `IsolateConfig::natives`.
-/// Each native it finds is recorded for [`resolved`].
+/// Each native it finds is recorded for [`resolved`]; each it does not, for
+/// [`unresolved`], and said once on stderr as the app calls it.
 pub fn resolve(name: &str, args: usize) -> Option<*mut c_void> {
-    let found = lookup(NATIVES, name, args)?;
+    let Some(found) = lookup(NATIVES, name, args) else {
+        let first = UNRESOLVED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_owned());
+        if first {
+            eprintln!("fl-ui: dart:ui native '{name}' ({args} arguments) is not in fl-engine");
+        }
+        return None;
+    };
     if let Some(s) = NATIVES.iter().find(|s| s.name == name) {
         RESOLVED
             .lock()
@@ -484,6 +494,20 @@ pub fn resolve(name: &str, args: usize) -> Option<*mut c_void> {
 }
 
 static RESOLVED: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+static UNRESOLVED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Every dart:ui native asked for in this process that fl-engine does not
+/// have, sorted: the VM asks the first time Dart calls one, and the call
+/// throws. An app that reaches one is drawing something fl-engine cannot
+/// draw yet, which the framework reports and then carries on past.
+pub fn unresolved() -> Vec<String> {
+    UNRESOLVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
 
 /// Every native resolved in this process so far, sorted. The VM resolves an
 /// `@Native` the first time Dart calls it, so this is the set of natives
@@ -508,6 +532,18 @@ mod tests {
         let n = names.len();
         names.dedup();
         assert_eq!(names.len(), n, "a symbol is listed twice");
+    }
+
+    #[test]
+    fn a_native_fl_engine_lacks_is_recorded_once() {
+        assert!(resolve("Nowhere::nothing", 3).is_none());
+        assert!(resolve("Nowhere::nothing", 3).is_none());
+        let missed = unresolved();
+        assert_eq!(
+            missed.iter().filter(|n| *n == "Nowhere::nothing").count(),
+            1
+        );
+        assert!(!resolved().contains(&"Nowhere::nothing"));
     }
 
     #[test]

@@ -1,0 +1,10 @@
+name: navigation
+description: fl-engine test program. A second page pushed after the first frame, with the platform's default page transition, which on Linux snapshots both pages.
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+flutter:
+  uses-material-design: true
