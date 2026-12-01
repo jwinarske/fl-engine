@@ -307,6 +307,7 @@ fn the_worker_answers_every_job_and_survives_a_bad_one() {
         bytes: bytes.into(),
         source: Source::Encoded,
         target: None,
+        layout: None,
         limits: Limits::default(),
     };
     assert!(w.submit(job(1, b"not an image")));
@@ -341,6 +342,7 @@ fn retired_jobs_are_dropped_unstarted() {
         bytes: include_bytes!("../testdata/gray.png")[..].into(),
         source: Source::Encoded,
         target: None,
+        layout: None,
         limits: Limits::default(),
     };
     w.submit(job(0, 1));
@@ -362,11 +364,20 @@ fn raw_pixels_keep_their_bytes_by_row_and_swap_bgra() {
         width: 1,
         height: 2,
         row_bytes: 8,
-        bgra: false,
+        pixels: RawPixels::Rgba8888,
     };
     let f = from_raw(&bytes, &raw, None, &Limits::default()).unwrap();
     assert_eq!(f.pixels, [1, 2, 3, 4, 5, 6, 7, 8]);
-    let f = from_raw(&bytes, &Raw { bgra: true, ..raw }, None, &Limits::default()).unwrap();
+    let f = from_raw(
+        &bytes,
+        &Raw {
+            pixels: RawPixels::Bgra8888,
+            ..raw
+        },
+        None,
+        &Limits::default(),
+    )
+    .unwrap();
     assert_eq!(f.pixels, [3, 2, 1, 4, 7, 6, 5, 8]);
     // Too few bytes, a short row, over the limit: refused.
     assert!(from_raw(&bytes[..11], &raw, None, &Limits::default()).is_err());
@@ -394,7 +405,7 @@ fn raw_pixels_keep_their_bytes_by_row_and_swap_bgra() {
         width: u32::MAX,
         height: u32::MAX,
         row_bytes: usize::MAX,
-        bgra: false,
+        pixels: RawPixels::Rgba8888,
     };
     assert!(from_raw(&bytes, &huge, None, &Limits::default()).is_err());
 }
@@ -645,6 +656,7 @@ fn the_worker_gives_an_animations_frames_in_turn() {
             bytes: Arc::from(&[][..]),
             source: Source::Next(Arc::clone(&frames)),
             target: None,
+            layout: None,
             limits: Limits::default(),
         }));
     }
@@ -685,4 +697,61 @@ fn a_png_header_past_its_byte_limit_is_refused() {
         header(&png_with_text(HEADER_BYTES + (1 << 20))),
         Err(ImageError::Decode(e)) if e.contains("limits are exceeded")
     ));
+}
+
+/// Float pixels are kept as they are, values past one and below zero
+/// included, and converted as a `TargetPixelFormat` asks: to bytes clamped
+/// for `dontCare`, to a single channel's red, and from bytes to floats.
+#[test]
+fn float_pixels_are_kept_and_converted_as_asked() {
+    let texel = [2.5f32, -1.0, 0.25, 1.0];
+    let bytes: Vec<u8> = texel.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let raw = Raw {
+        width: 1,
+        height: 1,
+        row_bytes: 16,
+        pixels: RawPixels::RgbaFloat32,
+    };
+    let f = from_raw(&bytes, &raw, None, &Limits::default()).unwrap();
+    assert_eq!(f.layout, Layout::Rgba32Float);
+    assert_eq!(f.pixels, bytes);
+
+    let kept = converted(f.clone(), Some(Layout::Rgba32Float)).unwrap();
+    assert_eq!(kept.pixels, bytes);
+    let rgba8 = converted(f.clone(), None).unwrap();
+    assert_eq!(
+        (rgba8.layout, rgba8.pixels),
+        (Layout::Rgba8, vec![255, 0, 64, 255])
+    );
+    let red = converted(f, Some(Layout::R32Float)).unwrap();
+    assert_eq!(red.pixels, 2.5f32.to_le_bytes());
+
+    let bytes8 = [255u8, 0, 51, 255];
+    let raw8 = Raw {
+        width: 1,
+        height: 1,
+        row_bytes: 4,
+        pixels: RawPixels::Rgba8888,
+    };
+    let f = from_raw(&bytes8, &raw8, None, &Limits::default()).unwrap();
+    let float = converted(f, Some(Layout::Rgba32Float)).unwrap();
+    let got: Vec<f32> = float
+        .pixels
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    assert_eq!(got, [1.0, 0.0, 0.2, 1.0]);
+}
+
+/// Float pixels are not resized: refused with why, not resampled as bytes.
+#[test]
+fn float_pixels_at_another_size_are_refused() {
+    let raw = Raw {
+        width: 2,
+        height: 2,
+        row_bytes: 8,
+        pixels: RawPixels::RFloat32,
+    };
+    let e = from_raw(&[0; 16], &raw, Some((4, 4)), &Limits::default()).unwrap_err();
+    assert!(e.to_string().contains("float"), "{e}");
 }

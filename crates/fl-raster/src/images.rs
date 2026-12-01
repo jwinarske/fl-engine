@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Weak};
 
 use emblema::{Context, Extent2D, Image, PixelFormat, RuntimeProgram};
-use fl_ui::{Effect, FragmentProgram, ImageData};
+use fl_ui::{Effect, FragmentProgram, ImageData, TexelFormat};
 
 use crate::RasterError;
 
@@ -145,8 +145,30 @@ impl GpuImages {
             return Err(RasterError::Unsupported("an image with no pixels".into()));
         }
         // Mipmapped, for FilterQuality.medium, the framework's default for
-        // images: a third again in memory.
-        let mut image = ctx.create_mipmapped_image(size, PixelFormat::Rgba8Unorm)?;
+        // images: a third again in memory. A float image is data, read texel
+        // by texel, and has no chain (emblema refuses one).
+        let (format, mipmapped) = match data.format {
+            TexelFormat::Rgba8 => (PixelFormat::Rgba8Unorm, true),
+            TexelFormat::Rgba32Float => (PixelFormat::Rgba32Float, false),
+            TexelFormat::R32Float => (PixelFormat::R32Float, false),
+        };
+        let made = if mipmapped {
+            ctx.create_mipmapped_image(size, format)
+        } else {
+            ctx.create_image(size, format)
+        };
+        let mut image = match made {
+            Ok(image) => image,
+            // A float image on a device that cannot hold one draws as
+            // nothing, as a snapshot it cannot draw does, rather than
+            // failing every frame that draws it.
+            Err(e) if !mipmapped => {
+                eprintln!("fl-raster: a {format:?} image draws as nothing: {e}");
+                let _ = data.take_pixels();
+                return self.insert_failed(ctx, data);
+            }
+            Err(e) => return Err(e.into()),
+        };
         let Some(pixels) = data.take_pixels() else {
             ctx.destroy_image(image);
             return Err(RasterError::Unsupported(
@@ -157,7 +179,11 @@ impl GpuImages {
             ctx.destroy_image(image);
             return Err(e.into());
         }
-        let bytes = pixels.len() as u64 * 4 / 3;
+        let bytes = if mipmapped {
+            pixels.len() as u64 * 4 / 3
+        } else {
+            pixels.len() as u64
+        };
         self.bytes += bytes;
         self.map.insert(
             k,
@@ -167,7 +193,7 @@ impl GpuImages {
                 size,
                 bytes,
                 failed: false,
-                format: PixelFormat::Rgba8Unorm,
+                format,
             },
         );
         Ok(())

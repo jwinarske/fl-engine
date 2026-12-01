@@ -39,6 +39,8 @@ pub struct Job {
     pub bytes: Arc<[u8]>,
     pub source: Source,
     pub target: Option<(u32, u32)>,
+    /// A float `TargetPixelFormat`'s layout, or `None` for `dontCare`.
+    pub layout: Option<crate::Layout>,
     pub limits: Limits,
 }
 
@@ -85,6 +87,7 @@ impl Worker {
                             f.next_frame()
                         }
                     }))
+                    .map(|r| r.and_then(|f| crate::converted(f, job.layout)))
                     .unwrap_or_else(|p| {
                         let why = p
                             .downcast_ref::<&str>()

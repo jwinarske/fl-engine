@@ -162,15 +162,39 @@ pub struct Header {
     pub height: u32,
 }
 
-/// A decoded frame: `width * height` RGBA8 pixels, premultiplied, top row
-/// first, as emblema samples them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A decoded frame: `width * height` texels laid out as `layout` says,
+/// premultiplied, top row first, as emblema samples them. RGBA8 for every
+/// decoder; the float layouts come from `decodeImageFromPixels`'s float
+/// pixels or a float `TargetPixelFormat` ([`converted`]).
+#[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
     /// How long the frame shows, for an animation; 0 for a still.
     pub duration_ms: u32,
+    pub layout: Layout,
+}
+
+/// How a frame's texels are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Four bytes: RGBA.
+    Rgba8,
+    /// Four 32-bit floats, little-endian: RGBA.
+    Rgba32Float,
+    /// One 32-bit float, little-endian.
+    R32Float,
+}
+
+impl Layout {
+    /// Bytes a texel takes.
+    pub fn bytes(self) -> usize {
+        match self {
+            Layout::Rgba8 | Layout::R32Float => 4,
+            Layout::Rgba32Float => 16,
+        }
+    }
 }
 
 /// The format `bytes` start with, if one of the four.
@@ -287,10 +311,47 @@ pub fn decode(
 pub struct Raw {
     pub width: u32,
     pub height: u32,
-    /// Bytes from one row's start to the next; at least `width * 4`.
+    /// Bytes from one row's start to the next; at least a row's texels.
     pub row_bytes: usize,
-    /// `PixelFormat.bgra8888`; otherwise `rgba8888`.
-    pub bgra: bool,
+    pub pixels: RawPixels,
+}
+
+/// dart:ui's `PixelFormat`: how raw pixels are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawPixels {
+    Rgba8888,
+    Bgra8888,
+    RgbaFloat32,
+    RFloat32,
+}
+
+impl RawPixels {
+    /// By `PixelFormat`'s index; `None` for one dart:ui does not have.
+    pub fn of(index: i32) -> Option<RawPixels> {
+        Some(match index {
+            0 => RawPixels::Rgba8888,
+            1 => RawPixels::Bgra8888,
+            2 => RawPixels::RgbaFloat32,
+            3 => RawPixels::RFloat32,
+            _ => return None,
+        })
+    }
+
+    /// Bytes a texel takes.
+    pub fn bytes(self) -> usize {
+        match self {
+            RawPixels::RgbaFloat32 => 16,
+            _ => 4,
+        }
+    }
+
+    fn layout(self) -> Layout {
+        match self {
+            RawPixels::Rgba8888 | RawPixels::Bgra8888 => Layout::Rgba8,
+            RawPixels::RgbaFloat32 => Layout::Rgba32Float,
+            RawPixels::RFloat32 => Layout::R32Float,
+        }
+    }
 }
 
 /// `bytes` laid out as `raw` says, as a frame, resized to `target` if given.
@@ -305,7 +366,7 @@ pub fn from_raw(
     if let Some((w, h)) = target {
         limits.check(w, h)?;
     }
-    let row = raw.width as usize * 4;
+    let row = raw.width as usize * raw.pixels.bytes();
     if raw.width == 0 || raw.height == 0 || raw.row_bytes < row {
         return Err(decode_err("pixels", "a row shorter than its width"));
     }
@@ -315,11 +376,12 @@ pub fn from_raw(
     if needed.is_none_or(|n| n > bytes.len()) {
         return Err(decode_err("pixels", "fewer bytes than the size given"));
     }
-    let mut pixels = buffer(rgba_len(raw.width, raw.height)?)?;
+    let len = rgba_len(raw.width, raw.height)? / 4 * raw.pixels.bytes();
+    let mut pixels = buffer(len)?;
     for (y, out) in pixels.chunks_exact_mut(row).enumerate() {
         let at = y * raw.row_bytes;
         out.copy_from_slice(&bytes[at..at + row]);
-        if raw.bgra {
+        if raw.pixels == RawPixels::Bgra8888 {
             out.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
         }
     }
@@ -328,14 +390,78 @@ pub fn from_raw(
         height: raw.height,
         pixels,
         duration_ms: 0,
+        layout: raw.pixels.layout(),
     };
     resized(frame, target)
+}
+
+/// `frame` laid out as `want`: a float `TargetPixelFormat`'s layout, or
+/// `None` for `dontCare`, which is RGBA8. Eight-bit components become
+/// floats from 0 to 1 and floats become bytes clamped to that range; a
+/// single channel is red, with green and blue zero and alpha one.
+pub fn converted(frame: Frame, want: Option<Layout>) -> Result<Frame, ImageError> {
+    let want = want.unwrap_or(Layout::Rgba8);
+    if frame.layout == want {
+        return Ok(frame);
+    }
+    let float = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let rgba: Vec<[f32; 4]> = match frame.layout {
+        Layout::Rgba8 => frame
+            .pixels
+            .chunks_exact(4)
+            .map(|t| [t[0], t[1], t[2], t[3]].map(|c| f32::from(c) / 255.0))
+            .collect(),
+        Layout::Rgba32Float => frame
+            .pixels
+            .chunks_exact(16)
+            .map(|t| {
+                [
+                    float(&t[0..4]),
+                    float(&t[4..8]),
+                    float(&t[8..12]),
+                    float(&t[12..16]),
+                ]
+            })
+            .collect(),
+        Layout::R32Float => frame
+            .pixels
+            .chunks_exact(4)
+            .map(|t| [float(t), 0.0, 0.0, 1.0])
+            .collect(),
+    };
+    let mut pixels = buffer(rgba.len() * want.bytes())?;
+    for (texel, out) in rgba.iter().zip(pixels.chunks_exact_mut(want.bytes())) {
+        match want {
+            Layout::Rgba8 => {
+                for (o, c) in out.iter_mut().zip(texel) {
+                    *o = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+            Layout::Rgba32Float => {
+                for (o, c) in out.chunks_exact_mut(4).zip(texel) {
+                    o.copy_from_slice(&c.to_le_bytes());
+                }
+            }
+            Layout::R32Float => out.copy_from_slice(&texel[0].to_le_bytes()),
+        }
+    }
+    Ok(Frame {
+        pixels,
+        layout: want,
+        ..frame
+    })
 }
 
 /// `frame` at `target`, when that is given and differs.
 fn resized(frame: Frame, target: Option<(u32, u32)>) -> Result<Frame, ImageError> {
     match target {
         Some((w, h)) if (w, h) != (frame.width, frame.height) && w > 0 && h > 0 => {
+            if frame.layout != Layout::Rgba8 {
+                return Err(decode_err(
+                    "pixels",
+                    "float pixels at a size other than their own",
+                ));
+            }
             let pixels = resize(&frame.pixels, frame.width, frame.height, w, h)?;
             Ok(Frame {
                 width: w,
@@ -419,6 +545,7 @@ fn decode_png(bytes: &[u8], limits: &Limits) -> Result<Frame, ImageError> {
         height: info.height,
         pixels,
         duration_ms: 0,
+        layout: Layout::Rgba8,
     })
 }
 
@@ -461,6 +588,7 @@ fn decode_jpeg(bytes: &[u8], limits: &Limits) -> Result<Frame, ImageError> {
         height: h,
         pixels,
         duration_ms: 0,
+        layout: Layout::Rgba8,
     })
 }
 
@@ -506,6 +634,7 @@ fn decode_gif(bytes: &[u8], limits: &Limits) -> Result<Frame, ImageError> {
         height: h,
         pixels,
         duration_ms: u32::from(delay) * 10,
+        layout: Layout::Rgba8,
     })
 }
 
@@ -530,6 +659,7 @@ fn decode_webp(bytes: &[u8], limits: &Limits) -> Result<Frame, ImageError> {
         height: h,
         pixels,
         duration_ms: 0,
+        layout: Layout::Rgba8,
     })
 }
 

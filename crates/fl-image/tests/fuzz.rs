@@ -14,7 +14,7 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex};
 
-use fl_image::{decode, from_raw, header, Frames, Limits, Raw};
+use fl_image::{decode, from_raw, header, Frames, Limits, Raw, RawPixels};
 
 /// xorshift64*: the same inputs on every run and every host.
 struct Rng(u64);
@@ -109,7 +109,8 @@ fn run_all(bytes: &[u8]) {
         width: (bytes.len() % 9) as u32,
         height: (bytes.first().copied().unwrap_or(0) % 7).into(),
         row_bytes: bytes.len() % 41,
-        bgra: bytes.len().is_multiple_of(2),
+        // Each of the four layouts, the float ones included.
+        pixels: RawPixels::of((bytes.len() % 4) as i32).unwrap_or(RawPixels::Rgba8888),
     };
     let _ = from_raw(bytes, &raw, None, &limits);
 }

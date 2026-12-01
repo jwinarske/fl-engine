@@ -2044,7 +2044,8 @@ fn a_signal_ends_a_run_with_its_report() {
 
 /// `Image.toByteData` in each `ImageByteFormat` (the toImage plan's step
 /// 3), of a decoded image, a snapshot from `toImageSync` and one from
-/// `toImage`, and a float snapshot, against what the stock engine's
+/// `toImage`, a float snapshot, and float pixels decoded as each
+/// `TargetPixelFormat` asks, against what the stock engine's
 /// flutter_tester reads from the same images (test/to_byte_data.txt). Each
 /// byte within one level and each float within 0.01: the snapshot's
 /// translucent texels are rounded by two rasterizers. A PNG is compared by
@@ -2077,7 +2078,8 @@ fn to_byte_data_matches_the_stock_engine() {
         let (name_a, values_a) = a.split_once(": ").unwrap_or((a, ""));
         let (name_b, values_b) = b.split_once(": ").unwrap_or((b, ""));
         assert_eq!(name_a, name_b);
-        if name_a.ends_with("size") {
+        // A size, or an error the stock engine gives, is the same text.
+        if name_a.ends_with("size") || name_a.ends_with("error") {
             assert_eq!(values_a, values_b, "{name_a}");
             continue;
         }
