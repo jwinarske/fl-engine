@@ -289,7 +289,19 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
             println!("{}", memory_line(&rastered));
         }
     }
+    report_unresolved();
     Ok(())
+}
+
+/// The dart:ui natives the app called that fl-engine does not have, on
+/// stderr in one line the app lane looks for. Each was also said as it was
+/// first called; this is the list at the end, after the framework's own
+/// reports of the exceptions they threw.
+fn report_unresolved() {
+    let missed = fl_ui::unresolved();
+    if !missed.is_empty() {
+        eprintln!("fl-dart: unresolved dart:ui natives: {}", missed.join(","));
+    }
 }
 
 /// The L5 harness for apps: `n` start-and-stop cycles of one app in one VM,
@@ -390,6 +402,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         gpu.atlas_uploads,
         input_report(&mut latency, dropped, keys),
     );
+    report_unresolved();
     Ok(())
 }
 

@@ -113,6 +113,7 @@ fn a_code_asset_is_bound_through_the_bundles_manifest() {
             .env_remove("LD_LIBRARY_PATH")
             .output()
             .unwrap();
+        common::assert_natives_resolved(&o);
         assert!(o.status.success(), "{o:?}");
         let out = String::from_utf8_lossy(&o.stdout);
         let want = format!(
@@ -220,6 +221,7 @@ fn network_images_load_over_https() {
         .arg(&png)
         .output()
         .unwrap();
+    common::assert_natives_resolved(&o);
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
@@ -282,6 +284,7 @@ fn urls_are_opened_by_xdg_open_when_asked() {
         .arg("--open-urls")
         .output()
         .unwrap();
+    common::assert_natives_resolved(&o);
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
@@ -329,6 +332,7 @@ fn an_app_run_from_its_bundle_finds_its_own_version_beside_the_runner() {
         .arg("800x600@2")
         .output()
         .unwrap();
+    common::assert_natives_resolved(&o);
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
@@ -851,6 +855,7 @@ fn prepare_builds_a_bundle_s_fragment_programs() {
         .arg(app.with_extension("assets"))
         .output()
         .unwrap();
+    common::assert_natives_resolved(&o);
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains(", 3 fragment program(s)"), "{out}");
@@ -1273,6 +1278,7 @@ fn a_dma_buf_texture_matches_the_textures_golden() {
         ])
         .output()
         .unwrap();
+    common::assert_natives_resolved(&o);
     assert!(o.status.success(), "{o:?}");
     if no_dma_buf_producer(&o) {
         return;
@@ -1338,6 +1344,7 @@ fn a_texture_frame_is_drawn_from(kind: Option<&str>) {
         ])
         .output()
         .unwrap();
+    common::assert_natives_resolved(&o);
     assert!(o.status.success(), "{o:?}");
     if kind.is_some() && no_dma_buf_producer(&o) {
         return;
@@ -1938,6 +1945,39 @@ fn keys_need_the_kms_feature() {
         "{err}"
     );
     assert!(o.stdout.is_empty(), "{o:?}");
+}
+
+/// A page pushed with the default route, whose Linux transition snapshots
+/// both pages through `OffsetLayer.toImageSync`, as an app's first push
+/// does. fl-engine has no `Scene::toImageSync` yet, so the run reports it as
+/// the one native it lacks, both ways: a native it starts to lack, or one
+/// it gains, changes this test and [`common::KNOWN_UNRESOLVED`] together.
+/// 40 frames at 100 Hz are 400 ms, past the transition's 300.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn a_pushed_page_reports_the_natives_fl_engine_lacks() {
+    let app = build_app("navigation");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "400x300".as_ref(),
+        "--frames".as_ref(),
+        "40".as_ref(),
+        "--hz".as_ref(),
+        "100".as_ref(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("pushed\n"), "{out}");
+    assert!(out.contains("second page built\n"), "{out}");
+    assert_eq!(common::unresolved(&o), ["Scene::toImageSync"], "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(
+            "fl-ui: dart:ui native 'Scene::toImageSync' (4 arguments) is not in fl-engine"
+        ),
+        "{err}"
+    );
 }
 
 /// Frames after the first (exit criterion 3): the ticker asks for each,

@@ -101,14 +101,52 @@ pub fn fl_dart_in(dir: Option<&std::path::Path>, args: &[&std::ffi::OsStr]) -> O
     let o = run();
     let emulator_crashed = std::env::var_os("FL_DART_TEST_RUNNER").is_some()
         && String::from_utf8_lossy(&o.stderr).contains("QEMU internal SIGSEGV");
-    if !emulator_crashed {
-        return o;
-    }
-    eprintln!(
-        "qemu crashed in its own code, running once more: {}",
-        String::from_utf8_lossy(&o.stderr).trim()
+    let o = if emulator_crashed {
+        eprintln!(
+            "qemu crashed in its own code, running once more: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+        run()
+    } else {
+        o
+    };
+    assert_natives_resolved(&o);
+    o
+}
+
+/// dart:ui natives an app in these lanes is known to call that fl-engine
+/// does not have yet, each with what adds it. Any other a run reports fails
+/// it: an app that reaches a native fl-engine lacks gets an exception the
+/// framework reports and then carries on past, so the run would otherwise
+/// pass with part of its frame missing.
+pub const KNOWN_UNRESOLVED: &[(&str, &str)] = &[(
+    "Scene::toImageSync",
+    "the toImage plan's step 2; navigation's page transition reaches it",
+)];
+
+/// The dart:ui natives `fl-dart` reported that a run called and fl-engine
+/// does not have: its `fl-dart: unresolved dart:ui natives:` line.
+pub fn unresolved(o: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&o.stderr)
+        .lines()
+        .find_map(|l| l.strip_prefix("fl-dart: unresolved dart:ui natives: "))
+        .map(|l| l.split(',').map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Fails on a native in [`unresolved`] that [`KNOWN_UNRESOLVED`] does not
+/// list.
+pub fn assert_natives_resolved(o: &Output) {
+    let unknown: Vec<String> = unresolved(o)
+        .into_iter()
+        .filter(|n| !KNOWN_UNRESOLVED.iter().any(|(k, _)| k == n))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "the app called dart:ui natives fl-engine does not have: {}\n{}",
+        unknown.join(", "),
+        String::from_utf8_lossy(&o.stderr)
     );
-    run()
 }
 
 #[cfg(feature = "aot")]
