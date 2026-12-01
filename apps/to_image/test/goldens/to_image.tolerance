@@ -1,0 +1,13 @@
+# to_image.png, rendered by the stock engine's flutter_tester with Impeller,
+# against fl-engine's frame, both at DPR 2 on lavapipe. Percent of pixels
+# allowed to differ in any channel, and by more than 32.
+#
+# The four snapshots, drawn three times their size at nearest, differ in
+# the same 2,160 pixels each, by less than 16: the anti-aliased edge of the
+# disc and the translucent bar inside the snapshot, one texel apart in
+# rounding and nine pixels a texel. The snapshot of a snapshot, turned,
+# differs by more than 32 on 72 pixels of its edge, where nearest sampling
+# of a rotated texel lands on the other side of it.
+# Measured 2026-11-30, lavapipe: 0.474% differ, 0.004% by more than 32.
+differ 1.0
+differ_over_32 0.05

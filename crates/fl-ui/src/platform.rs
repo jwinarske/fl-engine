@@ -266,6 +266,8 @@ pub(crate) enum ReplyArg {
     Frame(Arc<ImageData>, u32),
     /// `getNextFrame`'s three on failure: null, 0, and why.
     FrameError(String),
+    /// A new `_Image`: what `toImage`'s callback is given.
+    Image(Arc<ImageData>),
 }
 
 /// A persistent handle to a callback, kept from the native that was given
@@ -422,6 +424,12 @@ pub unsafe fn deliver_replies() -> Result<(), String> {
                 ReplyArg::Int(n) => Some(sys::Dart_NewInteger(*n)),
                 ReplyArg::Null => Some(args::null()),
                 ReplyArg::Void => Some(sys::Dart_TypeVoid()),
+                ReplyArg::Image(image) => {
+                    Some(crate::image::new_image(image).unwrap_or_else(|e| {
+                        eprintln!("fl-ui: toImage: {e}");
+                        args::null()
+                    }))
+                }
                 ReplyArg::Frame(image, ms) => {
                     match crate::image::new_image(image) {
                         Ok(h) => {

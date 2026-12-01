@@ -207,10 +207,16 @@ impl Scanout {
         let begun = Instant::now();
         // The frame before may still be drawing: it is waited for only if
         // this one destroys or writes an image it may be drawn from.
-        let (recording, slots) =
-            record(ctx, images, glyphs, (*width, *height), scene, &mut || {
-                Ok(target.wait_for_rendering()?)
-            })?;
+        let format = target.format();
+        let (recording, slots) = record(
+            ctx,
+            images,
+            glyphs,
+            (*width, *height),
+            format,
+            scene,
+            &mut || Ok(target.wait_for_rendering()?),
+        )?;
         stages.record.add(begun);
         let vk = match ctx {
             Context::Vulkan(vk) => vk,

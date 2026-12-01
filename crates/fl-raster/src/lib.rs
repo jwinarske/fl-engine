@@ -27,7 +27,7 @@ use emblema::{
 use emblema::{ImageFilter, Transform2D, VertexMode, Vertices};
 use fl_ui::{
     Cap, Clip, ClipOp, Draw, FillType, ImageData, ImageShader, Join, LayerOp, Paint, Picture,
-    RRect, Scene, Seg, Shader, Style,
+    RRect, Scene, Seg, Shader, Snapshot, Style, TexelFormat,
 };
 
 pub mod compiled;
@@ -443,6 +443,7 @@ fn record<'a>(
     images: &'a mut GpuImages,
     glyphs: &'a mut Glyphs,
     (width, height): (u32, u32),
+    format: PixelFormat,
     scene: &Scene,
     settle: &mut dyn FnMut() -> Result<(), RasterError>,
 ) -> Result<(emblema::Recording, Slots<'a>), RasterError> {
@@ -467,6 +468,7 @@ fn record<'a>(
             _ => {}
         }
     }
+    draw_snapshots(ctx, images, glyphs, format, &found, settle)?;
     for image in &found {
         images.upload(ctx, image)?;
     }
@@ -729,6 +731,7 @@ impl Offscreen {
             images,
             glyphs,
             (*width, *height),
+            PixelFormat::Rgba8Unorm,
             scene,
             &mut || Ok(()),
         )?;
@@ -784,6 +787,149 @@ impl Drop for Offscreen {
 
 /// Every image `picture` draws, its nested pictures' and its shaders'
 /// included, into `out`.
+/// Draws each snapshot in `found` not drawn yet, and the snapshots its scene
+/// draws before it (the toImage plan's step 2), each into a surface its own
+/// size that becomes its image without a copy.
+///
+/// From a work list rather than by recursion: a snapshot is drawn after
+/// every snapshot its scene draws, in the order a depth-first walk finishes
+/// them, and a scene can only hold images made before it, so there is no
+/// cycle. A snapshot the device cannot draw is kept as nothing, and the
+/// frame goes on.
+fn draw_snapshots(
+    ctx: &mut Context,
+    images: &mut GpuImages,
+    glyphs: &mut Glyphs,
+    format: PixelFormat,
+    found: &[Arc<ImageData>],
+    settle: &mut dyn FnMut() -> Result<(), RasterError>,
+) -> Result<(), RasterError> {
+    let mut stack: Vec<(Arc<ImageData>, Option<Snapshot>)> = found
+        .iter()
+        .filter(|d| images.needs_drawing(d))
+        .map(|d| (Arc::clone(d), None))
+        .collect();
+    let mut order = Vec::new();
+    while let Some((data, taken)) = stack.pop() {
+        match taken {
+            Some(what) => order.push((data, what)),
+            None => {
+                // Taken once: a snapshot two scenes draw is drawn once.
+                let Some(what) = data.take_snapshot() else {
+                    continue;
+                };
+                let mut inner = Vec::new();
+                if let Snapshot::Scene(scene) = &what {
+                    images_in_scene(scene, &mut inner);
+                }
+                stack.push((data, Some(what)));
+                stack.extend(
+                    inner
+                        .into_iter()
+                        .filter(|d| images.needs_drawing(d))
+                        .map(|d| (d, None)),
+                );
+            }
+        }
+    }
+    for (data, what) in order {
+        let drawn = match what {
+            Snapshot::Scene(scene) => {
+                draw_snapshot(ctx, images, glyphs, format, &data, &scene, settle)
+            }
+            Snapshot::Failed(why) => Err(RasterError::Unsupported(why)),
+        };
+        match drawn {
+            Ok((image, bytes)) => images.insert_drawn(ctx, &data, image, bytes),
+            Err(e) => {
+                eprintln!(
+                    "fl-raster: a {}x{} snapshot draws as nothing: {e}",
+                    data.width, data.height
+                );
+                images.insert_failed(ctx, &data)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The emblema format a snapshot of `format` is drawn in: the target's for
+/// color, which the frame's pipelines are built for, and the float formats
+/// as themselves.
+fn snapshot_format(format: TexelFormat, target: PixelFormat) -> PixelFormat {
+    match format {
+        TexelFormat::Rgba8 => target,
+        TexelFormat::Rgba32Float => PixelFormat::Rgba32Float,
+        TexelFormat::R32Float => PixelFormat::R32Float,
+    }
+}
+
+/// `scene` drawn into a surface `data`'s size, scaled down to the device's
+/// largest texture where it is larger, as Impeller's snapshot controller
+/// does: the image and its device memory.
+fn draw_snapshot(
+    ctx: &mut Context,
+    images: &mut GpuImages,
+    glyphs: &mut Glyphs,
+    target: PixelFormat,
+    data: &Arc<ImageData>,
+    scene: &Arc<Scene>,
+    settle: &mut dyn FnMut() -> Result<(), RasterError>,
+) -> Result<(emblema::Image, u64), RasterError> {
+    let format = snapshot_format(data.format, target);
+    if let Some(support) = ctx.capabilities().float32(format) {
+        if !support.render {
+            return Err(RasterError::Unsupported(format!(
+                "this device cannot draw into {format:?}"
+            )));
+        }
+    }
+    let max = f64::from(ctx.capabilities().max_texture_size.max(1));
+    let (w, h) = (f64::from(data.width), f64::from(data.height));
+    let scale = (max / w).min(max / h).min(1.0);
+    let size = (
+        ((w * scale).floor() as u32).max(1),
+        ((h * scale).floor() as u32).max(1),
+    );
+    let scaled;
+    let scene: &Scene = if scale < 1.0 {
+        let mut ops = Vec::with_capacity(scene.ops.len() + 2);
+        let mut m = [0.0; 16];
+        m[0] = scale;
+        m[5] = scale;
+        m[10] = 1.0;
+        m[15] = 1.0;
+        ops.push(LayerOp::PushTransform(m));
+        ops.extend(scene.ops.iter().cloned());
+        ops.push(LayerOp::Pop);
+        scaled = Scene { ops };
+        &scaled
+    } else {
+        scene
+    };
+    let mut surface = ctx.create_surface(Extent2D::new(size.0, size.1), format)?;
+    let drawn = (|| {
+        let (recording, slots) = record(ctx, images, glyphs, size, target, scene, settle)?;
+        ctx.draw_with_images(&mut surface, &recording, &slots.table)?;
+        Ok::<_, RasterError>(())
+    })();
+    if let Err(e) = drawn {
+        ctx.destroy_surface(surface);
+        return Err(e);
+    }
+    let bytes = u64::from(size.0) * u64::from(size.1) * u64::from(format.bytes_per_pixel());
+    Ok((surface.into_image(), bytes))
+}
+
+/// Every image `scene`'s pictures draw, into `out`.
+fn images_in_scene(scene: &Scene, out: &mut Vec<Arc<ImageData>>) {
+    for op in &scene.ops {
+        if let LayerOp::AddPicture { picture, .. } = op {
+            images_in(picture, out);
+        }
+    }
+}
+
 fn images_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
     for d in &picture.draws {
         match d {
@@ -2940,6 +3086,156 @@ mod tests {
         };
         assert!(replay(&mut canvas, &scene, &mut Slots::new(&GpuImages::default())).is_ok());
         assert_eq!(canvas.finish().draw_count(), 0);
+    }
+
+    /// The left half of a 16x16 picture red: what the snapshot tests draw.
+    fn half_red() -> Arc<Picture> {
+        picture(vec![Draw::Rect {
+            ltrb: [0.0, 0.0, 8.0, 16.0],
+            paint: Paint {
+                color: [1.0, 0.0, 0.0, 1.0],
+                anti_alias: false,
+                ..Paint::default()
+            },
+        }])
+    }
+
+    fn scene_of(picture: Arc<Picture>) -> Arc<Scene> {
+        Arc::new(Scene {
+            ops: vec![LayerOp::AddPicture {
+                dx: 0.0,
+                dy: 0.0,
+                picture,
+            }],
+        })
+    }
+
+    /// `image` drawn over `ltrb`, at its own texels' size.
+    fn draw_image(image: &Arc<ImageData>, ltrb: [f32; 4]) -> Draw {
+        Draw::Image {
+            image: Arc::clone(image),
+            src: [0.0, 0.0, image.width as f32, image.height as f32],
+            dst: ltrb,
+            paint: Paint::default(),
+            quality: 0,
+        }
+    }
+
+    fn pixel(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * width + x) * 4) as usize;
+        [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    }
+
+    /// A snapshot is drawn as its scene, and a snapshot of it as that, in
+    /// one frame: the inner one first, then the outer one sampling it.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_snapshot_and_a_snapshot_of_it_draw_their_scenes() {
+        let inner = Arc::new(ImageData::snapshot(
+            16,
+            16,
+            TexelFormat::Rgba8,
+            Snapshot::Scene(scene_of(half_red())),
+        ));
+        let outer = Arc::new(ImageData::snapshot(
+            16,
+            16,
+            TexelFormat::Rgba8,
+            Snapshot::Scene(scene_of(picture(vec![draw_image(
+                &inner,
+                [0.0, 0.0, 16.0, 16.0],
+            )]))),
+        ));
+        let mut target = Offscreen::new(32, 16).unwrap();
+        let frame = Scene {
+            ops: vec![LayerOp::AddPicture {
+                dx: 0.0,
+                dy: 0.0,
+                picture: picture(vec![
+                    draw_image(&inner, [0.0, 0.0, 16.0, 16.0]),
+                    draw_image(&outer, [16.0, 0.0, 32.0, 16.0]),
+                ]),
+            }],
+        };
+        let pixels = target.render(&frame).unwrap();
+        let red = [255, 0, 0, 255];
+        assert_eq!(pixel(&pixels, 32, 4, 8), red, "the snapshot");
+        assert_eq!(pixel(&pixels, 32, 12, 8)[3], 0, "the snapshot's clear half");
+        assert_eq!(pixel(&pixels, 32, 20, 8), red, "the snapshot of it");
+        assert_eq!(pixel(&pixels, 32, 28, 8)[3], 0, "its clear half");
+        assert!(inner.take_snapshot().is_none(), "the scene was let go");
+        // Drawn again from the cache, the scenes gone.
+        let again = target.render(&frame).unwrap();
+        assert_eq!(again, pixels);
+    }
+
+    /// A snapshot that cannot be drawn draws nothing, and the frame and the
+    /// draws around it go on, as upstream's deferred image that failed.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_failed_snapshot_draws_nothing_and_the_frame_goes_on() {
+        let failed = Arc::new(ImageData::snapshot(
+            16,
+            16,
+            TexelFormat::Rgba8,
+            Snapshot::Failed("refused".into()),
+        ));
+        let mut target = Offscreen::new(32, 16).unwrap();
+        let mut draws = vec![draw_image(&failed, [0.0, 0.0, 16.0, 16.0])];
+        draws.extend(half_red().draws.iter().map(|d| match d {
+            Draw::Rect { paint, .. } => Draw::Rect {
+                ltrb: [16.0, 0.0, 24.0, 16.0],
+                paint: paint.clone(),
+            },
+            other => other.clone(),
+        }));
+        let frame = Scene {
+            ops: vec![LayerOp::AddPicture {
+                dx: 0.0,
+                dy: 0.0,
+                picture: picture(draws),
+            }],
+        };
+        let pixels = target.render(&frame).unwrap();
+        assert_eq!(pixel(&pixels, 32, 8, 8)[3], 0, "the failed snapshot");
+        assert_eq!(
+            pixel(&pixels, 32, 20, 8),
+            [255, 0, 0, 255],
+            "the draw after it"
+        );
+    }
+
+    /// A float snapshot is drawn in its own format and sampled into the
+    /// frame's: half red in `Rgba32Float`, drawn as half red.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_float_snapshot_is_drawn_and_sampled() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let caps = match &target.device.ctx {
+            Context::Vulkan(_) => target.device.ctx.capabilities().clone(),
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        };
+        let snapshot = Arc::new(ImageData::snapshot(
+            16,
+            16,
+            TexelFormat::Rgba32Float,
+            Snapshot::Scene(scene_of(half_red())),
+        ));
+        let frame = Scene {
+            ops: vec![LayerOp::AddPicture {
+                dx: 0.0,
+                dy: 0.0,
+                picture: picture(vec![draw_image(&snapshot, [0.0, 0.0, 16.0, 16.0])]),
+            }],
+        };
+        let pixels = target.render(&frame).unwrap();
+        if caps.rgba32_float.render {
+            assert_eq!(pixel(&pixels, 16, 4, 8), [255, 0, 0, 255]);
+        } else {
+            assert_eq!(pixel(&pixels, 16, 4, 8)[3], 0, "drawn as nothing");
+        }
+        assert_eq!(pixel(&pixels, 16, 12, 8)[3], 0);
     }
 
     /// The pass's buffers made while the app is idle are the ones its frames

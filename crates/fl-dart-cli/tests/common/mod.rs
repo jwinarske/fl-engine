@@ -119,10 +119,7 @@ pub fn fl_dart_in(dir: Option<&std::path::Path>, args: &[&std::ffi::OsStr]) -> O
 /// it: an app that reaches a native fl-engine lacks gets an exception the
 /// framework reports and then carries on past, so the run would otherwise
 /// pass with part of its frame missing.
-pub const KNOWN_UNRESOLVED: &[(&str, &str)] = &[(
-    "Scene::toImageSync",
-    "the toImage plan's step 2; navigation's page transition reaches it",
-)];
+pub const KNOWN_UNRESOLVED: &[(&str, &str)] = &[];
 
 /// The dart:ui natives `fl-dart` reported that a run called and fl-engine
 /// does not have: its `fl-dart: unresolved dart:ui natives:` line.

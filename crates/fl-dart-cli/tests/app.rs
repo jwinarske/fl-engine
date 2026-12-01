@@ -1021,7 +1021,7 @@ const NOT_YET: &[(&str, &str)] = &[
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn every_native_is_called_by_an_app() {
-    let runs: [(&str, &[&str]); 25] = [
+    let runs: [(&str, &[&str]); 26] = [
         ("colored_box", &[]),
         ("shapes", &["--frames", "1"]),
         ("material", &[]),
@@ -1045,6 +1045,7 @@ fn every_native_is_called_by_an_app() {
         ("fragment_shader", &["1600x1200@2", "--frames", "1"]),
         ("fragment_images", &["1600x1200@2", "--frames", "1"]),
         ("fragment_wide", &["1600x1200@2", "--frames", "1"]),
+        ("to_image", &["1600x1200@2", "--frames", "1"]),
         ("shader_filters", &["1600x1200@2", "--frames", "1"]),
         ("matrix_filters", &["1600x1200@2", "--frames", "1"]),
     ];
@@ -1949,13 +1950,12 @@ fn keys_need_the_kms_feature() {
 
 /// A page pushed with the default route, whose Linux transition snapshots
 /// both pages through `OffsetLayer.toImageSync`, as an app's first push
-/// does. fl-engine has no `Scene::toImageSync` yet, so the run reports it as
-/// the one native it lacks, both ways: a native it starts to lack, or one
-/// it gains, changes this test and [`common::KNOWN_UNRESOLVED`] together.
-/// 40 frames at 100 Hz are 400 ms, past the transition's 300.
+/// does: no native it calls is missing, and every frame of the transition
+/// draws, where before `Scene::toImageSync` it threw and drew nothing. Up
+/// to 40 frames at 100 Hz are 400 ms, past the transition's 300.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
-fn a_pushed_page_reports_the_natives_fl_engine_lacks() {
+fn a_pushed_page_draws_every_frame_of_its_transition() {
     let app = build_app("navigation");
     let o = common::fl_dart(&[
         "run-app".as_ref(),
@@ -1970,14 +1970,34 @@ fn a_pushed_page_reports_the_natives_fl_engine_lacks() {
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("pushed\n"), "{out}");
     assert!(out.contains("second page built\n"), "{out}");
-    assert_eq!(common::unresolved(&o), ["Scene::toImageSync"], "{o:?}");
-    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(common::unresolved(&o).is_empty(), "{o:?}");
+    assert!(!out.contains("Another exception"), "{out}");
+    let draws: Vec<u32> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix("frame "))
+        .filter_map(|l| {
+            l.split_whitespace()
+                .find_map(|kv| kv.strip_prefix("draws="))
+        })
+        .map(|n| n.parse().unwrap())
+        .collect();
+    // The transition runs on the clock, so how many frames it takes is the
+    // build's speed: 28 under JIT in CI where AOT drew 40. Several is what
+    // says the transition was drawn frame by frame rather than skipped.
+    assert!(draws.len() >= 10, "{out}");
     assert!(
-        err.contains(
-            "fl-ui: dart:ui native 'Scene::toImageSync' (4 arguments) is not in fl-engine"
-        ),
-        "{err}"
+        draws.iter().all(|&n| n > 0),
+        "a frame drew nothing: {draws:?}"
     );
+}
+
+/// Snapshots, against flutter_tester's golden with Impeller: a picture's and
+/// a scene's, each made with `toImageSync` and with an awaited `toImage`, and
+/// a snapshot of a snapshot drawn turned (the toImage plan's step 2).
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn to_image_matches_its_golden() {
+    matches_golden_at("to_image", (1600, 1200), 2);
 }
 
 /// Frames after the first (exit criterion 3): the ticker asks for each,

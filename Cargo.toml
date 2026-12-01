@@ -89,9 +89,14 @@ naga = { version = "23", default-features = false }
 # took pixels from an `ImageFiltered` layer's input that nothing covered.
 # 0.4.6 narrows a layer to exactly its content's pixels, and hands a clipped
 # backdrop's program or matrix the whole parent, as Impeller does.
-emblema = { version = "0.4.7", default-features = false }
-emblema-hal = "0.4.7"
-emblema-present-drm = "0.4.7"
+# 0.4.7 gives a runtime effect Flutter's 1,552 floats in a block of its own.
+# 0.5.0 samples a drawn surface as an image without a copy, which a snapshot
+# is, and adds the 32-bit float formats `Picture.toImageSync` can ask for. 0.5
+# rather than 0.4.8 for new enum variants and struct fields, none of which
+# fl-engine matches exhaustively or builds by its literal.
+emblema = { version = "0.5.0", default-features = false }
+emblema-hal = "0.5.0"
+emblema-present-drm = "0.5.0"
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }
