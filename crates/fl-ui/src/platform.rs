@@ -268,6 +268,8 @@ pub(crate) enum ReplyArg {
     FrameError(String),
     /// A new `_Image`: what `toImage`'s callback is given.
     Image(Arc<ImageData>),
+    /// `toByteData`'s two: a new `Uint8List` and null, or null and why.
+    BytesOrError(Result<Vec<u8>, String>),
 }
 
 /// A persistent handle to a callback, kept from the native that was given
@@ -319,10 +321,10 @@ static OFF_THREAD: AtomicUsize = AtomicUsize::new(0);
 /// One reply counted in [`OFF_THREAD`] until it is dropped: answered, or
 /// let go unanswered by a launcher that broke its word, which still has the
 /// loop free to end.
-struct OffThread;
+pub(crate) struct OffThread;
 
 impl OffThread {
-    fn begin() -> OffThread {
+    pub(crate) fn begin() -> OffThread {
         OFF_THREAD.fetch_add(1, Ordering::AcqRel);
         OffThread
     }
@@ -444,13 +446,21 @@ pub unsafe fn deliver_replies() -> Result<(), String> {
                     args3[2] = error_string(e);
                     None
                 }
+                ReplyArg::BytesOrError(_) => None,
             };
-            let result = match one {
-                Some(a) => {
+            let result = match (&r.arg, one) {
+                (ReplyArg::BytesOrError(read), _) => {
+                    let mut two = match read {
+                        Ok(bytes) => [args::new_u8s(bytes), args::null()],
+                        Err(e) => [args::null(), error_string(e)],
+                    };
+                    sys::Dart_InvokeClosure(callback, 2, two.as_mut_ptr())
+                }
+                (_, Some(a)) => {
                     let mut a = [a];
                     sys::Dart_InvokeClosure(callback, 1, a.as_mut_ptr())
                 }
-                None => sys::Dart_InvokeClosure(callback, 3, args3.as_mut_ptr()),
+                (_, None) => sys::Dart_InvokeClosure(callback, 3, args3.as_mut_ptr()),
             };
             sys::Dart_DeletePersistentHandle(r.callback.0);
             if sys::Dart_IsError(result) && first_error.is_none() {

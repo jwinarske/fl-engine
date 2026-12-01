@@ -639,6 +639,7 @@ dependencies = [
  "fl-text",
  "i_overlay",
  "naga",
+ "png",
  "rustix",
  "trybuild",
 ]

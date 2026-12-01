@@ -20,6 +20,10 @@ struct Entry {
     image: Image,
     size: Extent2D,
     bytes: u64,
+    /// A snapshot that could not be drawn, kept as one transparent texel.
+    failed: bool,
+    /// What its texels are held as: what a readback finds.
+    format: PixelFormat,
 }
 
 /// The device's copies of the images frames draw.
@@ -162,6 +166,8 @@ impl GpuImages {
                 image,
                 size,
                 bytes,
+                failed: false,
+                format: PixelFormat::Rgba8Unorm,
             },
         );
         Ok(())
@@ -184,6 +190,7 @@ impl GpuImages {
         ctx: &mut Context,
         data: &Arc<ImageData>,
         image: Image,
+        format: PixelFormat,
         bytes: u64,
     ) {
         let k = key(data);
@@ -197,8 +204,50 @@ impl GpuImages {
                 image,
                 size: Extent2D::new(data.width, data.height),
                 bytes,
+                failed: false,
+                format,
             },
         );
+    }
+
+    /// `data`'s texels read back from the device, and how they are laid
+    /// out: for `Image.toByteData`. Its first level, at the size it was
+    /// drawn or uploaded at, which is `data`'s unless a snapshot was larger
+    /// than the device's largest texture.
+    pub(crate) fn read(
+        &mut self,
+        ctx: &mut Context,
+        data: &Arc<ImageData>,
+    ) -> Result<(Vec<u8>, fl_ui::Texels), RasterError> {
+        let e = self
+            .map
+            .get_mut(&key(data))
+            .filter(|e| e.data.strong_count() > 0)
+            .ok_or_else(|| RasterError::Unsupported("an image not on the device".into()))?;
+        if e.failed {
+            return Err(RasterError::Unsupported(
+                "a snapshot that could not be drawn".into(),
+            ));
+        }
+        let extent = e.image.extent();
+        if extent != Extent2D::new(data.width, data.height) {
+            return Err(RasterError::Unsupported(format!(
+                "a {}x{} snapshot drawn at {}x{}, the device's largest texture",
+                data.width, data.height, extent.width, extent.height
+            )));
+        }
+        let layout = match e.format {
+            PixelFormat::Rgba8Unorm => fl_ui::Texels::Rgba8,
+            PixelFormat::Bgra8Unorm => fl_ui::Texels::Bgra8,
+            PixelFormat::Rgba32Float => fl_ui::Texels::Rgba32Float,
+            PixelFormat::R32Float => fl_ui::Texels::R32Float,
+            other => {
+                return Err(RasterError::Unsupported(format!(
+                    "reading back an image held as {other:?}"
+                )))
+            }
+        };
+        Ok((ctx.read_image(&mut e.image)?, layout))
     }
 
     /// Keeps a snapshot that could not be drawn as one transparent texel,
@@ -214,7 +263,10 @@ impl GpuImages {
             ctx.destroy_image(image);
             return Err(e.into());
         }
-        self.insert_drawn(ctx, data, image, 4);
+        self.insert_drawn(ctx, data, image, PixelFormat::Rgba8Unorm, 4);
+        if let Some(e) = self.map.get_mut(&key(data)) {
+            e.failed = true;
+        }
         Ok(())
     }
 
