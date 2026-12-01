@@ -713,7 +713,8 @@ fn images_matches_its_golden() {
 /// What the images app prints: each source decoded to its size, a resize
 /// at decode, raw pixels, and the refusals of brief M3 §15 with their
 /// reasons: data no decoder reads, a header over the pixel limit, a file
-/// cut short. Then the rest of the image natives, toByteData refused.
+/// cut short. Then the rest of the image natives, toByteData read from the
+/// decoded pixels, this run having no raster thread.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn images_decode_and_refuse_what_they_should() {
@@ -737,7 +738,7 @@ garbage: Exception: Invalid image data
 bomb: Exception: a 65535x65535 image is over the 67108864-pixel limit
 truncated: Exception: Invalid image data: png: unexpected end of file
 descriptor: 8x8 bpp=4 repeat=0 ColorSpace.sRGB
-toByteData: Exception: Image.toByteData is not supported by fl-engine yet
+toByteData: done
 badge.png: cached
 "
     );
@@ -1021,7 +1022,7 @@ const NOT_YET: &[(&str, &str)] = &[
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn every_native_is_called_by_an_app() {
-    let runs: [(&str, &[&str]); 26] = [
+    let runs: [(&str, &[&str]); 27] = [
         ("colored_box", &[]),
         ("shapes", &["--frames", "1"]),
         ("material", &[]),
@@ -1046,6 +1047,10 @@ fn every_native_is_called_by_an_app() {
         ("fragment_images", &["1600x1200@2", "--frames", "1"]),
         ("fragment_wide", &["1600x1200@2", "--frames", "1"]),
         ("to_image", &["1600x1200@2", "--frames", "1"]),
+        (
+            "to_byte_data",
+            &["64x64", "--frames", "1", "--png", "/dev/null"],
+        ),
         ("shader_filters", &["1600x1200@2", "--frames", "1"]),
         ("matrix_filters", &["1600x1200@2", "--frames", "1"]),
     ];
@@ -1998,6 +2003,62 @@ fn a_pushed_page_draws_every_frame_of_its_transition() {
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn to_image_matches_its_golden() {
     matches_golden_at("to_image", (1600, 1200), 2);
+}
+
+/// `Image.toByteData` in each `ImageByteFormat` (the toImage plan's step
+/// 3), of a decoded image, a snapshot from `toImageSync` and one from
+/// `toImage`, and a float snapshot, against what the stock engine's
+/// flutter_tester reads from the same images (test/to_byte_data.txt). Each
+/// byte within one level and each float within 0.01: the snapshot's
+/// translucent texels are rounded by two rasterizers. A PNG is compared by
+/// what it decodes to, encoders differing in their bytes.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn to_byte_data_matches_the_stock_engine() {
+    let app = build_app("to_byte_data");
+    let png = common::out_dir().join("apps/to_byte_data.png");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "64x64".as_ref(),
+        "--frames".as_ref(),
+        "1".as_ref(),
+        "--png".as_ref(),
+        png.as_os_str(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let ours: Vec<&str> = out
+        .lines()
+        .filter(|l| !l.starts_with("frame ") && !l.starts_with("time: "))
+        .collect();
+    let expected =
+        std::fs::read_to_string(repo().join("apps/to_byte_data/test/to_byte_data.txt")).unwrap();
+    let theirs: Vec<&str> = expected.lines().collect();
+    assert_eq!(ours.len(), theirs.len(), "ours:\n{out}");
+    for (a, b) in ours.iter().zip(&theirs) {
+        let (name_a, values_a) = a.split_once(": ").unwrap_or((a, ""));
+        let (name_b, values_b) = b.split_once(": ").unwrap_or((b, ""));
+        assert_eq!(name_a, name_b);
+        if name_a.ends_with("size") {
+            assert_eq!(values_a, values_b, "{name_a}");
+            continue;
+        }
+        let parse = |s: &str| -> Vec<f64> { s.split(' ').map(|v| v.parse().unwrap()).collect() };
+        let (va, vb) = (parse(values_a), parse(values_b));
+        assert_eq!(va.len(), vb.len(), "{name_a}");
+        let within = if name_a.contains("Extended") {
+            0.01
+        } else {
+            1.0
+        };
+        for (i, (x, y)) in va.iter().zip(&vb).enumerate() {
+            assert!(
+                (x - y).abs() <= within,
+                "{name_a}, value {i}: ours {x}, theirs {y}\n  ours:   {values_a}\n  theirs: {values_b}"
+            );
+        }
+    }
 }
 
 /// Frames after the first (exit criterion 3): the ticker asks for each,

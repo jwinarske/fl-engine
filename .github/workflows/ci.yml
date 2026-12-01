@@ -200,7 +200,7 @@ jobs:
       # the framework sees, and scroll's where each scroll leaves its list.
       - name: Goldens
         run: |
-          for app in shapes material natives images shadows metrics breaks text counter gif gradients fragment_shader fragment_images fragment_wide to_image shader_filters matrix_filters keys text_field pointer scroll; do
+          for app in shapes material natives images shadows metrics breaks text counter gif gradients fragment_shader fragment_images fragment_wide to_image to_byte_data shader_filters matrix_filters keys text_field pointer scroll; do
             (cd "apps/$app" && "$FLUTTER_ROOT/bin/flutter" test --enable-impeller)
           done
       - name: Apps

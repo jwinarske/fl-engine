@@ -643,6 +643,7 @@ fn app_once(
     // Decoded images go to the device as they arrive, not with the frame.
     if let Some(r) = raster {
         fl_ui::set_image_sink(r.uploader());
+        fl_ui::set_readback_sink(r.reader());
         // An external texture's frame, or its unregistering, wakes the
         // raster thread, which draws the last scene that showed one again.
         fl_ui::texture::set_texture_wake(Some(Box::new(r.texture_waker())));
@@ -738,6 +739,7 @@ fn app_once(
     // them is what lets `finish` have the thread to itself.
     fl_ui::set_frame_sink(|_| {});
     fl_ui::clear_image_sink();
+    fl_ui::clear_readback_sink();
     fl_ui::texture::set_texture_wake(None);
     let report = report?;
     let count = *rendered.lock().unwrap_or_else(|e| e.into_inner());

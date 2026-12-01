@@ -1,0 +1,11 @@
+name: to_byte_data
+description: fl-engine test program. Image.toByteData in each ImageByteFormat, of a decoded image, a snapshot and a float snapshot, printed for comparison with the stock engine.
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

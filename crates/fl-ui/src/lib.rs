@@ -34,6 +34,7 @@ mod path;
 mod path_op;
 mod platform;
 pub mod pointer;
+mod readback;
 mod runtime_stage;
 mod semantics;
 mod snapshot;
@@ -69,6 +70,7 @@ pub use platform::{
     reset_performance_mode, set_device_pixel_ratio, set_frame_scheduler, set_frame_sink,
     set_reply_waker, set_response_sink, Frame,
 };
+pub use readback::{clear_readback_sink, convert, set_readback_sink, ByteFormat, Readback, Texels};
 pub use text::{load_font, set_style_report};
 pub use url_launcher::{set_url_launcher, Launched, UrlLauncher};
 pub use vertices::Vertices;
@@ -171,7 +173,7 @@ pub static NATIVES: &[Symbol] = &[
     fl_dart_ffi::symbol!("Codec::dispose", 1, image::codec_dispose),
     fl_dart_ffi::symbol!("Image::width", 1, image::image_width),
     fl_dart_ffi::symbol!("Image::height", 1, image::image_height),
-    fl_dart_ffi::symbol!("Image::toByteData", 3, image::image_to_byte_data),
+    fl_dart_ffi::symbol!("Image::toByteData", 3, readback::image_to_byte_data),
     fl_dart_ffi::symbol!("Image::dispose", 1, image::image_dispose),
     fl_dart_ffi::symbol!("Image::colorSpace", 1, image::image_color_space),
     fl_dart_ffi::symbol!("ImageShader::Create", 1, image::image_shader_create),
@@ -468,10 +470,6 @@ pub static STUBS: &[(&str, &str)] = &[
         "1: an animation's first frame only (M3 stage 7)",
     ),
     ("Codec::repetitionCount", "0: a still (M3 stage 7)"),
-    (
-        "Image::toByteData",
-        "an error, thrown: no GPU readback to Dart in M3",
-    ),
     ("Image::colorSpace", "0, sRGB: every image decodes to sRGB"),
 ];
 
