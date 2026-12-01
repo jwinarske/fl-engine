@@ -260,10 +260,12 @@ enum Stmt {
 
 fn statements(t: &[Tok], src: &Resolved) -> Result<Vec<Stmt>, Error> {
     let mut out = Vec::new();
-    let mut depth = 0i32;
+    // The brackets open, innermost last: a closing one must match it.
+    let mut open: Vec<&str> = Vec::new();
     let mut start = 0;
     let mut function = false;
     for (i, tok) in t.iter().enumerate() {
+        let depth = open.len();
         if tok.kind == Kind::Directive {
             if depth == 0 && i == start {
                 out.push(Stmt::Directive(i));
@@ -276,18 +278,22 @@ fn statements(t: &[Tok], src: &Resolved) -> Result<Vec<Stmt>, Error> {
                 if depth == 0 && tok.is("{") {
                     function = i > start && t[i - 1].is(")");
                 }
-                depth += 1;
+                open.push(tok.text.as_str());
             }
             "}" | ")" | "]" => {
-                depth -= 1;
-                if depth < 0 {
+                let opener = match tok.text.as_str() {
+                    "}" => "{",
+                    ")" => "(",
+                    _ => "[",
+                };
+                if open.pop() != Some(opener) {
                     return Err(Error(format!(
-                        "{}: error: unbalanced '{}'",
+                        "{}: error: {}",
                         src.locate(tok.line),
-                        tok.text
+                        crate::diagnostic::unexpected(&tok.text)
                     )));
                 }
-                if depth == 0 && tok.is("}") && function {
+                if open.is_empty() && tok.is("}") && function {
                     out.push(Stmt::Function(start, i + 1));
                     start = i + 1;
                     function = false;
@@ -302,8 +308,9 @@ fn statements(t: &[Tok], src: &Resolved) -> Result<Vec<Stmt>, Error> {
     }
     if start < t.len() {
         return Err(Error(format!(
-            "{}: error: the source ends inside a declaration",
-            src.locate(t[start].line)
+            "{}: error: {}",
+            src.end(),
+            crate::diagnostic::UNEXPECTED_END
         )));
     }
     Ok(out)

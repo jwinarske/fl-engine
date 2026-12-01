@@ -200,3 +200,125 @@ fn a_sampler_array_is_refused_with_why() {
     .unwrap();
     assert!(e.0.contains("one image per sampler2D uniform"), "{e}");
 }
+
+/// A mistake in the GLSL is reported as impellerc reports it: the target,
+/// the input and the count of errors, then each in glslang's words.
+#[test]
+fn an_error_is_reported_in_impellerc_s_form() {
+    let e = compile_source(
+        "undeclared.frag",
+        "#version 460 core\nout vec4 c;\nvoid main() { c = vec4(uMissing); }\n",
+    )
+    .err()
+    .unwrap();
+    let lines: Vec<&str> = e.0.lines().collect();
+    assert_eq!(
+        lines[0], "Compilation failed for target: RuntimeStageVulkan",
+        "{e}"
+    );
+    assert!(
+        lines[1].ends_with(
+            "undeclared.frag\": GLSL to SPIRV failed; Compilation error. 1 error(s) and 0 \
+             warning(s)."
+        ),
+        "{e}"
+    );
+    assert!(
+        lines[2].ends_with("undeclared.frag:3: error: 'uMissing' : undeclared identifier"),
+        "{e}"
+    );
+}
+
+/// What naga's validator refuses is reported at the statement's line, with
+/// the types glslang would name, not as naga's dump of its own arenas.
+#[test]
+fn a_type_mismatch_names_its_line_and_types() {
+    let e = compile_source(
+        "mismatch.frag",
+        "#version 460 core\nout vec4 c;\nvoid main() {\n  c = vec3(1.0);\n}\n",
+    )
+    .err()
+    .unwrap();
+    assert!(
+        e.0.contains(
+            "mismatch.frag:4: error: 'assign' :  cannot convert from '3-component vector of \
+             float' to '4-component vector of float'"
+        ),
+        "{e}"
+    );
+    assert!(!e.0.contains("naga::"), "{e}");
+    let e = compile_source(
+        "operands.frag",
+        "#version 460 core\nout vec4 c;\nvoid main() { c = vec4(1.0) * mat3(1.0); }\n",
+    )
+    .err()
+    .unwrap();
+    assert!(
+        e.0.contains(
+            "operands.frag:3: error: '*' :  wrong operand types: no operation '*' exists that \
+             takes a left-hand operand of type '4-component vector of float' and a right \
+             operand of type '3X3 matrix of float'"
+        ),
+        "{e}"
+    );
+}
+
+/// glslang's syntax errors: the token it did not expect, a closing bracket
+/// that closes nothing among them, and a source that ends too soon, at the
+/// line after its last.
+#[test]
+fn a_syntax_error_names_the_token() {
+    let e = compile_source(
+        "semi.frag",
+        "#version 460 core\nout vec4 c;\nvoid main() { c = vec4(1.0) foo; }\n",
+    )
+    .err()
+    .unwrap();
+    assert!(
+        e.0.contains("semi.frag:3: error: '' :  syntax error, unexpected IDENTIFIER, expecting"),
+        "{e}"
+    );
+    let e = compile_source(
+        "paren.frag",
+        "#version 460 core\nout vec4 c;\nvoid main() { c = vec4(1.0)); }\n",
+    )
+    .err()
+    .unwrap();
+    assert!(
+        e.0.contains("paren.frag:3: error: '' :  syntax error, unexpected RIGHT_PAREN"),
+        "{e}"
+    );
+    let e = compile_source(
+        "end.frag",
+        "#version 460 core\nout vec4 c;\nvoid main() { c = vec4(1.0);\n",
+    )
+    .err()
+    .unwrap();
+    assert!(
+        e.0.contains("end.frag:4: error: '' :  syntax error, unexpected end of file"),
+        "{e}"
+    );
+}
+
+/// impellerc's words for an input it cannot read and a shader with no
+/// `main()`, which glslang finds at link and so gives no line.
+#[test]
+fn an_unreadable_input_and_a_missing_main_are_impellerc_s() {
+    let e = fl_shader::compile(Path::new("no/such/shader.frag"), &includes())
+        .err()
+        .unwrap();
+    assert_eq!(e.0, "Could not open input file.");
+    let e = compile_source(
+        "nomain.frag",
+        "#version 460 core\nout vec4 c;\nvoid other() { c = vec4(1.0); }\n",
+    )
+    .err()
+    .unwrap();
+    assert!(
+        e.0.contains(
+            "nomain.frag: error: Linking fragment stage: Missing entry point: Each stage \
+             requires one entry point"
+        ),
+        "{e}"
+    );
+}

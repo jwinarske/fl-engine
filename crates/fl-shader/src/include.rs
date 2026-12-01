@@ -36,11 +36,24 @@ impl Resolved {
             None => self.files[0].display().to_string(),
         }
     }
+
+    /// `file:line` for the end of the input, where glslang reports a source
+    /// that ends too soon: the line after its last.
+    pub(crate) fn end(&self) -> String {
+        let last = self
+            .origins
+            .iter()
+            .rev()
+            .find(|(file, _)| *file == 0)
+            .map_or(0, |&(_, at)| at);
+        format!("{}:{}", self.files[0].display(), last + 1)
+    }
 }
 
 pub(crate) fn resolve(input: &Path, includes: &[PathBuf]) -> Result<Resolved, Error> {
+    // impellerc's words, which name no file: it is the one given.
     let text = std::fs::read_to_string(input)
-        .map_err(|e| Error(format!("{}: could not read it: {e}", input.display())))?;
+        .map_err(|_| Error(crate::diagnostic::OPEN_FAILED.to_owned()))?;
     let mut out = Resolved {
         text: String::new(),
         origins: Vec::new(),
@@ -83,8 +96,9 @@ fn append(
                 }
                 let (path, name) = find(requested, includes).ok_or_else(|| {
                     Error(format!(
-                        "{}:{at}: error: included file \"{requested}\" not found",
-                        out.files[file].display()
+                        "{}:{at}: error: {}",
+                        out.files[file].display(),
+                        crate::diagnostic::include_not_found(requested)
                     ))
                 })?;
                 let body = std::fs::read_to_string(&path)

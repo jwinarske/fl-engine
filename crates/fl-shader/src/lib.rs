@@ -25,6 +25,7 @@
 //! and the license is `LICENSES/LICENSE-flutter` at the repository's root.
 //! So are the shaders of the test corpus and `shader_lib/`.
 
+mod diagnostic;
 mod include;
 pub mod iplr;
 mod reflect;
@@ -84,8 +85,18 @@ pub fn entry_point_name(input: &Path) -> String {
 /// Compiles the fragment shader at `input`, resolving `#include` against
 /// the working directory and then `includes`, as impellerc does.
 pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
-    let src = include::resolve(input, includes)?;
-    let rw = rewrite::rewrite(&src)?;
+    // impellerc reports each mistake in the GLSL under one header, as
+    // glslang counts them; what it refuses after, under another.
+    let glsl = |lines: &[&str]| Error(diagnostic::compile_failed(input, lines));
+    let framed = |e: Error| glsl(&e.0.lines().collect::<Vec<_>>());
+    let src = include::resolve(input, includes).map_err(|e| {
+        if e.0 == diagnostic::OPEN_FAILED {
+            e
+        } else {
+            framed(e)
+        }
+    })?;
+    let rw = rewrite::rewrite(&src).map_err(framed)?;
 
     let options = naga::front::glsl::Options::from(naga::ShaderStage::Fragment);
     let mut module = naga::front::glsl::Frontend::default()
@@ -95,19 +106,24 @@ pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
                 .errors
                 .iter()
                 .map(|err| {
+                    let message = diagnostic::front(&err.kind);
+                    // A link error, which glslang gives no line.
+                    if message == diagnostic::MISSING_ENTRY_POINT {
+                        return format!("{}: error: {message}", input.display());
+                    }
                     let line = err.meta.location(&rw.source).line_number as usize;
                     let at = src.locate(line.saturating_sub(rewrite::LINE_OFFSET));
-                    format!("{at}: error: {}", err.kind)
+                    format!("{at}: error: {message}")
                 })
                 .collect();
-            Error(lines.join("\n"))
+            glsl(&lines.iter().map(String::as_str).collect::<Vec<_>>())
         })?;
 
     let size = reflect::block_size(&module);
     if size > MAX_UNIFORM_BUFFER_SIZE {
-        return Err(Error(format!(
-            "{}: Uniform buffer size exceeds max ({MAX_UNIFORM_BUFFER_SIZE}): {size}",
-            input.display()
+        return Err(Error(diagnostic::failed(
+            input,
+            &format!("Uniform buffer size exceeds max ({MAX_UNIFORM_BUFFER_SIZE}): {size}"),
         )));
     }
 
@@ -118,10 +134,11 @@ pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
         .filter(|e| e.stage == naga::ShaderStage::Fragment)
         .count();
     if fragments != 1 || module.entry_points.len() != 1 {
-        return Err(Error(format!(
-            "{}: error: a fragment shader needs one main()",
-            input.display()
-        )));
+        return Err(glsl(&[&format!(
+            "{}: error: {}",
+            input.display(),
+            diagnostic::MISSING_ENTRY_POINT
+        )]));
     }
     module.entry_points[0].name = entry.clone();
 
@@ -131,11 +148,12 @@ pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
     )
     .validate(&module)
     .map_err(|e| {
-        Error(format!(
-            "{}: error: {}",
-            input.display(),
-            e.emit_to_string(&rw.source).trim()
-        ))
+        let (line, message) = diagnostic::validation(&module, &e, &rw.source);
+        let at = line.map_or_else(
+            || input.display().to_string(),
+            |line| src.locate(line.saturating_sub(rewrite::LINE_OFFSET)),
+        );
+        glsl(&[&format!("{at}: error: {message}")])
     })?;
 
     let spv_options = naga::back::spv::Options {
@@ -148,12 +166,15 @@ pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
         entry_point: entry.clone(),
     };
     let words = naga::back::spv::write_vec(&module, &info, &spv_options, Some(&pipeline))
-        .map_err(|e| Error(format!("{}: error: writing SPIR-V: {e}", input.display())))?;
+        .map_err(|e| Error(diagnostic::failed(input, &format!("writing SPIR-V: {e}"))))?;
     let wanted: Vec<u32> = rw.samplers.iter().map(|s| s.binding).collect();
-    let words = spirv::interface(&words, &wanted)?;
+    let words =
+        spirv::interface(&words, &wanted).map_err(|e| Error(diagnostic::failed(input, &e.0)))?;
     let spirv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
 
-    let uniforms = reflect::uniforms(&module, &rw)?;
+    // impellerc's reflector logs why, then says it has no stage to write.
+    let uniforms = reflect::uniforms(&module, &rw)
+        .map_err(|e| Error(format!("{}\nRuntime stage information was nil.", e.0)))?;
 
     let mut warnings = Vec::new();
     let original = std::fs::read_to_string(input).unwrap_or_default();
