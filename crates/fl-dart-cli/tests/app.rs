@@ -1951,8 +1951,8 @@ fn keys_need_the_kms_feature() {
 /// A page pushed with the default route, whose Linux transition snapshots
 /// both pages through `OffsetLayer.toImageSync`, as an app's first push
 /// does: no native it calls is missing, and every frame of the transition
-/// draws, where before `Scene::toImageSync` it threw and drew nothing. 40
-/// frames at 100 Hz are 400 ms, past the transition's 300.
+/// draws, where before `Scene::toImageSync` it threw and drew nothing. Up
+/// to 40 frames at 100 Hz are 400 ms, past the transition's 300.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn a_pushed_page_draws_every_frame_of_its_transition() {
@@ -1981,7 +1981,10 @@ fn a_pushed_page_draws_every_frame_of_its_transition() {
         })
         .map(|n| n.parse().unwrap())
         .collect();
-    assert!(draws.len() >= 30, "{out}");
+    // The transition runs on the clock, so how many frames it takes is the
+    // build's speed: 28 under JIT in CI where AOT drew 40. Several is what
+    // says the transition was drawn frame by frame rather than skipped.
+    assert!(draws.len() >= 10, "{out}");
     assert!(
         draws.iter().all(|&n| n > 0),
         "a frame drew nothing: {draws:?}"
