@@ -17,6 +17,7 @@
 //! program cannot be loaded, 255 when it throws or the VM fails.
 
 mod ffi;
+mod stop;
 
 use std::process::ExitCode;
 
@@ -648,6 +649,8 @@ fn app_once(
         fl_ui::texture::set_texture_wake(Some(Box::new(r.texture_waker())));
     }
     let wake = fl_shell::Wake::default();
+    // Held to the end of the run: a signal before then ends the loop.
+    let _stop = stop::on_signal(&wake);
     let mut cfg = fl_shell::isolate_config(path, &wake);
     cfg.native_assets = Some(Arc::clone(native_assets));
     if !echo {

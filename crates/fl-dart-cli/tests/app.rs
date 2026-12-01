@@ -2000,6 +2000,43 @@ fn to_image_matches_its_golden() {
     matches_golden_at("to_image", (1600, 1200), 2);
 }
 
+/// SIGTERM ends a run as its own end does: the ticker, which animates
+/// until stopped, exits with success and prints its `--times` report, where
+/// the signal used to end the process with nothing printed. On a board this
+/// is how a run on the display is stopped and timed.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn a_signal_ends_a_run_with_its_report() {
+    let app = build_app("ticker");
+    let png = common::out_dir().join("apps/ticker-signaled.png");
+    let child = common::fl_dart_cmd()
+        .args([
+            "run-app".as_ref(),
+            app.as_os_str(),
+            "200x100".as_ref(),
+            "--png".as_ref(),
+            png.as_os_str(),
+            "--times".as_ref(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let o = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{o:?}");
+    assert!(err.contains("fl-dart: signaled; ending the run"), "{err}");
+    assert!(out.contains("\nbuild: frames="), "{out}");
+    assert!(out.contains("\nraster: frames="), "{out}");
+}
+
 /// Frames after the first (exit criterion 3): the ticker asks for each,
 /// each is begun at a vsync tick, and the animation runs on those ticks'
 /// times. 30 frames: the warm-up frame, then 29 at vsync.
