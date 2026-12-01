@@ -177,6 +177,33 @@ impl Device {
         self.images.upload(&mut self.ctx, image)
     }
 
+    /// `image`'s texels, read back from the device: drawn first if it is a
+    /// snapshot not drawn yet, uploaded if it is a decoded image not yet
+    /// up. The target's frames are settled by the caller, so nothing here
+    /// waits for one.
+    fn read_back(
+        &mut self,
+        image: &Arc<ImageData>,
+        format: PixelFormat,
+    ) -> Result<(Vec<u8>, fl_ui::Texels), RasterError> {
+        let Device {
+            ctx,
+            images,
+            glyphs,
+            ..
+        } = self;
+        draw_snapshots(
+            ctx,
+            images,
+            glyphs,
+            format,
+            &[Arc::clone(image)],
+            &mut || Ok(()),
+        )?;
+        images.upload(ctx, image)?;
+        images.read(ctx, image)
+    }
+
     /// Destroys the images of external textures unregistered since the last
     /// frame and tells their producers; the frames drawing from them must be
     /// done first.
@@ -840,7 +867,7 @@ fn draw_snapshots(
             Snapshot::Failed(why) => Err(RasterError::Unsupported(why)),
         };
         match drawn {
-            Ok((image, bytes)) => images.insert_drawn(ctx, &data, image, bytes),
+            Ok((image, format, bytes)) => images.insert_drawn(ctx, &data, image, format, bytes),
             Err(e) => {
                 eprintln!(
                     "fl-raster: a {}x{} snapshot draws as nothing: {e}",
@@ -875,7 +902,7 @@ fn draw_snapshot(
     data: &Arc<ImageData>,
     scene: &Arc<Scene>,
     settle: &mut dyn FnMut() -> Result<(), RasterError>,
-) -> Result<(emblema::Image, u64), RasterError> {
+) -> Result<(emblema::Image, PixelFormat, u64), RasterError> {
     let format = snapshot_format(data.format, target);
     if let Some(support) = ctx.capabilities().float32(format) {
         if !support.render {
@@ -918,7 +945,7 @@ fn draw_snapshot(
         return Err(e);
     }
     let bytes = u64::from(size.0) * u64::from(size.1) * u64::from(format.bytes_per_pixel());
-    Ok((surface.into_image(), bytes))
+    Ok((surface.into_image(), format, bytes))
 }
 
 /// Every image `scene`'s pictures draw, into `out`.
@@ -1038,6 +1065,9 @@ pub struct RasterThread {
 enum Work {
     Scene(Arc<Scene>),
     Upload(Arc<ImageData>),
+    /// `Image.toByteData`: the image put on the device if it is not, and
+    /// read back.
+    Readback(fl_ui::Readback),
     /// The last scene once more: what the target showed is gone.
     Again,
     /// An external texture marked a frame or was unregistered: the last
@@ -1265,6 +1295,18 @@ impl RasterThread {
         }
     }
 
+    /// What reads an image back for `Image.toByteData`: for
+    /// [`fl_ui::set_readback_sink`]. Never waits; a readback the thread is
+    /// gone for answers with why when it is dropped.
+    pub fn reader(&self) -> impl Fn(fl_ui::Readback) + Send + 'static {
+        let tx = self.tx.clone();
+        move |readback| {
+            if let Some(tx) = &tx {
+                let _ = tx.send(Work::Readback(readback));
+            }
+        }
+    }
+
     /// What has the last scene drawn again, where the target is one that
     /// can lose what it shows: a display, when its session comes back from
     /// a switch of terminals, and the app has nothing new to draw. Never
@@ -1437,6 +1479,19 @@ fn raster_main<T: Target>(
                     target.settle();
                     let _ = target.device().upload(&image);
                 }
+                continue;
+            }
+            Work::Readback(readback) => {
+                // Settled first: what it draws or uploads can free a dead
+                // image a frame is still drawing from, and nothing it reads
+                // may still be being written.
+                target.settle();
+                let format = target.format();
+                let read = target
+                    .device()
+                    .read_back(&readback.image, format)
+                    .map_err(|e| e.to_string());
+                readback.answer(read);
                 continue;
             }
         };
@@ -3236,6 +3291,41 @@ mod tests {
             assert_eq!(pixel(&pixels, 16, 4, 8)[3], 0, "drawn as nothing");
         }
         assert_eq!(pixel(&pixels, 16, 12, 8)[3], 0);
+    }
+
+    /// `Image.toByteData`'s read: a decoded image comes back as the pixels
+    /// it was decoded with, from the first level of its mip chain; a
+    /// snapshot no frame has drawn is drawn to be read; one that could not
+    /// be drawn says so.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn an_image_reads_back_as_it_was_uploaded_or_drawn() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let format = target.format();
+        let pixels: Vec<u8> = (0..8 * 4 * 4).map(|i| (i * 7 % 251) as u8).collect();
+        let decoded = Arc::new(ImageData::new(8, 4, pixels.clone()));
+        let (read, layout) = target.device.read_back(&decoded, format).unwrap();
+        assert_eq!(layout, fl_ui::Texels::Rgba8);
+        assert_eq!(read, pixels, "the decoded image");
+
+        let snapshot = Arc::new(ImageData::snapshot(
+            16,
+            16,
+            TexelFormat::Rgba8,
+            Snapshot::Scene(scene_of(half_red())),
+        ));
+        let (read, _) = target.device.read_back(&snapshot, format).unwrap();
+        assert_eq!(pixel(&read, 16, 4, 8), [255, 0, 0, 255]);
+        assert_eq!(pixel(&read, 16, 12, 8), [0, 0, 0, 0]);
+
+        let failed = Arc::new(ImageData::snapshot(
+            4,
+            4,
+            TexelFormat::Rgba8,
+            Snapshot::Failed("refused".into()),
+        ));
+        let e = target.device.read_back(&failed, format).unwrap_err();
+        assert!(e.to_string().contains("could not be drawn"), "{e}");
     }
 
     /// The pass's buffers made while the app is idle are the ones its frames

@@ -157,6 +157,15 @@ pub unsafe fn new_f32s(values: &[f32]) -> sys::Dart_Handle {
     unsafe { new_typed(sys::Dart_TypedData_Type::Dart_TypedData_kFloat32, values) }
 }
 
+/// A new `Uint8List` holding `bytes`; as [`new_f32s`].
+///
+/// # Safety
+/// As [`new_f32s`].
+pub unsafe fn new_u8s(bytes: &[u8]) -> sys::Dart_Handle {
+    // SAFETY: per this function's contract.
+    unsafe { new_typed(sys::Dart_TypedData_Type::Dart_TypedData_kUint8, bytes) }
+}
+
 /// A new `Float64List` holding `values`; as [`new_f32s`].
 ///
 /// # Safety

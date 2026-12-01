@@ -107,6 +107,15 @@ impl ImageData {
         self.is_snapshot
     }
 
+    /// A copy of the pixels while they are still here: before the raster
+    /// thread has taken them, or in a run with none.
+    pub(crate) fn pixels(&self) -> Option<Vec<u8>> {
+        self.pixels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// The pixels, once: the uploader's. `None` once taken, and for a
     /// snapshot.
     pub fn take_pixels(&self) -> Option<Vec<u8>> {
@@ -702,17 +711,6 @@ pub(crate) extern "C" fn image_height(i: *mut c_void) -> i32 {
 /// `Int32 Function(Pointer<Void>)`: 0, sRGB.
 pub(crate) extern "C" fn image_color_space(_i: *mut c_void) -> i32 {
     0
-}
-
-/// `Handle Function(Pointer<Void>, Int32 format, Handle callback)`: an
-/// error, thrown by dart:ui. GPU readback to Dart is not in M3 (brief §1).
-pub(crate) extern "C" fn image_to_byte_data(
-    _i: *mut c_void,
-    _format: i32,
-    _callback: sys::Dart_Handle,
-) -> sys::Dart_Handle {
-    // SAFETY: a Handle-result native: isolate current, scope open.
-    unsafe { error("Image.toByteData is not supported by fl-engine yet") }
 }
 
 /// `Void Function(Pointer<Void>)`.

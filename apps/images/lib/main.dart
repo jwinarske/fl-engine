@@ -40,7 +40,7 @@ Future<void> main() async {
   await refused('truncated', png.buffer.asUint8List(0, 40));
   // The rest of the image natives (criterion 5): a descriptor's bytes per
   // pixel, a codec's repetition count, an image's color space,
-  // toByteData's refusal, and each kind disposed.
+  // toByteData, and each kind disposed.
   final checker = await rootBundle.load('assets/checker.png');
   final buffer = await ui.ImmutableBuffer.fromUint8List(checker.buffer.asUint8List());
   final descriptor = await ui.ImageDescriptor.encoded(buffer);
