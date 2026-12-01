@@ -238,6 +238,7 @@ impl Frames {
             height: h,
             pixels,
             duration_ms: u32::from(delay) * 10,
+            layout: crate::Layout::Rgba8,
         })
     }
 
@@ -285,6 +286,7 @@ impl Frames {
             height: h,
             pixels,
             duration_ms,
+            layout: crate::Layout::Rgba8,
         })
     }
 }

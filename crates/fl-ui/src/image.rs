@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use fl_dart_ffi::{args, guard, peer, sys};
-use fl_image::{Done, Frames, Job, Limits, Raw, Source, Worker};
+use fl_image::{Done, Frames, Job, Layout, Limits, Raw, RawPixels, Source, Worker};
 
 use crate::buffer::Buffer;
 use crate::platform::{queue_persistent, queue_reply, wake_for_replies, Persistent, ReplyArg};
@@ -79,10 +79,15 @@ pub enum Snapshot {
 
 impl ImageData {
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> ImageData {
+        ImageData::with_format(width, height, TexelFormat::Rgba8, pixels)
+    }
+
+    /// Decoded pixels laid out as `format` says.
+    pub fn with_format(width: u32, height: u32, format: TexelFormat, pixels: Vec<u8>) -> ImageData {
         ImageData {
             width,
             height,
-            format: TexelFormat::Rgba8,
+            format,
             pixels: Mutex::new(Some(pixels)),
             snapshot: Mutex::new(None),
             is_snapshot: false,
@@ -271,7 +276,12 @@ pub(crate) fn take_done() {
         };
         let state = match d.result {
             Ok(f) => {
-                let image = Arc::new(ImageData::new(f.width, f.height, f.pixels));
+                let format = match f.layout {
+                    Layout::Rgba8 => TexelFormat::Rgba8,
+                    Layout::Rgba32Float => TexelFormat::Rgba32Float,
+                    Layout::R32Float => TexelFormat::R32Float,
+                };
+                let image = Arc::new(ImageData::with_format(f.width, f.height, format, f.pixels));
                 if let Some(sink) = SINK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     sink(Arc::clone(&image));
                 }
@@ -383,18 +393,19 @@ pub(crate) extern "C" fn descriptor_init_raw(
                 .and_then(|f| peer::with::<Buffer, _>(f, |b| Arc::clone(&b.0)))
                 .unwrap_or_else(|| Arc::from(&[][..]));
             let (w, h) = (width.max(0) as u32, height.max(0) as u32);
-            let row = if row_bytes < 0 {
-                w as usize * 4
-            } else {
-                row_bytes as usize
+            // A format dart:ui does not have is refused when decoded, by a
+            // row no width fits.
+            let pixels = RawPixels::of(format);
+            let row = match (pixels, row_bytes) {
+                (None, _) => 0,
+                (Some(p), r) if r < 0 => w as usize * p.bytes(),
+                (Some(_), r) => r as usize,
             };
-            // rgba8888 and bgra8888; the float formats are refused when
-            // decoded, by a width no row can hold.
             let raw = Raw {
                 width: w,
                 height: h,
-                row_bytes: if format <= 1 { row } else { 0 },
-                bgra: format == 1,
+                row_bytes: row,
+                pixels: pixels.unwrap_or(RawPixels::Rgba8888),
             };
             let d = Descriptor {
                 bytes,
@@ -425,10 +436,20 @@ pub(crate) extern "C" fn descriptor_height(d: *mut c_void) -> i32 {
     })
 }
 
-/// `Int32 Function(Pointer<Void>)`, a leaf call: 4, RGBA8, what every
-/// image here decodes to.
-pub(crate) extern "C" fn descriptor_bytes_per_pixel(_d: *mut c_void) -> i32 {
-    4
+/// `Int32 Function(Pointer<Void>)`, a leaf call: the bytes a source pixel
+/// takes, 16 for `rgbaFloat32`; 4 for every encoded image, which decodes
+/// to RGBA8.
+pub(crate) extern "C" fn descriptor_bytes_per_pixel(d: *mut c_void) -> i32 {
+    // SAFETY: d is the receiver's native field.
+    guard(4, || {
+        unsafe {
+            peer::with::<Descriptor, _>(d, |d| match &d.source {
+                Source::Raw(raw) => raw.pixels.bytes() as i32,
+                _ => 4,
+            })
+        }
+        .unwrap_or(4)
+    })
 }
 
 /// `Void Function(Pointer<Void>)`.
@@ -468,6 +489,8 @@ struct CodecInner {
     bytes: Arc<[u8]>,
     source: Source,
     target: (u32, u32),
+    /// A float `TargetPixelFormat`'s layout; `None` for `dontCare`.
+    layout: Option<Layout>,
     /// An animation's frames, shared with the worker's jobs.
     frames: Option<Arc<Mutex<Frames>>>,
     frame_count: u32,
@@ -477,13 +500,14 @@ struct CodecInner {
 
 /// `Void Function(Pointer<Void> descriptor, Handle outCodec, Int32
 /// targetWidth, Int32 targetHeight, Int32 targetFormat)`. The target format
-/// is not kept: every frame is RGBA8.
+/// is `TargetPixelFormat`'s index: `rgbaFloat32` and `rFloat32` decode to
+/// float frames, and `dontCare` to RGBA8.
 pub(crate) extern "C" fn descriptor_instantiate_codec(
     d: *mut c_void,
     out_codec: sys::Dart_Handle,
     target_width: i32,
     target_height: i32,
-    _format: i32,
+    target_format: i32,
 ) {
     guard((), || {
         // SAFETY: d is the receiver's native field.
@@ -497,6 +521,11 @@ pub(crate) extern "C" fn descriptor_instantiate_codec(
             bytes,
             source,
             target: (target_width.max(0) as u32, target_height.max(0) as u32),
+            layout: match target_format {
+                1 => Some(Layout::Rgba32Float),
+                2 => Some(Layout::R32Float),
+                _ => None,
+            },
             frames: None,
             frame_count: 1,
             repetition_count: 0,
@@ -624,6 +653,7 @@ unsafe fn submit(
         bytes: Arc::clone(&codec.bytes),
         source,
         target: Some(codec.target).filter(|(w, h)| *w > 0 && *h > 0),
+        layout: codec.layout,
         limits: limits(),
     };
     // Registered before the job can finish, so its result always finds

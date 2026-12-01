@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use fl_dart_ffi::{args, guard, sys};
 
-use crate::image::{image_of, ImageData};
+use crate::image::{image_of, ImageData, TexelFormat};
 use crate::platform::{
     generation, queue_persistent_in, wake_for_replies, OffThread, Persistent, ReplyArg,
 };
@@ -135,6 +135,11 @@ pub fn convert(
             texels.len(),
             n * per
         ));
+    }
+    // Impeller's encoder has no color type for one float channel, and says
+    // so for every format; an app reads the same here.
+    if layout == Texels::R32Float {
+        return Err("Failed to get color type from pixel format.".into());
     }
     if format == ByteFormat::RawUnmodified {
         return Ok(texels.to_vec());
@@ -253,7 +258,14 @@ pub(crate) extern "C" fn image_to_byte_data(
                     let read = readback
                         .image
                         .pixels()
-                        .map(|p| (p, Texels::Rgba8))
+                        .map(|p| {
+                            let layout = match readback.image.format {
+                                TexelFormat::Rgba8 => Texels::Rgba8,
+                                TexelFormat::Rgba32Float => Texels::Rgba32Float,
+                                TexelFormat::R32Float => Texels::R32Float,
+                            };
+                            (p, layout)
+                        })
                         .ok_or_else(|| {
                             "fl-engine draws no frames in this run, so this image cannot be \
                              read back"
@@ -301,22 +313,19 @@ mod tests {
         }
     }
 
-    /// A single-channel float image reads as red, opaque; values past one
-    /// clamp in the 8-bit formats and stay in the float one.
+    /// A single-channel float image is refused as Impeller's encoder
+    /// refuses it, whatever the format.
     #[test]
-    fn a_single_channel_float_reads_as_opaque_red() {
+    fn a_single_channel_float_is_refused_as_impeller_refuses_it() {
         let texels = 2.5f32.to_le_bytes();
-        let rgba = convert(&texels, Texels::R32Float, 1, 1, ByteFormat::RawRgba).unwrap();
-        assert_eq!(rgba, [255, 0, 0, 255]);
-        let extended = convert(
-            &texels,
-            Texels::R32Float,
-            1,
-            1,
-            ByteFormat::RawExtendedRgba128,
-        )
-        .unwrap();
-        assert_eq!(f32::from_le_bytes(extended[0..4].try_into().unwrap()), 2.5);
+        for format in [
+            ByteFormat::RawRgba,
+            ByteFormat::RawUnmodified,
+            ByteFormat::Png,
+        ] {
+            let e = convert(&texels, Texels::R32Float, 1, 1, format).unwrap_err();
+            assert_eq!(e, "Failed to get color type from pixel format.");
+        }
     }
 
     /// A PNG decodes back to the straight pixels it was made from.
