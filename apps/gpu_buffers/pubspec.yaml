@@ -1,0 +1,10 @@
+name: gpu_buffers
+description: fl-engine test program. Flutter GPU's device buffers made, written and refused, on the UI thread and off it.
+publish_to: none
+environment:
+  sdk: ^3.14.0
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_gpu:
+    sdk: flutter

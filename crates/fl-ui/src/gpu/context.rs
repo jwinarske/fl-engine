@@ -51,6 +51,10 @@ pub struct GpuDevice {
     pub texture_arrays: bool,
     /// The most anisotropy a sampler can ask for; 1 is none.
     pub max_sampler_anisotropy: u32,
+    /// The most bytes an application's buffers may hold at once. A buffer
+    /// that would take them past it is refused when it is made, where the
+    /// device would be asked for memory it may not have.
+    pub buffer_budget: u64,
 }
 
 impl GpuDevice {
@@ -112,6 +116,16 @@ impl GpuDevice {
 /// The context's peer: the device it was made for.
 struct Context(Arc<GpuDevice>);
 
+/// The device of the context whose peer `raw` is, for a native that is
+/// handed the context to make something with.
+///
+/// # Safety
+/// `raw` is the `Pointer<Void>` the VM passed for a `GpuContext`.
+pub(super) unsafe fn device_of(raw: *mut c_void) -> Option<Arc<GpuDevice>> {
+    // SAFETY: per this function's contract.
+    unsafe { peer::with::<Context, _>(raw, |c| Arc::clone(&c.0)) }
+}
+
 /// # Safety
 /// `raw` is the `Pointer<Void>` the VM passed for a `GpuContext`.
 unsafe fn with<R>(raw: *mut c_void, default: R, f: impl FnOnce(&GpuDevice) -> R) -> R {
@@ -130,10 +144,19 @@ pub extern "C" fn InternalFlutterGpu_Context_InitializeDefault(
 ) -> sys::Dart_Handle {
     // SAFETY: a Handle-parameter native: isolate current, scope open.
     guard(unsafe { args::null() }, || unsafe {
-        let Some(device) = super::device() else {
-            return string(
-                "Flutter GPU needs a Vulkan device, and this run has none to draw with.",
-            );
+        let device = match super::device() {
+            Ok(device) => device,
+            Err(super::NoDevice::None) => {
+                return string(
+                    "Flutter GPU needs a Vulkan device, and this run has none to draw with.",
+                );
+            }
+            Err(super::NoDevice::OffTheUiThread) => {
+                return string(
+                    "Flutter GPU is used from the root isolate, and this is another: what it \
+                     made would reach the device out of order with what the root isolate makes.",
+                );
+            }
         };
         match peer::attach(wrapper, Context(device), 0) {
             Ok(()) => args::null(),
@@ -284,6 +307,7 @@ mod tests {
             offscreen_msaa: true,
             texture_arrays: false,
             max_sampler_anisotropy: 1,
+            buffer_budget: 1 << 20,
         }
     }
 
