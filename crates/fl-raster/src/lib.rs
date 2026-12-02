@@ -76,6 +76,8 @@ struct Device {
     ctx: Context,
     images: GpuImages,
     glyphs: Glyphs,
+    /// What Flutter GPU has made.
+    gpu: gpu::Resources,
     width: u32,
     height: u32,
     stages: Stages,
@@ -168,6 +170,7 @@ impl Device {
             ctx: Context::with_memory(BackendPreference::Vulkan, blocks)?,
             images: GpuImages::default(),
             glyphs: Glyphs::default(),
+            gpu: gpu::Resources::default(),
             width: 0,
             height: 0,
             stages: Stages::default(),
@@ -310,6 +313,7 @@ impl Device {
     fn clear(&mut self) {
         self.images.clear(&mut self.ctx);
         self.glyphs.clear(&mut self.ctx);
+        self.gpu.clear(&mut self.ctx);
     }
 }
 
@@ -1076,6 +1080,9 @@ enum Work {
     /// `Image.toByteData`: the image put on the device if it is not, and
     /// read back.
     Readback(fl_ui::Readback),
+    /// Something Flutter GPU made, wrote or let go of, in the order the
+    /// application did.
+    Gpu(fl_ui::gpu::Command),
     /// The last scene once more: what the target showed is gone.
     Again,
     /// An external texture marked a frame or was unregistered: the last
@@ -1136,6 +1143,9 @@ pub struct Rastered {
     /// referenced, and their bytes.
     pub gpu_images: usize,
     pub gpu_bytes: u64,
+    /// Flutter GPU's buffers on the device when the thread finished: those
+    /// whose objects the application still holds.
+    pub gpu_buffers: usize,
     /// The glyph atlas at the end: its side, glyphs, the placements kept
     /// for them, and its writes to the device.
     pub atlas_side: u32,
@@ -1307,6 +1317,17 @@ impl RasterThread {
             if let Some(tx) = &tx {
                 let _ = tx.send(Work::Upload(image));
             }
+        }
+    }
+
+    /// What carries out what Flutter GPU makes and writes: for
+    /// `fl_ui::gpu::set_sink`. Never waits; false once the thread has gone.
+    pub fn gpu_sink(&self) -> impl Fn(fl_ui::gpu::Command) -> bool + Send + Sync + 'static {
+        let tx = Mutex::new(self.tx.clone());
+        move |command| {
+            let tx = tx.lock().unwrap_or_else(|e| e.into_inner());
+            tx.as_ref()
+                .is_some_and(|tx| tx.send(Work::Gpu(command)).is_ok())
         }
     }
 
@@ -1499,6 +1520,16 @@ fn raster_main<T: Target>(
                 }
                 continue;
             }
+            Work::Gpu(command) => {
+                // After a failure the device is not asked for more; what
+                // the application made is let go of all the same.
+                let destroys = matches!(command, fl_ui::gpu::Command::DestroyBuffer { .. });
+                if r.error.is_none() || destroys {
+                    let Device { ctx, gpu, .. } = target.device();
+                    gpu.apply(ctx, command);
+                }
+                continue;
+            }
             Work::Readback(readback) => {
                 // Settled first: what it draws or uploads can free a dead
                 // image a frame is still drawing from, and nothing it reads
@@ -1564,6 +1595,7 @@ fn raster_main<T: Target>(
     d.images.sweep(&mut d.ctx);
     r.gpu_images = d.images.len();
     r.gpu_bytes = d.images.bytes();
+    r.gpu_buffers = d.gpu.buffers();
     r.atlas_side = d.glyphs.atlas().size();
     r.atlas_glyphs = d.glyphs.atlas().len();
     r.atlas_placements = d.glyphs.placements();
@@ -3280,6 +3312,84 @@ mod tests {
 
     /// A float snapshot is drawn in its own format and sampled into the
     /// frame's: half red in `Rgba32Float`, drawn as half red.
+    /// Flutter GPU's commands are carried out in the order they are sent: a
+    /// buffer holds what it was made with and then what was written into
+    /// it, a write to one that was never made is nothing, one the device
+    /// refuses is said of its id and does not stop the next, and a buffer
+    /// destroyed is gone.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn flutter_gpu_s_commands_make_write_and_destroy_buffers() {
+        use fl_ui::gpu::Command;
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        gpu.apply(
+            ctx,
+            Command::CreateBuffer {
+                id: 7,
+                size: 8,
+                host_visible: true,
+                bytes: Some(vec![1, 2, 3, 4]),
+            },
+        );
+        assert_eq!(
+            gpu.read_buffer(ctx, 7).as_deref().map(|b| &b[..4]),
+            Some(&[1, 2, 3, 4][..])
+        );
+        gpu.apply(
+            ctx,
+            Command::WriteBuffer {
+                id: 7,
+                offset: 2,
+                bytes: vec![9, 9, 9, 9, 9, 9],
+            },
+        );
+        assert_eq!(
+            gpu.read_buffer(ctx, 7).as_deref(),
+            Some(&[1, 2, 9, 9, 9, 9, 9, 9][..])
+        );
+        // One never made: nothing, and nothing said of it.
+        gpu.apply(
+            ctx,
+            Command::WriteBuffer {
+                id: 8,
+                offset: 0,
+                bytes: vec![1],
+            },
+        );
+        // One the device refuses, which the UI thread would have: past its
+        // end. Said of the buffer, which holds what it held.
+        gpu.apply(
+            ctx,
+            Command::WriteBuffer {
+                id: 7,
+                offset: 7,
+                bytes: vec![5, 5],
+            },
+        );
+        assert_eq!(
+            gpu.read_buffer(ctx, 7).as_deref(),
+            Some(&[1, 2, 9, 9, 9, 9, 9, 9][..])
+        );
+        // A private one, which nothing here writes: the application makes
+        // one holding bytes only as a host-visible one.
+        gpu.apply(
+            ctx,
+            Command::CreateBuffer {
+                id: 9,
+                size: 4,
+                host_visible: false,
+                bytes: None,
+            },
+        );
+        assert_eq!(gpu.buffers(), 2);
+        gpu.apply(ctx, Command::DestroyBuffer { id: 7 });
+        gpu.apply(ctx, Command::DestroyBuffer { id: 7 });
+        assert_eq!(gpu.buffers(), 1);
+        assert!(gpu.read_buffer(ctx, 7).is_none());
+        // The rest goes with the target.
+    }
+
     #[test]
     #[ignore = "app lane: needs a Vulkan driver"]
     fn a_float_snapshot_is_drawn_and_sampled() {

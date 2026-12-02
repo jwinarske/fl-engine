@@ -848,6 +848,89 @@ fn flutter_gpu_s_context_answers_for_the_device() {
     assert_eq!(answer("written"), "0");
 }
 
+/// Flutter GPU's device buffers, each call's answer: made in both storage
+/// modes and from bytes; written inside the buffer and refused, whole, past
+/// its end; no buffer of no bytes, of more than one may be, or past what
+/// they may hold together; the library's own host buffer over them; and no
+/// context in an isolate `compute` spawns, where these natives are found
+/// and dart:ui's are not.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn flutter_gpu_makes_writes_and_refuses_buffers() {
+    let app = build_app("gpu_buffers");
+    let png = common::out_dir().join("apps/gpu_buffers.png");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "64x64".as_ref(),
+        "--png".as_ref(),
+        png.as_os_str(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let (log, _frames) = out.split_once("frame 1:").unwrap_or((&out, ""));
+    assert_eq!(
+        log,
+        "\
+hostVisible: true 64
+withCopy: true 16 hostVisible
+devicePrivate: true 32
+write at 0: true
+write to the end: true
+write past the end: false
+write of nothing: true
+write to devicePrivate: Exception: DeviceBuffer.overwrite can only be used with DeviceBuffers \
+         that are host visible
+flush: done
+0 bytes: Exception: DeviceBuffer creation failed
+257 MiB: Exception: DeviceBuffer creation failed
+16 MiB buffers before one is refused: 3 (Exception: DeviceBuffer creation failed)
+hostBuffer: 24 bytes at 0
+another isolate: Exception: Flutter GPU is used from the root isolate, and this is another: \
+         what it made would reach the device out of order with what the root isolate makes.
+"
+    );
+    // Nothing the device was asked for was refused by it: the UI thread
+    // refused what it should have first.
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!err.contains("fl-raster: Flutter GPU"), "{err}");
+}
+
+/// What an app's buffers held is given back with the app: run and ended
+/// three times in one process, with one raster thread, nothing of Flutter
+/// GPU's is left on the device or counted against its budget, 48 MiB of
+/// buffers a run among it.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn flutter_gpu_s_buffers_go_with_the_app() {
+    let app = build_app("gpu_buffers");
+    let o = common::fl_dart(&[
+        "app-cycle".as_ref(),
+        app.as_os_str(),
+        "3".as_ref(),
+        "64x64".as_ref(),
+        "--png".as_ref(),
+        "/dev/null".as_ref(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("cycles=3 "))
+        .unwrap_or_else(|| panic!("no report in:\n{out}"));
+    assert!(line.contains(" gpu_buffers=0 "), "{line}");
+    assert!(line.contains(" gpu_buffer_kb=0 "), "{line}");
+    // Each run was refused its fourth 16 MiB buffer and none its third: the
+    // budget one run took was there for the next.
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(
+        err.matches("a 16777216-byte buffer is past what Flutter GPU's buffers may hold")
+            .count(),
+        3,
+        "{err}"
+    );
+}
+
 /// A run that draws nothing has no device, and the context says so in the
 /// exception `gpu.gpuContext` throws, as the engine does where Flutter GPU
 /// is not enabled. The app goes on without it.

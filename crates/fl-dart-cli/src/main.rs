@@ -382,7 +382,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     let mid = mid.unwrap_or(end);
     let gpu = finish_raster(raster, &app)?;
     println!(
-        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} {}",
+        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} {}",
         warm.0,
         mid.0,
         end.0,
@@ -397,6 +397,8 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         fl_dart_vm::live_persistent_handles(),
         gpu.gpu_images,
         gpu.gpu_bytes / 1024,
+        gpu.gpu_buffers,
+        fl_ui::gpu::held_bytes() / 1024,
         gpu.atlas_side,
         gpu.atlas_glyphs,
         gpu.atlas_placements,
@@ -647,6 +649,7 @@ fn app_once(
         fl_ui::set_readback_sink(r.reader());
         // What Flutter GPU's context says of the device it would draw with.
         fl_ui::gpu::set_device(r.gpu_device());
+        fl_ui::gpu::set_sink(Some(Box::new(r.gpu_sink())));
         // An external texture's frame, or its unregistering, wakes the
         // raster thread, which draws the last scene that showed one again.
         fl_ui::texture::set_texture_wake(Some(Box::new(r.texture_waker())));
@@ -746,6 +749,7 @@ fn app_once(
     fl_ui::clear_image_sink();
     fl_ui::clear_readback_sink();
     fl_ui::gpu::set_device(None);
+    fl_ui::gpu::set_sink(None);
     fl_ui::texture::set_texture_wake(None);
     let report = report?;
     let count = *rendered.lock().unwrap_or_else(|e| e.into_inner());
