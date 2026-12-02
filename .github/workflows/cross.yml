@@ -112,19 +112,16 @@ jobs:
           Architectures: ${{ matrix.deb }}
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
           EOF
-          # The runner takes its own packages from a mirror of Ubuntu's
-          # archive, and the target's come from ports. A library installed
-          # for both must be one version, so when the mirror falls behind
-          # ports nothing installs ("you have held broken packages"). That
-          # is how 2026-12-02's failures read: hours of them on the runners,
-          # while the same step in a container on Canonical's two archives
-          # installed. Both from Canonical, which publishes them together.
-          sudo sed -i -E 's#^URIs: https?://[^ ]*archive\.ubuntu\.com/ubuntu/?$#URIs: http://archive.ubuntu.com/ubuntu/#' /etc/apt/sources.list.d/ubuntu.sources
-          grep -H '^URIs:' /etc/apt/sources.list.d/*.sources
           sudo apt-get update -qq
           packages="pkg-config libseat-dev:${{ matrix.deb }} libinput-dev:${{ matrix.deb }} libudev-dev:${{ matrix.deb }} libxkbcommon-dev:${{ matrix.deb }}"
           # Quiet when it works; when it does not, why: the resolver's own
-          # account of which package it could not place.
+          # account of which package it could not place. On 2026-12-02 this
+          # failed on the runners for some two hours, for both targets, with
+          # "you have held broken packages" and nothing more, and then
+          # installed again with no change here. The same step in a container
+          # on Ubuntu's own archives installed when it was tried in between,
+          # which points at the runners; which package it was, nothing
+          # recorded.
           sudo apt-get install -y -qq $packages || {
             sudo apt-get install -s -o Debug::pkgProblemResolver=yes $packages || true
             exit 1
