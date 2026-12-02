@@ -1,8 +1,10 @@
 //! `DynamicLibrary.process()` resolves symbols with `dlsym` against the
 //! running executable, which only sees the executable's own symbols if they
 //! are in its dynamic symbol table. Executables do not export by default.
-//! Exported are the `fl_dart_*` FFI functions and the `FlutterDesktop*`
-//! C API a plugin's library calls (fl-ui's texture registrar) alone
+//! Exported are the `fl_dart_*` FFI functions, the `FlutterDesktop*`
+//! C API a plugin's library calls (fl-ui's texture registrar) and
+//! `package:flutter_gpu`'s `InternalFlutterGpu_*` natives, which the VM
+//! finds in the process as it does in the engine (fl-ui's `gpu`), alone
 //! (`--export-dynamic-symbol`, GNU ld 2.35 and lld), not every global
 //! symbol as `-rdynamic` exports them: an exported symbol is a root the
 //! linker's gc-sections keeps, so `-rdynamic` kept every library's public
@@ -29,6 +31,7 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=-Wl,--enable-new-dtags,-rpath,$ORIGIN/lib");
     println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=fl_dart_*");
     println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=FlutterDesktop*");
+    println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=InternalFlutterGpu_*");
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("riscv64") {
         println!("cargo:rustc-link-arg-bins=-Wl,--no-relax");
     }

@@ -1,0 +1,336 @@
+//! `GpuContext`: what the device can do, asked before anything is drawn.
+
+// The natives are named as the engine exports them.
+#![allow(non_snake_case)]
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use fl_dart_ffi::{args, guard, peer, sys};
+
+/// How many values `flutter_gpu`'s `PixelFormat` has, `unknown` included: a
+/// format is its index there, and 0 is `unknown`.
+pub const PIXEL_FORMATS: usize = 31;
+
+/// How many values `flutter_gpu`'s `TextureCompressionFamily` has: BC, ETC2,
+/// ASTC and HDR ASTC, in that order.
+pub const COMPRESSION_FAMILIES: usize = 4;
+
+// `PixelFormat`'s indices that are named here.
+const R8G8B8A8_UNORM: usize = 4;
+const S8_UINT: usize = 11;
+const D24_UNORM_S8_UINT: usize = 12;
+const D32_FLOAT_S8_UINT: usize = 13;
+const FIRST_COMPRESSED: usize = 14;
+
+/// What a device can do with one pixel format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FormatUses {
+    /// A shader can sample it.
+    pub sampled: bool,
+    /// A pass can draw into it: as color, or as depth and stencil for a
+    /// format that is one.
+    pub render_target: bool,
+}
+
+/// A device, as `flutter_gpu`'s context describes one. Taken on the raster
+/// thread from the device it made, and read on the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuDevice {
+    /// Each format's uses, at `flutter_gpu`'s index for it. Index 0,
+    /// `unknown`, has none.
+    pub formats: [FormatUses; PIXEL_FORMATS],
+    /// Whether every format of a compression family can be sampled, at
+    /// `TextureCompressionFamily`'s index.
+    pub compression: [bool; COMPRESSION_FAMILIES],
+    /// The alignment a uniform's offset in its buffer needs, in bytes.
+    pub minimum_uniform_byte_alignment: u32,
+    /// Whether a pass can draw into a four-sample attachment and resolve it.
+    pub offscreen_msaa: bool,
+    /// Whether a shader can sample a texture as an array of layers.
+    pub texture_arrays: bool,
+    /// The most anisotropy a sampler can ask for; 1 is none.
+    pub max_sampler_anisotropy: u32,
+}
+
+impl GpuDevice {
+    /// The format an offscreen color target is given unless one is named:
+    /// eight-bit RGBA, as Impeller's Vulkan backend answers, or `unknown`
+    /// on a device that cannot draw into it.
+    fn default_color_format(&self) -> usize {
+        if self.formats[R8G8B8A8_UNORM].render_target {
+            R8G8B8A8_UNORM
+        } else {
+            0
+        }
+    }
+
+    /// Impeller's order: 24-bit depth with stencil where the device draws
+    /// into it, 32-bit float depth with stencil otherwise.
+    fn default_depth_stencil_format(&self) -> usize {
+        [D24_UNORM_S8_UINT, D32_FLOAT_S8_UINT]
+            .into_iter()
+            .find(|&f| self.formats[f].render_target)
+            .unwrap_or(0)
+    }
+
+    /// Stencil alone where the device draws into it, and the depth and
+    /// stencil format otherwise.
+    fn default_stencil_format(&self) -> usize {
+        if self.formats[S8_UINT].render_target {
+            S8_UINT
+        } else {
+            self.default_depth_stencil_format()
+        }
+    }
+
+    /// Whether a texture of `format` can be made with these uses.
+    ///
+    /// Impeller answers yes for every format that is not compressed,
+    /// whatever the device says of it; this answers what the device says.
+    /// Nothing here lets a shader write a texture, so that use is refused.
+    fn supports_texture_format(
+        &self,
+        format: usize,
+        render_target: bool,
+        shader_read: bool,
+        shader_write: bool,
+    ) -> bool {
+        let Some(uses) = self.formats.get(format).filter(|_| format != 0) else {
+            return false;
+        };
+        if shader_write {
+            return false;
+        }
+        if format >= FIRST_COMPRESSED && (render_target || !shader_read) {
+            return false;
+        }
+        (!shader_read || uses.sampled) && (!render_target || uses.render_target)
+    }
+}
+
+/// The context's peer: the device it was made for.
+struct Context(Arc<GpuDevice>);
+
+/// # Safety
+/// `raw` is the `Pointer<Void>` the VM passed for a `GpuContext`.
+unsafe fn with<R>(raw: *mut c_void, default: R, f: impl FnOnce(&GpuDevice) -> R) -> R {
+    // SAFETY: per this function's contract.
+    unsafe { peer::with::<Context, R>(raw, |c| f(&c.0)) }.unwrap_or(default)
+}
+
+fn index(format: usize) -> i64 {
+    i64::try_from(format).unwrap_or(0)
+}
+
+/// `Handle Function(Handle)`: null, or why there is no context.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_InitializeDefault(
+    wrapper: sys::Dart_Handle,
+) -> sys::Dart_Handle {
+    // SAFETY: a Handle-parameter native: isolate current, scope open.
+    guard(unsafe { args::null() }, || unsafe {
+        let Some(device) = super::device() else {
+            return string(
+                "Flutter GPU needs a Vulkan device, and this run has none to draw with.",
+            );
+        };
+        match peer::attach(wrapper, Context(device), 0) {
+            Ok(()) => args::null(),
+            Err(e) => string(&format!("Flutter GPU context: {e}")),
+        }
+    })
+}
+
+/// # Safety
+/// The isolate is current with an API scope open.
+unsafe fn string(msg: &str) -> sys::Dart_Handle {
+    // SAFETY: per this function's contract.
+    unsafe { sys::Dart_NewStringFromUTF8(msg.as_ptr(), msg.len() as isize) }
+}
+
+/// `Int Function(Pointer<Void>)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_GetDefaultColorFormat(raw: *mut c_void) -> i64 {
+    // SAFETY: `raw` is the VM's pointer for the `GpuContext` argument.
+    guard(0, || unsafe {
+        with(raw, 0, |d| index(d.default_color_format()))
+    })
+}
+
+/// `Int Function(Pointer<Void>)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_GetDefaultStencilFormat(raw: *mut c_void) -> i64 {
+    // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
+    guard(0, || unsafe {
+        with(raw, 0, |d| index(d.default_stencil_format()))
+    })
+}
+
+/// `Int Function(Pointer<Void>)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_GetDefaultDepthStencilFormat(raw: *mut c_void) -> i64 {
+    // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
+    guard(0, || unsafe {
+        with(raw, 0, |d| index(d.default_depth_stencil_format()))
+    })
+}
+
+/// `Int Function(Pointer<Void>)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_GetMinimumUniformByteAlignment(
+    raw: *mut c_void,
+) -> i64 {
+    // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
+    guard(1, || unsafe {
+        with(raw, 1, |d| i64::from(d.minimum_uniform_byte_alignment))
+    })
+}
+
+/// `Bool Function(Pointer<Void>)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_GetSupportsOffscreenMSAA(raw: *mut c_void) -> bool {
+    // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
+    guard(false, || unsafe { with(raw, false, |d| d.offscreen_msaa) })
+}
+
+/// `Bool Function(Pointer<Void>)`. A pass draws into any level of a texture.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_GetSupportsFramebufferRenderMipmap(
+    raw: *mut c_void,
+) -> bool {
+    // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
+    guard(false, || unsafe { with(raw, false, |_| true) })
+}
+
+/// `Bool Function(Pointer<Void>)`. Each level of a texture is written on
+/// its own.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_GetSupportsManuallyMippedTextures(
+    raw: *mut c_void,
+) -> bool {
+    // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
+    guard(false, || unsafe { with(raw, false, |_| true) })
+}
+
+/// `Bool Function(Pointer<Void>)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_GetSupportsTextureArrays(raw: *mut c_void) -> bool {
+    // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
+    guard(false, || unsafe { with(raw, false, |d| d.texture_arrays) })
+}
+
+/// `Int Function(Pointer<Void>)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_GetMaxSamplerAnisotropy(raw: *mut c_void) -> i64 {
+    // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
+    guard(1, || unsafe {
+        with(raw, 1, |d| i64::from(d.max_sampler_anisotropy.max(1)))
+    })
+}
+
+/// `Bool Function(Pointer<Void>, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_SupportsTextureCompression(
+    raw: *mut c_void,
+    family: i64,
+) -> bool {
+    // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
+    guard(false, || unsafe {
+        with(raw, false, |d| {
+            usize::try_from(family)
+                .ok()
+                .and_then(|f| d.compression.get(f).copied())
+                .unwrap_or(false)
+        })
+    })
+}
+
+/// `Bool Function(Pointer<Void>, Int, Bool, Bool, Bool)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Context_SupportsTextureFormat(
+    raw: *mut c_void,
+    format: i64,
+    render_target: bool,
+    shader_read: bool,
+    shader_write: bool,
+) -> bool {
+    // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
+    guard(false, || unsafe {
+        with(raw, false, |d| {
+            usize::try_from(format).is_ok_and(|f| {
+                d.supports_texture_format(f, render_target, shader_read, shader_write)
+            })
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(render: &[usize], sample: &[usize]) -> GpuDevice {
+        let mut formats = [FormatUses::default(); PIXEL_FORMATS];
+        for &f in render {
+            formats[f].render_target = true;
+        }
+        for &f in sample {
+            formats[f].sampled = true;
+        }
+        GpuDevice {
+            formats,
+            compression: [false, true, false, false],
+            minimum_uniform_byte_alignment: 64,
+            offscreen_msaa: true,
+            texture_arrays: false,
+            max_sampler_anisotropy: 1,
+        }
+    }
+
+    /// Impeller's choices, in its order, and `unknown` where the device has
+    /// none of them: the Dart side indexes `PixelFormat.values` with the
+    /// answer, so it is always an index there.
+    #[test]
+    fn the_default_formats_are_impellers_where_the_device_has_them() {
+        let all = device(&[4, 11, 12, 13], &[4]);
+        assert_eq!(all.default_color_format(), 4);
+        assert_eq!(all.default_depth_stencil_format(), 12);
+        assert_eq!(all.default_stencil_format(), 11);
+
+        // A Raspberry Pi's V3D: no stencil alone, and no 24-bit depth with it.
+        let v3d = device(&[4, 13], &[4]);
+        assert_eq!(v3d.default_depth_stencil_format(), 13);
+        assert_eq!(v3d.default_stencil_format(), 13);
+
+        let none = device(&[], &[]);
+        assert_eq!(none.default_color_format(), 0);
+        assert_eq!(none.default_depth_stencil_format(), 0);
+        assert_eq!(none.default_stencil_format(), 0);
+    }
+
+    /// A format is supported for the uses the device has for it, and never
+    /// for a shader to write; a compressed one only to be sampled; and an
+    /// index that is no format, 0 among them, never.
+    #[test]
+    fn a_format_is_supported_for_what_the_device_does_with_it() {
+        let d = device(&[4, 13], &[4, 5, 22]);
+        assert!(d.supports_texture_format(4, true, true, false));
+        assert!(d.supports_texture_format(5, false, true, false));
+        assert!(
+            !d.supports_texture_format(5, true, true, false),
+            "no target"
+        );
+        assert!(d.supports_texture_format(13, true, false, false));
+        assert!(
+            !d.supports_texture_format(13, true, true, false),
+            "no sample"
+        );
+        assert!(!d.supports_texture_format(4, true, true, true), "write");
+        assert!(d.supports_texture_format(22, false, true, false));
+        assert!(!d.supports_texture_format(22, false, false, false));
+        assert!(!d.supports_texture_format(22, true, true, false));
+        assert!(!d.supports_texture_format(14, false, true, false));
+        assert!(!d.supports_texture_format(0, false, true, false));
+        assert!(!d.supports_texture_format(PIXEL_FORMATS, false, true, false));
+    }
+}

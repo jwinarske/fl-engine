@@ -32,6 +32,7 @@ use fl_ui::{
 
 pub mod compiled;
 mod glyphs;
+mod gpu;
 mod gradients;
 mod images;
 pub mod memory;
@@ -1060,6 +1061,13 @@ pub struct RasterThread {
     scenes: Arc<InFlight>,
     thread: Option<JoinHandle<Rastered>>,
     size: (u32, u32),
+    gpu: Option<fl_ui::gpu::GpuDevice>,
+}
+
+/// What the thread says of its target once it is made.
+struct Ready {
+    size: (u32, u32),
+    gpu: Option<fl_ui::gpu::GpuDevice>,
 }
 
 enum Work {
@@ -1208,7 +1216,7 @@ impl RasterThread {
         capture: Option<PathBuf>,
     ) -> Result<RasterThread, RasterError> {
         let (tx, rx) = mpsc::channel::<Work>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(u32, u32), RasterError>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<Ready, RasterError>>();
         let scenes = Arc::new(InFlight::default());
         let in_flight = Arc::clone(&scenes);
         let thread = std::thread::Builder::new()
@@ -1216,11 +1224,12 @@ impl RasterThread {
             .spawn(move || raster_main(make, capture.as_deref(), &rx, &ready_tx, &in_flight))
             .map_err(|e| RasterError::Unsupported(format!("raster thread: {e}")))?;
         match ready_rx.recv() {
-            Ok(Ok(size)) => Ok(RasterThread {
+            Ok(Ok(Ready { size, gpu })) => Ok(RasterThread {
                 tx: Some(tx),
                 scenes,
                 thread: Some(thread),
                 size,
+                gpu,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -1238,6 +1247,12 @@ impl RasterThread {
     /// The target's size in physical pixels.
     pub fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// The thread's device as Flutter GPU sees it, for
+    /// `fl_ui::gpu::set_device`: described once, when the device was made.
+    pub fn gpu_device(&self) -> Option<fl_ui::gpu::GpuDevice> {
+        self.gpu.clone()
     }
 
     /// Queues `scene` to be drawn; waits while one is already queued. False
@@ -1366,13 +1381,16 @@ fn raster_main<T: Target>(
     make: impl FnOnce() -> Result<T, RasterError>,
     capture: Option<&Path>,
     rx: &Receiver<Work>,
-    ready: &mpsc::Sender<Result<(u32, u32), RasterError>>,
+    ready: &mpsc::Sender<Result<Ready, RasterError>>,
     in_flight: &InFlight,
 ) -> Rastered {
     let mut target = match make() {
         Ok(mut t) => {
             let d = t.device();
-            let _ = ready.send(Ok((d.width, d.height)));
+            let _ = ready.send(Ok(Ready {
+                size: (d.width, d.height),
+                gpu: gpu::describe(&d.ctx),
+            }));
             t
         }
         Err(e) => {

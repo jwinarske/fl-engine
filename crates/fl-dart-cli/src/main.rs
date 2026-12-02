@@ -645,6 +645,8 @@ fn app_once(
     if let Some(r) = raster {
         fl_ui::set_image_sink(r.uploader());
         fl_ui::set_readback_sink(r.reader());
+        // What Flutter GPU's context says of the device it would draw with.
+        fl_ui::gpu::set_device(r.gpu_device());
         // An external texture's frame, or its unregistering, wakes the
         // raster thread, which draws the last scene that showed one again.
         fl_ui::texture::set_texture_wake(Some(Box::new(r.texture_waker())));
@@ -743,6 +745,7 @@ fn app_once(
     fl_ui::set_frame_sink(|_| {});
     fl_ui::clear_image_sink();
     fl_ui::clear_readback_sink();
+    fl_ui::gpu::set_device(None);
     fl_ui::texture::set_texture_wake(None);
     let report = report?;
     let count = *rendered.lock().unwrap_or_else(|e| e.into_inner());
