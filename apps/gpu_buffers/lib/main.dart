@@ -59,6 +59,19 @@ Future<void> main() async {
   });
   print('16 MiB buffers before one is refused: ${held.length} ($stopped)');
 
+  held.clear();
+  // Written faster than the device takes: each megabyte waits for room
+  // behind the ones before it, and none is dropped.
+  final gpu.DeviceBuffer big = context.createDeviceBuffer(gpu.StorageMode.hostVisible, 1 << 20);
+  final ByteData megabyte = bytes(1 << 20);
+  var sent = 0;
+  for (var i = 0; i < 200; i++) {
+    if (big.overwrite(megabyte)) {
+      sent++;
+    }
+  }
+  print('200 writes of a megabyte: $sent sent');
+
   // Flutter GPU's own host buffer, which is device buffers underneath.
   final gpu.HostBuffer host = context.createHostBuffer(blockLengthInBytes: 4096);
   final gpu.BufferView view = host.emplace(bytes(24));

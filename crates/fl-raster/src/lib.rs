@@ -1146,6 +1146,8 @@ pub struct Rastered {
     /// Flutter GPU's buffers on the device when the thread finished: those
     /// whose objects the application still holds.
     pub gpu_buffers: usize,
+    /// And its textures.
+    pub gpu_textures: usize,
     /// The glyph atlas at the end: its side, glyphs, the placements kept
     /// for them, and its writes to the device.
     pub atlas_side: u32,
@@ -1523,11 +1525,17 @@ fn raster_main<T: Target>(
             Work::Gpu(command) => {
                 // After a failure the device is not asked for more; what
                 // the application made is let go of all the same.
-                let destroys = matches!(command, fl_ui::gpu::Command::DestroyBuffer { .. });
-                if r.error.is_none() || destroys {
+                let (id, bytes) = (command.id(), command.bytes());
+                if r.error.is_none() || command.destroys() {
                     let Device { ctx, gpu, .. } = target.device();
                     gpu.apply(ctx, command);
+                } else {
+                    // Not made, or not written: said, so the application's
+                    // next use of it is refused and not taken as done.
+                    fl_ui::gpu::failed(id);
                 }
+                // Carried out or passed over, its bytes no longer wait.
+                fl_ui::gpu::carried_out(bytes);
                 continue;
             }
             Work::Readback(readback) => {
@@ -1596,6 +1604,7 @@ fn raster_main<T: Target>(
     r.gpu_images = d.images.len();
     r.gpu_bytes = d.images.bytes();
     r.gpu_buffers = d.gpu.buffers();
+    r.gpu_textures = d.gpu.textures();
     r.atlas_side = d.glyphs.atlas().size();
     r.atlas_glyphs = d.glyphs.atlas().len();
     r.atlas_placements = d.glyphs.placements();
@@ -3388,6 +3397,102 @@ mod tests {
         assert_eq!(gpu.buffers(), 1);
         assert!(gpu.read_buffer(ctx, 7).is_none());
         // The rest goes with the target.
+    }
+
+    /// A texture is made as it is described and holds what is written to
+    /// each level and face, and to no other; a write the device refuses is
+    /// said of it; and it is gone when it is destroyed.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn flutter_gpu_s_commands_make_write_and_destroy_textures() {
+        use fl_ui::gpu::{Command, TextureKind, TextureSpec, TextureStorage};
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        let spec = TextureSpec {
+            storage: TextureStorage::DevicePrivate,
+            // r8g8b8a8UNormInt
+            format: 4,
+            width: 4,
+            height: 2,
+            samples: 1,
+            kind: TextureKind::Texture2D,
+            render_target: false,
+            shader_read: true,
+            mip_levels: 2,
+        };
+        gpu.apply(ctx, Command::CreateTexture { id: 3, spec });
+        let level0: Vec<u8> = (0..32).collect();
+        let level1: Vec<u8> = (100..108).collect();
+        for (level, bytes) in [(0, &level0), (1, &level1)] {
+            gpu.apply(
+                ctx,
+                Command::WriteTexture {
+                    id: 3,
+                    level,
+                    slice: 0,
+                    bytes: bytes.clone(),
+                },
+            );
+        }
+        assert_eq!(gpu.read_texture(ctx, 3, 0, 0).as_ref(), Some(&level0));
+        assert_eq!(gpu.read_texture(ctx, 3, 1, 0).as_ref(), Some(&level1));
+        // Refused by the device, as the UI thread would have: a level's
+        // bytes are exactly its size. The level holds what it held.
+        gpu.apply(
+            ctx,
+            Command::WriteTexture {
+                id: 3,
+                level: 1,
+                slice: 0,
+                bytes: vec![0; 7],
+            },
+        );
+        assert_eq!(gpu.read_texture(ctx, 3, 1, 0).as_ref(), Some(&level1));
+
+        // A cube: each face its own.
+        let cube = TextureSpec {
+            width: 2,
+            height: 2,
+            mip_levels: 1,
+            kind: TextureKind::Cube,
+            ..spec
+        };
+        gpu.apply(ctx, Command::CreateTexture { id: 4, spec: cube });
+        for face in 0..6u8 {
+            gpu.apply(
+                ctx,
+                Command::WriteTexture {
+                    id: 4,
+                    level: 0,
+                    slice: u32::from(face),
+                    bytes: vec![face + 1; 16],
+                },
+            );
+        }
+        for face in 0..6u8 {
+            assert_eq!(
+                gpu.read_texture(ctx, 4, 0, u32::from(face)),
+                Some(vec![face + 1; 16]),
+                "face {face}"
+            );
+        }
+
+        // An attachment with four samples, which nothing writes.
+        let msaa = TextureSpec {
+            storage: TextureStorage::DeviceTransient,
+            samples: 4,
+            kind: TextureKind::Texture2DMultisample,
+            render_target: true,
+            shader_read: false,
+            mip_levels: 1,
+            ..spec
+        };
+        gpu.apply(ctx, Command::CreateTexture { id: 5, spec: msaa });
+        assert_eq!(gpu.textures(), 3);
+        gpu.apply(ctx, Command::DestroyTexture { id: 3 });
+        gpu.apply(ctx, Command::DestroyTexture { id: 3 });
+        assert_eq!(gpu.textures(), 2);
+        assert!(gpu.read_texture(ctx, 3, 0, 0).is_none());
     }
 
     #[test]

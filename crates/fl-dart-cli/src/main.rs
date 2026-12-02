@@ -382,7 +382,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     let mid = mid.unwrap_or(end);
     let gpu = finish_raster(raster, &app)?;
     println!(
-        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} {}",
+        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_queued_kb={} gpu_live={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} {}",
         warm.0,
         mid.0,
         end.0,
@@ -399,6 +399,10 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         gpu.gpu_bytes / 1024,
         gpu.gpu_buffers,
         fl_ui::gpu::held_bytes() / 1024,
+        gpu.gpu_textures,
+        fl_ui::gpu::held_texture_bytes() / 1024,
+        fl_ui::gpu::queued_bytes() / 1024,
+        fl_ui::gpu::live_resources(),
         gpu.atlas_side,
         gpu.atlas_glyphs,
         gpu.atlas_placements,

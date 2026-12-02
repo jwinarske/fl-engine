@@ -1,0 +1,10 @@
+name: gpu_textures
+description: fl-engine test program. Flutter GPU's textures made, written and refused.
+publish_to: none
+environment:
+  sdk: ^3.14.0
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_gpu:
+    sdk: flutter

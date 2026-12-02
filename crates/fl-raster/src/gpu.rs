@@ -4,10 +4,15 @@
 
 use std::collections::HashMap;
 
-use emblema::vulkan::gpu::{Buffer, PixelFormat, StorageMode};
+use emblema::vulkan::gpu::{
+    Buffer, PixelFormat, StorageMode, Texture, TextureDescriptor, TextureType,
+};
 use emblema::vulkan::VulkanContext;
 use emblema::Context;
-use fl_ui::gpu::{Command, FormatUses, GpuDevice, COMPRESSION_FAMILIES, PIXEL_FORMATS};
+use fl_ui::gpu::{
+    Command, FormatUses, GpuDevice, TextureKind, TextureSpec, TextureStorage, COMPRESSION_FAMILIES,
+    PIXEL_FORMATS,
+};
 
 /// The most bytes an application's buffers may hold at once, which the UI
 /// thread refuses a buffer past. A quarter of what emblema takes for images
@@ -15,6 +20,12 @@ use fl_ui::gpu::{Command, FormatUses, GpuDevice, COMPRESSION_FAMILIES, PIXEL_FOR
 /// megabytes, and a buffer made in a loop by mistake stops here and not at
 /// whatever the driver does when its memory is gone.
 const BUFFER_BUDGET: u64 = 64 << 20;
+
+/// The same for its textures. A 1920x1080 target of eight-bit color is
+/// 8 MiB, and with four samples and a depth and stencil attachment beside
+/// it 100 MiB, so this is a few passes' worth of full-screen targets with a
+/// scene's textures: what a board with a gigabyte for everything can give.
+const TEXTURE_BUDGET: u64 = 512 << 20;
 
 /// `flutter_gpu`'s compression families as ranges of its format indices, in
 /// `TextureCompressionFamily`'s order: BC, ETC2, ASTC, HDR ASTC.
@@ -59,6 +70,8 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         // No sampler here asks for any.
         max_sampler_anisotropy: 1,
         buffer_budget: BUFFER_BUDGET,
+        texture_budget: TEXTURE_BUDGET,
+        max_texture_size: caps.max_texture_size,
     })
 }
 
@@ -66,6 +79,7 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
 #[derive(Default)]
 pub(crate) struct Resources {
     buffers: HashMap<u64, Buffer>,
+    textures: HashMap<u64, Texture>,
     /// The first thing the device refused, said once.
     said: bool,
 }
@@ -103,6 +117,27 @@ impl Resources {
             Command::DestroyBuffer { id } => {
                 if let Some(buffer) = self.buffers.remove(&id) {
                     vulkan.gpu_destroy_buffer(buffer);
+                }
+                return;
+            }
+            Command::CreateTexture { id, spec } => (id, self.create_texture(vulkan, id, &spec)),
+            Command::WriteTexture {
+                id,
+                level,
+                slice,
+                bytes,
+            } => {
+                let done = match self.textures.get(&id) {
+                    Some(texture) => vulkan
+                        .gpu_write_texture(texture, level, slice, &bytes)
+                        .map_err(|e| format!("level {level} of a texture: {e}")),
+                    None => Ok(()),
+                };
+                (id, done)
+            }
+            Command::DestroyTexture { id } => {
+                if let Some(texture) = self.textures.remove(&id) {
+                    vulkan.gpu_destroy_texture(texture);
                 }
                 return;
             }
@@ -144,6 +179,68 @@ impl Resources {
         Ok(())
     }
 
+    fn create_texture(
+        &mut self,
+        vulkan: &mut VulkanContext,
+        id: u64,
+        spec: &TextureSpec,
+    ) -> Result<(), String> {
+        let what = || format!("a {}x{} texture", spec.width, spec.height);
+        let format = PixelFormat::from_index(spec.format)
+            .ok_or_else(|| format!("{}: format {} is none", what(), spec.format))?;
+        let desc = TextureDescriptor {
+            storage: match spec.storage {
+                TextureStorage::HostVisible => StorageMode::HostVisible,
+                TextureStorage::DevicePrivate => StorageMode::DevicePrivate,
+                TextureStorage::DeviceTransient => StorageMode::DeviceTransient,
+            },
+            format,
+            width: spec.width,
+            height: spec.height,
+            sample_count: spec.samples,
+            ty: match spec.kind {
+                TextureKind::Texture2D => TextureType::Texture2D,
+                TextureKind::Texture2DMultisample => TextureType::Texture2DMultisample,
+                TextureKind::Cube => TextureType::Cube,
+            },
+            render_target: spec.render_target,
+            shader_read: spec.shader_read,
+            shader_write: false,
+            mip_levels: spec.mip_levels,
+            layers: 1,
+        };
+        let texture = vulkan
+            .gpu_create_texture(&desc)
+            .map_err(|e| format!("{}: {e}", what()))?;
+        if let Some(old) = self.textures.insert(id, texture) {
+            vulkan.gpu_destroy_texture(old);
+        }
+        Ok(())
+    }
+
+    /// How many textures there are.
+    pub(crate) fn textures(&self) -> usize {
+        self.textures.len()
+    }
+
+    /// A level of a texture, for a test to read what a command wrote.
+    #[cfg(test)]
+    pub(crate) fn read_texture(
+        &self,
+        ctx: &mut Context,
+        id: u64,
+        level: u32,
+        slice: u32,
+    ) -> Option<Vec<u8>> {
+        #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
+        let vulkan = match ctx {
+            Context::Vulkan(vulkan) => vulkan,
+            _ => return None,
+        };
+        let texture = self.textures.get(&id)?;
+        vulkan.gpu_read_texture(texture, level, slice).ok()
+    }
+
     /// How many buffers there are: none, once the application's objects
     /// are collected.
     pub(crate) fn buffers(&self) -> usize {
@@ -171,6 +268,9 @@ impl Resources {
         };
         for (_, buffer) in self.buffers.drain() {
             vulkan.gpu_destroy_buffer(buffer);
+        }
+        for (_, texture) in self.textures.drain() {
+            vulkan.gpu_destroy_texture(texture);
         }
     }
 }
