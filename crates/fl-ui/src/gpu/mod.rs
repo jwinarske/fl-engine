@@ -33,8 +33,10 @@ use std::time::{Duration, Instant};
 use fl_dart_ffi::Symbol;
 
 mod buffer;
+pub mod bundle;
 mod context;
 mod format;
+mod shader;
 mod texture;
 
 pub use context::{FormatUses, GpuDevice, COMPRESSION_FAMILIES, PIXEL_FORMATS};
@@ -131,6 +133,56 @@ pub static NATIVES: &[Symbol] = &[
         "InternalFlutterGpu_Texture_Overwrite",
         5,
         texture::InternalFlutterGpu_Texture_Overwrite
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_ShaderLibrary_InitializeWithAsset",
+        2,
+        shader::InternalFlutterGpu_ShaderLibrary_InitializeWithAsset
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_ShaderLibrary_InitializeWithBytes",
+        2,
+        shader::InternalFlutterGpu_ShaderLibrary_InitializeWithBytes
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_ShaderLibrary_ReinitializeWithAsset",
+        2,
+        shader::InternalFlutterGpu_ShaderLibrary_ReinitializeWithAsset
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_ShaderLibrary_ReinitializeWithBytes",
+        2,
+        shader::InternalFlutterGpu_ShaderLibrary_ReinitializeWithBytes
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_ShaderLibrary_GetShader",
+        3,
+        shader::InternalFlutterGpu_ShaderLibrary_GetShader
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Shader_GetUniformStructSize",
+        2,
+        shader::InternalFlutterGpu_Shader_GetUniformStructSize
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Shader_GetUniformMemberOffset",
+        3,
+        shader::InternalFlutterGpu_Shader_GetUniformMemberOffset
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Shader_GetUniformStructIndex",
+        2,
+        shader::InternalFlutterGpu_Shader_GetUniformStructIndex
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Shader_GetUniformTextureIndex",
+        2,
+        shader::InternalFlutterGpu_Shader_GetUniformTextureIndex
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Shader_DebugIsDirty",
+        1,
+        shader::InternalFlutterGpu_Shader_DebugIsDirty
     ),
 ];
 

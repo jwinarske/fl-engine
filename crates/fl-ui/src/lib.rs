@@ -20,6 +20,7 @@ mod clipboard;
 mod color_filter;
 mod compositing;
 mod effect;
+mod flatbuffer;
 mod fragment;
 #[cfg(test)]
 mod fuzz;

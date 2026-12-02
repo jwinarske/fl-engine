@@ -1,0 +1,16 @@
+name: gpu_shaders
+description: fl-engine test program. A Flutter GPU shader bundle loaded from an asset and from bytes, and what its shaders say of their uniforms.
+publish_to: none
+environment:
+  sdk: ^3.14.0
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_gpu:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  assets:
+    - assets/

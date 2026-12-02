@@ -1,0 +1,19 @@
+vertex FrameInfo: 128 bytes mvp@0 color@64
+fragment FragInfo: 64 bytes tint@0 exposure@16 lights@32
+fragment FrameInfo: null bytes
+fragment FragInfo: 64 bytes mvp@null
+fragment base_color: null bytes
+unlit: true
+a shader it has not got: null
+the same shader twice: true
+dirty before a pipeline: true
+reread: null
+dirty after: true
+after FragInfo: 64 bytes
+reload: null
+reloaded fragment FragInfo: 128 bytes tint@0 warp@16 exposure@80 lights@null
+reloaded, the slot held: 128 bytes exposure@80
+reloaded vertex FrameInfo: 128 bytes mvp@0 color@64
+reloaded, the same shader: true
+reloaded, a new shader: true
+reloaded, dirty: true true
