@@ -3564,8 +3564,9 @@ mod tests {
     #[ignore = "app lane: needs a Vulkan driver"]
     fn flutter_gpu_s_passes_draw_what_they_record() {
         use fl_ui::gpu::{
-            ColorTarget, Command, Draw, DrawState, Pass, PipelineSpec, Sampler, TextureBinding,
-            TextureKind, TextureSpec, TextureStorage, UniformBinding, VertexBinding, Viewport,
+            ColorTarget, Command, Draw, DrawState, Pass, PipelineSpec, Sampler, Step,
+            TextureBinding, TextureKind, TextureSpec, TextureStorage, UniformBinding,
+            VertexBinding, Viewport,
         };
         const SIDE: u32 = 16;
         const RED: [u8; 4] = [255, 0, 0, 255];
@@ -3779,17 +3780,17 @@ mod tests {
         gpu.apply(
             ctx,
             Command::Submit {
-                passes: vec![
-                    Pass {
+                steps: vec![
+                    Step::Pass(Pass {
                         colors: vec![over(1, [0.0, 0.0, 1.0, 1.0])],
                         depth_stencil: None,
                         draws: vec![half_red.clone()],
-                    },
-                    Pass {
+                    }),
+                    Step::Pass(Pass {
                         colors: vec![over(2, [0.0, 1.0, 0.0, 1.0])],
                         depth_stencil: None,
                         draws: vec![copy.clone()],
-                    },
+                    }),
                 ],
                 done: None,
             },
@@ -3811,13 +3812,13 @@ mod tests {
         gpu.apply(
             ctx,
             Command::Submit {
-                passes: vec![
-                    Pass {
+                steps: vec![
+                    Step::Pass(Pass {
                         colors: vec![over(2, [0.0, 1.0, 0.0, 1.0])],
                         depth_stencil: None,
                         draws: Vec::new(),
-                    },
-                    Pass {
+                    }),
+                    Step::Pass(Pass {
                         colors: vec![over(1, [0.0, 1.0, 0.0, 1.0])],
                         depth_stencil: None,
                         draws: vec![Draw {
@@ -3828,7 +3829,7 @@ mod tests {
                             }],
                             ..half_red.clone()
                         }],
-                    },
+                    }),
                 ],
                 done: None,
             },
@@ -3854,11 +3855,11 @@ mod tests {
             gpu.apply(
                 ctx,
                 Command::Submit {
-                    passes: vec![Pass {
+                    steps: vec![Step::Pass(Pass {
                         colors: vec![over(2, [0.0, 1.0, 0.0, 1.0])],
                         depth_stencil: None,
                         draws: vec![copy.clone()],
-                    }],
+                    })],
                     done: None,
                 },
             );
@@ -3867,13 +3868,75 @@ mod tests {
         gpu.apply(
             ctx,
             Command::Submit {
-                passes: Vec::new(),
+                steps: Vec::new(),
                 done: Some(u64::MAX),
             },
         );
         assert_eq!(gpu.unfinished(), 0);
         let pixels = gpu.read_texture(ctx, 2, 0, 0).unwrap();
         assert_eq!(pixel(&pixels, SIDE, 8, 2), RED);
+
+        // Copies in their place among passes: bytes into a texture, a pass
+        // that samples that texture into another, and that one into a
+        // buffer, all in one submission. A copy leaves what it wrote as a
+        // draw after it needs it.
+        use fl_ui::gpu::{GpuCopy, Region};
+        let whole = Region {
+            x: 0,
+            y: 0,
+            width: SIDE,
+            height: SIDE,
+            level: 0,
+            slice: 0,
+        };
+        let sampled_only = TextureSpec {
+            render_target: false,
+            ..spec
+        };
+        gpu.apply(
+            ctx,
+            Command::CreateTexture {
+                id: 5,
+                spec: sampled_only,
+            },
+        );
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        let texels = (SIDE * SIDE) as usize;
+        buffer(gpu, ctx, 15, GREEN.repeat(texels));
+        buffer(gpu, ctx, 16, vec![0; texels * 4]);
+        gpu.apply(
+            ctx,
+            Command::Submit {
+                steps: vec![
+                    Step::Copy(GpuCopy::BufferToTexture {
+                        buffer: 15,
+                        offset: 0,
+                        texture: 5,
+                        region: whole,
+                    }),
+                    Step::Pass(Pass {
+                        colors: vec![over(2, [0.0, 0.0, 1.0, 1.0])],
+                        depth_stencil: None,
+                        draws: vec![Draw {
+                            textures: vec![sampled(0, 5), sampled(1, 3)],
+                            ..copy.clone()
+                        }],
+                    }),
+                    Step::Copy(GpuCopy::TextureToBuffer {
+                        texture: 2,
+                        region: whole,
+                        buffer: 16,
+                        offset: 0,
+                    }),
+                ],
+                done: None,
+            },
+        );
+        // Not waited for when it is submitted, and waited for when the
+        // buffer it fills is next read or written.
+        let drawn = gpu.read_buffer(ctx, 16).unwrap();
+        assert_eq!(drawn, GREEN.repeat(texels), "the copy, sampled, copied out");
+        assert_eq!(gpu.unfinished(), 0);
 
         // A pipeline whose shader is no module is said of it, and one that
         // is destroyed is gone; what is left goes with the device.
@@ -3892,6 +3955,159 @@ mod tests {
         gpu.apply(ctx, Command::DestroyPipeline { id: 20 });
         gpu.apply(ctx, Command::DestroyPipeline { id: 20 });
         assert_eq!(gpu.pipelines(), 1);
+    }
+
+    /// Flutter GPU's copies move what they name, in their place among a
+    /// command buffer's passes: bytes into a texture, part of that texture
+    /// into another, and part of that into a buffer, which is then written
+    /// and read as any buffer is. A copy the device cannot make undoes the
+    /// command buffer it is in.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn flutter_gpu_s_copies_move_what_they_name() {
+        use fl_ui::gpu::{
+            Command, GpuCopy, Region, Step, TextureKind, TextureSpec, TextureStorage,
+        };
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        let spec = TextureSpec {
+            storage: TextureStorage::DevicePrivate,
+            // r8g8b8a8UNormInt
+            format: 4,
+            width: 4,
+            height: 4,
+            samples: 1,
+            kind: TextureKind::Texture2D,
+            render_target: false,
+            shader_read: true,
+            mip_levels: 1,
+        };
+        for id in [1, 2] {
+            gpu.apply(ctx, Command::CreateTexture { id, spec });
+        }
+        // Sixteen texels, each its own number in every channel.
+        let texels: Vec<u8> = (0..16u8).flat_map(|n| [n; 4]).collect();
+        let buffer = |gpu: &mut gpu::Resources, ctx: &mut Context, id: u64, bytes: Vec<u8>| {
+            gpu.apply(
+                ctx,
+                Command::CreateBuffer {
+                    id,
+                    size: bytes.len() as u64,
+                    host_visible: true,
+                    bytes: Some(bytes),
+                },
+            );
+        };
+        buffer(gpu, ctx, 10, texels.clone());
+        buffer(gpu, ctx, 11, vec![0xee; 32]);
+        let region = |x, y, width, height| Region {
+            x,
+            y,
+            width,
+            height,
+            level: 0,
+            slice: 0,
+        };
+        // Into the first, whole; the first's lower right quarter to the
+        // second's upper left; that quarter into the second buffer, from
+        // its ninth byte. The second texture's other texels are written
+        // first, so that what the copy left alone can be told.
+        gpu.apply(
+            ctx,
+            Command::WriteTexture {
+                id: 2,
+                level: 0,
+                slice: 0,
+                bytes: vec![0xaa; 64],
+            },
+        );
+        gpu.apply(
+            ctx,
+            Command::Submit {
+                steps: vec![
+                    Step::Copy(GpuCopy::BufferToTexture {
+                        buffer: 10,
+                        offset: 0,
+                        texture: 1,
+                        region: region(0, 0, 4, 4),
+                    }),
+                    Step::Copy(GpuCopy::TextureToTexture {
+                        source: 1,
+                        from: region(2, 2, 2, 2),
+                        destination: 2,
+                        to: region(0, 0, 2, 2),
+                    }),
+                    Step::Copy(GpuCopy::TextureToBuffer {
+                        texture: 2,
+                        region: region(0, 0, 2, 2),
+                        buffer: 11,
+                        offset: 8,
+                    }),
+                ],
+                done: None,
+            },
+        );
+        assert_eq!(gpu.read_texture(ctx, 1, 0, 0).as_ref(), Some(&texels));
+        // The lower right quarter is texels 10, 11, 14 and 15.
+        let quarter: Vec<u8> = [10u8, 11, 14, 15].iter().flat_map(|n| [*n; 4]).collect();
+        let second = gpu.read_texture(ctx, 2, 0, 0).unwrap();
+        assert_eq!(&second[..8], &quarter[..8], "its first row");
+        assert_eq!(&second[16..24], &quarter[8..], "its second row");
+        assert_eq!(&second[8..16], [0xaa; 8], "beside the copy");
+        assert_eq!(&second[32..], [0xaa; 32], "below it");
+        let filled = gpu.read_buffer(ctx, 11).unwrap();
+        assert_eq!(&filled[..8], [0xee; 8], "before the copy");
+        assert_eq!(&filled[8..24], &quarter[..]);
+        assert_eq!(&filled[24..], [0xee; 8], "after it");
+        // The device has finished with the buffer: nothing is left to wait
+        // for, and it is written as it was before.
+        assert_eq!(gpu.unfinished(), 0);
+        gpu.apply(
+            ctx,
+            Command::WriteBuffer {
+                id: 11,
+                offset: 8,
+                bytes: vec![7; 4],
+            },
+        );
+        assert_eq!(&gpu.read_buffer(ctx, 11).unwrap()[8..12], [7; 4]);
+
+        // All or none: the first copy is one the device makes, and the
+        // second names a texture that is not there.
+        gpu.apply(
+            ctx,
+            Command::WriteTexture {
+                id: 1,
+                level: 0,
+                slice: 0,
+                bytes: vec![0x55; 64],
+            },
+        );
+        gpu.apply(
+            ctx,
+            Command::Submit {
+                steps: vec![
+                    Step::Copy(GpuCopy::BufferToTexture {
+                        buffer: 10,
+                        offset: 0,
+                        texture: 1,
+                        region: region(0, 0, 4, 4),
+                    }),
+                    Step::Copy(GpuCopy::TextureToTexture {
+                        source: 1,
+                        from: region(0, 0, 2, 2),
+                        destination: 99,
+                        to: region(0, 0, 2, 2),
+                    }),
+                ],
+                done: None,
+            },
+        );
+        assert_eq!(
+            gpu.read_texture(ctx, 1, 0, 0).unwrap(),
+            vec![0x55; 64],
+            "as it was written, not as the copy would have left it"
+        );
     }
 
     /// `Image.toByteData`'s read: a decoded image comes back as the pixels

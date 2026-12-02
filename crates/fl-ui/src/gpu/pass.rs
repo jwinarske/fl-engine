@@ -266,6 +266,23 @@ pub struct Draw {
     pub instances: u32,
 }
 
+/// One thing a command buffer does, in the order it was asked to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    Pass(Pass),
+    Copy(super::copy::GpuCopy),
+}
+
+impl Step {
+    /// The memory it takes while it waits to be carried out, near enough.
+    pub(super) fn size(&self) -> usize {
+        match self {
+            Self::Pass(pass) => pass.size(),
+            Self::Copy(_) => std::mem::size_of::<Step>(),
+        }
+    }
+}
+
 /// A pass: what it draws into, and its draws in order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Pass {
@@ -515,11 +532,12 @@ static UNSUBMITTED: AtomicUsize = AtomicUsize::new(0);
 pub(super) struct Commands {
     /// The draws its passes may still record between them.
     draws: AtomicUsize,
-    /// How many of its passes have begun: the next one's place in it.
+    /// How many of its passes have begun and copies been made: the next
+    /// one's place in it.
     passes: AtomicUsize,
-    /// What its passes that have begun draw into, each with the place of
-    /// the first pass that does: to a pass after that one, it holds
-    /// something.
+    /// What its passes that have begun draw into and its copies write,
+    /// each with the place of the first that does: to a pass or a copy
+    /// after that one, it holds something.
     drawn: Mutex<HashMap<u64, usize>>,
     /// The draws recorded and not submitted, in every command buffer, and
     /// the most there may be. The process's own, but for a test's.
@@ -551,8 +569,43 @@ impl Commands {
         Commands::counting(draws, &UNSUBMITTED, MAX_UNSUBMITTED)
     }
 
-    /// `n` draws wait no longer. Never below none, whatever is asked.
-    fn give_back(&self, n: usize) {
+    /// The next place among the command buffer's passes and copies.
+    pub(super) fn next_place(&self) -> usize {
+        self.passes.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Whether a pass or a copy before `place` writes the texture `id`.
+    pub(super) fn written_before(&self, id: u64, place: usize) -> bool {
+        self.drawn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .is_some_and(|by| *by < place)
+    }
+
+    /// The pass or copy at `place` writes the texture `id`.
+    pub(super) fn writes(&self, id: u64, place: usize) {
+        self.drawn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id)
+            .or_insert(place);
+    }
+
+    /// Counts one more draw or copy that waits to be submitted, in every
+    /// command buffer together, if there may be one more.
+    pub(super) fn take(&self) -> bool {
+        let most = self.most_unsubmitted;
+        self.unsubmitted
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                (held < most).then_some(held + 1)
+            })
+            .is_ok()
+    }
+
+    /// `n` draws or copies wait no longer. Never below none, whatever is
+    /// asked.
+    pub(super) fn give_back(&self, n: usize) {
         let _ = self
             .unsubmitted
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
@@ -1284,12 +1337,18 @@ fn attachments<'a>(
         .chain(depth.map(|d| d.texture))
 }
 
-/// What `passes` draw into, by id.
-pub(super) fn drawn_by(passes: &[Pass]) -> std::collections::HashSet<u64> {
-    passes
-        .iter()
-        .flat_map(|pass| attachments(&pass.colors, pass.depth_stencil.as_ref()))
-        .collect()
+/// What `steps` draw into and copy into, by id.
+pub(super) fn drawn_by(steps: &[Step]) -> std::collections::HashSet<u64> {
+    let mut drawn = std::collections::HashSet::new();
+    for step in steps {
+        match step {
+            Step::Pass(pass) => {
+                drawn.extend(attachments(&pass.colors, pass.depth_stencil.as_ref()));
+            }
+            Step::Copy(copy) => drawn.extend(copy.writes()),
+        }
+    }
+    drawn
 }
 
 /// Says each texture in `drawn` holds something from now: for passes that
@@ -2582,7 +2641,7 @@ mod tests {
         assert!(reader.unshown() && loader.unshown());
         assert!(!drawn.holds_something());
         let (pass, kept) = first.close();
-        now_drawn(&drawn_by(&[pass]), &kept);
+        now_drawn(&drawn_by(&[Step::Pass(pass)]), &kept);
         assert!(drawn.holds_something(), "submitted");
         assert!(!reader.unshown() && !loader.unshown());
     }

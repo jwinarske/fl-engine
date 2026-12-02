@@ -4,14 +4,17 @@
 // The natives are named as the engine exports them.
 #![allow(non_snake_case)]
 
+use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
-use super::pass::{Commands, Recording};
+use super::copy::GpuCopy;
+use super::pass::{Commands, Recording, Step};
+use super::texture::Texture;
 use super::Command;
 use crate::platform::{generation, queue_persistent_in, wake_for_replies, Persistent, ReplyArg};
 
@@ -19,10 +22,44 @@ use crate::platform::{generation, queue_persistent_in, wake_for_replies, Persist
 /// kept until the submit.
 const MAX_PASSES: usize = 256;
 
+/// The most copies one command buffer may hold, each kept until the
+/// submit with what it names.
+const MAX_COPIES: usize = 4096;
+
+/// One thing a command buffer was asked to do.
+enum Item {
+    Pass(Arc<Mutex<Recording>>),
+    Copy(Copied),
+}
+
+/// A copy, kept until the submit.
+struct Copied {
+    copy: GpuCopy,
+    /// The buffer and textures it names, alive until it is sent.
+    kept: Vec<Arc<dyn Any + Send + Sync>>,
+    /// The texture it reads, if that was not seen to hold anything when
+    /// the copy was made: it must by the submit.
+    unshown: Option<Arc<Texture>>,
+    /// Its command buffer's, where it is counted as waiting until it goes.
+    shared: Arc<Commands>,
+}
+
+impl Drop for Copied {
+    /// Submitted, or let go of with its command buffer: it waits no
+    /// longer.
+    fn drop(&mut self) {
+        self.shared.give_back(1);
+    }
+}
+
 /// The command buffer's peer.
 struct CommandBuffer {
-    /// Its passes, in the order they were begun.
-    passes: Vec<Arc<Mutex<Recording>>>,
+    /// Its passes and copies, in the order they were begun and made: the
+    /// order they are carried out in.
+    items: Vec<Item>,
+    /// How many of each.
+    passes: usize,
+    copies: usize,
     /// What its passes share: the draws they may still record between
     /// them, and what they draw into.
     shared: Arc<Commands>,
@@ -34,8 +71,10 @@ impl Drop for CommandBuffer {
     /// never will, so its passes' draws are let go of now, and not when the
     /// last `RenderPass` object that shares one of them is collected too.
     fn drop(&mut self) {
-        for pass in self.passes.drain(..) {
-            drop(pass.lock().unwrap_or_else(|e| e.into_inner()).close());
+        for item in self.items.drain(..) {
+            if let Item::Pass(pass) = item {
+                drop(pass.lock().unwrap_or_else(|e| e.into_inner()).close());
+            }
         }
     }
 }
@@ -55,17 +94,66 @@ pub(super) unsafe fn begin(
             if commands.submitted {
                 return Err("The CommandBuffer has already been submitted.".to_owned());
             }
-            if commands.passes.len() == MAX_PASSES {
+            if commands.passes == MAX_PASSES {
                 return Err(format!(
                     "A CommandBuffer here holds at most {MAX_PASSES} render passes."
                 ));
             }
             super::pass::begin_recording(&recording, Arc::clone(&commands.shared))?;
-            commands.passes.push(recording);
+            commands.items.push(Item::Pass(recording));
+            commands.passes += 1;
             Ok(())
         })
     }
     .unwrap_or_else(|| Err("Failed to begin RenderPass".to_owned()))
+}
+
+impl CommandBuffer {
+    /// Takes a copy as the next thing it does, or says why not. `reads` is
+    /// the texture the copy reads, if it reads one, and `kept` what it
+    /// names.
+    fn copy(
+        &mut self,
+        copy: GpuCopy,
+        reads: Option<&Arc<Texture>>,
+        kept: Vec<Arc<dyn Any + Send + Sync>>,
+    ) -> Result<(), String> {
+        if self.submitted {
+            return Err("The CommandBuffer has already been submitted.".to_owned());
+        }
+        if self.copies == MAX_COPIES {
+            return Err(format!(
+                "A CommandBuffer here holds at most {MAX_COPIES} copies."
+            ));
+        }
+        // And every command buffer's draws and copies together, which are
+        // kept where the collector does not see them.
+        if !self.shared.take() {
+            return Err(
+                "Too many draws and copies are recorded and not submitted; submit a \
+                 CommandBuffer, or let go of one."
+                    .to_owned(),
+            );
+        }
+        let place = self.shared.next_place();
+        // What it reads must hold something by the time it is carried out:
+        // it does, or something before it in this command buffer writes
+        // it, or it is asked of again at the submit.
+        let unshown = reads
+            .filter(|t| !t.holds_something() && !self.shared.written_before(t.id, place))
+            .cloned();
+        if let Some(written) = copy.writes() {
+            self.shared.writes(written, place);
+        }
+        self.items.push(Item::Copy(Copied {
+            copy,
+            kept,
+            unshown,
+            shared: Arc::clone(&self.shared),
+        }));
+        self.copies += 1;
+        Ok(())
+    }
 }
 
 /// A completion callback waiting for the device, and the isolate it is of.
@@ -141,7 +229,9 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Initialize(
                 return false;
             }
             let commands = CommandBuffer {
-                passes: Vec::new(),
+                items: Vec::new(),
+                passes: 0,
+                copies: 0,
                 shared: Commands::new(),
                 submitted: false,
             };
@@ -181,10 +271,13 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
         // waits for has been.
         let Some(Some(unshown)) = peer::with::<CommandBuffer, _>(command_buffer, |commands| {
             (!commands.submitted).then(|| {
-                commands
-                    .passes
-                    .iter()
-                    .any(|pass| pass.lock().unwrap_or_else(|e| e.into_inner()).unshown())
+                commands.items.iter().any(|item| match item {
+                    Item::Pass(pass) => pass.lock().unwrap_or_else(|e| e.into_inner()).unshown(),
+                    Item::Copy(copied) => copied
+                        .unshown
+                        .as_ref()
+                        .is_some_and(|t| !t.holds_something()),
+                })
             })
         }) else {
             return string("Failed to submit CommandBuffer");
@@ -192,28 +285,36 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
         if unshown {
             return string(
                 "Failed to submit CommandBuffer: one of its passes loads or samples a texture \
-                 that nothing has been written to or drawn into. If another command buffer \
-                 draws into it, submit that one first.",
+                 that nothing has been written to or drawn into, or one of its copies reads \
+                 one. If another command buffer draws into it, submit that one first.",
             );
         }
-        let Some(recordings) = peer::with::<CommandBuffer, _>(command_buffer, |commands| {
+        let Some(items) = peer::with::<CommandBuffer, _>(command_buffer, |commands| {
             commands.submitted = true;
-            std::mem::take(&mut commands.passes)
+            std::mem::take(&mut commands.items)
         }) else {
             return string("Failed to submit CommandBuffer");
         };
-        let mut passes = Vec::with_capacity(recordings.len());
-        // What the passes name, held until they are sent: an object
-        // collected before this would otherwise be destroyed ahead of the
-        // draws that read it.
+        let mut steps = Vec::with_capacity(items.len());
+        // What the passes and copies name, held until they are sent: an
+        // object collected before this would otherwise be destroyed ahead
+        // of what reads it.
         let mut kept = Vec::new();
-        for recording in &recordings {
-            let mut recording = recording.lock().unwrap_or_else(|e| e.into_inner());
-            let begun = recording.begun();
-            let (pass, names) = recording.close();
-            if begun {
-                passes.push(pass);
-                kept.extend(names);
+        for item in items {
+            match item {
+                Item::Pass(recording) => {
+                    let mut recording = recording.lock().unwrap_or_else(|e| e.into_inner());
+                    let begun = recording.begun();
+                    let (pass, names) = recording.close();
+                    if begun {
+                        steps.push(Step::Pass(pass));
+                        kept.extend(names);
+                    }
+                }
+                Item::Copy(mut copied) => {
+                    steps.push(Step::Copy(copied.copy));
+                    kept.append(&mut copied.kept);
+                }
             }
         }
         let done = has_callback.then(|| {
@@ -229,8 +330,8 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
             });
             token
         });
-        let drawn = super::pass::drawn_by(&passes);
-        let sent = super::send(Command::Submit { passes, done });
+        let drawn = super::pass::drawn_by(&steps);
+        let sent = super::send(Command::Submit { steps, done });
         if sent {
             // Sent to be drawn: from here each texture the passes draw into
             // holds something, to any command buffer.
@@ -253,4 +354,273 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
         }
         args::null()
     })
+}
+
+/// Makes a copy the next thing the command buffer whose peer `raw` is
+/// does, and answers as the natives do: null, or why not.
+///
+/// # Safety
+/// A Handle-result native: isolate current, scope open; `raw` is the VM's
+/// pointer for a `CommandBuffer`.
+unsafe fn copy(
+    raw: *mut c_void,
+    what: &str,
+    made: Result<GpuCopy, &'static str>,
+    reads: Option<&Arc<Texture>>,
+    kept: Vec<Arc<dyn Any + Send + Sync>>,
+) -> sys::Dart_Handle {
+    // SAFETY: per this function's contract.
+    unsafe {
+        // First, whether there is a command buffer to take it: one that
+        // is submitted takes none, whatever the copy is.
+        match peer::with::<CommandBuffer, _>(raw, |commands| commands.submitted) {
+            None => return string(&format!("Failed to append {what}")),
+            Some(true) => return string("The CommandBuffer has already been submitted."),
+            Some(false) => {}
+        }
+        let copy = match made {
+            Ok(copy) => copy,
+            Err(why) => return string(&format!("Failed to append {what}: {why}.")),
+        };
+        match peer::with::<CommandBuffer, _>(raw, |commands| commands.copy(copy, reads, kept)) {
+            Some(Ok(())) => args::null(),
+            Some(Err(why)) => string(&why),
+            None => string(&format!("Failed to append {what}")),
+        }
+    }
+}
+
+/// `Handle Function(Pointer<Void>, Pointer<Void>, Int, Int, Pointer<Void>,
+/// Int, Int, Int, Int, Int, Int)`: null, or why nothing was copied.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn InternalFlutterGpu_CommandBuffer_CopyBufferToTexture(
+    command_buffer: *mut c_void,
+    source: *mut c_void,
+    source_offset_in_bytes: c_int,
+    source_length_in_bytes: c_int,
+    destination: *mut c_void,
+    destination_x: c_int,
+    destination_y: c_int,
+    destination_width: c_int,
+    destination_height: c_int,
+    mip_level: c_int,
+    slice: c_int,
+) -> sys::Dart_Handle {
+    // SAFETY: a Handle-result native: isolate current, scope open, with the
+    // VM's pointers for the receiver, the buffer and the texture.
+    guard(unsafe { args::null() }, || unsafe {
+        let what = "copyBufferToTexture";
+        let (Some(buffer), Some(texture)) =
+            (super::buffer::of(source), super::texture::of(destination))
+        else {
+            return string(&format!("Failed to append {what}"));
+        };
+        let made = super::copy::buffer_to_texture(
+            &buffer,
+            i64::from(source_offset_in_bytes),
+            i64::from(source_length_in_bytes),
+            &texture,
+            (
+                i64::from(destination_x),
+                i64::from(destination_y),
+                i64::from(destination_width),
+                i64::from(destination_height),
+            ),
+            i64::from(mip_level),
+            i64::from(slice),
+        );
+        copy(command_buffer, what, made, None, vec![buffer, texture])
+    })
+}
+
+/// `Handle Function(Pointer<Void>, Pointer<Void>, Int, Int, Int, Int,
+/// Pointer<Void>, Int)`.
+///
+/// The bytes are in the buffer once the device has finished the command
+/// buffer: a later write to them, and a draw that reads them, come after.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn InternalFlutterGpu_CommandBuffer_CopyTextureToBuffer(
+    command_buffer: *mut c_void,
+    source: *mut c_void,
+    source_x: c_int,
+    source_y: c_int,
+    source_width: c_int,
+    source_height: c_int,
+    destination: *mut c_void,
+    destination_offset_in_bytes: c_int,
+) -> sys::Dart_Handle {
+    // SAFETY: as `InternalFlutterGpu_CommandBuffer_CopyBufferToTexture`.
+    guard(unsafe { args::null() }, || unsafe {
+        let what = "copyTextureToBuffer";
+        let (Some(texture), Some(buffer)) =
+            (super::texture::of(source), super::buffer::of(destination))
+        else {
+            return string(&format!("Failed to append {what}"));
+        };
+        let made = super::copy::texture_to_buffer(
+            &texture,
+            (
+                i64::from(source_x),
+                i64::from(source_y),
+                i64::from(source_width),
+                i64::from(source_height),
+            ),
+            &buffer,
+            i64::from(destination_offset_in_bytes),
+        );
+        let kept: Vec<Arc<dyn Any + Send + Sync>> = vec![texture.clone(), buffer];
+        copy(command_buffer, what, made, Some(&texture), kept)
+    })
+}
+
+/// `Handle Function(Pointer<Void>, Pointer<Void>, Pointer<Void>, Int, Int,
+/// Int, Int, Int, Int)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn InternalFlutterGpu_CommandBuffer_CopyTextureToTexture(
+    command_buffer: *mut c_void,
+    source: *mut c_void,
+    destination: *mut c_void,
+    source_x: c_int,
+    source_y: c_int,
+    source_width: c_int,
+    source_height: c_int,
+    destination_x: c_int,
+    destination_y: c_int,
+) -> sys::Dart_Handle {
+    // SAFETY: as `InternalFlutterGpu_CommandBuffer_CopyBufferToTexture`.
+    guard(unsafe { args::null() }, || unsafe {
+        let what = "copyTextureToTexture";
+        let (Some(from), Some(to)) = (super::texture::of(source), super::texture::of(destination))
+        else {
+            return string(&format!("Failed to append {what}"));
+        };
+        let made = super::copy::texture_to_texture(
+            &from,
+            &to,
+            (
+                i64::from(source_x),
+                i64::from(source_y),
+                i64::from(source_width),
+                i64::from(source_height),
+            ),
+            (i64::from(destination_x), i64::from(destination_y)),
+        );
+        let kept: Vec<Arc<dyn Any + Send + Sync>> = vec![from.clone(), to];
+        copy(command_buffer, what, made, Some(&from), kept)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::buffer::Buffer;
+    use crate::gpu::copy::{buffer_to_texture, texture_to_buffer, texture_to_texture};
+    use crate::gpu::texture::{Kind, Storage, TextureSpec};
+
+    fn commands() -> CommandBuffer {
+        CommandBuffer {
+            items: Vec::new(),
+            passes: 0,
+            copies: 0,
+            shared: Commands::new(),
+            submitted: false,
+        }
+    }
+
+    fn texture(id: u64) -> Arc<Texture> {
+        Texture::of_spec(
+            id,
+            TextureSpec {
+                storage: Storage::DevicePrivate,
+                // r8g8b8a8UNormInt
+                format: 4,
+                width: 4,
+                height: 4,
+                samples: 1,
+                kind: Kind::Texture2D,
+                render_target: false,
+                shader_read: true,
+                mip_levels: 1,
+            },
+        )
+    }
+
+    fn unshown(commands: &CommandBuffer) -> Vec<bool> {
+        commands
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Copy(copied) => copied.unshown.is_some(),
+                Item::Pass(_) => false,
+            })
+            .collect()
+    }
+
+    /// A copy that reads a texture needs it to hold something by the time
+    /// it is carried out: what an earlier copy of the same command buffer
+    /// writes does at once, what a later one writes does not, and what
+    /// nothing has written is asked of again at the submit.
+    #[test]
+    fn a_copy_reads_what_holds_something_by_then() {
+        let buffer = Buffer::of_size(1, 256);
+        let (first, second, third) = (texture(2), texture(3), texture(4));
+        let whole = (0, 0, 4, 4);
+        let into = |t: &Arc<Texture>| buffer_to_texture(&buffer, 0, 64, t, whole, 0, 0).unwrap();
+        let out_of = |t: &Arc<Texture>| texture_to_buffer(t, whole, &buffer, 0).unwrap();
+
+        let mut commands = commands();
+        // Read before anything writes it, then written, then read again.
+        commands
+            .copy(out_of(&first), Some(&first), Vec::new())
+            .unwrap();
+        commands.copy(into(&first), None, Vec::new()).unwrap();
+        commands
+            .copy(out_of(&first), Some(&first), Vec::new())
+            .unwrap();
+        // One texture into another: the source is read, and the other is
+        // written, which a copy after it may read.
+        let across = texture_to_texture(&first, &second, whole, (0, 0)).unwrap();
+        commands.copy(across, Some(&first), Vec::new()).unwrap();
+        commands
+            .copy(out_of(&second), Some(&second), Vec::new())
+            .unwrap();
+        commands
+            .copy(out_of(&third), Some(&third), Vec::new())
+            .unwrap();
+        assert_eq!(unshown(&commands), [true, false, false, false, false, true]);
+        assert_eq!(commands.copies, 6);
+
+        // Written by another command buffer's submit, the third holds
+        // something, and a copy made after that needs nothing shown.
+        third.now_holds_something();
+        commands
+            .copy(out_of(&third), Some(&third), Vec::new())
+            .unwrap();
+        assert!(!unshown(&commands)[6]);
+
+        commands.submitted = true;
+        assert!(commands.copy(into(&first), None, Vec::new()).is_err());
+    }
+
+    /// A command buffer holds so many copies and no more, and each is
+    /// counted as waiting until it goes with its command buffer.
+    #[test]
+    fn copies_are_counted_and_held_to_a_number() {
+        let buffer = Buffer::of_size(1, 256);
+        let target = texture(2);
+        let copy = buffer_to_texture(&buffer, 0, 64, &target, (0, 0, 4, 4), 0, 0).unwrap();
+        let mut commands = commands();
+        for _ in 0..MAX_COPIES {
+            commands.copy(copy, None, Vec::new()).unwrap();
+        }
+        assert!(commands.copy(copy, None, Vec::new()).is_err(), "one more");
+        assert_eq!(commands.items.len(), MAX_COPIES);
+        // Other tests record and let go of draws as this runs, and none
+        // holds as many as this: counted while they wait.
+        assert!(crate::gpu::unsubmitted_draws() >= MAX_COPIES);
+        drop(commands);
+    }
 }

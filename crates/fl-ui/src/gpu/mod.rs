@@ -37,6 +37,7 @@ mod buffer;
 pub mod bundle;
 mod command_buffer;
 mod context;
+mod copy;
 mod format;
 mod pass;
 mod pipeline;
@@ -46,10 +47,11 @@ mod texture;
 pub use command_buffer::submitted;
 pub(crate) use command_buffer::{awaited as awaited_submissions, end_generation};
 pub use context::{FormatUses, GpuDevice, COMPRESSION_FAMILIES, PIXEL_FORMATS};
+pub use copy::{GpuCopy, Region};
 pub use pass::unsubmitted_draws;
 pub use pass::{
     counts, Blend, ColorTarget, DepthTarget, Draw, DrawState, IndexBinding, Pass, Sampler, Scissor,
-    StencilFace, TextureBinding, UniformBinding, VertexBinding, Viewport,
+    StencilFace, Step, TextureBinding, UniformBinding, VertexBinding, Viewport,
 };
 pub use pipeline::{Attribute, Binding, PipelineSpec, Scalar};
 pub use texture::{Kind as TextureKind, Storage as TextureStorage, TextureSpec};
@@ -205,6 +207,21 @@ pub static NATIVES: &[Symbol] = &[
         "InternalFlutterGpu_CommandBuffer_Initialize",
         2,
         command_buffer::InternalFlutterGpu_CommandBuffer_Initialize
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_CommandBuffer_CopyBufferToTexture",
+        11,
+        command_buffer::InternalFlutterGpu_CommandBuffer_CopyBufferToTexture
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_CommandBuffer_CopyTextureToBuffer",
+        8,
+        command_buffer::InternalFlutterGpu_CommandBuffer_CopyTextureToBuffer
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_CommandBuffer_CopyTextureToTexture",
+        9,
+        command_buffer::InternalFlutterGpu_CommandBuffer_CopyTextureToTexture
     ),
     fl_dart_ffi::symbol!(
         "InternalFlutterGpu_CommandBuffer_Submit",
@@ -436,14 +453,11 @@ pub enum Command {
     /// The pipeline's object is gone, and no pass that is still to be
     /// submitted draws with it.
     DestroyPipeline { id: u64 },
-    /// Draw these passes, in order, with what every buffer and texture
-    /// they name holds now. All of them or none: a pass the device refuses
-    /// leaves the others undrawn. `done` names a callback to tell
-    /// ([`submitted`]).
-    Submit {
-        passes: Vec<Pass>,
-        done: Option<u64>,
-    },
+    /// Draw these passes and make these copies, in order, with what every
+    /// buffer and texture they name holds now. All of them or none: one
+    /// the device refuses leaves the others undone. `done` names a
+    /// callback to tell ([`submitted`]).
+    Submit { steps: Vec<Step>, done: Option<u64> },
 }
 
 impl Command {
@@ -505,8 +519,8 @@ impl Command {
             // the same, and the most of it there is: counted, so that an
             // application submitting faster than the device draws is held
             // to its pace as one writing faster is.
-            Self::Submit { passes, .. } => {
-                return passes.iter().map(Pass::size).sum::<usize>() as u64;
+            Self::Submit { steps, .. } => {
+                return steps.iter().map(Step::size).sum::<usize>() as u64;
             }
         };
         bytes.map_or(0, |b| b.len() as u64)
@@ -679,6 +693,14 @@ pub fn failed(id: u64) {
 /// Whether [`failed`] was said of `id`.
 pub(crate) fn has_failed(id: u64) -> bool {
     live(|l| l.get(&id).copied().unwrap_or(false))
+}
+
+/// For a test: `id` is someone's, and the device refused it.
+#[cfg(test)]
+pub(crate) fn new_failed_for_test(id: u64) {
+    live(|l| {
+        l.insert(id, true);
+    });
 }
 
 /// A resource is gone, and what was said of it with it.

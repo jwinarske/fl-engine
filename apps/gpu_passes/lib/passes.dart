@@ -181,6 +181,41 @@ Future<List<String>> record(ByteData bundle) async {
   lines.add('a texture for a block: ${said(() => next.bindTexture(fragSlot, detail))}');
   lines.add('draw again: ${said(() => next.draw(6))}');
 
+  // Copies, in their place among the passes: bytes into a texture, part
+  // of what the first pass drew into that texture, and the texture into a
+  // buffer.
+  final gpu.Texture copied = context.createTexture(
+    gpu.StorageMode.devicePrivate,
+    4,
+    4,
+    enableRenderTargetUsage: false,
+  );
+  final gpu.DeviceBuffer texels = context.createDeviceBufferWithCopy(
+    ByteData.sublistView(Uint8List.fromList(List<int>.generate(64, (int i) => i))),
+  );
+  final gpu.DeviceBuffer filled = context.createDeviceBuffer(gpu.StorageMode.hostVisible, 64);
+  lines.add(
+    'bytes into a texture: ${said(() => commands.copyBufferToTexture(whole(texels), gpu.TextureRegion(copied)))}',
+  );
+  lines.add(
+    'too few bytes: ${said(() => commands.copyBufferToTexture(gpu.BufferView(texels, offsetInBytes: 0, lengthInBytes: 60), gpu.TextureRegion(copied)))}',
+  );
+  lines.add(
+    'past the texture: ${said(() => commands.copyBufferToTexture(whole(texels), gpu.TextureRegion(copied, x: 2)))}',
+  );
+  lines.add(
+    'a texture into a texture: ${said(() => commands.copyTextureToTexture(gpu.TextureRegion(first, x: 4, y: 4, width: 2, height: 2), gpu.TextureDestinationRegion(copied, x: 2, y: 2)))}',
+  );
+  lines.add(
+    'past where it goes: ${said(() => commands.copyTextureToTexture(gpu.TextureRegion(first, width: 8, height: 8), gpu.TextureDestinationRegion(copied)))}',
+  );
+  lines.add(
+    'a texture into a buffer: ${said(() => commands.copyTextureToBuffer(gpu.TextureRegion(copied), whole(filled)))}',
+  );
+  lines.add(
+    'into too small a view: ${said(() => commands.copyTextureToBuffer(gpu.TextureRegion(copied), gpu.BufferView(filled, offsetInBytes: 0, lengthInBytes: 32)))}',
+  );
+
   // Submitted, once. Whether the device finished it is main.dart's to
   // ask: the stock engine's test runner does not survive a completion
   // callback (flutter_tester 3.50.1 ends with a segmentation fault).

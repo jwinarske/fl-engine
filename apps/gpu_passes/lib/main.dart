@@ -146,6 +146,30 @@ Future<void> main() async {
   print('the one it waits for: ${said(() => drawing.submit())}');
   print('and then it: ${said(() => readingCommands.submit())}');
 
+  // Copies the engine leaves to the driver, refused when they are made: a
+  // buffer offset that is no texel's, and a texture onto itself. And one
+  // that reads a texture nothing has written, which is taken and then
+  // refused at the submit, as a pass that samples one is.
+  final gpu.Texture small = context.createTexture(private, 4, 4, enableRenderTargetUsage: false);
+  final gpu.Texture unwritten = context.createTexture(private, 4, 4, enableRenderTargetUsage: false);
+  final gpu.DeviceBuffer bytes = context.createDeviceBuffer(gpu.StorageMode.hostVisible, 128);
+  final gpu.CommandBuffer copying = context.createCommandBuffer();
+  print(
+    'bytes from no texel: ${said(() => copying.copyBufferToTexture(gpu.BufferView(bytes, offsetInBytes: 2, lengthInBytes: 64), gpu.TextureRegion(small)))}',
+  );
+  print(
+    'a texture onto itself: ${said(() => copying.copyTextureToTexture(gpu.TextureRegion(small, width: 2, height: 2), gpu.TextureDestinationRegion(small, x: 2, y: 2)))}',
+  );
+  print(
+    'from a texture nothing wrote: ${said(() => copying.copyTextureToBuffer(gpu.TextureRegion(unwritten), gpu.BufferView(bytes, offsetInBytes: 0, lengthInBytes: 64)))}',
+  );
+  print('submitted so: ${said(() => copying.submit())}');
+  unwritten.overwrite(ByteData.sublistView(Uint8List(64)));
+  print('once it is written: ${said(() => copying.submit())}');
+  print(
+    'a copy after the submit: ${said(() => copying.copyBufferToTexture(gpu.BufferView(bytes, offsetInBytes: 0, lengthInBytes: 64), gpu.TextureRegion(small)))}',
+  );
+
   // The callback is told when the device has finished, and a pass records
   // nothing once its command buffer is submitted.
   final Completer<bool> finished = Completer<bool>();
