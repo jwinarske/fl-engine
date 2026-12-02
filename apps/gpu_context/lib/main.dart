@@ -16,6 +16,7 @@ void main() {
     print('renderMipmap: ${context.doesSupportFramebufferRenderMipmap}');
     print('manualMips: ${context.doesSupportManuallyMippedTextures}');
     print('anisotropy: ${context.maxSamplerAnisotropy}');
+    print('textureArrays: ${context.doesSupportTextureArrays}');
     for (final family in gpu.TextureCompressionFamily.values) {
       print('${family.name}: ${context.supportsTextureCompression(family)}');
     }
