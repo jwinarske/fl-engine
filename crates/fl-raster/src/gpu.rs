@@ -13,8 +13,8 @@ use emblema::vulkan::gpu::{
 use emblema::vulkan::VulkanContext;
 use emblema::Context;
 use fl_ui::gpu::{
-    Command, FormatUses, GpuDevice, Pass, PipelineSpec, Scalar, TextureKind, TextureSpec,
-    TextureStorage, COMPRESSION_FAMILIES, PIXEL_FORMATS,
+    Command, FormatUses, GpuCopy, GpuDevice, PipelineSpec, Region, Scalar, Step, TextureKind,
+    TextureSpec, TextureStorage, COMPRESSION_FAMILIES, PIXEL_FORMATS,
 };
 
 /// The name of the entry point in a module `impellerc` makes, whatever the
@@ -116,6 +116,14 @@ struct Made {
     fragment: Shader,
 }
 
+/// A submission the device has not been seen to finish, and the buffers a
+/// copy in it fills: until it has, those bytes are the device's to write,
+/// and not the application's.
+struct Unfinished {
+    submission: Submission,
+    fills: Vec<u64>,
+}
+
 /// What Flutter GPU has made on the device, by the ids the UI thread gave.
 #[derive(Default)]
 pub(crate) struct Resources {
@@ -123,7 +131,7 @@ pub(crate) struct Resources {
     textures: HashMap<u64, Texture>,
     pipelines: HashMap<u64, Made>,
     /// Submissions the device has not been seen to finish, oldest first.
-    unfinished: VecDeque<Submission>,
+    unfinished: VecDeque<Unfinished>,
     /// What the device has refused, each different thing as it was said.
     said: Vec<String>,
     /// How many times it has refused anything.
@@ -152,8 +160,8 @@ impl Resources {
                 }
                 return;
             }
-            Command::Submit { passes, done } => {
-                let drawn = self.submit(vulkan, &passes, done.is_some());
+            Command::Submit { steps, done } => {
+                let drawn = self.submit(vulkan, &steps, done.is_some());
                 if let Err(why) = &drawn {
                     self.say(why);
                 }
@@ -172,6 +180,9 @@ impl Resources {
                 self.create_buffer(vulkan, id, size, host_visible, bytes),
             ),
             Command::WriteBuffer { id, offset, bytes } => {
+                // A copy may be filling it still: waited for, since the
+                // bytes it fills are not written until it has.
+                let filled = self.filled(vulkan, id);
                 let done = match self.buffers.get_mut(&id) {
                     Some(buffer) => vulkan
                         .gpu_write_buffer(buffer, offset, &bytes)
@@ -179,6 +190,15 @@ impl Resources {
                     // Not made: said when it was not.
                     None => Ok(()),
                 };
+                if let (Err(why), false) = (&done, filled) {
+                    // The device did not finish the copy in time, and the
+                    // write was refused for that. The bytes are lost and
+                    // the buffer is not: it is no fault of the buffer's.
+                    self.say(&format!(
+                        "a write after a copy the device has not finished: {why}"
+                    ));
+                    return;
+                }
                 (id, done)
             }
             Command::DestroyBuffer { id } => {
@@ -319,36 +339,48 @@ impl Resources {
         Ok(())
     }
 
-    /// Records `passes` and gives them to the device, all or none. With
+    /// Records `steps` and gives them to the device, all or none. With
     /// `wait`, not back until the device has finished them, and everything
-    /// submitted before them: a callback is waiting to be told so.
+    /// submitted before them.
     fn submit(
         &mut self,
         vulkan: &mut VulkanContext,
-        passes: &[Pass],
+        steps: &[Step],
         wait: bool,
     ) -> Result<(), String> {
         // Whatever the device has finished since the last is let go of.
         while let Some(oldest) = self.unfinished.front() {
-            if !matches!(vulkan.gpu_wait(oldest, Duration::ZERO), Ok(true)) {
+            if !matches!(
+                vulkan.gpu_wait(&oldest.submission, Duration::ZERO),
+                Ok(true)
+            ) {
                 break;
             }
             if let Some(finished) = self.unfinished.pop_front() {
-                let _ = vulkan.gpu_retire(finished);
+                let _ = vulkan.gpu_retire(finished.submission);
             }
         }
-        if !passes.is_empty() {
+        if !steps.is_empty() {
             let mut encoder = vulkan
                 .gpu_begin()
                 .map_err(|e| format!("a submission: {e}"))?;
-            if let Err(why) = self.record(vulkan, &mut encoder, passes) {
+            if let Err(why) = self.record(vulkan, &mut encoder, steps) {
                 vulkan.gpu_discard(encoder);
                 return Err(why);
             }
             let submission = vulkan
                 .gpu_submit_deferred(encoder)
                 .map_err(|e| format!("a submission: {e}"))?;
-            self.unfinished.push_back(submission);
+            // The buffers its copies fill, for a write to one of them to
+            // wait on.
+            let fills = steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::Copy(GpuCopy::TextureToBuffer { buffer, .. }) => Some(*buffer),
+                    _ => None,
+                })
+                .collect();
+            self.unfinished.push_back(Unfinished { submission, fills });
         }
         // In order: what a later one draws with, an earlier one may be
         // drawing into.
@@ -359,9 +391,24 @@ impl Resources {
             };
             // One the device does not finish in time is the context's from
             // here, which lets go of what it holds when it does.
-            if let Err(e) = vulkan.gpu_retire(oldest) {
+            if let Err(e) = vulkan.gpu_retire(oldest.submission) {
                 finished = Err(format!("a submission: {e}"));
             }
+        }
+        finished
+    }
+
+    /// Waits for the device to finish every copy that fills the buffer
+    /// `id`, and every submission before the last of them, in order.
+    /// Whether it did: one not finished in time is the context's from
+    /// here, and its bytes are still the device's.
+    fn filled(&mut self, vulkan: &mut VulkanContext, id: u64) -> bool {
+        let Some(last) = self.unfinished.iter().rposition(|u| u.fills.contains(&id)) else {
+            return true;
+        };
+        let mut finished = true;
+        for unfinished in self.unfinished.drain(..=last) {
+            finished &= vulkan.gpu_retire(unfinished.submission).is_ok();
         }
         finished
     }
@@ -370,7 +417,7 @@ impl Resources {
         &self,
         vulkan: &mut VulkanContext,
         encoder: &mut device::Encoder,
-        passes: &[Pass],
+        steps: &[Step],
     ) -> Result<(), String> {
         let none = |what: &str| format!("a pass: {what} that is not one");
         let texture = |id: u64| {
@@ -387,7 +434,14 @@ impl Resources {
             |index| device::LoadAction::from_index(index).ok_or_else(|| none("a load action"));
         let store =
             |index| device::StoreAction::from_index(index).ok_or_else(|| none("a store action"));
-        for pass in passes {
+        for step in steps {
+            let pass = match step {
+                Step::Pass(pass) => pass,
+                Step::Copy(copy) => {
+                    self.copy(vulkan, encoder, copy)?;
+                    continue;
+                }
+            };
             let mut colors = Vec::with_capacity(pass.colors.len());
             for color in &pass.colors {
                 colors.push(device::ColorAttachment {
@@ -516,6 +570,72 @@ impl Resources {
         Ok(())
     }
 
+    /// Records one copy, outside any pass.
+    fn copy(
+        &self,
+        vulkan: &mut VulkanContext,
+        encoder: &mut device::Encoder,
+        copy: &GpuCopy,
+    ) -> Result<(), String> {
+        let texture = |id: u64| {
+            self.textures
+                .get(&id)
+                .ok_or("a copy: a texture the device did not make")
+        };
+        let buffer = |id: u64| {
+            self.buffers
+                .get(&id)
+                .ok_or("a copy: a buffer the device did not make")
+        };
+        let region = |r: &Region| device::TextureRegion {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+            level: r.level,
+            slice: r.slice,
+        };
+        match copy {
+            GpuCopy::BufferToTexture {
+                buffer: from,
+                offset,
+                texture: to,
+                region: at,
+            } => vulkan.gpu_copy_buffer_to_texture(
+                encoder,
+                buffer(*from)?,
+                *offset,
+                texture(*to)?,
+                region(at),
+            ),
+            GpuCopy::TextureToBuffer {
+                texture: from,
+                region: of,
+                buffer: to,
+                offset,
+            } => vulkan.gpu_copy_texture_to_buffer(
+                encoder,
+                texture(*from)?,
+                region(of),
+                buffer(*to)?,
+                *offset,
+            ),
+            GpuCopy::TextureToTexture {
+                source,
+                from,
+                destination,
+                to,
+            } => vulkan.gpu_copy_texture_to_texture(
+                encoder,
+                texture(*source)?,
+                region(from),
+                texture(*destination)?,
+                region(to),
+            ),
+        }
+        .map_err(|e| format!("a copy: {e}"))
+    }
+
     fn create_buffer(
         &mut self,
         vulkan: &mut VulkanContext,
@@ -625,12 +745,14 @@ impl Resources {
 
     /// The bytes of a buffer, for a test to read what a command wrote.
     #[cfg(test)]
-    pub(crate) fn read_buffer(&self, ctx: &Context, id: u64) -> Option<Vec<u8>> {
+    pub(crate) fn read_buffer(&mut self, ctx: &mut Context, id: u64) -> Option<Vec<u8>> {
         #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
         let vulkan = match ctx {
             Context::Vulkan(vulkan) => vulkan,
             _ => return None,
         };
+        // What a copy is filling it with is there once the device has.
+        self.filled(vulkan, id);
         let buffer = self.buffers.get(&id)?;
         vulkan.gpu_read_buffer(buffer, 0, buffer.size()).ok()
     }

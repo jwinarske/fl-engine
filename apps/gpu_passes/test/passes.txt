@@ -21,6 +21,13 @@ a texture: done
 a texture, filtered: done
 a texture for a block: Exception: Failed to bind texture (no texture named 'FragInfo')
 draw again: done
+bytes into a texture: done
+too few bytes: Exception: The source BufferView length (bytes: 60) must match the destinati...
+past the texture: Exception: Texture region (2, 0, 4, 4) exceeds mip level 0 size (4, 4)
+a texture into a texture: done
+past where it goes: Exception: Texture copy destination region exceeds the destination texture s...
+a texture into a buffer: done
+into too small a view: Exception: The destination BufferView length (bytes: 32) must match the sour...
 submit: done
 submitted: true
 submit again: Bad state: CommandBuffer has already been submitted.

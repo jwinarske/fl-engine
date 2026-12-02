@@ -1097,8 +1097,12 @@ after, a shader not asked for before: true
 /// uniform, of more vertices than its buffer has, or sampling what its
 /// pass draws into. A pass may sample what another command buffer draws
 /// before that one is submitted, and its own is then refused until it has
-/// been. What the passes drew is read back in fl-raster's own test, which
-/// has the device.
+/// been. Copies are made in their place among the passes, as the stock
+/// engine answers them; a copy from a buffer offset that is no texel's, or
+/// of a texture onto itself, is refused when it is made, and one that
+/// reads a texture nothing has written is refused at the submit. What the
+/// passes drew and the copies moved is read back in fl-raster's own tests,
+/// which have the device.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn flutter_gpu_records_and_submits_passes_as_the_stock_engine_does() {
@@ -1137,6 +1141,12 @@ sampling what another command buffer draws: done
 submitted before it: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...
 the one it waits for: done
 and then it: done
+bytes from no texel: Exception: Failed to append copyBufferToTexture: a buffer offset that is not...
+a texture onto itself: Exception: Failed to append copyTextureToTexture: a texture copied to itself...
+from a texture nothing wrote: done
+submitted so: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...
+once it is written: done
+a copy after the submit: Exception: The CommandBuffer has already been submitted.
 submit: done
 finished: true
 a draw after the submit: Exception: Failed to append draw
