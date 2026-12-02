@@ -100,10 +100,12 @@ naga = { version = "23", default-features = false }
 # highest Vulkan version it can. 0.6 rather than 0.5.1 for new struct fields
 # and enum variants, none of which fl-engine builds by its literal or matches
 # exhaustively. 0.6.1 takes a viewport of negative height, which Flutter
-# GPU draws through as Impeller does.
-emblema = { version = "0.6.1", default-features = false }
-emblema-hal = "0.6.1"
-emblema-present-drm = "0.6.1"
+# GPU draws through as Impeller does. 0.6.2 says what the device takes of a
+# pass and a draw, which Flutter GPU refuses at its own calls, and keeps
+# fewer pipelines for what an application varies.
+emblema = { version = "0.6.2", default-features = false }
+emblema-hal = "0.6.2"
+emblema-present-drm = "0.6.2"
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }

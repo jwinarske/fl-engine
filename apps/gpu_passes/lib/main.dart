@@ -107,11 +107,11 @@ Future<void> main() async {
     print('four samples: done');
   }
   print(
-    'five color attachments: ${said(() {
+    'more color attachments than any device takes: ${said(() {
       commands.createRenderPass(
         gpu.RenderTarget(
           colorAttachments: <gpu.ColorAttachment>[
-            for (int i = 0; i < 5; i++) gpu.ColorAttachment(texture: context.createTexture(private, 16, 16)),
+            for (int i = 0; i < 33; i++) gpu.ColorAttachment(texture: context.createTexture(private, 16, 16)),
           ],
         ),
       );

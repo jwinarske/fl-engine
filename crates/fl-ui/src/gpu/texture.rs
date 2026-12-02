@@ -439,6 +439,10 @@ pub(super) mod tests {
             max_texture_size: 4096,
             polygon_lines: true,
             subresource_load: true,
+            max_color_attachments: 4,
+            max_viewport: [4096, 4096],
+            viewport_bounds: [-8192.0, 8191.0],
+            max_uniform_range: 16384,
         }
     }
 

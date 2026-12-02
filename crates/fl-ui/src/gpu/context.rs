@@ -38,7 +38,7 @@ pub struct FormatUses {
 
 /// A device, as `flutter_gpu`'s context describes one. Taken on the raster
 /// thread from the device it made, and read on the UI thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GpuDevice {
     /// Each format's uses, at `flutter_gpu`'s index for it. Index 0,
     /// `unknown`, has none.
@@ -69,6 +69,14 @@ pub struct GpuDevice {
     /// is not its texture's first level and slice: one driver loads the
     /// first into it instead.
     pub subresource_load: bool,
+    /// The most color attachments a pass may have.
+    pub max_color_attachments: u32,
+    /// The widest and the tallest a viewport may be.
+    pub max_viewport: [u32; 2],
+    /// The least and the greatest any edge of a viewport may be at.
+    pub viewport_bounds: [f32; 2],
+    /// The longest range of a buffer a uniform block may be bound to.
+    pub max_uniform_range: u32,
 }
 
 impl GpuDevice {
@@ -336,6 +344,10 @@ mod tests {
             max_texture_size: 4096,
             polygon_lines: true,
             subresource_load: true,
+            max_color_attachments: 4,
+            max_viewport: [4096, 4096],
+            viewport_bounds: [-8192.0, 8191.0],
+            max_uniform_range: 16384,
         }
     }
 

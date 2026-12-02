@@ -66,6 +66,9 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         return None;
     }
     let caps = ctx.capabilities();
+    // What the device takes of a pass and a draw, for the UI thread to
+    // refuse at the call what the device would refuse at the submit.
+    let limits = vulkan.gpu_limits();
     let mut formats = [FormatUses::default(); PIXEL_FORMATS];
     for (index, uses) in formats.iter_mut().enumerate() {
         let Some(format) = u32::try_from(index).ok().and_then(PixelFormat::from_index) else {
@@ -98,6 +101,10 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         max_texture_size: caps.max_texture_size,
         polygon_lines: caps.gpu.fill_mode_non_solid,
         subresource_load: caps.gpu.subresource_load,
+        max_color_attachments: limits.max_color_attachments,
+        max_viewport: limits.max_viewport_dimensions,
+        viewport_bounds: limits.viewport_bounds_range,
+        max_uniform_range: limits.max_uniform_buffer_range,
     })
 }
 
