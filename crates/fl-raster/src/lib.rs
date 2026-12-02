@@ -3477,6 +3477,32 @@ mod tests {
             );
         }
 
+        // One the host is to see, which is how an application makes most of
+        // what it writes: made, written and read as a private one is.
+        let mapped = TextureSpec {
+            storage: TextureStorage::HostVisible,
+            mip_levels: 1,
+            ..spec
+        };
+        gpu.apply(
+            ctx,
+            Command::CreateTexture {
+                id: 6,
+                spec: mapped,
+            },
+        );
+        gpu.apply(
+            ctx,
+            Command::WriteTexture {
+                id: 6,
+                level: 0,
+                slice: 0,
+                bytes: level0.clone(),
+            },
+        );
+        assert_eq!(gpu.read_texture(ctx, 6, 0, 0).as_ref(), Some(&level0));
+        gpu.apply(ctx, Command::DestroyTexture { id: 6 });
+
         // An attachment with four samples, which nothing writes.
         let msaa = TextureSpec {
             storage: TextureStorage::DeviceTransient,

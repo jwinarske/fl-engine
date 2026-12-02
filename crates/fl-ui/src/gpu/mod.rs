@@ -251,11 +251,13 @@ pub type Sink = Box<dyn Fn(Command) -> bool + Send + Sync>;
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
 /// Names who carries the commands out, or with `None` that no one does:
-/// whatever is made then fails to be made. Whoever was named before has
-/// been let go of, and what it had not carried out is no longer waited for.
+/// whatever is made then fails to be made.
+///
+/// What was sent before is still counted as waiting until whoever took it
+/// says it is carried out ([`carried_out`]): one raster thread outlives the
+/// app it was named for, and takes what that app sent after this.
 pub fn set_sink(sink: Option<Sink>) {
     *SINK.lock().unwrap_or_else(|e| e.into_inner()) = sink;
-    QUEUED.reset();
 }
 
 /// The most bytes that wait to be carried out at once. A command's bytes
@@ -313,11 +315,6 @@ impl Queued {
         }
         let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
         *bytes = bytes.saturating_sub(n);
-        self.less.notify_all();
-    }
-
-    fn reset(&self) {
-        *self.bytes.lock().unwrap_or_else(|e| e.into_inner()) = 0;
         self.less.notify_all();
     }
 
@@ -494,7 +491,7 @@ mod tests {
         // Larger than the limit: when nothing is ahead of it, and not before.
         assert!(q.take(500, 100, soon));
         assert!(!q.take(500, 100, soon));
-        q.reset();
+        q.give(500);
         assert_eq!(q.now(), 0);
     }
 

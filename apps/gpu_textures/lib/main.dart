@@ -37,6 +37,15 @@ void main() {
   print('write short: ${wrote(() => plain.overwrite(bytes(64 * 32 * 4 - 1)))}');
   print('write level 1 of 1: ${wrote(() => plain.overwrite(bytes(32 * 16 * 4), mipLevel: 1))}');
 
+  // One the host is to see, which is how most that are written are made.
+  final gpu.Texture mapped = context.createTexture(
+    gpu.StorageMode.hostVisible,
+    64,
+    32,
+    enableRenderTargetUsage: false,
+  );
+  print('hostVisible: ${mapped.isValid} ${wrote(() => mapped.overwrite(bytes(64 * 32 * 4)))}');
+
   // A chain, each level its own size; and a cube, each face.
   final gpu.Texture chain = context.createTexture(
     private,
