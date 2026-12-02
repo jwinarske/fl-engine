@@ -19,6 +19,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # By hand, for a push whose run never started: a merge made while
+  # Actions was down has no run to run again.
+  workflow_dispatch:
 
 permissions:
   contents: read
