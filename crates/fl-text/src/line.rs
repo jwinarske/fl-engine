@@ -179,7 +179,6 @@ impl TextLine {
             return line;
         }
         let mut levels = Vec::with_capacity(last - first + 1);
-        let mut placeholders = Vec::new();
         for ri in first..=last {
             let run = &p.runs[ri];
             levels.push(run.bidi_level);
@@ -188,20 +187,12 @@ impl TextLine {
                 run.correct_descent(),
                 run.font_metrics.leading,
             ));
-            if run.is_placeholder() {
-                placeholders.push(ri);
-            }
         }
-        let mut ph = placeholders.into_iter();
+        // A placeholder is placed where reordering puts it, as any run is:
+        // until Flutter 3.50's Skia the placeholders of a line kept the
+        // order they were added in whatever the reordering said.
         for index in unicode::reorder_visual(&levels) {
-            let ri = first + index;
-            if p.runs[ri].is_placeholder() {
-                if let Some(x) = ph.next() {
-                    line.runs_in_visual_order.push(x);
-                }
-            } else {
-                line.runs_in_visual_order.push(ri);
-            }
+            line.runs_in_visual_order.push(first + index);
         }
         for ci in line.ghosts.start..line.ghosts.end {
             let c = &p.clusters[ci];
@@ -581,7 +572,11 @@ pub(crate) fn measure_text_inside_one_run(
         ];
         return result;
     } else if run.is_placeholder() {
-        result.text_shift = run_offset_in_line;
+        // A placeholder's glyph keeps the position shaping gave it, so the
+        // shift is from there to where the run lies, as for a run of text
+        // (Skia from Flutter 3.50; before, the shift was the run's offset
+        // and a position inside a placeholder was found past it).
+        result.text_shift = run_offset_in_line - run.position_x(0);
         result.clip = if run.font_metrics.ascent.is_finite() {
             [
                 run_offset_in_line,
@@ -1181,6 +1176,9 @@ fn surrounding_graphemes(p: &Paragraph, r: Range) -> Vec<usize> {
 /// `getRectsForPlaceholders` on one line.
 pub(crate) fn rects_for_placeholders(p: &Paragraph, li: usize, boxes: &mut Vec<TextBox>) {
     let line = &p.lines[li];
+    // Measured in visual order and returned in the order the placeholders
+    // were added, which is their order in the text.
+    let mut found: Vec<(usize, TextBox)> = Vec::new();
     iterate_visual_runs(p, line, true, |_ri, run, run_offset, text_range| {
         let ctx = measure_text_inside_one_run(
             p,
@@ -1197,19 +1195,24 @@ pub(crate) fn rects_for_placeholders(p: &Paragraph, li: usize, boxes: &mut Vec<T
             return (w, true);
         }
         let off = line.offset();
-        boxes.push(TextBox {
-            rect: [
-                ctx.clip[0] + off[0],
-                ctx.clip[1] + off[1],
-                ctx.clip[2] + off[0],
-                ctx.clip[3] + off[1],
-            ],
-            direction: if run.left_to_right() {
-                TextDirection::Ltr
-            } else {
-                TextDirection::Rtl
+        found.push((
+            run.text_range.start,
+            TextBox {
+                rect: [
+                    ctx.clip[0] + off[0],
+                    ctx.clip[1] + off[1],
+                    ctx.clip[2] + off[0],
+                    ctx.clip[3] + off[1],
+                ],
+                direction: if run.left_to_right() {
+                    TextDirection::Ltr
+                } else {
+                    TextDirection::Rtl
+                },
             },
-        });
+        ));
         (w, true)
     });
+    found.sort_by_key(|(start, _)| *start);
+    boxes.extend(found.into_iter().map(|(_, b)| b));
 }

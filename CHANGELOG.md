@@ -4,6 +4,15 @@ Not published, no versions yet.
 
 ## Unreleased
 
+### Flutter 3.50.1
+
+* The pin moves from Flutter 3.47.8 and Dart 3.13.7 to Flutter 3.50.1 and Dart 3.14.0, the SDK its engine DEPS names: the VM built from `fa8c1270` and published as `dart-prebuilt-3.14.0`, its headers and the bindings from them, and every lane's Flutter and stock SDK. The kernel format is 141
+* The VM's embedding API: one isolate flag more, and a native assets table that asks whether an id is registered before it loads it; fl-dart-vm sets neither, so an `@Native` with no asset is found in the process as before
+* `ImageFilter.shader` takes a filter quality for its input, the layer being filtered, which is sampled at the nearest texel whatever it says: `none` is what an application gets unless it says otherwise, and what the goldens draw
+* `PlatformDispatcher.resetInternalState`, a test harness's call between its tests: nothing is dropped
+* Skia's paragraph at 3.50.1, in fl-text: a placeholder's shift is from where shaping put its glyph, so a position inside one is found in it and not past it; placeholders are placed where bidi reordering puts them; and their boxes are returned in the order they were added. `apps/metrics` line for line against the stock engine
+* Of the 22 apps with a reference from the stock engine, 20 are unchanged at 3.50.1. `gradients`' golden differs in 386 pixels of one cell and is the new engine's, within the tolerance fl-engine is compared at; `metrics`' differs in the line above
+
 ### Wonderous
 
 * Dart plugins bound before `main`, as the engine binds them: `build.sh` compiles in the registrant `flutter build` generates, and fl-shell runs `_PluginRegistrant.register()`. A plugin whose Linux implementation is Dart alone (`path_provider_linux`, `shared_preferences_linux`) works

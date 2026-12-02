@@ -737,7 +737,7 @@ placeholder-aligns boxes strut: [0.000 0.000 10.000 30.000 ltr] [10.000 17.012 1
 placeholder-aligns boxes max-width: [0.000 0.000 10.000 30.000 ltr] [10.000 17.012 17.615 33.418 ltr] [17.615 30.000 27.615 60.000 ltr] [27.615 17.012 35.470 33.418 ltr] [35.470 3.418 45.470 33.418 ltr] [45.470 17.012 52.798 33.418 ltr] [52.798 25.000 62.798 55.000 ltr]
 placeholder-aligns boxes 2..5: [17.615 30.000 27.615 60.000 ltr] [27.615 17.012 35.470 33.418 ltr] [35.470 3.418 45.470 33.418 ltr]
 placeholder-aligns placeholders: [0.000 0.000 10.000 30.000 ltr] [17.615 30.000 27.615 60.000 ltr] [35.470 3.418 45.470 33.418 ltr] [52.798 25.000 62.798 55.000 ltr]
-placeholder-aligns positions: 0d 0d 0d 2d 6d 7u 7u
+placeholder-aligns positions: 0d 0d 0d 3u 7u 7u 7u
 placeholder-aligns words: 0:0-1 1:1-2 2:2-3 3:3-4 4:4-5 5:5-6 6:6-7 7:7-7
 placeholder-aligns lineBoundaries: 0:0-7 1:0-7 2:0-7 3:0-7 4:0-7 5:0-7 6:0-7 7:0-7
 placeholder-aligns lineNumbers: 0:0 1:0 2:0 3:0 4:0 5:0 6:0 7:-
