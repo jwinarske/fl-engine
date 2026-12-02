@@ -198,8 +198,19 @@ jobs:
       # it is sent, test/*_events.txt; text_field has both, its frames and
       # the editing values it goes through; pointer's is the pointer events
       # the framework sees, and scroll's where each scroll leaves its list.
+      #
+      # With the stock impellerc: build.sh puts fl-shader in its place, the
+      # cache above keeps what a run leaves, and a cache that is found is not
+      # saved again, so the first fl-shader a pin's cache meets is the one
+      # every later run would compile these shaders with, whatever fl-shader
+      # has become. The stock engine's goldens are the stock compiler's;
+      # build.sh puts fl-shader back before fl-engine's own are drawn.
       - name: Goldens
         run: |
+          stock="$FLUTTER_ROOT/bin/cache/artifacts/engine/linux-x64/impellerc.stock"
+          if [[ -x "$stock" ]]; then
+            cp -p "$stock" "${stock%.stock}"
+          fi
           for app in shapes material natives images shadows metrics breaks text counter gif gradients fragment_shader fragment_images fragment_wide to_image to_byte_data shader_filters matrix_filters keys text_field pointer scroll; do
             (cd "apps/$app" && "$FLUTTER_ROOT/bin/flutter" test --enable-impeller)
           done
