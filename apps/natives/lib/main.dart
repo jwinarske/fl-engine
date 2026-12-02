@@ -15,5 +15,7 @@ void main() {
   // route's transition, which this app has none of. Asked and put back.
   PlatformDispatcher.instance.requestDartPerformanceMode(DartPerformanceMode.latency);
   PlatformDispatcher.instance.requestDartPerformanceMode(DartPerformanceMode.balanced);
+  // A test harness's call, between its tests; an engine's caches are its own.
+  PlatformDispatcher.instance.resetInternalState();
   runApp(const Natives());
 }

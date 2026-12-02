@@ -111,13 +111,13 @@ jobs:
         run: ci/annotate-on-fail.sh cargo xtask fetch-prebuilt --target x86_64-unknown-linux-gnu --mode ${{ matrix.mode }}
       - name: Fetch the pinned stock SDK
         run: |
-          base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.13.7/sdk"
+          base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.0/sdk"
           curl -fsSL --retry 3 -O "$base/dartsdk-linux-x64-release.zip"
           curl -fsSL --retry 3 -O "$base/dartsdk-linux-x64-release.zip.sha256sum"
           sha256sum -c dartsdk-linux-x64-release.zip.sha256sum
           unzip -q dartsdk-linux-x64-release.zip
-          ./dart-sdk/bin/dart --version 2>&1 | grep -F "3.13.7" \
-            || { echo "SDK is not the pinned 3.13.7"; exit 1; }
+          ./dart-sdk/bin/dart --version 2>&1 | grep -F "3.14.0" \
+            || { echo "SDK is not the pinned 3.14.0"; exit 1; }
       - name: L2 suite
         env:
           FL_DART_SDK_BIN: ${{ github.workspace }}/dart-sdk/bin/dart
@@ -151,8 +151,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      FLUTTER_VERSION: 3.47.8
-      FLUTTER_COMMIT: 737ba8f885dc774b53b442759999a312c9461e4e
+      FLUTTER_VERSION: 3.50.1
+      FLUTTER_COMMIT: ae9b586f34a8443573f82ef57c3bf914a908cbf7
       # Inside the workspace: actions/cache refuses paths with "..".
       FLUTTER_ROOT: ${{ github.workspace }}/.flutter
     steps:
@@ -173,8 +173,8 @@ jobs:
           [[ "$head" == "$FLUTTER_COMMIT" ]] || { echo "Flutter is at $head, not $FLUTTER_COMMIT"; exit 1; }
           "$FLUTTER_ROOT/bin/flutter" --disable-analytics >/dev/null
           "$FLUTTER_ROOT/bin/flutter" precache --linux --no-android --no-ios --no-web --no-macos --no-windows --no-fuchsia
-          "$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart" --version 2>&1 | grep -F "3.13.7" \
-            || { echo "Flutter's Dart is not the pinned 3.13.7"; exit 1; }
+          "$FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart" --version 2>&1 | grep -F "3.14.0" \
+            || { echo "Flutter's Dart is not the pinned 3.14.0"; exit 1; }
       # emblema draws the frames offscreen on Vulkan; lavapipe is Mesa's
       # software Vulkan, as emblema's own CI uses.
       # libxkbcommon and its layouts (xkb-data) are what a script's keys are
@@ -198,8 +198,19 @@ jobs:
       # it is sent, test/*_events.txt; text_field has both, its frames and
       # the editing values it goes through; pointer's is the pointer events
       # the framework sees, and scroll's where each scroll leaves its list.
+      #
+      # With the stock impellerc: build.sh puts fl-shader in its place, the
+      # cache above keeps what a run leaves, and a cache that is found is not
+      # saved again, so the first fl-shader a pin's cache meets is the one
+      # every later run would compile these shaders with, whatever fl-shader
+      # has become. The stock engine's goldens are the stock compiler's;
+      # build.sh puts fl-shader back before fl-engine's own are drawn.
       - name: Goldens
         run: |
+          stock="$FLUTTER_ROOT/bin/cache/artifacts/engine/linux-x64/impellerc.stock"
+          if [[ -x "$stock" ]]; then
+            cp -p "$stock" "${stock%.stock}"
+          fi
           for app in shapes material natives images shadows metrics breaks text counter gif gradients fragment_shader fragment_images fragment_wide to_image to_byte_data shader_filters matrix_filters keys text_field pointer scroll; do
             (cd "apps/$app" && "$FLUTTER_ROOT/bin/flutter" test --enable-impeller)
           done

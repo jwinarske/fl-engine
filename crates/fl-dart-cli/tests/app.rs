@@ -788,9 +788,7 @@ fn flutter_gpu_s_context_answers_for_the_device() {
     assert_eq!(answer("renderMipmap"), "true");
     assert_eq!(answer("manualMips"), "true");
     assert_eq!(answer("anisotropy"), "1");
-    for family in ["bc", "etc2", "astc"] {
-        assert!(["true", "false"].contains(&answer(family)), "{family}");
-    }
+    assert_eq!(answer("textureArrays"), "false");
     // Every device samples and draws into eight-bit RGBA; none draws color
     // into a depth format, or anything into a compressed one; and `unknown`
     // is no format.
@@ -808,10 +806,44 @@ fn flutter_gpu_s_context_answers_for_the_device() {
         "{targets:?}"
     );
     assert!(!sampled.contains(&"unknown") && !targets.contains(&"unknown"));
-    // A family is supported when every format of it is sampled.
-    for (family, prefix) in [("bc", "bc"), ("etc2", "etc2")] {
-        let any = sampled.iter().any(|f| f.starts_with(prefix));
-        assert_eq!(answer(family) == "true", any, "{family}: {sampled:?}");
+    // A family is supported when every format of it is sampled, and not
+    // when only some are.
+    let families: [(&str, &[&str]); 4] = [
+        (
+            "bc",
+            &[
+                "bc1RGBAUNormInt",
+                "bc1RGBAUNormIntSRGB",
+                "bc3RGBAUNormInt",
+                "bc3RGBAUNormIntSRGB",
+                "bc5RGUNormInt",
+                "bc7RGBAUNormInt",
+                "bc7RGBAUNormIntSRGB",
+            ],
+        ),
+        (
+            "etc2",
+            &[
+                "etc2RGB8UNormInt",
+                "etc2RGB8UNormIntSRGB",
+                "etc2RGBA8UNormInt",
+                "etc2RGBA8UNormIntSRGB",
+            ],
+        ),
+        (
+            "astc",
+            &[
+                "astc4x4LDR",
+                "astc4x4LDRSRGB",
+                "astc8x8LDR",
+                "astc8x8LDRSRGB",
+            ],
+        ),
+        ("astcHdr", &["astc4x4HDR", "astc8x8HDR"]),
+    ];
+    for (family, formats) in families {
+        let all = formats.iter().all(|f| sampled.contains(f));
+        assert_eq!(answer(family) == "true", all, "{family}: {sampled:?}");
     }
     assert_eq!(answer("written"), "0");
 }
@@ -2301,14 +2333,11 @@ fn every_native_matches_its_dart_declaration() {
 /// The same for `package:flutter_gpu`, whose natives the VM finds in the
 /// process by name alone: a count that differs from the Dart declaration's
 /// is a call with the wrong arguments, with nothing to refuse it. Checked
-/// against the pinned release's library, which these apps are built with.
-/// fl-ui implements 3.50.1's natives, so one that release added is not
-/// declared here, and is listed with that as its reason.
+/// against the pinned release's library, which these apps are built with
+/// and whose natives fl-ui implements.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn every_flutter_gpu_native_matches_its_dart_declaration() {
-    // 3.50.1's, which 3.47.8's library does not declare.
-    const ADDED_SINCE_THE_PIN: &[&str] = &["InternalFlutterGpu_Context_GetSupportsTextureArrays"];
     let flutter = PathBuf::from(std::env::var_os("FLUTTER_ROOT").expect("FLUTTER_ROOT"));
     let lib = flutter.join("bin/cache/pkg/flutter_gpu/lib/src");
     let mut declared = std::collections::HashMap::new();
@@ -2325,17 +2354,12 @@ fn every_flutter_gpu_native_matches_its_dart_declaration() {
         declared.len(),
         lib.display()
     );
-    let mut added = Vec::new();
     for s in fl_ui::gpu::NATIVES {
         match declared.get(s.name) {
             Some(n) => assert_eq!(*n, s.args, "{}: Dart declares {n} arguments", s.name),
-            None => added.push(s.name),
+            None => panic!("{}: not declared by this flutter_gpu", s.name),
         }
     }
-    assert_eq!(
-        added, ADDED_SINCE_THE_PIN,
-        "natives the pinned library lacks"
-    );
 }
 
 /// `(symbol, parameter count)` of each `@Native<R Function(...)>(symbol: '...')`.

@@ -21,9 +21,9 @@ use std::path::{Path, PathBuf};
 
 /// The VM these bindings were generated from. Must agree with
 /// `src/lib.rs` and with the checked-in `VERSION` beside the headers.
-const PINNED_VERSION: &str = "3.13.7";
-const PINNED_REVISION: &str = "416e33b0ffaef062a60ec966bb8c82ed2b83f128";
-const PINNED_SNAPSHOT_HASH: &str = "0451907c2eaa8467e848c0067bfe8ed4";
+const PINNED_VERSION: &str = "3.14.0";
+const PINNED_REVISION: &str = "fa8c1270c374c1346931583a17c3b7f278d3822d";
+const PINNED_SNAPSHOT_HASH: &str = "6b959e9909a17b8e29b0663a6d99e646";
 
 /// The value of `FL_DART_SDK_OUT` that asks for no VM at all.
 ///

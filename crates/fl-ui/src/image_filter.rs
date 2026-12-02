@@ -208,8 +208,14 @@ pub(crate) extern "C" fn init_compose(f: *mut c_void, outer: *mut c_void, inner:
     });
 }
 
-/// `Void Function(Pointer<Void>, Pointer<Void> shader)`.
-pub(crate) extern "C" fn init_shader(f: *mut c_void, shader: *mut c_void) {
+/// `Void Function(Pointer<Void>, Pointer<Void> shader, Int32 quality)`.
+///
+/// `quality` is how the shader's input, the layer being filtered, is
+/// sampled (`ImageFilter.shader`'s `filterQuality`, from Flutter 3.50). It
+/// is `none` unless an application says otherwise, and the layer is sampled
+/// at the nearest texel whatever it says: the filter pass has no other
+/// sampler for it yet.
+pub(crate) extern "C" fn init_shader(f: *mut c_void, shader: *mut c_void, _quality: i32) {
     guard((), || {
         // SAFETY: shader is the argument's native field, on the mutator
         // thread; f is the receiver's.

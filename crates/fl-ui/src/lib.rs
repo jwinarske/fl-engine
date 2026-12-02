@@ -120,6 +120,11 @@ pub static NATIVES: &[Symbol] = &[
         platform::set_needs_report_timings
     ),
     fl_dart_ffi::symbol!(
+        "PlatformConfigurationNativeApi::ResetInternalState",
+        0,
+        platform::reset_internal_state
+    ),
+    fl_dart_ffi::symbol!(
         "PlatformConfigurationNativeApi::EndWarmUpFrame",
         0,
         platform::end_warm_up_frame
@@ -248,7 +253,7 @@ pub static NATIVES: &[Symbol] = &[
         3,
         image_filter::init_compose
     ),
-    fl_dart_ffi::symbol!("ImageFilter::initShader", 2, image_filter::init_shader),
+    fl_dart_ffi::symbol!("ImageFilter::initShader", 3, image_filter::init_shader),
     fl_dart_ffi::symbol!(
         "SceneBuilder::pushImageFilter",
         6,
@@ -452,6 +457,10 @@ pub static STUBS: &[(&str, &str)] = &[
     (
         "PlatformConfigurationNativeApi::SetNeedsReportTimings",
         "nothing",
+    ),
+    (
+        "PlatformConfigurationNativeApi::ResetInternalState",
+        "nothing: no cache is dropped for a test harness between its tests",
     ),
     ("PlatformConfigurationNativeApi::EndWarmUpFrame", "nothing"),
     (

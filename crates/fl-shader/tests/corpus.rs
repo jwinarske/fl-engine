@@ -27,6 +27,33 @@ fn shaders() -> Vec<PathBuf> {
     v
 }
 
+/// The name of a module's first entry point, as `OpEntryPoint` holds it.
+fn spirv_entry_point(spirv: &[u8]) -> Option<String> {
+    let words: Vec<u32> = spirv
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut i = 5;
+    while i < words.len() {
+        let (count, op) = ((words[i] >> 16) as usize, words[i] & 0xffff);
+        if count == 0 {
+            return None;
+        }
+        // OpEntryPoint: execution model, function, then the name.
+        if op == 15 {
+            let bytes: Vec<u8> = words
+                .get(i + 3..i + count)?
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .take_while(|b| *b != 0)
+                .collect();
+            return String::from_utf8(bytes).ok();
+        }
+        i += count;
+    }
+    None
+}
+
 /// Every shader compiles, to the uniform table and entry point impellerc
 /// gives it, and to SPIR-V spirv-val passes where the host has it.
 #[test]
@@ -66,6 +93,18 @@ fn every_shader_reflects_as_impellerc_reflects_it() {
             read.shader, ours.spirv,
             "{name}: the stage holds the SPIR-V"
         );
+        // The module's entry point is named as impellerc's is, which is
+        // not the stage's name: the engine makes its pipeline with the
+        // module's, and Flutter 3.50's ends in a crash given another.
+        let (ours_entry, theirs_entry) = (
+            spirv_entry_point(&read.shader),
+            spirv_entry_point(&theirs.shader),
+        );
+        if ours_entry != theirs_entry {
+            failures.push(format!(
+                "{name}: SPIR-V entry point {ours_entry:?} not {theirs_entry:?}"
+            ));
+        }
         if validator {
             let path =
                 std::env::temp_dir().join(format!("fl-shader-{}-{name}.spv", std::process::id()));

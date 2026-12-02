@@ -137,10 +137,12 @@ pub(crate) unsafe fn install() {
         dlclose: None,
         dlopen: Some(on_dlopen),
         available_assets: Some(on_available_assets),
-        // Not v2: with it, an id this does not map is an error and the VM
-        // stops looking, so an `@Native` with no asset, which the process
-        // provides, would no longer resolve. The engine sets `dlopen` too.
-        dlopen_v2: None,
+        // Not the pair that asks whether an id is registered and then
+        // loads it: `dlopen` already leaves an id this does not map to the
+        // process, which is where an `@Native` with no asset is found. The
+        // engine sets `dlopen` too.
+        contains_asset: None,
+        dlopen_asset: None,
     };
     // SAFETY: per this function's contract; the VM copies the struct.
     unsafe { sys::Dart_InitializeNativeAssetsResolver(&mut api) };

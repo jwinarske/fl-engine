@@ -572,6 +572,12 @@ pub(crate) extern "C" fn schedule_frame() {
 /// `Void Function(Bool)`.
 pub(crate) extern "C" fn set_needs_report_timings(_needed: bool) {}
 
+/// `Void Function()`. The engine drops its caches, offscreen render targets
+/// among them, so that one test's do not reach the next; an application is
+/// told not to call it. Nothing is dropped here: what the raster thread
+/// keeps is keyed by what is drawn, and is the same whichever test drew it.
+pub(crate) extern "C" fn reset_internal_state() {}
+
 /// `Void Function()`. A frame scheduled during the warm-up frame stays
 /// pending with the scheduler and is begun at the next vsync, so nothing is
 /// left to do here.

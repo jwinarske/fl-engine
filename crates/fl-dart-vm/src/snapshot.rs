@@ -272,7 +272,10 @@ mod tests {
         let h = dill_header(sys::DART_KERNEL_FORMAT_VERSION, b"deadbeef00");
         match check_kernel(&h) {
             Err(DartError::SnapshotVersionMismatch { expected, found }) => {
-                assert!(expected.contains("416e33b0ff"), "{expected}");
+                assert!(
+                    expected.contains(&sys::DART_SDK_REVISION[..10]),
+                    "{expected}"
+                );
                 assert!(found.contains("deadbeef00"), "{found}");
             }
             other => panic!("{other:?}"),

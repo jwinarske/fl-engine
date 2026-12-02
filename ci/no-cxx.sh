@@ -38,7 +38,7 @@ fi
 
 cargo xtask fetch-prebuilt --target x86_64-unknown-linux-gnu --mode aot
 
-base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.13.7/sdk"
+base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.0/sdk"
 sdk="$(mktemp -d)"
 curl -fsSL --retry 3 -o "$sdk/sdk.zip" "$base/dartsdk-linux-x64-release.zip"
 want="$(curl -fsSL --retry 3 "$base/dartsdk-linux-x64-release.zip.sha256sum" | cut -d' ' -f1)"

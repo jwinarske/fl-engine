@@ -62,6 +62,9 @@ pub struct Compiled {
 /// impellerc's limit on a runtime stage's uniform block, in bytes.
 const MAX_UNIFORM_BUFFER_SIZE: u32 = 6208;
 
+/// The entry point's name in a stage's SPIR-V, whatever its file is called.
+const SPIRV_ENTRY_POINT: &str = "main";
+
 /// The entry point impellerc names for a fragment shader at `input`:
 /// `<stem>_fragment_main`, the stem kept to letters, digits and `_`, with
 /// `i_` before it if it does not start with a letter.
@@ -140,7 +143,12 @@ pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
             diagnostic::MISSING_ENTRY_POINT
         )]));
     }
-    module.entry_points[0].name = entry.clone();
+    // The stage's entry point is named for its file in the IPLR and is
+    // `main` in the SPIR-V, as glslang wrote it and impellerc leaves it.
+    // The module's was named for the file here too, which the engine of
+    // Flutter 3.47 drew with and that of 3.50 draws with and then crashes
+    // on as it ends: `flutter_tester`, on lavapipe.
+    module.entry_points[0].name = SPIRV_ENTRY_POINT.to_owned();
 
     let info = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -163,7 +171,7 @@ pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
     };
     let pipeline = naga::back::spv::PipelineOptions {
         shader_stage: naga::ShaderStage::Fragment,
-        entry_point: entry.clone(),
+        entry_point: SPIRV_ENTRY_POINT.to_owned(),
     };
     let words = naga::back::spv::write_vec(&module, &info, &spv_options, Some(&pipeline))
         .map_err(|e| Error(diagnostic::failed(input, &format!("writing SPIR-V: {e}"))))?;
