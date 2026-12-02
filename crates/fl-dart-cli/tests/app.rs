@@ -969,6 +969,7 @@ default: true 64x32 r8g8b8a8UNormInt
 write: written
 write short: Exception: The length of sourceBytes (bytes: 8191) must exac...
 write level 1 of 1: Exception: mipLevel (1) must be in the range [0, 0] for this...
+hostVisible: true written
 chain: true 5 levels
 write level 4: written
 cube: true 6 faces
