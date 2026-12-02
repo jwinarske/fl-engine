@@ -119,6 +119,33 @@ Future<void> main() async {
     })}',
   );
 
+  // Two command buffers recorded before either is submitted, one sampling
+  // what the other draws: they are submitted in the order they draw in,
+  // and the one that reads is refused until the one it waits for has gone.
+  final gpu.Texture shadow = context.createTexture(private, 16, 16);
+  final gpu.CommandBuffer drawing = context.createCommandBuffer();
+  final gpu.RenderPass shadowPass = drawing.createRenderPass(
+    gpu.RenderTarget.singleColor(gpu.ColorAttachment(texture: shadow)),
+  );
+  shadowPass.bindPipeline(flat);
+  shadowPass.bindVertexBuffer(whole(all));
+  shadowPass.bindUniform(frame, whole(info));
+  shadowPass.draw(6);
+  final gpu.CommandBuffer readingCommands = context.createCommandBuffer();
+  final gpu.RenderPass reading = readingCommands.createRenderPass(
+    gpu.RenderTarget.singleColor(gpu.ColorAttachment(texture: context.createTexture(private, 16, 16))),
+  );
+  reading.bindPipeline(sampling);
+  reading.bindVertexBuffer(whole(all));
+  reading.bindUniform(frame, whole(info));
+  reading.bindUniform(textured.getUniformSlot('FragInfo'), whole(frag));
+  reading.bindTexture(textured.getUniformSlot('base_color'), shadow);
+  reading.bindTexture(textured.getUniformSlot('detail'), shadow);
+  print('sampling what another command buffer draws: ${said(() => reading.draw(6))}');
+  print('submitted before it: ${said(() => readingCommands.submit())}');
+  print('the one it waits for: ${said(() => drawing.submit())}');
+  print('and then it: ${said(() => readingCommands.submit())}');
+
   // The callback is told when the device has finished, and a pass records
   // nothing once its command buffer is submitted.
   final Completer<bool> finished = Completer<bool>();

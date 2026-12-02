@@ -4,13 +4,15 @@
 // The natives are named as the engine exports them.
 #![allow(non_snake_case)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
 use super::bundle::{Input, Shader as Stage, Stage as Kind};
+use super::shader::{Handle, Shared};
 use super::Command;
 
 /// What a vertex attribute's components are.
@@ -92,9 +94,43 @@ pub(super) struct Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        // First: what is said of the pipeline after this is not of its
+        // shaders.
+        shaders(|s| s.remove(&self.id));
         super::send(Command::DestroyPipeline { id: self.id });
         super::forget(self.id);
         PIPELINES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The shaders each live pipeline was made of, by its id: weakly, since a
+/// pipeline does not keep its library's shaders alive.
+static SHADERS: Mutex<Option<MadeOf>> = Mutex::new(None);
+
+/// A pipeline's shaders, by its id.
+type MadeOf = HashMap<u64, Vec<Weak<Mutex<Shared>>>>;
+
+fn shaders<R>(f: impl FnOnce(&mut MadeOf) -> R) -> R {
+    f(SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new))
+}
+
+/// Remembers which shaders the pipeline `id` was made of.
+fn made_of(id: u64, of: Vec<Handle>) {
+    shaders(|s| s.insert(id, of.iter().map(Arc::downgrade).collect()));
+}
+
+/// The device refused to make the pipeline `id`: its shaders are dirty
+/// again, since no pipeline was made of them (`Shader::IsDirty`). Nothing
+/// for an id that is no pipeline's.
+pub(super) fn not_made(id: u64) {
+    // Taken out under the lock and marked outside it: a shader's own lock
+    // is never taken under this one.
+    let of = shaders(|s| s.get(&id).cloned()).unwrap_or_default();
+    for shader in of.iter().filter_map(Weak::upgrade) {
+        super::shader::not_made_into_a_pipeline(&shader);
     }
 }
 
@@ -555,12 +591,21 @@ pub extern "C" fn InternalFlutterGpu_RenderPipeline_Initialize(
         if let Err(e) = peer::attach(wrapper, pipeline, 0) {
             return string(&format!("RenderPipeline: {e}"));
         }
+        // Clean, as the engine has them once they are registered; and
+        // remembered, since the device has yet to make the pipeline and
+        // what it refuses makes them dirty again ([`not_made`]). Before the
+        // command is sent: the device may refuse it before this returns.
+        let made: Vec<Handle> = [vertex_shader, fragment_shader]
+            .into_iter()
+            .filter_map(|raw| super::shader::made_into_a_pipeline(raw))
+            .collect();
+        made_of(id, made);
         // After the peer: from here the object's end is what destroys it.
         if !super::send(Command::CreatePipeline { id, spec }) {
+            // Never sent, so no pipeline was made of them.
+            not_made(id);
             return string("RenderPipeline: there is no device to make it.");
         }
-        super::shader::made_into_a_pipeline(vertex_shader);
-        super::shader::made_into_a_pipeline(fragment_shader);
         args::null()
     })
 }
@@ -836,6 +881,35 @@ pub(super) mod tests {
             }
         );
         assert_eq!(spec.bindings.len(), 2);
+    }
+
+    /// A shader is clean once a pipeline is made of it, and dirty again if
+    /// the device then refuses that pipeline; a refusal of anything else,
+    /// or of a pipeline that is gone, changes nothing.
+    #[test]
+    fn a_pipeline_the_device_refuses_leaves_its_shaders_dirty() {
+        use crate::gpu::shader::{handle_for_test, is_dirty};
+        let (vertex, fragment) = (handle_for_test(false), handle_for_test(false));
+        let pipeline = Pipeline::of_spec(spec());
+        made_of(pipeline.id, vec![vertex.clone(), fragment.clone()]);
+        not_made(pipeline.id + 1);
+        assert!(!is_dirty(&vertex) && !is_dirty(&fragment));
+        crate::gpu::failed(pipeline.id + 1);
+        assert!(!is_dirty(&vertex));
+        not_made(pipeline.id);
+        assert!(is_dirty(&vertex) && is_dirty(&fragment));
+
+        // Gone with its pipeline, and nothing is said of a shader that is
+        // itself gone.
+        let other = handle_for_test(false);
+        let id = {
+            let pipeline = Pipeline::of_spec(spec());
+            made_of(pipeline.id, vec![other.clone(), handle_for_test(false)]);
+            pipeline.id
+        };
+        not_made(id);
+        assert!(!is_dirty(&other), "a pipeline that is gone has no shaders");
+        assert!(shaders(|s| !s.contains_key(&id)));
     }
 
     #[test]

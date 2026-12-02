@@ -23,7 +23,7 @@ pub(super) struct Shared {
     dirty: bool,
 }
 
-type Handle = Arc<Mutex<Shared>>;
+pub(super) type Handle = Arc<Mutex<Shared>>;
 
 /// The library's peer: its shaders by name.
 struct Library(HashMap<String, Handle>);
@@ -283,13 +283,37 @@ pub(super) unsafe fn stage_of(raw: *mut c_void) -> Option<Arc<Stage>> {
 ///
 /// # Safety
 /// `raw` is the VM's pointer for a `Shader`.
-pub(super) unsafe fn made_into_a_pipeline(raw: *mut c_void) {
+///
+/// The shader itself is given back, for the pipeline to say otherwise of
+/// later ([`not_made_into_a_pipeline`]): the device makes the pipeline
+/// after this, and may refuse it.
+pub(super) unsafe fn made_into_a_pipeline(raw: *mut c_void) -> Option<Handle> {
     // SAFETY: per this function's contract.
     unsafe {
         peer::with::<ShaderPeer, _>(raw, |shader| {
             shader.0.lock().unwrap_or_else(|e| e.into_inner()).dirty = false;
-        });
+            Arc::clone(&shader.0)
+        })
     }
+}
+
+/// The device refused the pipeline that was made of `shader`: no pipeline
+/// has been made of it after all.
+pub(super) fn not_made_into_a_pipeline(shader: &Handle) {
+    shader.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+}
+
+#[cfg(test)]
+pub(super) fn handle_for_test(dirty: bool) -> Handle {
+    Arc::new(Mutex::new(Shared {
+        stage: Arc::new(super::pipeline::tests::vertex()),
+        dirty,
+    }))
+}
+
+#[cfg(test)]
+pub(super) fn is_dirty(shader: &Handle) -> bool {
+    shader.lock().unwrap_or_else(|e| e.into_inner()).dirty
 }
 
 /// What a native answers for a uniform the shader has not got.

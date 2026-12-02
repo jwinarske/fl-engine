@@ -1095,8 +1095,10 @@ after, a shader not asked for before: true
 /// made, what the engine leaves to the driver: a buffer read once an
 /// instance, an input nothing feeds, a draw with no vertex buffer or
 /// uniform, of more vertices than its buffer has, or sampling what its
-/// pass draws into. What the passes drew is read back in fl-raster's own
-/// test, which has the device.
+/// pass draws into. A pass may sample what another command buffer draws
+/// before that one is submitted, and its own is then refused until it has
+/// been. What the passes drew is read back in fl-raster's own test, which
+/// has the device.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn flutter_gpu_records_and_submits_passes_as_the_stock_engine_does() {
@@ -1131,6 +1133,10 @@ six of six: done
 with depth: done
 four samples: done
 five color attachments: Exception: A render pass here has at most 4 color attachments.
+sampling what another command buffer draws: done
+submitted before it: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...
+the one it waits for: done
+and then it: done
 submit: done
 finished: true
 a draw after the submit: Exception: Failed to append draw
@@ -1165,6 +1171,7 @@ fn flutter_gpu_s_pipelines_go_with_the_app() {
         .unwrap_or_else(|| panic!("no report in:\n{out}"));
     for nothing in [
         " gpu_pipelines=0 ",
+        " gpu_unsubmitted=0 ",
         " gpu_buffers=0 ",
         " gpu_textures=0 ",
         " gpu_texture_kb=0 ",

@@ -46,6 +46,7 @@ mod texture;
 pub use command_buffer::submitted;
 pub(crate) use command_buffer::{awaited as awaited_submissions, end_generation};
 pub use context::{FormatUses, GpuDevice, COMPRESSION_FAMILIES, PIXEL_FORMATS};
+pub use pass::unsubmitted_draws;
 pub use pass::{
     counts, Blend, ColorTarget, DepthTarget, Draw, DrawState, IndexBinding, Pass, Sampler, Scissor,
     StencilFace, TextureBinding, UniformBinding, VertexBinding, Viewport,
@@ -670,6 +671,9 @@ pub fn failed(id: u64) {
             *failed = true;
         }
     });
+    // A pipeline's shaders are clean on the strength of it: not of one the
+    // device did not make.
+    pipeline::not_made(id);
 }
 
 /// Whether [`failed`] was said of `id`.
