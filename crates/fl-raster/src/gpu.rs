@@ -28,8 +28,8 @@ const ENTRY_POINT: &str = "main";
 /// device with it.
 const MAX_UNFINISHED: usize = 4;
 
-/// How many refusals of the device's are said.
-const SAID: u8 = 4;
+/// How many different refusals of the device's are said, each once.
+const SAID: usize = 16;
 
 /// The most bytes an application's buffers may hold at once, which the UI
 /// thread refuses a buffer past. A quarter of what emblema takes for images
@@ -117,8 +117,10 @@ pub(crate) struct Resources {
     pipelines: HashMap<u64, Made>,
     /// Submissions the device has not been seen to finish, oldest first.
     unfinished: VecDeque<Submission>,
-    /// The first thing the device refused, said once.
-    said: u8,
+    /// What the device has refused, each different thing as it was said.
+    said: Vec<String>,
+    /// How many times it has refused anything.
+    refusals: u64,
 }
 
 impl Resources {
@@ -206,15 +208,22 @@ impl Resources {
         }
     }
 
-    /// Says the first few things the device refused, and no more: an
-    /// application that gets one thing wrong gets it wrong every frame.
+    /// Says a thing the device refused the first time it refuses it, and
+    /// counts it after that: an application that gets one thing wrong gets
+    /// it wrong every frame, and its log is not to fill with it. How many
+    /// times in all is said when the count doubles, so that a refusal that
+    /// goes on is still seen to.
     fn say(&mut self, why: &str) {
-        if self.said < SAID {
-            self.said += 1;
+        self.refusals += 1;
+        if self.said.len() < SAID && !self.said.iter().any(|said| said == why) {
+            self.said.push(why.to_owned());
             eprintln!("fl-raster: Flutter GPU: {why}");
-            if self.said == SAID {
-                eprintln!("fl-raster: Flutter GPU: what else the device refuses is not said");
-            }
+        } else if self.refusals.is_power_of_two() && self.refusals >= 8 {
+            eprintln!(
+                "fl-raster: Flutter GPU: the device has refused {} things, {} of them different",
+                self.refusals,
+                self.said.len()
+            );
         }
     }
 
@@ -626,6 +635,9 @@ impl Resources {
             Context::Vulkan(vulkan) => vulkan,
             _ => return,
         };
+        // The next application's refusals are its own to be told of.
+        self.said.clear();
+        self.refusals = 0;
         // Not waited for: the context finishes with each as the device
         // does, and keeps what it draws with until then.
         self.unfinished.clear();
@@ -730,6 +742,26 @@ fn sampler(sampler: &fl_ui::gpu::Sampler) -> Option<device::SamplerDescriptor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal is said the first time, counted after that, and no more
+    /// than a few different ones are said at all.
+    #[test]
+    fn a_refusal_is_said_once_and_counted_after() {
+        let mut resources = Resources::default();
+        resources.say("a buffer: too large");
+        resources.say("a buffer: too large");
+        resources.say("a draw: no such pipeline");
+        assert_eq!(
+            resources.said,
+            ["a buffer: too large", "a draw: no such pipeline"]
+        );
+        assert_eq!(resources.refusals, 3);
+        for n in 0..100 {
+            resources.say(&format!("refusal {n}"));
+        }
+        assert_eq!(resources.said.len(), SAID);
+        assert_eq!(resources.refusals, 103);
+    }
 
     /// The UI thread takes an index for one of an enum's values by its
     /// count, and the device turns it into the value: the counts are the

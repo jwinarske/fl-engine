@@ -213,8 +213,9 @@ pub(super) struct Texture {
     pub(super) spec: TextureSpec,
     pub(super) layout: Layout,
     held: u64,
-    /// Whether anything was written to it or a pass was begun that draws
-    /// into it: until then it holds nothing to load or to sample.
+    /// Whether anything was written to it, or a command buffer was
+    /// submitted with a pass that draws into it: until then it holds
+    /// nothing to load or to sample.
     holds: std::sync::atomic::AtomicBool,
 }
 

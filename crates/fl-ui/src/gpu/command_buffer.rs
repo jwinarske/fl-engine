@@ -6,12 +6,12 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
-use super::pass::{Recording, MAX_DRAWS};
+use super::pass::{Commands, Recording};
 use super::Command;
 use crate::platform::{generation, queue_persistent_in, wake_for_replies, Persistent, ReplyArg};
 
@@ -23,9 +23,21 @@ const MAX_PASSES: usize = 256;
 struct CommandBuffer {
     /// Its passes, in the order they were begun.
     passes: Vec<Arc<Mutex<Recording>>>,
-    /// The draws its passes may still record between them.
-    draws: Arc<AtomicUsize>,
+    /// What its passes share: the draws they may still record between
+    /// them, and what they draw into.
+    shared: Arc<Commands>,
     submitted: bool,
+}
+
+impl Drop for CommandBuffer {
+    /// Collected, or never finished being made. What it did not submit it
+    /// never will, so its passes' draws are let go of now, and not when the
+    /// last `RenderPass` object that shares one of them is collected too.
+    fn drop(&mut self) {
+        for pass in self.passes.drain(..) {
+            drop(pass.lock().unwrap_or_else(|e| e.into_inner()).close());
+        }
+    }
 }
 
 /// Makes `recording` the next pass of the command buffer whose peer `raw`
@@ -48,7 +60,7 @@ pub(super) unsafe fn begin(
                     "A CommandBuffer here holds at most {MAX_PASSES} render passes."
                 ));
             }
-            super::pass::begin_recording(&recording, Arc::clone(&commands.draws))?;
+            super::pass::begin_recording(&recording, Arc::clone(&commands.shared))?;
             commands.passes.push(recording);
             Ok(())
         })
@@ -130,7 +142,7 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Initialize(
             }
             let commands = CommandBuffer {
                 passes: Vec::new(),
-                draws: Arc::new(AtomicUsize::new(MAX_DRAWS)),
+                shared: Commands::new(),
                 submitted: false,
             };
             match peer::attach(wrapper, commands, 0) {
@@ -164,14 +176,30 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
         if has_callback && !sys::Dart_IsClosure(completion_callback) {
             return string("Completion callback must be a function");
         }
+        // Looked at before anything is taken: a command buffer that is
+        // refused here is as it was, and may be submitted once what it
+        // waits for has been.
+        let Some(Some(unshown)) = peer::with::<CommandBuffer, _>(command_buffer, |commands| {
+            (!commands.submitted).then(|| {
+                commands
+                    .passes
+                    .iter()
+                    .any(|pass| pass.lock().unwrap_or_else(|e| e.into_inner()).unshown())
+            })
+        }) else {
+            return string("Failed to submit CommandBuffer");
+        };
+        if unshown {
+            return string(
+                "Failed to submit CommandBuffer: one of its passes loads or samples a texture \
+                 that nothing has been written to or drawn into. If another command buffer \
+                 draws into it, submit that one first.",
+            );
+        }
         let Some(recordings) = peer::with::<CommandBuffer, _>(command_buffer, |commands| {
-            if commands.submitted {
-                return None;
-            }
             commands.submitted = true;
-            Some(std::mem::take(&mut commands.passes))
-        })
-        .flatten() else {
+            std::mem::take(&mut commands.passes)
+        }) else {
             return string("Failed to submit CommandBuffer");
         };
         let mut passes = Vec::with_capacity(recordings.len());
@@ -201,7 +229,13 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
             });
             token
         });
+        let drawn = super::pass::drawn_by(&passes);
         let sent = super::send(Command::Submit { passes, done });
+        if sent {
+            // Sent to be drawn: from here each texture the passes draw into
+            // holds something, to any command buffer.
+            super::pass::now_drawn(&drawn, &kept);
+        }
         drop(kept);
         if !sent {
             // Never to be called: its handle is given back now.

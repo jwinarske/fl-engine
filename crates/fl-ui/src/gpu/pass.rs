@@ -492,6 +492,62 @@ impl Pass {
     }
 }
 
+/// The most draws that may be recorded and not submitted, in every command
+/// buffer together: four full ones.
+const MAX_UNSUBMITTED: usize = 4 * MAX_DRAWS;
+
+static UNSUBMITTED: AtomicUsize = AtomicUsize::new(0);
+
+/// What a command buffer's passes share.
+pub(super) struct Commands {
+    /// The draws its passes may still record between them.
+    draws: AtomicUsize,
+    /// How many of its passes have begun: the next one's place in it.
+    passes: AtomicUsize,
+    /// What its passes that have begun draw into, each with the place of
+    /// the first pass that does: to a pass after that one, it holds
+    /// something.
+    drawn: Mutex<HashMap<u64, usize>>,
+    /// The draws recorded and not submitted, in every command buffer, and
+    /// the most there may be. The process's own, but for a test's.
+    unsubmitted: &'static AtomicUsize,
+    most_unsubmitted: usize,
+}
+
+impl Commands {
+    pub(super) fn new() -> Arc<Commands> {
+        Commands::counting(MAX_DRAWS, &UNSUBMITTED, MAX_UNSUBMITTED)
+    }
+
+    fn counting(
+        draws: usize,
+        unsubmitted: &'static AtomicUsize,
+        most_unsubmitted: usize,
+    ) -> Arc<Commands> {
+        Arc::new(Commands {
+            draws: AtomicUsize::new(draws),
+            passes: AtomicUsize::new(0),
+            drawn: Mutex::new(HashMap::new()),
+            unsubmitted,
+            most_unsubmitted,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_room_for(draws: usize) -> Arc<Commands> {
+        Commands::counting(draws, &UNSUBMITTED, MAX_UNSUBMITTED)
+    }
+
+    /// `n` draws wait no longer. Never below none, whatever is asked.
+    fn give_back(&self, n: usize) {
+        let _ = self
+            .unsubmitted
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                Some(held.saturating_sub(n))
+            });
+    }
+}
+
 /// A pass as it is recorded.
 #[derive(Default)]
 pub(super) struct Recording {
@@ -501,8 +557,13 @@ pub(super) struct Recording {
     shape: Option<((u32, u32), u32)>,
     /// Submitted: nothing more is recorded.
     closed: bool,
-    /// The draws left to its command buffer, shared with its other passes.
-    budget: Option<Arc<AtomicUsize>>,
+    /// Its command buffer, once begun, and its place among that command
+    /// buffer's passes.
+    commands: Option<Arc<Commands>>,
+    place: usize,
+    /// Textures it loads or samples that were not seen to hold anything
+    /// when it did: each must by the time it is submitted.
+    unshown: Vec<Arc<Texture>>,
     state: Arc<DrawState>,
     pipeline: Option<Arc<Pipeline>>,
     vertex: [Option<View>; VERTEX_BUFFER_SLOTS],
@@ -590,13 +651,6 @@ impl Recording {
             return Err(
                 "ColorAttachment loadAction must not be load when the texture has a storage \
                  mode of deviceTransient"
-                    .to_owned(),
-            );
-        }
-        if load == LOAD && !texture.holds_something() {
-            return Err(
-                "ColorAttachment loadAction is load, and nothing has been written to the \
-                 texture or drawn into it."
                     .to_owned(),
             );
         }
@@ -721,13 +775,6 @@ impl Recording {
                     .to_owned(),
             );
         }
-        if (depth_load == LOAD || stencil_load == LOAD) && !texture.holds_something() {
-            return Err(
-                "DepthStencilAttachment load action is load, and nothing has been drawn into \
-                 the texture."
-                    .to_owned(),
-            );
-        }
         let (depth_store, stencil_store) = (
             store_for(spec.storage, depth_store),
             store_for(spec.storage, stencil_store),
@@ -759,7 +806,14 @@ impl Recording {
 
     /// Begins the pass, if its attachments make one: at least one, and all
     /// of one size and sample count.
-    fn begin(&mut self, budget: Arc<AtomicUsize>) -> Result<(), String> {
+    ///
+    /// An attachment that is loaded must hold something by the time the
+    /// pass is drawn: written, drawn into by a command buffer submitted
+    /// before this one is, or by an earlier pass of this one. One not yet
+    /// seen to is remembered, and asked of again when the command buffer
+    /// is submitted ([`Self::unshown`]): passes may be recorded in one
+    /// command buffer before another that they depend on is submitted.
+    fn begin(&mut self, commands: Arc<Commands>) -> Result<(), String> {
         if self.shape.is_some() {
             return Err("The render pass has already begun.".to_owned());
         }
@@ -795,21 +849,40 @@ impl Recording {
         let Some(shape) = shape else {
             return Err("A render pass needs an attachment to draw into.".to_owned());
         };
-        // From here each holds what the pass leaves in it, for a later
-        // pass to load or sample. A command buffer that is never submitted
-        // leaves this said of textures that hold nothing; the device then
-        // refuses what is asked of them, as it would have.
-        let ids = self
+        let place = commands.passes.fetch_add(1, Ordering::Relaxed);
+        let mut drawn = commands.drawn.lock().unwrap_or_else(|e| e.into_inner());
+        // Every attachment that is loaded, each asked of.
+        let loaded = self
             .colors
             .iter()
-            .flat_map(|c| [Some(c.texture), c.resolve]);
-        for id in ids.flatten().chain(self.depth.iter().map(|d| d.texture)) {
-            if let Some(texture) = texture(id) {
-                texture.now_holds_something();
+            .filter(|c| c.load == LOAD)
+            .map(|c| c.texture)
+            .chain(
+                self.depth
+                    .iter()
+                    .filter(|d| d.depth_load == LOAD || d.stencil_load == LOAD)
+                    .map(|d| d.texture),
+            );
+        let mut unshown = Vec::new();
+        for id in loaded {
+            let holds =
+                drawn.contains_key(&id) || texture(id).is_some_and(Texture::holds_something);
+            if !holds {
+                unshown.extend(self.kept.get(&id).and_then(as_texture));
             }
         }
+        // From here each holds what this pass leaves in it, to a later pass
+        // of the same command buffer. To everything else it does when the
+        // command buffer is submitted ([`now_drawn`]), and not before: one
+        // that is never submitted draws nothing.
+        for id in attachments(&self.colors, self.depth.as_ref()) {
+            drawn.entry(id).or_insert(place);
+        }
+        drop(drawn);
+        self.unshown.extend(unshown);
+        self.place = place;
         self.shape = Some(shape);
-        self.budget = Some(budget);
+        self.commands = Some(commands);
         Ok(())
     }
 
@@ -957,6 +1030,7 @@ impl Recording {
         };
 
         let (mut uniforms, mut textures) = (Vec::new(), Vec::new());
+        let mut unshown: Vec<Arc<Texture>> = Vec::new();
         for binding in &spec.bindings {
             // A binding both shaders read is bound through either.
             let slots = [
@@ -976,11 +1050,23 @@ impl Recording {
                 // Checked when it was bound, but for what only a draw
                 // knows: a pass does not sample what it draws into, nor a
                 // texture that holds nothing yet.
-                if self.attached(bound.texture.id)
-                    || !bound.texture.holds_something()
-                    || super::has_failed(bound.texture.id)
-                {
+                if self.attached(bound.texture.id) || super::has_failed(bound.texture.id) {
                     return false;
+                }
+                // It must hold something by the time this is drawn: it
+                // does, or an earlier pass of this command buffer draws
+                // into it, or it is asked of again at the submit.
+                let holds = bound.texture.holds_something()
+                    || self.commands.as_ref().is_some_and(|commands| {
+                        commands
+                            .drawn
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&bound.texture.id)
+                            .is_some_and(|by| *by < self.place)
+                    });
+                if !holds {
+                    unshown.push(Arc::clone(&bound.texture));
                 }
                 textures.push(TextureBinding {
                     binding: binding.binding,
@@ -1049,18 +1135,43 @@ impl Recording {
             None => None,
         };
 
-        let Some(budget) = &self.budget else {
+        let Some(commands) = &self.commands else {
             return false;
         };
-        let taken = budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-            left.checked_sub(1)
-        });
+        let taken = commands
+            .draws
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            });
         if taken.is_err() {
             eprintln!(
                 "fl-ui: Flutter GPU: a command buffer holds {MAX_DRAWS} draws, the most it may; \
                  submit it"
             );
             return false;
+        }
+        // And of every command buffer's together: one dropped unsubmitted
+        // is freed when the collector gets to it, which does not know how
+        // much it holds.
+        let most = commands.most_unsubmitted;
+        let room =
+            commands
+                .unsubmitted
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                    (held < most).then_some(held + 1)
+                });
+        if room.is_err() {
+            commands.draws.fetch_add(1, Ordering::Relaxed);
+            eprintln!(
+                "fl-ui: Flutter GPU: {most} draws are recorded and not submitted, the most \
+                 there may be; submit a command buffer, or let go of one"
+            );
+            return false;
+        }
+        for texture in unshown {
+            if !self.unshown.iter().any(|t| t.id == texture.id) {
+                self.unshown.push(texture);
+            }
         }
         self.kept
             .entry(pipeline.id)
@@ -1093,6 +1204,11 @@ impl Recording {
             depth_stencil: self.depth.take(),
             draws: std::mem::take(&mut self.draws),
         };
+        // No longer waiting to be submitted, whatever becomes of them.
+        if let Some(commands) = &self.commands {
+            commands.give_back(pass.draws.len());
+        }
+        self.unshown.clear();
         self.pipeline = None;
         self.vertex = Default::default();
         self.index = None;
@@ -1102,10 +1218,70 @@ impl Recording {
         (pass, self.kept.drain().map(|(_, what)| what).collect())
     }
 
+    /// Whether the pass loads or samples a texture that holds nothing
+    /// still: asked when its command buffer is submitted, by when whatever
+    /// was to draw into it has been submitted or will not be in time.
+    pub(super) fn unshown(&self) -> bool {
+        self.unshown.iter().any(|t| !t.holds_something())
+    }
+
     /// Whether the pass was begun, and so is one to send.
     pub(super) fn begun(&self) -> bool {
         self.shape.is_some()
     }
+}
+
+impl Drop for Recording {
+    /// Let go of without being submitted: its draws wait no longer.
+    fn drop(&mut self) {
+        if let Some(commands) = &self.commands {
+            commands.give_back(self.draws.len());
+        }
+    }
+}
+
+/// What is kept, as the texture it is, if it is one.
+fn as_texture(kept: &Arc<dyn Any + Send + Sync>) -> Option<Arc<Texture>> {
+    Arc::clone(kept).downcast::<Texture>().ok()
+}
+
+/// What a pass draws into, resolve textures among them.
+fn attachments<'a>(
+    colors: &'a [ColorTarget],
+    depth: Option<&'a DepthTarget>,
+) -> impl Iterator<Item = u64> + 'a {
+    colors
+        .iter()
+        .flat_map(|c| [Some(c.texture), c.resolve])
+        .flatten()
+        .chain(depth.map(|d| d.texture))
+}
+
+/// What `passes` draw into, by id.
+pub(super) fn drawn_by(passes: &[Pass]) -> std::collections::HashSet<u64> {
+    passes
+        .iter()
+        .flat_map(|pass| attachments(&pass.colors, pass.depth_stencil.as_ref()))
+        .collect()
+}
+
+/// Says each texture in `drawn` holds something from now: for passes that
+/// have been sent to be drawn. `kept` is what they name.
+pub(super) fn now_drawn(
+    drawn: &std::collections::HashSet<u64>,
+    kept: &[Arc<dyn Any + Send + Sync>],
+) {
+    for texture in kept.iter().filter_map(|k| k.downcast_ref::<Texture>()) {
+        if drawn.contains(&texture.id) {
+            texture.now_holds_something();
+        }
+    }
+}
+
+/// How many draws are recorded in passes not yet submitted, for a run to
+/// report: none, once every command buffer is submitted or gone.
+pub fn unsubmitted_draws() -> usize {
+    UNSUBMITTED.load(Ordering::Relaxed)
 }
 
 /// The last thing a set bound to `slot`.
@@ -1281,15 +1457,15 @@ pub extern "C" fn InternalFlutterGpu_RenderPass_Begin(
 }
 
 /// Begins `recording` as a pass of a command buffer whose draws are counted
-/// against `budget`.
+/// against `commands`.
 pub(super) fn begin_recording(
     recording: &Mutex<Recording>,
-    budget: Arc<AtomicUsize>,
+    commands: Arc<Commands>,
 ) -> Result<(), String> {
     recording
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .begin(budget)
+        .begin(commands)
 }
 
 /// `Void Function(Pointer<Void>, Pointer<Void>)`.
@@ -1829,7 +2005,7 @@ mod tests {
         let mut pass = Recording::default();
         pass.set_color(&device(), 0, 2, 1, [0.0; 4], &color(1), None, 0, 0)
             .unwrap();
-        pass.begin(Arc::new(AtomicUsize::new(MAX_DRAWS))).unwrap();
+        pass.begin(Commands::with_room_for(MAX_DRAWS)).unwrap();
         pass.pipeline = Some(Pipeline::of_spec(spec()));
         pass.vertex[0] = Some(View {
             buffer: Buffer::of_size(10, 60),
@@ -2059,20 +2235,6 @@ mod tests {
             false,
         );
         refused(
-            "a texture nothing was written to",
-            &|p| {
-                p.textures.insert(
-                    (true, 65),
-                    BoundTexture {
-                        texture: color(3),
-                        sampler: sampler(0, 0, 0, 0, 0, 1).unwrap(),
-                    },
-                );
-            },
-            3,
-            false,
-        );
-        refused(
             "a viewport placed further out than a texture is long",
             &|p| p.set_viewport(8192, 0, 8, 8, 0.0, 1.0),
             3,
@@ -2175,12 +2337,162 @@ mod tests {
         );
     }
 
+    /// A counter of this test's own, so that what other tests record is
+    /// not in it.
+    fn counted(most: usize) -> (Arc<Commands>, &'static AtomicUsize) {
+        let counter: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+        (Commands::counting(MAX_DRAWS, counter, most), counter)
+    }
+
+    /// Draws recorded and not submitted are counted, in every command
+    /// buffer together, and are no longer once their pass is submitted or
+    /// let go of; and past the most there may be, a draw is refused and
+    /// takes nothing of its command buffer's own count.
+    #[test]
+    fn draws_wait_until_their_pass_is_submitted_or_gone() {
+        let (commands, waiting) = counted(7);
+        let on = |commands: &Arc<Commands>| {
+            let mut pass = ready();
+            pass.commands = Some(Arc::clone(commands));
+            pass
+        };
+        let (mut submitted, mut dropped) = (on(&commands), on(&commands));
+        for _ in 0..3 {
+            assert!(submitted.draw(&device(), 3, 1, false));
+            assert!(dropped.draw(&device(), 3, 1, false));
+        }
+        assert_eq!(waiting.load(Ordering::Relaxed), 6);
+        assert!(submitted.draw(&device(), 3, 1, false));
+        let left = commands.draws.load(Ordering::Relaxed);
+        assert!(!dropped.draw(&device(), 3, 1, false), "an eighth");
+        assert_eq!(waiting.load(Ordering::Relaxed), 7);
+        assert_eq!(commands.draws.load(Ordering::Relaxed), left);
+
+        let (pass, _kept) = submitted.close();
+        assert_eq!(pass.draws.len(), 4);
+        assert_eq!(waiting.load(Ordering::Relaxed), 3);
+        drop(submitted);
+        assert_eq!(waiting.load(Ordering::Relaxed), 3, "given back once");
+        drop(dropped);
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+        // And never below none, whatever is given back.
+        commands.give_back(5);
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+    }
+
+    /// What a pass loads or samples must hold something by the time it is
+    /// drawn. An earlier pass of its own command buffer that draws into it
+    /// is enough at once; anything else is asked of again at the submit,
+    /// so that a pass may be recorded before the command buffer it waits
+    /// on is submitted.
+    #[test]
+    fn what_a_pass_reads_must_hold_something_by_the_submit() {
+        let target = |id| {
+            let mut pass = Recording::default();
+            pass.set_color(&device(), 0, 2, 1, [0.0; 4], &color(id), None, 0, 0)
+                .unwrap();
+            pass
+        };
+        let loading = |texture: &Arc<Texture>, second: Option<&Arc<Texture>>| {
+            let mut pass = Recording::default();
+            pass.set_color(&device(), 0, LOAD as i64, 1, [0.0; 4], texture, None, 0, 0)
+                .unwrap();
+            if let Some(second) = second {
+                pass.set_color(&device(), 1, LOAD as i64, 1, [0.0; 4], second, None, 0, 0)
+                    .unwrap();
+            }
+            pass
+        };
+        let sampling = |pass: &mut Recording, texture: &Arc<Texture>| {
+            pass.pipeline = Some(Pipeline::of_spec(spec()));
+            pass.vertex[0] = Some(View {
+                buffer: Buffer::of_size(10, 60),
+                offset: 0,
+                length: 60,
+            });
+            let block = BoundUniform {
+                buffer: Buffer::of_size(11, 256),
+                offset: 0,
+                length: 64,
+            };
+            pass.uniforms.insert((false, 0), block.clone());
+            pass.uniforms.insert((true, 64), block);
+            pass.textures.insert(
+                (true, 65),
+                BoundTexture {
+                    texture: Arc::clone(texture),
+                    sampler: sampler(0, 0, 0, 0, 0, 1).unwrap(),
+                },
+            );
+            assert!(pass.draw(&device(), 3, 1, false));
+        };
+
+        // Loaded with nothing in it: taken, and not shown by the submit.
+        let empty = color(20);
+        let mut pass = loading(&empty, None);
+        pass.begin(Commands::with_room_for(8)).unwrap();
+        assert!(pass.unshown());
+        // Every attachment that is loaded is asked of, not the first alone.
+        let written = color(21);
+        written.now_holds_something();
+        let mut pass = loading(&written, Some(&empty));
+        pass.begin(Commands::with_room_for(8)).unwrap();
+        assert!(pass.unshown(), "the second holds nothing");
+        let mut pass = loading(&written, None);
+        pass.begin(Commands::with_room_for(8)).unwrap();
+        assert!(!pass.unshown());
+
+        // An earlier pass of the same command buffer draws into it.
+        let commands = Commands::with_room_for(8);
+        let drawn = color(22);
+        let mut first = Recording::default();
+        first
+            .set_color(&device(), 0, 2, 1, [0.0; 4], &drawn, None, 0, 0)
+            .unwrap();
+        first.begin(Arc::clone(&commands)).unwrap();
+        let mut later = loading(&drawn, None);
+        later.begin(Arc::clone(&commands)).unwrap();
+        assert!(!later.unshown());
+        let mut sampler_pass = target(23);
+        sampler_pass.begin(Arc::clone(&commands)).unwrap();
+        sampling(&mut sampler_pass, &drawn);
+        assert!(!sampler_pass.unshown());
+
+        // A later pass of it does not: the draw comes first.
+        let commands = Commands::with_room_for(8);
+        let late = color(24);
+        let mut early = target(25);
+        early.begin(Arc::clone(&commands)).unwrap();
+        let mut after = Recording::default();
+        after
+            .set_color(&device(), 0, 2, 1, [0.0; 4], &late, None, 0, 0)
+            .unwrap();
+        after.begin(Arc::clone(&commands)).unwrap();
+        sampling(&mut early, &late);
+        assert!(early.unshown(), "drawn into only after it is sampled");
+
+        // Another command buffer draws into it: not shown until that one
+        // is submitted, and shown from then.
+        let other = Commands::with_room_for(8);
+        let mut reader = target(26);
+        reader.begin(other).unwrap();
+        sampling(&mut reader, &drawn);
+        let mut loader = loading(&drawn, None);
+        loader.begin(Commands::with_room_for(8)).unwrap();
+        assert!(reader.unshown() && loader.unshown());
+        assert!(!drawn.holds_something());
+        let (pass, kept) = first.close();
+        now_drawn(&drawn_by(&[pass]), &kept);
+        assert!(drawn.holds_something(), "submitted");
+        assert!(!reader.unshown() && !loader.unshown());
+    }
+
     /// A command buffer's draws are counted, and one past the most it may
     /// hold is refused.
     #[test]
     fn draws_are_counted_against_their_command_buffer() {
         let mut pass = ready();
-        pass.budget = Some(Arc::new(AtomicUsize::new(2)));
+        pass.commands = Some(Commands::with_room_for(2));
         assert!(pass.draw(&device(), 3, 1, false));
         assert!(pass.draw(&device(), 3, 1, false));
         assert!(!pass.draw(&device(), 3, 1, false));
@@ -2190,7 +2502,7 @@ mod tests {
     /// Attachments that make a pass, and each way they do not.
     #[test]
     fn a_pass_is_its_attachments() {
-        let budget = || Arc::new(AtomicUsize::new(1));
+        let budget = || Commands::with_room_for(1);
         let mut pass = Recording::default();
         assert!(pass.begin(budget()).is_err(), "nothing to draw into");
         pass.set_color(
@@ -2275,22 +2587,8 @@ mod tests {
                 0,
             )
         });
-        refused_color("a load of a texture that holds nothing", &|p| {
-            p.set_color(
-                &device(),
-                1,
-                LOAD as i64,
-                1,
-                [0.0; 4],
-                &color(3),
-                None,
-                0,
-                0,
-            )
-        });
-        // Written, or drawn into by a pass that has begun, it holds
-        // something to load; and a level past the first only where the
-        // driver loads it.
+        // A level past the first is loaded only where the driver loads
+        // it.
         let mut pass = Recording::default();
         let held = Texture::of_spec(
             5,
@@ -2309,17 +2607,6 @@ mod tests {
             .is_err());
         pass.set_color(&device(), 0, LOAD as i64, 1, [0.0; 4], &held, None, 1, 0)
             .unwrap();
-        let drawn = color(6);
-        assert!(!drawn.holds_something());
-        let mut first = Recording::default();
-        first
-            .set_color(&device(), 0, 2, 1, [0.0; 4], &drawn, None, 0, 0)
-            .unwrap();
-        first.begin(budget()).unwrap();
-        assert!(
-            drawn.holds_something(),
-            "a pass that draws into it has begun"
-        );
         refused_color("a color texture as depth", &|p| {
             p.set_depth_stencil(2, 0, 1.0, 2, 0, 0, &color(3), 0, 0)
         });
@@ -2341,7 +2628,7 @@ mod tests {
                 },
             );
             p.set_color(&device(), 1, 2, 1, [0.0; 4], &small, None, 0, 0)?;
-            p.begin(Arc::new(AtomicUsize::new(1)))
+            p.begin(Commands::with_room_for(1))
         });
         refused_color("five color attachments", &|p| {
             for index in 1..=4 {
@@ -2397,7 +2684,7 @@ mod tests {
             (target.depth_store, target.stencil_store),
             (DONT_CARE, DONT_CARE)
         );
-        pass.begin(Arc::new(AtomicUsize::new(1))).unwrap();
+        pass.begin(Commands::with_room_for(1)).unwrap();
         assert_eq!(pass.shape, Some(((64, 32), 4)));
 
         let mut pass = Recording::default();
@@ -2421,7 +2708,7 @@ mod tests {
             .unwrap();
         pass.set_depth_stencil(2, 0, 1.0, 2, 0, 0, &depth(4), 0, 0)
             .unwrap();
-        assert!(pass.begin(Arc::new(AtomicUsize::new(1))).is_err());
+        assert!(pass.begin(Commands::with_room_for(1)).is_err());
     }
 
     /// A texture is sampled if it was made to be, with one sample, and
