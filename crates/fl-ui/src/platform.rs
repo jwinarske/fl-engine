@@ -262,6 +262,7 @@ pub(crate) enum ReplyArg {
     /// A new `ByteData`.
     Bytes(Vec<u8>),
     Int(i64),
+    Bool(bool),
     /// `getNextFrame`'s three: a new `_Image`, its duration in ms, and "".
     Frame(Arc<ImageData>, u32),
     /// `getNextFrame`'s three on failure: null, 0, and why.
@@ -283,6 +284,18 @@ impl Persistent {
         // SAFETY: per this function's contract; deleted by deliver_replies,
         // or with the isolate.
         Persistent(unsafe { sys::Dart_NewPersistentHandle(h) })
+    }
+}
+
+impl Persistent {
+    /// Lets go of a callback that will never be called.
+    ///
+    /// # Safety
+    /// The isolate it was made in is current.
+    pub(crate) unsafe fn delete(self) {
+        // SAFETY: per this function's contract; made by `new`, and deleted
+        // nowhere else, since this takes it.
+        unsafe { sys::Dart_DeletePersistentHandle(self.0) }
     }
 }
 
@@ -340,7 +353,13 @@ impl Drop for OffThread {
 /// platform message's: the loop must not end while one is, as nothing else
 /// may be left alive to keep it running and the app is awaiting it.
 pub fn awaiting_replies() -> bool {
-    crate::image::awaiting_decodes() || OFF_THREAD.load(Ordering::Acquire) > 0
+    crate::image::awaiting_decodes()
+        || OFF_THREAD.load(Ordering::Acquire) > 0
+        // A submission's callback, still waiting for the device or queued
+        // and not yet called. Asked in that order: a finished one is queued
+        // before it stops being counted, so one of the two always says so.
+        || crate::gpu::awaited_submissions() > 0
+        || !REPLIES.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
 /// Queues `arg` for a callback already kept.
@@ -424,6 +443,7 @@ pub unsafe fn deliver_replies() -> Result<(), String> {
             let one = match &r.arg {
                 ReplyArg::Bytes(d) => Some(args::new_byte_data(d)),
                 ReplyArg::Int(n) => Some(sys::Dart_NewInteger(*n)),
+                ReplyArg::Bool(b) => Some(sys::Dart_NewBoolean(*b)),
                 ReplyArg::Null => Some(args::null()),
                 ReplyArg::Void => Some(sys::Dart_TypeVoid()),
                 ReplyArg::Image(image) => {
@@ -463,6 +483,19 @@ pub unsafe fn deliver_replies() -> Result<(), String> {
                 (_, None) => sys::Dart_InvokeClosure(callback, 3, args3.as_mut_ptr()),
             };
             sys::Dart_DeletePersistentHandle(r.callback.0);
+            // A submission's callback is the application's own closure,
+            // called with nothing between: what it throws is said, as the
+            // engine says it, and is no reason to end the run.
+            if sys::Dart_IsError(result) && matches!(r.arg, ReplyArg::Bool(_)) {
+                let msg = sys::Dart_GetError(result);
+                if !msg.is_null() {
+                    eprintln!(
+                        "fl-ui: a Flutter GPU completion callback: {}",
+                        std::ffi::CStr::from_ptr(msg).to_string_lossy()
+                    );
+                }
+                continue;
+            }
             if sys::Dart_IsError(result) && first_error.is_none() {
                 let msg = sys::Dart_GetError(result);
                 first_error = Some(if msg.is_null() {
@@ -495,6 +528,7 @@ pub fn discard_replies() {
     replies.clear();
     drop(replies);
     crate::image::end_generation();
+    crate::gpu::end_generation();
 }
 
 /// `Handle Function()`: the route the app starts at. `/`, the engine's

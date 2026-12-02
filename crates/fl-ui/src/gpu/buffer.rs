@@ -5,6 +5,7 @@
 #![allow(non_snake_case)]
 
 use std::ffi::{c_int, c_void};
+use std::sync::Arc;
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
@@ -19,21 +20,48 @@ const DEVICE_PRIVATE: i64 = 1;
 /// its memory a megabyte at a time; this is far past what one would be.
 pub(super) const MAX_BUFFER_BYTES: u64 = 256 << 20;
 
-/// A buffer's peer: its id, which is the buffer to the device, and what the
-/// natives check a use of it against.
-struct Buffer {
-    id: u64,
-    size: u64,
+/// A buffer: its id, which is the buffer to the device, and what the
+/// natives check a use of it against. Shared by its Dart object and by
+/// every pass that draws from it and has not been submitted, so that it
+/// outlives the object where a draw still names it.
+pub(super) struct Buffer {
+    pub(super) id: u64,
+    pub(super) size: u64,
     host_visible: bool,
+    /// What it took of the budget, given back when it goes.
+    held: u64,
+}
+
+/// The buffer whose peer `raw` is.
+///
+/// # Safety
+/// `raw` is the VM's pointer for a `DeviceBuffer`.
+pub(super) unsafe fn of(raw: *mut c_void) -> Option<Arc<Buffer>> {
+    // SAFETY: per this function's contract.
+    unsafe { peer::with::<Arc<Buffer>, _>(raw, |b| Arc::clone(b)) }
+}
+
+#[cfg(test)]
+impl Buffer {
+    /// One for a test: no object, nothing of the budget.
+    pub(super) fn of_size(id: u64, size: u64) -> Arc<Buffer> {
+        Arc::new(Buffer {
+            id: crate::gpu::TEST_IDS + id,
+            size,
+            host_visible: true,
+            held: 0,
+        })
+    }
 }
 
 impl Drop for Buffer {
-    /// The object was collected, or never finished being made. On whatever
-    /// thread the collector runs its finalizers.
+    /// The object was collected, or never finished being made, and no pass
+    /// still draws from it. On whatever thread let go of it last: the
+    /// collector's, where that was the object.
     fn drop(&mut self) {
         super::send(Command::DestroyBuffer { id: self.id });
         super::forget(self.id);
-        super::release(self.size);
+        super::release(self.held);
     }
 }
 
@@ -81,11 +109,12 @@ unsafe fn make(
         );
         return false;
     }
-    let buffer = Buffer {
+    let buffer = Arc::new(Buffer {
         id: super::new_id(),
         size,
         host_visible,
-    };
+        held: size,
+    });
     let id = buffer.id;
     // The object's size to the collector: memory it cannot see otherwise.
     let external = usize::try_from(size).unwrap_or(usize::MAX);
@@ -154,8 +183,9 @@ pub extern "C" fn InternalFlutterGpu_DeviceBuffer_InitializeWithHostData(
 /// `Bool Function(Pointer<Void>, Handle, Int)`.
 ///
 /// The engine writes into the buffer's mapped memory here and now. This
-/// sends the bytes after whatever was sent before them, so a draw recorded
-/// earlier reads what the buffer held when it was recorded.
+/// sends the bytes after whatever was sent before them, so a command buffer
+/// submitted earlier reads what the buffer held when it was submitted, and
+/// one submitted later reads these.
 #[no_mangle]
 pub extern "C" fn InternalFlutterGpu_DeviceBuffer_Overwrite(
     buffer: *mut c_void,
@@ -165,7 +195,7 @@ pub extern "C" fn InternalFlutterGpu_DeviceBuffer_Overwrite(
     guard(false, || {
         // SAFETY: `buffer` is the VM's pointer for the receiver.
         let Some((id, size, host_visible)) =
-            (unsafe { peer::with::<Buffer, _>(buffer, |b| (b.id, b.size, b.host_visible)) })
+            (unsafe { peer::with::<Arc<Buffer>, _>(buffer, |b| (b.id, b.size, b.host_visible)) })
         else {
             return false;
         };

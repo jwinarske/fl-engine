@@ -19,8 +19,7 @@ pub(super) struct Shared {
     stage: Arc<Stage>,
     /// Whether no pipeline has been made of its module as it now is
     /// (`Shader::IsDirty`): so from the start, and again when its bundle is
-    /// read again with another module for it. Nothing here makes a
-    /// pipeline yet, so nothing makes it clean.
+    /// read again with another module for it.
     dirty: bool,
 }
 
@@ -277,6 +276,19 @@ pub(super) unsafe fn stage_of(raw: *mut c_void) -> Option<Arc<Stage>> {
         peer::with::<ShaderPeer, _>(raw, |shader| {
             Arc::clone(&shader.0.lock().unwrap_or_else(|e| e.into_inner()).stage)
         })
+    }
+}
+
+/// A pipeline was made of the shader as it now is (`Shader::RegisterSync`).
+///
+/// # Safety
+/// `raw` is the VM's pointer for a `Shader`.
+pub(super) unsafe fn made_into_a_pipeline(raw: *mut c_void) {
+    // SAFETY: per this function's contract.
+    unsafe {
+        peer::with::<ShaderPeer, _>(raw, |shader| {
+            shader.0.lock().unwrap_or_else(|e| e.into_inner()).dirty = false;
+        });
     }
 }
 

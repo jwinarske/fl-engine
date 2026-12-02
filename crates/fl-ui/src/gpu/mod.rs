@@ -32,14 +32,25 @@ use std::time::{Duration, Instant};
 
 use fl_dart_ffi::Symbol;
 
+mod binding_set;
 mod buffer;
 pub mod bundle;
+mod command_buffer;
 mod context;
 mod format;
+mod pass;
+mod pipeline;
 mod shader;
 mod texture;
 
+pub use command_buffer::submitted;
+pub(crate) use command_buffer::{awaited as awaited_submissions, end_generation};
 pub use context::{FormatUses, GpuDevice, COMPRESSION_FAMILIES, PIXEL_FORMATS};
+pub use pass::{
+    counts, Blend, ColorTarget, DepthTarget, Draw, DrawState, IndexBinding, Pass, Sampler, Scissor,
+    StencilFace, TextureBinding, UniformBinding, VertexBinding, Viewport,
+};
+pub use pipeline::{Attribute, Binding, PipelineSpec, Scalar};
 pub use texture::{Kind as TextureKind, Storage as TextureStorage, TextureSpec};
 
 /// Every `package:flutter_gpu` native this crate implements.
@@ -184,6 +195,166 @@ pub static NATIVES: &[Symbol] = &[
         1,
         shader::InternalFlutterGpu_Shader_DebugIsDirty
     ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPipeline_Initialize",
+        7,
+        pipeline::InternalFlutterGpu_RenderPipeline_Initialize
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_CommandBuffer_Initialize",
+        2,
+        command_buffer::InternalFlutterGpu_CommandBuffer_Initialize
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_CommandBuffer_Submit",
+        2,
+        command_buffer::InternalFlutterGpu_CommandBuffer_Submit
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_BindingSet_Initialize",
+        1,
+        binding_set::InternalFlutterGpu_BindingSet_Initialize
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_BindingSet_AddUniform",
+        6,
+        binding_set::InternalFlutterGpu_BindingSet_AddUniform
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_BindingSet_AddTexture",
+        11,
+        binding_set::InternalFlutterGpu_BindingSet_AddTexture
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_BindingSet_Clear",
+        1,
+        binding_set::InternalFlutterGpu_BindingSet_Clear
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_Initialize",
+        1,
+        pass::InternalFlutterGpu_RenderPass_Initialize
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetColorAttachment",
+        13,
+        pass::InternalFlutterGpu_RenderPass_SetColorAttachment
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetDepthStencilAttachment",
+        10,
+        pass::InternalFlutterGpu_RenderPass_SetDepthStencilAttachment
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_Begin",
+        2,
+        pass::InternalFlutterGpu_RenderPass_Begin
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_BindPipeline",
+        2,
+        pass::InternalFlutterGpu_RenderPass_BindPipeline
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_BindVertexBufferDevice",
+        5,
+        pass::InternalFlutterGpu_RenderPass_BindVertexBufferDevice
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_BindIndexBufferDevice",
+        5,
+        pass::InternalFlutterGpu_RenderPass_BindIndexBufferDevice
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_BindUniformDeviceIndexed",
+        6,
+        pass::InternalFlutterGpu_RenderPass_BindUniformDeviceIndexed
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_BindTextureIndexed",
+        10,
+        pass::InternalFlutterGpu_RenderPass_BindTextureIndexed
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_BindSet",
+        3,
+        pass::InternalFlutterGpu_RenderPass_BindSet
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_ClearBindings",
+        1,
+        pass::InternalFlutterGpu_RenderPass_ClearBindings
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetColorBlendEnable",
+        3,
+        pass::InternalFlutterGpu_RenderPass_SetColorBlendEnable
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetColorBlendEquation",
+        8,
+        pass::InternalFlutterGpu_RenderPass_SetColorBlendEquation
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetDepthWriteEnable",
+        2,
+        pass::InternalFlutterGpu_RenderPass_SetDepthWriteEnable
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetDepthCompareOperation",
+        2,
+        pass::InternalFlutterGpu_RenderPass_SetDepthCompareOperation
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetStencilReference",
+        2,
+        pass::InternalFlutterGpu_RenderPass_SetStencilReference
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetStencilConfig",
+        8,
+        pass::InternalFlutterGpu_RenderPass_SetStencilConfig
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetScissor",
+        5,
+        pass::InternalFlutterGpu_RenderPass_SetScissor
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetViewport",
+        7,
+        pass::InternalFlutterGpu_RenderPass_SetViewport
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetCullMode",
+        2,
+        pass::InternalFlutterGpu_RenderPass_SetCullMode
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetPrimitiveType",
+        2,
+        pass::InternalFlutterGpu_RenderPass_SetPrimitiveType
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetWindingOrder",
+        2,
+        pass::InternalFlutterGpu_RenderPass_SetWindingOrder
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_SetPolygonMode",
+        2,
+        pass::InternalFlutterGpu_RenderPass_SetPolygonMode
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_Draw",
+        3,
+        pass::InternalFlutterGpu_RenderPass_Draw
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_RenderPass_DrawIndexed",
+        3,
+        pass::InternalFlutterGpu_RenderPass_DrawIndexed
+    ),
 ];
 
 /// The device, and the thread it was named on: the UI thread's.
@@ -225,7 +396,7 @@ pub(crate) fn device() -> Result<Arc<GpuDevice>, NoDevice> {
 }
 
 /// One thing for the device to do, in the order they are sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     /// Make a buffer of `size` bytes, holding `bytes` if there are any:
     /// they are no longer than `size`.
@@ -259,6 +430,19 @@ pub enum Command {
     },
     /// The texture's object is gone.
     DestroyTexture { id: u64 },
+    /// Make a pipeline of two shaders and a vertex layout.
+    CreatePipeline { id: u64, spec: Arc<PipelineSpec> },
+    /// The pipeline's object is gone, and no pass that is still to be
+    /// submitted draws with it.
+    DestroyPipeline { id: u64 },
+    /// Draw these passes, in order, with what every buffer and texture
+    /// they name holds now. All of them or none: a pass the device refuses
+    /// leaves the others undrawn. `done` names a callback to tell
+    /// ([`submitted`]).
+    Submit {
+        passes: Vec<Pass>,
+        done: Option<u64>,
+    },
 }
 
 impl Command {
@@ -267,19 +451,41 @@ impl Command {
     pub fn destroys(&self) -> bool {
         matches!(
             self,
-            Self::DestroyBuffer { .. } | Self::DestroyTexture { .. }
+            Self::DestroyBuffer { .. } | Self::DestroyTexture { .. } | Self::DestroyPipeline { .. }
         )
     }
 
-    /// The resource it is about.
-    pub fn id(&self) -> u64 {
+    /// The resource it is about, if it is about one.
+    pub fn id(&self) -> Option<u64> {
         match self {
             Self::CreateBuffer { id, .. }
             | Self::WriteBuffer { id, .. }
             | Self::DestroyBuffer { id }
             | Self::CreateTexture { id, .. }
             | Self::WriteTexture { id, .. }
-            | Self::DestroyTexture { id } => *id,
+            | Self::DestroyTexture { id }
+            | Self::CreatePipeline { id, .. }
+            | Self::DestroyPipeline { id } => Some(*id),
+            Self::Submit { .. } => None,
+        }
+    }
+
+    /// Says the command was not carried out, to whoever its answer is for:
+    /// of a resource, that using it is refused ([`failed`]), and of a
+    /// submission, to its callback. From the thread that carries commands
+    /// out, for one it passes over or the device refuses.
+    pub fn refused(&self) {
+        match self {
+            Self::Submit { done, .. } => {
+                if let Some(token) = done {
+                    submitted(*token, false);
+                }
+            }
+            other => {
+                if let Some(id) = other.id() {
+                    failed(id);
+                }
+            }
         }
     }
 
@@ -291,7 +497,16 @@ impl Command {
             Self::WriteBuffer { bytes, .. } | Self::WriteTexture { bytes, .. } => Some(&bytes[..]),
             Self::DestroyBuffer { .. }
             | Self::CreateTexture { .. }
-            | Self::DestroyTexture { .. } => None,
+            | Self::DestroyTexture { .. }
+            | Self::CreatePipeline { .. }
+            | Self::DestroyPipeline { .. } => None,
+            // Not bytes of the application's, but memory that waits all
+            // the same, and the most of it there is: counted, so that an
+            // application submitting faster than the device draws is held
+            // to its pace as one writing faster is.
+            Self::Submit { passes, .. } => {
+                return passes.iter().map(Pass::size).sum::<usize>() as u64;
+            }
         };
         bytes.map_or(0, |b| b.len() as u64)
     }
@@ -416,6 +631,12 @@ pub(crate) fn send(command: Command) -> bool {
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Where the ids of buffers and textures a unit test makes by hand begin,
+/// out of the way of [`new_id`]'s: tests run together, and what one says
+/// of an id another must not hear.
+#[cfg(test)]
+pub(crate) const TEST_IDS: u64 = 1 << 41;
 
 /// An id no resource has had, for one that is now someone's until
 /// [`forget`] says it is not.
@@ -590,7 +811,7 @@ mod tests {
         };
         assert_eq!(
             (write.id(), write.bytes(), write.destroys()),
-            (3, 24, false)
+            (Some(3), 24, false)
         );
         let made = Command::CreateBuffer {
             id: 4,
@@ -598,8 +819,11 @@ mod tests {
             host_visible: true,
             bytes: None,
         };
-        assert_eq!((made.id(), made.bytes()), (4, 0));
+        assert_eq!((made.id(), made.bytes()), (Some(4), 0));
         let gone = Command::DestroyTexture { id: 5 };
-        assert_eq!((gone.id(), gone.bytes(), gone.destroys()), (5, 0, true));
+        assert_eq!(
+            (gone.id(), gone.bytes(), gone.destroys()),
+            (Some(5), 0, true)
+        );
     }
 }

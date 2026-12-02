@@ -1,0 +1,850 @@
+//! `RenderPipeline`: a vertex and a fragment shader, and where the vertex
+//! shader's inputs are read from.
+
+// The natives are named as the engine exports them.
+#![allow(non_snake_case)]
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use fl_dart_ffi::{args, guard, peer, sys};
+
+use super::bundle::{Input, Shader as Stage, Stage as Kind};
+use super::Command;
+
+/// What a vertex attribute's components are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scalar {
+    Float,
+    Uint,
+    Sint,
+}
+
+/// One input of the vertex shader: 32-bit components, read from a buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attribute {
+    /// The shader's `location` for it.
+    pub location: u32,
+    /// Which vertex buffer slot it is read from.
+    pub buffer: u32,
+    pub scalar: Scalar,
+    /// One to four.
+    pub components: u32,
+    /// Bytes from the start of a vertex.
+    pub offset: u32,
+}
+
+/// Something either shader reads besides its vertices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    pub binding: u32,
+    /// A sampled texture, and not a uniform block.
+    pub texture: bool,
+    pub vertex: bool,
+    pub fragment: bool,
+}
+
+/// A pipeline as the device is to make it, every part of it checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineSpec {
+    pub vertex: Arc<Stage>,
+    pub fragment: Arc<Stage>,
+    /// The bytes from one vertex to the next in each vertex buffer slot,
+    /// from slot 0.
+    pub strides: Vec<u32>,
+    pub attributes: Vec<Attribute>,
+    pub bindings: Vec<Binding>,
+}
+
+impl PipelineSpec {
+    /// The pipeline two shaders make with the vertex shader's own layout,
+    /// or why they make none.
+    pub fn of(vertex: Arc<Stage>, fragment: Arc<Stage>) -> Result<PipelineSpec, String> {
+        describe(vertex, fragment, None)
+    }
+}
+
+/// The slots a pass has for vertex buffers (`RenderPass::kMaxVertexBufferSlots`).
+pub(super) const VERTEX_BUFFER_SLOTS: usize = 16;
+
+/// The longest stride, and so the furthest attribute, every Vulkan device
+/// takes (`maxVertexInputBindingStride`'s least value).
+const MAX_STRIDE: u32 = 2048;
+
+/// The most attributes a layout may have: what every Vulkan device takes
+/// (`maxVertexInputAttributes`'s least value).
+const MAX_ATTRIBUTES: usize = 16;
+
+/// The most pipelines an application may have at once. A scene has one for
+/// each pair of shaders it draws with; one made in a loop by mistake stops
+/// here, and not at whatever a driver does with its ten-thousandth.
+const MAX_PIPELINES: usize = 1024;
+
+static PIPELINES: AtomicUsize = AtomicUsize::new(0);
+
+/// A pipeline, shared by its Dart object and every pass that draws with it
+/// and has not been submitted.
+pub(super) struct Pipeline {
+    pub(super) id: u64,
+    pub(super) spec: Arc<PipelineSpec>,
+}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        super::send(Command::DestroyPipeline { id: self.id });
+        super::forget(self.id);
+        PIPELINES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Pipeline {
+    /// Counts one more pipeline, if there may be one more.
+    fn new(spec: PipelineSpec) -> Option<Arc<Pipeline>> {
+        PIPELINES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_PIPELINES).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Arc::new(Pipeline {
+            id: super::new_id(),
+            spec: Arc::new(spec),
+        }))
+    }
+
+    /// One for a test, with an id no test gives a buffer or a texture.
+    #[cfg(test)]
+    pub(super) fn of_spec(spec: PipelineSpec) -> Arc<Pipeline> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
+        PIPELINES.fetch_add(1, Ordering::Relaxed);
+        Arc::new(Pipeline {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            spec: Arc::new(spec),
+        })
+    }
+}
+
+/// The pipeline whose peer `raw` is.
+///
+/// # Safety
+/// `raw` is the VM's pointer for a `RenderPipeline`.
+pub(super) unsafe fn of(raw: *mut c_void) -> Option<Arc<Pipeline>> {
+    // SAFETY: per this function's contract.
+    unsafe { peer::with::<Arc<Pipeline>, _>(raw, |p| Arc::clone(p)) }
+}
+
+/// `VertexFormat`'s values, in its order: floats, unsigned and signed
+/// integers, one to four of each.
+fn format(index: i32) -> Option<(Scalar, u32)> {
+    let index = u32::try_from(index).ok()?;
+    let scalar = match index / 4 {
+        0 => Scalar::Float,
+        1 => Scalar::Uint,
+        2 => Scalar::Sint,
+        _ => return None,
+    };
+    Some((scalar, index % 4 + 1))
+}
+
+/// What an input's components are, if they are what an attribute can be.
+fn scalar_of(input: &Input) -> Option<Scalar> {
+    if input.component_bytes != 4 || input.columns != 1 {
+        return None;
+    }
+    Some(match (input.float, input.signed) {
+        (true, _) => Scalar::Float,
+        (false, true) => Scalar::Sint,
+        (false, false) => Scalar::Uint,
+    })
+}
+
+fn not_an_attribute(input: &Input) -> String {
+    format!(
+        "Vertex shader input '{}' is of a type no vertex attribute here has: one to four \
+         32-bit floats or integers.",
+        input.name
+    )
+}
+
+/// The layout a vertex shader has when the application gives none
+/// (`Shader::CreateVertexDescriptor`): one buffer, every input in it at the
+/// offset the shader's compiler gave it.
+fn default_layout(vertex: &Stage) -> Result<(Vec<u32>, Vec<Attribute>), String> {
+    if vertex.inputs.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if vertex.inputs.len() > MAX_ATTRIBUTES {
+        return Err(format!(
+            "The vertex shader has {} inputs, and a pipeline takes {MAX_ATTRIBUTES}.",
+            vertex.inputs.len()
+        ));
+    }
+    let mut stride = 0u32;
+    let mut attributes = Vec::with_capacity(vertex.inputs.len());
+    for input in &vertex.inputs {
+        let scalar = scalar_of(input).ok_or_else(|| not_an_attribute(input))?;
+        stride = stride
+            .checked_add(input.bytes())
+            .filter(|s| *s <= MAX_STRIDE)
+            .ok_or_else(|| {
+                format!("The vertex shader's inputs take more than {MAX_STRIDE} bytes a vertex.")
+            })?;
+        attributes.push(Attribute {
+            location: input.location,
+            buffer: 0,
+            scalar,
+            components: input.vec_size,
+            offset: input.offset,
+        });
+    }
+    // The offsets are the compiler's, and a bundle is an application's
+    // bytes: each input lies inside a vertex, or the layout is none.
+    for (attribute, input) in attributes.iter().zip(&vertex.inputs) {
+        let inside = attribute
+            .offset
+            .checked_add(input.bytes())
+            .is_some_and(|end| end <= stride);
+        if !inside {
+            return Err(format!(
+                "Vertex shader input '{}' lies outside the {stride} bytes its inputs take.",
+                input.name
+            ));
+        }
+    }
+    distinct_locations(&attributes)?;
+    Ok((vec![stride], attributes))
+}
+
+fn distinct_locations(attributes: &[Attribute]) -> Result<(), String> {
+    for (index, attribute) in attributes.iter().enumerate() {
+        if attributes[..index]
+            .iter()
+            .any(|a| a.location == attribute.location)
+        {
+            return Err(format!(
+                "Two vertex shader inputs are at location {}.",
+                attribute.location
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The layout an application gives (`BuildCustomVertexDescriptor`, whose
+/// words these are where it has them): `buffers` is three numbers a buffer,
+/// its stride, how many attributes it has and its step mode; `attributes`
+/// three an attribute, its offset, its format and the length of its name;
+/// and `names` the names, end to end.
+fn custom_layout(
+    vertex: &Stage,
+    buffers: &[i32],
+    attributes: &[i32],
+    names: &[u8],
+) -> Result<(Vec<u32>, Vec<Attribute>), String> {
+    if buffers.len() / 3 > VERTEX_BUFFER_SLOTS {
+        return Err(format!(
+            "VertexLayout has {} buffers, and a render pass has {VERTEX_BUFFER_SLOTS} slots \
+             for them.",
+            buffers.len() / 3
+        ));
+    }
+    if attributes.len() / 3 > MAX_ATTRIBUTES {
+        return Err(format!(
+            "VertexLayout has {} attributes, and a pipeline takes {MAX_ATTRIBUTES}.",
+            attributes.len() / 3
+        ));
+    }
+    let mut strides = Vec::with_capacity(buffers.len() / 3);
+    let mut made: Vec<Attribute> = Vec::with_capacity(attributes.len() / 3);
+    let mut rows = attributes.chunks_exact(3);
+    let mut name_cursor = 0usize;
+    for (buffer_index, buffer) in buffers.chunks_exact(3).enumerate() {
+        let (stride, count, step_mode) = (buffer[0], buffer[1], buffer[2]);
+        if stride <= 0 {
+            return Err(format!(
+                "VertexBuffer.strideInBytes must be positive (got {stride}) on buffer at index \
+                 {buffer_index}."
+            ));
+        }
+        let stride = u32::try_from(stride)
+            .ok()
+            .filter(|s| *s <= MAX_STRIDE)
+            .ok_or_else(|| {
+                format!(
+                    "VertexBuffer.strideInBytes must be at most {MAX_STRIDE} (got {stride}) on \
+                     buffer at index {buffer_index}."
+                )
+            })?;
+        match step_mode {
+            0 => {}
+            1 => {
+                return Err(format!(
+                    "VertexStepMode.instance on buffer at index {buffer_index}: a buffer read \
+                     once an instance is not drawn here yet."
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "VertexBuffer.stepMode is out of range (got {step_mode}) on buffer at index \
+                     {buffer_index}."
+                ));
+            }
+        }
+        if count < 0 {
+            return Err(
+                "Internal error: attribute count overruns the packed attributes blob.".to_owned(),
+            );
+        }
+        // The byte ranges of this buffer's attributes, which may not overlap.
+        let mut ranges: Vec<(&str, u32, u32)> = Vec::new();
+        for _ in 0..count {
+            let Some(row) = rows.next() else {
+                return Err(
+                    "Internal error: attribute count overruns the packed attributes blob."
+                        .to_owned(),
+                );
+            };
+            let (offset, format_index, name_length) = (row[0], row[1], row[2]);
+            let name = usize::try_from(name_length)
+                .ok()
+                .filter(|n| *n > 0)
+                .and_then(|n| name_cursor.checked_add(n))
+                .and_then(|end| names.get(name_cursor..end))
+                .ok_or("Internal error: attribute name overruns the packed names blob.")?;
+            name_cursor += name.len();
+            let name = std::str::from_utf8(name)
+                .map_err(|_| "Internal error: an attribute name is not text.".to_owned())?;
+            let Ok(offset) = u32::try_from(offset) else {
+                return Err(format!(
+                    "VertexAttribute '{name}' offsetInBytes must be non-negative (got {offset})."
+                ));
+            };
+            let Some((scalar, components)) = format(format_index) else {
+                return Err(format!(
+                    "VertexAttribute '{name}' format index {format_index} is out of range."
+                ));
+            };
+            let bytes = 4 * components;
+            let end = offset.checked_add(bytes).filter(|end| *end <= stride);
+            let Some(end) = end else {
+                return Err(format!(
+                    "VertexAttribute '{name}' (offset {offset} + {bytes} bytes) overruns stride \
+                     of {stride} on buffer at index {buffer_index}."
+                ));
+            };
+            if let Some((other, begin, other_end)) =
+                ranges.iter().find(|(_, b, e)| offset < *e && *b < end)
+            {
+                return Err(format!(
+                    "VertexAttribute '{name}' (bytes [{offset}, {end})) overlaps VertexAttribute \
+                     '{other}' (bytes [{begin}, {other_end})) on buffer at index {buffer_index}."
+                ));
+            }
+            ranges.push((name, offset, end));
+            let Some(input) = vertex.inputs.iter().find(|i| i.name == name) else {
+                return Err(format!(
+                    "VertexAttribute name '{name}' does not match any input declared by the \
+                     bound vertex shader."
+                ));
+            };
+            if scalar_of(input) != Some(scalar) {
+                return Err(format!(
+                    "VertexAttribute '{name}' format does not match the vertex shader's \
+                     declared input type."
+                ));
+            }
+            made.push(Attribute {
+                location: input.location,
+                // Under sixteen: checked above.
+                buffer: buffer_index as u32,
+                scalar,
+                components,
+                offset,
+            });
+        }
+        strides.push(stride);
+    }
+    if rows.next().is_some() {
+        return Err(
+            "Internal error: attributes blob has trailing rows not consumed by any buffer."
+                .to_owned(),
+        );
+    }
+    if name_cursor != names.len() {
+        return Err("Internal error: attribute names blob has trailing bytes.".to_owned());
+    }
+    distinct_locations(&made)?;
+    // The engine leaves an input no attribute feeds to the driver, which
+    // reads it from wherever it likes. Here it is named.
+    if let Some(unfed) = vertex
+        .inputs
+        .iter()
+        .find(|input| !made.iter().any(|a| a.location == input.location))
+    {
+        return Err(format!(
+            "Vertex shader input '{}' has no VertexAttribute in the VertexLayout.",
+            unfed.name
+        ));
+    }
+    Ok((strides, made))
+}
+
+/// What the two shaders read besides vertices, as one list: the device has
+/// one set of bindings for both.
+fn bindings(vertex: &Stage, fragment: &Stage) -> Result<Vec<Binding>, String> {
+    let mut all: Vec<Binding> = Vec::new();
+    for (stage, is_fragment) in [(vertex, false), (fragment, true)] {
+        let blocks = stage
+            .blocks
+            .iter()
+            .map(|b| (&b.name, b.set, b.binding, false));
+        let textures = stage
+            .textures
+            .iter()
+            .map(|t| (&t.name, t.set, t.binding, true));
+        let mut own: Vec<u32> = Vec::new();
+        for (name, set, binding, texture) in blocks.chain(textures) {
+            if set != 0 {
+                return Err(format!(
+                    "Uniform '{name}' is in descriptor set {set}; a pipeline here has set 0 \
+                     alone."
+                ));
+            }
+            if own.contains(&binding) {
+                return Err(format!(
+                    "Two uniforms of one shader are at binding {binding}, '{name}' among them."
+                ));
+            }
+            own.push(binding);
+            match all.iter_mut().find(|b| b.binding == binding) {
+                // Both shaders read it: one thing, if they agree what it is.
+                Some(shared) if shared.texture == texture => shared.fragment = true,
+                Some(_) => {
+                    return Err(format!(
+                        "Binding {binding} is a uniform block to one shader and a texture to \
+                         the other ('{name}')."
+                    ));
+                }
+                None => all.push(Binding {
+                    binding,
+                    texture,
+                    vertex: !is_fragment,
+                    fragment: is_fragment,
+                }),
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// The pipeline two shaders and a layout make, or why they make none.
+/// `layout` is the application's three blobs, if it gave a layout.
+fn describe(
+    vertex: Arc<Stage>,
+    fragment: Arc<Stage>,
+    layout: Option<(&[i32], &[i32], &[u8])>,
+) -> Result<PipelineSpec, String> {
+    // `ValidateRenderPipelineShaderStages`'s words.
+    if vertex.stage != Kind::Vertex {
+        return Err("The shader given for the vertex stage is not a vertex shader.".to_owned());
+    }
+    if fragment.stage != Kind::Fragment {
+        return Err("The shader given for the fragment stage is not a fragment shader.".to_owned());
+    }
+    let (strides, attributes) = match layout {
+        Some((buffers, attributes, names)) => custom_layout(&vertex, buffers, attributes, names)?,
+        None => default_layout(&vertex)?,
+    };
+    let bindings = bindings(&vertex, &fragment)?;
+    Ok(PipelineSpec {
+        vertex,
+        fragment,
+        strides,
+        attributes,
+        bindings,
+    })
+}
+
+/// A `ByteData`'s bytes as 32-bit numbers, three to a row.
+fn rows(bytes: &[u8]) -> Option<Vec<i32>> {
+    if !bytes.len().is_multiple_of(12) {
+        return None;
+    }
+    Some(
+        bytes
+            .chunks_exact(4)
+            .map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+    )
+}
+
+/// # Safety
+/// The isolate is current with an API scope open.
+unsafe fn string(msg: &str) -> sys::Dart_Handle {
+    // SAFETY: per this function's contract.
+    unsafe { sys::Dart_NewStringFromUTF8(msg.as_ptr(), msg.len() as isize) }
+}
+
+/// `Handle Function(Handle, Pointer<Void>, Pointer<Void>, Pointer<Void>,
+/// Handle, Handle, Handle)`: null, or why there is no pipeline.
+///
+/// The engine gives each shader to the device here and builds the pipeline
+/// itself at the first draw that uses it. This checks everything the two
+/// shaders' reflection can say and sends the rest to the device, which
+/// compiles them; what it then refuses is the answer of the first draw
+/// with the pipeline. It draws with the shaders as they are now: a bundle
+/// read again changes the next pipeline made, and not this one.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPipeline_Initialize(
+    wrapper: sys::Dart_Handle,
+    context: *mut c_void,
+    vertex_shader: *mut c_void,
+    fragment_shader: *mut c_void,
+    buffer_layouts: sys::Dart_Handle,
+    attributes: sys::Dart_Handle,
+    attribute_names: sys::Dart_Handle,
+) -> sys::Dart_Handle {
+    // SAFETY: a Handle-parameter native: isolate current, scope open, with
+    // the VM's pointers for the context and the two shaders.
+    guard(unsafe { args::null() }, || unsafe {
+        if super::context::device_of(context).is_none() {
+            return string("RenderPipeline: no GpuContext.");
+        }
+        let (Some(vertex), Some(fragment)) = (
+            super::shader::stage_of(vertex_shader),
+            super::shader::stage_of(fragment_shader),
+        ) else {
+            return string("RenderPipeline: a shader that is not one.");
+        };
+        let given = [buffer_layouts, attributes, attribute_names].map(|h| !sys::Dart_IsNull(h));
+        if given.iter().any(|g| *g != given[0]) {
+            return string(
+                "VertexLayout requires buffer layouts, attributes, and attribute names to be \
+                 provided together.",
+            );
+        }
+        let blobs = if given[0] {
+            let (Some(buffers), Some(attributes), Some(names)) = (
+                args::bytes(buffer_layouts),
+                args::bytes(attributes),
+                args::bytes(attribute_names),
+            ) else {
+                return string("VertexLayout: the layout is not ByteData.");
+            };
+            let Some(buffers) = rows(&buffers) else {
+                return string("Internal error: buffer layouts ByteData has invalid length.");
+            };
+            let Some(attributes) = rows(&attributes) else {
+                return string("Internal error: attributes ByteData has invalid length.");
+            };
+            Some((buffers, attributes, names))
+        } else {
+            None
+        };
+        let layout = blobs.as_ref().map(|(b, a, n)| (&b[..], &a[..], &n[..]));
+        let spec = match describe(vertex, fragment, layout) {
+            Ok(spec) => spec,
+            Err(why) => return string(&why),
+        };
+        let Some(pipeline) = Pipeline::new(spec) else {
+            return string(&format!(
+                "RenderPipeline: there are {MAX_PIPELINES} already, the most there may be."
+            ));
+        };
+        let (id, spec) = (pipeline.id, Arc::clone(&pipeline.spec));
+        if let Err(e) = peer::attach(wrapper, pipeline, 0) {
+            return string(&format!("RenderPipeline: {e}"));
+        }
+        // After the peer: from here the object's end is what destroys it.
+        if !super::send(Command::CreatePipeline { id, spec }) {
+            return string("RenderPipeline: there is no device to make it.");
+        }
+        super::shader::made_into_a_pipeline(vertex_shader);
+        super::shader::made_into_a_pipeline(fragment_shader);
+        args::null()
+    })
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::gpu::bundle::{Block, Sampled};
+
+    fn input(name: &str, location: u32, vec_size: u32, offset: u32) -> Input {
+        Input {
+            name: name.to_owned(),
+            location,
+            component_bytes: 4,
+            float: true,
+            signed: true,
+            vec_size,
+            columns: 1,
+            offset,
+        }
+    }
+
+    /// A vertex shader reading a position, three floats, and a coordinate,
+    /// two, with a block at binding 0.
+    pub(crate) fn vertex() -> Stage {
+        Stage {
+            stage: Kind::Vertex,
+            entrypoint: "v".to_owned(),
+            inputs: vec![input("position", 0, 3, 0), input("uv", 1, 2, 12)],
+            blocks: vec![Block {
+                name: "FrameInfo".to_owned(),
+                set: 0,
+                binding: 0,
+                bytes: 64,
+                members: Vec::new(),
+            }],
+            textures: Vec::new(),
+            spirv: vec![1, 2, 3, 4],
+        }
+    }
+
+    /// A fragment shader with a block at binding 64 and a texture at 65.
+    pub(crate) fn fragment() -> Stage {
+        Stage {
+            stage: Kind::Fragment,
+            entrypoint: "f".to_owned(),
+            inputs: Vec::new(),
+            blocks: vec![Block {
+                name: "FragInfo".to_owned(),
+                set: 0,
+                binding: 64,
+                bytes: 16,
+                members: Vec::new(),
+            }],
+            textures: vec![Sampled {
+                name: "tex".to_owned(),
+                set: 0,
+                binding: 65,
+            }],
+            spirv: vec![5, 6, 7, 8],
+        }
+    }
+
+    pub(crate) fn spec() -> PipelineSpec {
+        describe(Arc::new(vertex()), Arc::new(fragment()), None).expect("a pipeline")
+    }
+
+    /// A buffer of a layout: its stride, its step mode, and each
+    /// attribute's name, offset and format.
+    type Buffer<'a> = (i32, i32, &'a [(&'a str, i32, i32)]);
+
+    /// The three blobs `RenderPipeline._packVertexLayout` makes.
+    fn packed(buffers: &[Buffer<'_>]) -> (Vec<i32>, Vec<i32>, Vec<u8>) {
+        let (mut b, mut a, mut n) = (Vec::new(), Vec::new(), Vec::new());
+        for (stride, step, attributes) in buffers {
+            b.extend([*stride, attributes.len() as i32, *step]);
+            for (name, offset, format) in *attributes {
+                a.extend([*offset, *format, name.len() as i32]);
+                n.extend(name.bytes());
+            }
+        }
+        (b, a, n)
+    }
+
+    fn custom(buffers: &[Buffer<'_>]) -> Result<PipelineSpec, String> {
+        let (b, a, n) = packed(buffers);
+        describe(Arc::new(vertex()), Arc::new(fragment()), Some((&b, &a, &n)))
+    }
+
+    /// With no layout given, the shader's own: one buffer, each input where
+    /// its compiler put it, and the two shaders' uniforms as one list.
+    #[test]
+    fn a_pipeline_has_its_shader_s_layout_unless_given_one() {
+        let spec = spec();
+        assert_eq!(spec.strides, [20]);
+        assert_eq!(
+            spec.attributes,
+            [
+                Attribute {
+                    location: 0,
+                    buffer: 0,
+                    scalar: Scalar::Float,
+                    components: 3,
+                    offset: 0
+                },
+                Attribute {
+                    location: 1,
+                    buffer: 0,
+                    scalar: Scalar::Float,
+                    components: 2,
+                    offset: 12
+                },
+            ]
+        );
+        let binding = |binding, texture, fragment: bool| Binding {
+            binding,
+            texture,
+            vertex: !fragment,
+            fragment,
+        };
+        assert_eq!(
+            spec.bindings,
+            [
+                binding(0, false, false),
+                binding(64, false, true),
+                binding(65, true, true)
+            ]
+        );
+        // A shader with no inputs has no buffer.
+        let mut bare = vertex();
+        bare.inputs.clear();
+        let spec = describe(Arc::new(bare), Arc::new(fragment()), None).unwrap();
+        assert!(spec.strides.is_empty() && spec.attributes.is_empty());
+    }
+
+    /// A layout that is given names each input, in whichever buffer and at
+    /// whatever offset, and is the engine's refusal where it has one.
+    #[test]
+    fn a_given_layout_is_checked_as_the_engine_checks_it() {
+        // float32x3 is format 2 and float32x2 format 1.
+        let spec = custom(&[(12, 0, &[("position", 0, 2)]), (16, 0, &[("uv", 8, 1)])]).unwrap();
+        assert_eq!(spec.strides, [12, 16]);
+        assert_eq!(
+            spec.attributes[1],
+            Attribute {
+                location: 1,
+                buffer: 1,
+                scalar: Scalar::Float,
+                components: 2,
+                offset: 8
+            }
+        );
+
+        let refused = |buffers: &[Buffer<'_>], with: &str| {
+            let why = custom(buffers).expect_err(with);
+            assert!(why.contains(with), "{why:?} does not say {with:?}");
+        };
+        let both: &[(&str, i32, i32)] = &[("position", 0, 2), ("uv", 12, 1)];
+        refused(&[(0, 0, both)], "strideInBytes must be positive");
+        refused(&[(4096, 0, both)], "strideInBytes must be at most 2048");
+        refused(&[(20, 2, both)], "stepMode is out of range");
+        refused(&[(20, 1, both)], "VertexStepMode.instance");
+        refused(&[(16, 0, both)], "overruns stride of 16");
+        refused(
+            &[(20, 0, &[("position", 0, 2), ("uv", 8, 1)])],
+            "overlaps VertexAttribute 'position'",
+        );
+        refused(
+            &[(20, 0, &[("position", -4, 2), ("uv", 12, 1)])],
+            "offsetInBytes must be non-negative",
+        );
+        refused(
+            &[(20, 0, &[("position", 0, 12), ("uv", 12, 1)])],
+            "format index 12 is out of range",
+        );
+        refused(
+            &[(20, 0, &[("position", 0, 2), ("color", 12, 1)])],
+            "does not match any input",
+        );
+        // uint32x3 for three floats.
+        refused(
+            &[(20, 0, &[("position", 0, 6), ("uv", 12, 1)])],
+            "format does not match",
+        );
+        refused(
+            &[(20, 0, &[("position", 0, 2), ("position", 12, 1)])],
+            "Two vertex shader inputs are at location 0",
+        );
+        refused(
+            &[(20, 0, &[("position", 0, 2)])],
+            "'uv' has no VertexAttribute",
+        );
+    }
+
+    /// Blobs that are not what the Dart side packs are refused, whatever
+    /// their numbers: nothing is read past their ends.
+    #[test]
+    fn blobs_that_are_not_a_layout_are_refused() {
+        let v = || Arc::new(vertex());
+        let f = || Arc::new(fragment());
+        let refused = |b: &[i32], a: &[i32], n: &[u8]| {
+            assert!(describe(v(), f(), Some((b, a, n))).is_err(), "{b:?} {a:?}");
+        };
+        // More attributes than rows, a name longer than the names, a name
+        // of no length, a count below zero, rows no buffer takes, and names
+        // left over.
+        refused(&[20, 2, 0], &[0, 2, 8], b"position");
+        refused(&[20, 1, 0], &[0, 2, 9], b"position");
+        refused(&[20, 1, 0], &[0, 2, 0], b"");
+        refused(&[20, -1, 0], &[], b"");
+        refused(&[20, i32::MAX, 0], &[0, 2, 8], b"position");
+        refused(&[20, 0, 0], &[0, 2, 8], b"position");
+        refused(&[20, 1, 0], &[0, 2, 8], b"positionuv");
+        refused(&[20, 1, 0], &[0, 2, i32::MAX], b"position");
+        refused(&[20, 1, 0], &[0, 2, 2], &[0xff, 0xfe]);
+        // More buffers than a pass has slots, and more attributes than a
+        // device takes.
+        refused(&[20, 0, 0].repeat(17), &[], b"");
+        refused(&[20, 17, 0], &[0, 0, 1].repeat(17), &[b'a'; 17]);
+        assert_eq!(rows(&[0; 12]), Some(vec![0, 0, 0]));
+        assert_eq!(rows(&[0; 8]), None);
+        assert_eq!(rows(&[]), Some(Vec::new()));
+    }
+
+    /// Shaders that do not make a pipeline are refused in words: the wrong
+    /// stages, an input no attribute can be, and uniforms that collide.
+    #[test]
+    fn shaders_that_make_no_pipeline_are_refused() {
+        let refused = |vertex: Stage, fragment: Stage, with: &str| {
+            let why = describe(Arc::new(vertex), Arc::new(fragment), None).expect_err(with);
+            assert!(why.contains(with), "{why:?} does not say {with:?}");
+        };
+        refused(fragment(), fragment(), "not a vertex shader");
+        refused(vertex(), vertex(), "not a fragment shader");
+
+        let mut matrix = vertex();
+        matrix.inputs[0].columns = 4;
+        refused(matrix, fragment(), "'position' is of a type");
+        let mut double = vertex();
+        double.inputs[1].component_bytes = 8;
+        refused(double, fragment(), "'uv' is of a type");
+        let mut outside = vertex();
+        outside.inputs[1].offset = 16;
+        refused(outside, fragment(), "'uv' lies outside");
+        let mut wraps = vertex();
+        wraps.inputs[1].offset = u32::MAX;
+        refused(wraps, fragment(), "'uv' lies outside");
+        let mut twice = vertex();
+        twice.inputs[1].location = 0;
+        refused(twice, fragment(), "at location 0");
+
+        let mut set = fragment();
+        set.textures[0].set = 1;
+        refused(vertex(), set, "descriptor set 1");
+        let mut same = fragment();
+        same.textures[0].binding = 64;
+        refused(vertex(), same, "at binding 64");
+        let mut clash = fragment();
+        clash.textures[0].binding = 0;
+        refused(vertex(), clash, "Binding 0 is a uniform block to one");
+
+        // A block both shaders read is one binding.
+        let mut shared = fragment();
+        shared.blocks[0].binding = 0;
+        let spec = describe(Arc::new(vertex()), Arc::new(shared), None).unwrap();
+        assert_eq!(
+            spec.bindings[0],
+            Binding {
+                binding: 0,
+                texture: false,
+                vertex: true,
+                fragment: true
+            }
+        );
+        assert_eq!(spec.bindings.len(), 2);
+    }
+
+    #[test]
+    fn a_vertex_format_is_a_scalar_and_a_count() {
+        assert_eq!(format(0), Some((Scalar::Float, 1)));
+        assert_eq!(format(3), Some((Scalar::Float, 4)));
+        assert_eq!(format(4), Some((Scalar::Uint, 1)));
+        assert_eq!(format(11), Some((Scalar::Sint, 4)));
+        assert_eq!(format(12), None);
+        assert_eq!(format(-1), None);
+    }
+}

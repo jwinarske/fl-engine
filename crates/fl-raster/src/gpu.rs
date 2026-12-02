@@ -2,17 +2,34 @@
 //! there: each command the UI thread sends is carried out here, in the
 //! order it was sent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
 
 use emblema::vulkan::gpu::{
-    Buffer, PixelFormat, StorageMode, Texture, TextureDescriptor, TextureType,
+    self as device, Buffer, PixelFormat, Program, Shader, ShaderStage, StorageMode, Submission,
+    Texture, TextureDescriptor, TextureType,
 };
 use emblema::vulkan::VulkanContext;
 use emblema::Context;
 use fl_ui::gpu::{
-    Command, FormatUses, GpuDevice, TextureKind, TextureSpec, TextureStorage, COMPRESSION_FAMILIES,
-    PIXEL_FORMATS,
+    Command, FormatUses, GpuDevice, Pass, PipelineSpec, Scalar, TextureKind, TextureSpec,
+    TextureStorage, COMPRESSION_FAMILIES, PIXEL_FORMATS,
 };
+
+/// The name of the entry point in a module `impellerc` makes, whatever the
+/// bundle calls the shader.
+const ENTRY_POINT: &str = "main";
+
+/// The most submissions the device may have been given and not finished
+/// before the next waits for the oldest. A frame's passes are a
+/// submission; an application that submits faster than the device draws is
+/// held to the device's pace here, and what its submissions hold on the
+/// device with it.
+const MAX_UNFINISHED: usize = 4;
+
+/// How many refusals of the device's are said.
+const SAID: u8 = 4;
 
 /// The most bytes an application's buffers may hold at once, which the UI
 /// thread refuses a buffer past. A quarter of what emblema takes for images
@@ -42,6 +59,12 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         Context::Vulkan(vulkan) => vulkan,
         _ => return None,
     };
+    // Flutter GPU's clip space has `y` up, and is drawn through a viewport
+    // turned over. A device that takes none draws it upside down, so it
+    // draws none of it.
+    if !vulkan.gpu_flips_viewports() {
+        return None;
+    }
     let caps = ctx.capabilities();
     let mut formats = [FormatUses::default(); PIXEL_FORMATS];
     for (index, uses) in formats.iter_mut().enumerate() {
@@ -56,6 +79,7 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
             } else {
                 support.color_target
             },
+            linear: support.filter,
         };
     }
     let compression = FAMILIES.map(|family| family.into_iter().all(|f| formats[f].sampled));
@@ -72,7 +96,17 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         buffer_budget: BUFFER_BUDGET,
         texture_budget: TEXTURE_BUDGET,
         max_texture_size: caps.max_texture_size,
+        polygon_lines: caps.gpu.fill_mode_non_solid,
+        subresource_load: caps.gpu.subresource_load,
     })
+}
+
+/// A pipeline on the device: the program, and the two shaders it is made
+/// of, which it needs for as long as it may build a pipeline for a draw.
+struct Made {
+    program: Program,
+    vertex: Shader,
+    fragment: Shader,
 }
 
 /// What Flutter GPU has made on the device, by the ids the UI thread gave.
@@ -80,8 +114,11 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
 pub(crate) struct Resources {
     buffers: HashMap<u64, Buffer>,
     textures: HashMap<u64, Texture>,
+    pipelines: HashMap<u64, Made>,
+    /// Submissions the device has not been seen to finish, oldest first.
+    unfinished: VecDeque<Submission>,
     /// The first thing the device refused, said once.
-    said: bool,
+    said: u8,
 }
 
 impl Resources {
@@ -92,9 +129,30 @@ impl Resources {
         #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
         let vulkan = match ctx {
             Context::Vulkan(vulkan) => vulkan,
-            _ => return,
+            _ => {
+                // No device of Flutter GPU's: whoever waits is told.
+                command.refused();
+                return;
+            }
         };
         let (id, done) = match command {
+            Command::CreatePipeline { id, spec } => (id, self.create_pipeline(vulkan, id, &spec)),
+            Command::DestroyPipeline { id } => {
+                if let Some(made) = self.pipelines.remove(&id) {
+                    destroy_pipeline(vulkan, made);
+                }
+                return;
+            }
+            Command::Submit { passes, done } => {
+                let drawn = self.submit(vulkan, &passes, done.is_some());
+                if let Err(why) = &drawn {
+                    self.say(why);
+                }
+                if let Some(token) = done {
+                    fl_ui::gpu::submitted(token, drawn.is_ok());
+                }
+                return;
+            }
             Command::CreateBuffer {
                 id,
                 size,
@@ -143,12 +201,303 @@ impl Resources {
             }
         };
         if let Err(why) = done {
-            if !self.said {
-                self.said = true;
-                eprintln!("fl-raster: Flutter GPU: {why}");
-            }
+            self.say(&why);
             fl_ui::gpu::failed(id);
         }
+    }
+
+    /// Says the first few things the device refused, and no more: an
+    /// application that gets one thing wrong gets it wrong every frame.
+    fn say(&mut self, why: &str) {
+        if self.said < SAID {
+            self.said += 1;
+            eprintln!("fl-raster: Flutter GPU: {why}");
+            if self.said == SAID {
+                eprintln!("fl-raster: Flutter GPU: what else the device refuses is not said");
+            }
+        }
+    }
+
+    fn create_pipeline(
+        &mut self,
+        vulkan: &mut VulkanContext,
+        id: u64,
+        spec: &PipelineSpec,
+    ) -> Result<(), String> {
+        let shader = |vulkan: &mut VulkanContext, stage, bytes: &[u8], what: &str| {
+            let words = words(bytes).ok_or_else(|| format!("{what}: not whole words"))?;
+            vulkan
+                .gpu_create_shader(stage, &words, ENTRY_POINT)
+                .map_err(|e| format!("{what} '{ENTRY_POINT}': {e}"))
+        };
+        let layout = device::VertexLayout {
+            buffers: (0u32..)
+                .zip(&spec.strides)
+                .map(|(binding, stride)| device::VertexBufferLayout {
+                    binding,
+                    stride: *stride,
+                })
+                .collect(),
+            attributes: spec
+                .attributes
+                .iter()
+                .map(|a| {
+                    Some(device::VertexAttribute {
+                        location: a.location,
+                        binding: a.buffer,
+                        format: vertex_format(a.scalar, a.components)?,
+                        offset: a.offset,
+                    })
+                })
+                .collect::<Option<_>>()
+                .ok_or("a pipeline: a vertex attribute of no format")?,
+        };
+        let bindings = spec
+            .bindings
+            .iter()
+            .map(|b| device::Binding {
+                binding: b.binding,
+                kind: if b.texture {
+                    device::BindingKind::SampledTexture
+                } else {
+                    device::BindingKind::UniformBuffer
+                },
+                vertex: b.vertex,
+                fragment: b.fragment,
+            })
+            .collect();
+        let vertex = shader(
+            vulkan,
+            ShaderStage::Vertex,
+            &spec.vertex.spirv,
+            "a vertex shader",
+        )?;
+        let fragment = match shader(
+            vulkan,
+            ShaderStage::Fragment,
+            &spec.fragment.spirv,
+            "a fragment shader",
+        ) {
+            Ok(fragment) => fragment,
+            Err(why) => {
+                vulkan.gpu_destroy_shader(vertex);
+                return Err(why);
+            }
+        };
+        let program = match vulkan.gpu_create_program(&vertex, &fragment, layout, bindings) {
+            Ok(program) => program,
+            Err(e) => {
+                vulkan.gpu_destroy_shader(vertex);
+                vulkan.gpu_destroy_shader(fragment);
+                return Err(format!("a pipeline: {e}"));
+            }
+        };
+        let made = Made {
+            program,
+            vertex,
+            fragment,
+        };
+        if let Some(old) = self.pipelines.insert(id, made) {
+            destroy_pipeline(vulkan, old);
+        }
+        Ok(())
+    }
+
+    /// Records `passes` and gives them to the device, all or none. With
+    /// `wait`, not back until the device has finished them, and everything
+    /// submitted before them: a callback is waiting to be told so.
+    fn submit(
+        &mut self,
+        vulkan: &mut VulkanContext,
+        passes: &[Pass],
+        wait: bool,
+    ) -> Result<(), String> {
+        // Whatever the device has finished since the last is let go of.
+        while let Some(oldest) = self.unfinished.front() {
+            if !matches!(vulkan.gpu_wait(oldest, Duration::ZERO), Ok(true)) {
+                break;
+            }
+            if let Some(finished) = self.unfinished.pop_front() {
+                let _ = vulkan.gpu_retire(finished);
+            }
+        }
+        if !passes.is_empty() {
+            let mut encoder = vulkan
+                .gpu_begin()
+                .map_err(|e| format!("a submission: {e}"))?;
+            if let Err(why) = self.record(vulkan, &mut encoder, passes) {
+                vulkan.gpu_discard(encoder);
+                return Err(why);
+            }
+            let submission = vulkan
+                .gpu_submit_deferred(encoder)
+                .map_err(|e| format!("a submission: {e}"))?;
+            self.unfinished.push_back(submission);
+        }
+        // In order: what a later one draws with, an earlier one may be
+        // drawing into.
+        let mut finished = Ok(());
+        while self.unfinished.len() > if wait { 0 } else { MAX_UNFINISHED } {
+            let Some(oldest) = self.unfinished.pop_front() else {
+                break;
+            };
+            // One the device does not finish in time is the context's from
+            // here, which lets go of what it holds when it does.
+            if let Err(e) = vulkan.gpu_retire(oldest) {
+                finished = Err(format!("a submission: {e}"));
+            }
+        }
+        finished
+    }
+
+    fn record(
+        &self,
+        vulkan: &mut VulkanContext,
+        encoder: &mut device::Encoder,
+        passes: &[Pass],
+    ) -> Result<(), String> {
+        let none = |what: &str| format!("a pass: {what} that is not one");
+        let texture = |id: u64| {
+            self.textures
+                .get(&id)
+                .ok_or("a pass: a texture the device did not make")
+        };
+        let buffer = |id: u64| {
+            self.buffers
+                .get(&id)
+                .ok_or("a draw: a buffer the device did not make")
+        };
+        let load =
+            |index| device::LoadAction::from_index(index).ok_or_else(|| none("a load action"));
+        let store =
+            |index| device::StoreAction::from_index(index).ok_or_else(|| none("a store action"));
+        for pass in passes {
+            let mut colors = Vec::with_capacity(pass.colors.len());
+            for color in &pass.colors {
+                colors.push(device::ColorAttachment {
+                    texture: texture(color.texture)?,
+                    level: color.level,
+                    slice: color.slice,
+                    resolve: color.resolve.map(texture).transpose()?,
+                    load: load(color.load)?,
+                    store: store(color.store)?,
+                    clear: color.clear,
+                });
+            }
+            let depth_stencil = match &pass.depth_stencil {
+                Some(depth) => Some(device::DepthStencilAttachment {
+                    texture: texture(depth.texture)?,
+                    depth_load: load(depth.depth_load)?,
+                    depth_store: store(depth.depth_store)?,
+                    depth_clear: depth.depth_clear,
+                    stencil_load: load(depth.stencil_load)?,
+                    stencil_store: store(depth.stencil_store)?,
+                    stencil_clear: depth.stencil_clear,
+                }),
+                None => None,
+            };
+            vulkan
+                .gpu_begin_pass(
+                    encoder,
+                    &device::PassTarget {
+                        colors,
+                        depth_stencil,
+                    },
+                )
+                .map_err(|e| format!("a pass: {e}"))?;
+            // Draws that follow one another mostly share their state.
+            let mut state: Option<(&Arc<fl_ui::gpu::DrawState>, device::DrawState)> = None;
+            for draw in &pass.draws {
+                let made = self
+                    .pipelines
+                    .get(&draw.pipeline)
+                    .ok_or("a draw: a pipeline the device did not make")?;
+                if !state
+                    .as_ref()
+                    .is_some_and(|(of, _)| Arc::ptr_eq(of, &draw.state))
+                {
+                    let converted =
+                        draw_state(&draw.state).ok_or_else(|| none("a draw's state"))?;
+                    state = Some((&draw.state, converted));
+                }
+                let Some((_, draw_state)) = &state else {
+                    continue;
+                };
+                let mut vertex_buffers = Vec::with_capacity(draw.vertex_buffers.len());
+                for bound in &draw.vertex_buffers {
+                    vertex_buffers.push(device::VertexBufferBinding {
+                        binding: bound.slot,
+                        buffer: buffer(bound.buffer)?,
+                        offset: bound.offset,
+                    });
+                }
+                let indices = match &draw.indices {
+                    Some(bound) => Some(device::IndexBinding {
+                        buffer: buffer(bound.buffer)?,
+                        offset: bound.offset,
+                        ty: if bound.wide {
+                            device::IndexType::Int32
+                        } else {
+                            device::IndexType::Int16
+                        },
+                    }),
+                    None => None,
+                };
+                let mut uniforms = Vec::with_capacity(draw.uniforms.len());
+                for bound in &draw.uniforms {
+                    uniforms.push(device::UniformBinding {
+                        binding: bound.binding,
+                        buffer: buffer(bound.buffer)?,
+                        offset: bound.offset,
+                        length: bound.length,
+                    });
+                }
+                let mut textures = Vec::with_capacity(draw.textures.len());
+                for bound in &draw.textures {
+                    textures.push(device::TextureBinding {
+                        binding: bound.binding,
+                        texture: texture(bound.texture)?,
+                        sampler: sampler(&bound.sampler).ok_or_else(|| none("a sampler"))?,
+                    });
+                }
+                let viewport = &draw.viewport;
+                vulkan
+                    .gpu_draw(
+                        encoder,
+                        &device::Draw {
+                            program: &made.program,
+                            state: draw_state,
+                            vertex_buffers: &vertex_buffers,
+                            indices,
+                            uniforms: &uniforms,
+                            textures: &textures,
+                            viewport: Some(device::Viewport {
+                                x: viewport.x,
+                                y: viewport.y,
+                                width: viewport.width,
+                                height: viewport.height,
+                                min_depth: viewport.min_depth,
+                                max_depth: viewport.max_depth,
+                            }),
+                            scissor: draw.scissor.map(|s| device::Scissor {
+                                x: s.x,
+                                y: s.y,
+                                width: s.width,
+                                height: s.height,
+                            }),
+                            stencil_reference: draw.stencil_reference,
+                            first: 0,
+                            count: draw.count,
+                            instance_count: draw.instances,
+                        },
+                    )
+                    .map_err(|e| format!("a draw: {e}"))?;
+            }
+            vulkan
+                .gpu_end_pass(encoder)
+                .map_err(|e| format!("a pass: {e}"))?;
+        }
+        Ok(())
     }
 
     fn create_buffer(
@@ -218,6 +567,17 @@ impl Resources {
         Ok(())
     }
 
+    /// How many pipelines there are.
+    pub(crate) fn pipelines(&self) -> usize {
+        self.pipelines.len()
+    }
+
+    /// How many submissions the device has not been seen to finish.
+    #[cfg(test)]
+    pub(crate) fn unfinished(&self) -> usize {
+        self.unfinished.len()
+    }
+
     /// How many textures there are.
     pub(crate) fn textures(&self) -> usize {
         self.textures.len()
@@ -266,6 +626,12 @@ impl Resources {
             Context::Vulkan(vulkan) => vulkan,
             _ => return,
         };
+        // Not waited for: the context finishes with each as the device
+        // does, and keeps what it draws with until then.
+        self.unfinished.clear();
+        for (_, made) in self.pipelines.drain() {
+            destroy_pipeline(vulkan, made);
+        }
         for (_, buffer) in self.buffers.drain() {
             vulkan.gpu_destroy_buffer(buffer);
         }
@@ -275,9 +641,198 @@ impl Resources {
     }
 }
 
+/// A program goes before the shaders it is made of.
+fn destroy_pipeline(vulkan: &mut VulkanContext, made: Made) {
+    vulkan.gpu_destroy_program(made.program);
+    vulkan.gpu_destroy_shader(made.vertex);
+    vulkan.gpu_destroy_shader(made.fragment);
+}
+
+/// A module's bytes as its words, if they are whole words.
+fn words(bytes: &[u8]) -> Option<Vec<u32>> {
+    bytes.len().is_multiple_of(4).then(|| {
+        bytes
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .collect()
+    })
+}
+
+fn vertex_format(scalar: Scalar, components: u32) -> Option<device::VertexFormat> {
+    use device::VertexFormat::*;
+    Some(match (scalar, components) {
+        (Scalar::Float, 1) => Float1,
+        (Scalar::Float, 2) => Float2,
+        (Scalar::Float, 3) => Float3,
+        (Scalar::Float, 4) => Float4,
+        (Scalar::Uint, 1) => Uint1,
+        (Scalar::Uint, 2) => Uint2,
+        (Scalar::Uint, 3) => Uint3,
+        (Scalar::Uint, 4) => Uint4,
+        (Scalar::Sint, 1) => Int1,
+        (Scalar::Sint, 2) => Int2,
+        (Scalar::Sint, 3) => Int3,
+        (Scalar::Sint, 4) => Int4,
+        _ => return None,
+    })
+}
+
+/// A draw's state as the device has it: each index is `flutter_gpu`'s, and
+/// the device's lists are in its order.
+fn draw_state(state: &fl_ui::gpu::DrawState) -> Option<device::DrawState> {
+    let face = |face: &fl_ui::gpu::StencilFace| {
+        Some(device::StencilFace {
+            compare: device::CompareFunction::from_index(face.compare)?,
+            stencil_failure: device::StencilOperation::from_index(face.stencil_failure)?,
+            depth_failure: device::StencilOperation::from_index(face.depth_failure)?,
+            depth_stencil_pass: device::StencilOperation::from_index(face.depth_stencil_pass)?,
+            read_mask: face.read_mask,
+            write_mask: face.write_mask,
+        })
+    };
+    Some(device::DrawState {
+        primitive: device::PrimitiveType::from_index(state.primitive)?,
+        polygon_mode: device::PolygonMode::from_index(state.polygon_mode)?,
+        cull_mode: device::CullMode::from_index(state.cull_mode)?,
+        winding: device::WindingOrder::from_index(state.winding)?,
+        blend: state
+            .blend
+            .iter()
+            .map(|blend| {
+                Some(device::ColorBlend {
+                    enabled: blend.enabled,
+                    color_operation: device::BlendOperation::from_index(blend.color_operation)?,
+                    source_color: device::BlendFactor::from_index(blend.source_color)?,
+                    destination_color: device::BlendFactor::from_index(blend.destination_color)?,
+                    alpha_operation: device::BlendOperation::from_index(blend.alpha_operation)?,
+                    source_alpha: device::BlendFactor::from_index(blend.source_alpha)?,
+                    destination_alpha: device::BlendFactor::from_index(blend.destination_alpha)?,
+                })
+            })
+            .collect::<Option<_>>()?,
+        depth_write: state.depth_write,
+        depth_compare: device::CompareFunction::from_index(state.depth_compare)?,
+        stencil_front: face(&state.stencil_front)?,
+        stencil_back: face(&state.stencil_back)?,
+    })
+}
+
+fn sampler(sampler: &fl_ui::gpu::Sampler) -> Option<device::SamplerDescriptor> {
+    Some(device::SamplerDescriptor {
+        min_filter: device::MinMagFilter::from_index(sampler.min_filter)?,
+        mag_filter: device::MinMagFilter::from_index(sampler.mag_filter)?,
+        mip_filter: device::MipFilter::from_index(sampler.mip_filter)?,
+        width_address_mode: device::SamplerAddressMode::from_index(sampler.width_address_mode)?,
+        height_address_mode: device::SamplerAddressMode::from_index(sampler.height_address_mode)?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The UI thread takes an index for one of an enum's values by its
+    /// count, and the device turns it into the value: the counts are the
+    /// device's lists' lengths, each of which is `flutter_gpu`'s enum.
+    #[test]
+    fn the_ui_thread_s_counts_are_the_device_s_lists() {
+        use fl_ui::gpu::counts;
+        for (count, list) in [
+            (counts::BLEND_FACTOR, device::BlendFactor::ALL.len()),
+            (counts::BLEND_OPERATION, device::BlendOperation::ALL.len()),
+            (counts::LOAD_ACTION, device::LoadAction::ALL.len()),
+            (counts::MIN_MAG_FILTER, device::MinMagFilter::ALL.len()),
+            (counts::MIP_FILTER, device::MipFilter::ALL.len()),
+            (
+                counts::SAMPLER_ADDRESS_MODE,
+                device::SamplerAddressMode::ALL.len(),
+            ),
+            (counts::INDEX_TYPE, device::IndexType::ALL.len()),
+            (counts::PRIMITIVE_TYPE, device::PrimitiveType::ALL.len()),
+            (counts::CULL_MODE, device::CullMode::ALL.len()),
+            (counts::WINDING_ORDER, device::WindingOrder::ALL.len()),
+            (counts::POLYGON_MODE, device::PolygonMode::ALL.len()),
+            (counts::COMPARE_FUNCTION, device::CompareFunction::ALL.len()),
+            (
+                counts::STENCIL_OPERATION,
+                device::StencilOperation::ALL.len(),
+            ),
+        ] {
+            assert_eq!(count as usize, list);
+        }
+        assert!(device::StoreAction::from_index(counts::STORE_ACTION - 1).is_some());
+        // And in `flutter_gpu`'s order, which a length does not say: one
+        // of each that is not first, by the index its Dart enum has.
+        assert_eq!(
+            device::BlendFactor::from_index(5),
+            Some(device::BlendFactor::OneMinusSourceAlpha)
+        );
+        assert_eq!(
+            device::BlendOperation::from_index(2),
+            Some(device::BlendOperation::ReverseSubtract)
+        );
+        assert_eq!(
+            device::LoadAction::from_index(2),
+            Some(device::LoadAction::Clear)
+        );
+        assert_eq!(
+            device::StoreAction::from_index(2),
+            Some(device::StoreAction::MultisampleResolve)
+        );
+        assert_eq!(
+            device::SamplerAddressMode::from_index(2),
+            Some(device::SamplerAddressMode::Mirror)
+        );
+        assert_eq!(
+            device::PrimitiveType::from_index(4),
+            Some(device::PrimitiveType::Point)
+        );
+        assert_eq!(
+            device::CullMode::from_index(2),
+            Some(device::CullMode::BackFace)
+        );
+        assert_eq!(
+            device::WindingOrder::from_index(1),
+            Some(device::WindingOrder::CounterClockwise)
+        );
+        assert_eq!(
+            device::PolygonMode::from_index(1),
+            Some(device::PolygonMode::Line)
+        );
+        assert_eq!(
+            device::CompareFunction::from_index(1),
+            Some(device::CompareFunction::Always)
+        );
+        assert_eq!(
+            device::CompareFunction::from_index(7),
+            Some(device::CompareFunction::GreaterEqual)
+        );
+        assert_eq!(
+            device::StencilOperation::from_index(2),
+            Some(device::StencilOperation::SetToReferenceValue)
+        );
+        assert_eq!(
+            device::StencilOperation::from_index(7),
+            Some(device::StencilOperation::DecrementWrap)
+        );
+        assert!(device::StoreAction::from_index(counts::STORE_ACTION).is_none());
+        // And a state of defaults is the device's own but for blending,
+        // which starts as Impeller's does and is sent whole.
+        let ours = draw_state(&fl_ui::gpu::DrawState::default()).unwrap();
+        assert_eq!(ours, device::DrawState::default());
+        assert_eq!(
+            sampler(&fl_ui::gpu::Sampler {
+                min_filter: 0,
+                mag_filter: 0,
+                mip_filter: 0,
+                width_address_mode: 0,
+                height_address_mode: 0,
+            }),
+            Some(device::SamplerDescriptor::default())
+        );
+        assert_eq!(words(&[1, 0, 0, 0, 2, 0, 0, 0]), Some(vec![1, 2]));
+        assert_eq!(words(&[1, 0, 0]), None);
+    }
 
     /// The families are `flutter_gpu`'s formats and nothing else: each range
     /// is compressed formats, together they are all of them, and the two

@@ -1,0 +1,26 @@
+fragment for vertex: Exception: The shader given for the vertex stage is not a vertex shader.
+vertex for fragment: Exception: The shader given for the fragment stage is not a fragment shader.
+dirty after a pipeline: false false true
+a layout: done
+no stride: Exception: VertexBuffer.strideInBytes must be positive (got 0) on buffer at ...
+past the stride: Exception: VertexAttribute 'color' (offset 20 + 16 bytes) overruns stride of...
+overlapping: Exception: VertexAttribute 'texture_coords' (bytes [8, 16)) overlaps VertexA...
+no such input: Exception: VertexAttribute name 'normal' does not match any input declared b...
+integers for floats: Exception: VertexAttribute 'position' format does not match the vertex shade...
+a uniform past its buffer: Exception: Failed to bind uniform
+a uniform: done
+draw: done
+draw nothing: done
+indexed, no indices: Exception: Failed to append drawIndexed
+indexed: done
+state: done
+draw with it: done
+a set: done
+draw with the set: done
+a texture: done
+a texture, filtered: done
+a texture for a block: Exception: Failed to bind texture (no texture named 'FragInfo')
+draw again: done
+submit: done
+submitted: true
+submit again: Bad state: CommandBuffer has already been submitted.

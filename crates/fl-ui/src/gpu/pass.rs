@@ -1,0 +1,2477 @@
+//! `RenderPass`: what a pass draws into, the state its draws are made
+//! with, and the draws.
+//!
+//! The engine records each draw into a device command buffer as it is
+//! made. Here a draw is made whole on this thread, everything it names
+//! checked against what this thread knows of it, and kept; the command
+//! buffer sends its passes to the device when it is submitted
+//! ([`super::command_buffer`]). What a draw names is kept with it, so a
+//! buffer whose Dart object is collected before the submit is still there
+//! to draw from.
+
+// The natives are named as the engine exports them.
+#![allow(non_snake_case)]
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use fl_dart_ffi::{args, guard, peer, sys};
+
+use super::buffer::Buffer;
+use super::bundle::Stage as Kind;
+use super::pipeline::{Pipeline, VERTEX_BUFFER_SLOTS};
+use super::texture::{Storage, Texture};
+use super::GpuDevice;
+
+/// How many values each of `flutter_gpu`'s enums has: an index under it is
+/// one of them. The device's side has the same lists, and a test there
+/// holds these to them.
+pub mod counts {
+    pub const BLEND_FACTOR: u32 = 15;
+    pub const BLEND_OPERATION: u32 = 3;
+    pub const LOAD_ACTION: u32 = 3;
+    pub const STORE_ACTION: u32 = 4;
+    pub const MIN_MAG_FILTER: u32 = 2;
+    pub const MIP_FILTER: u32 = 2;
+    pub const SAMPLER_ADDRESS_MODE: u32 = 3;
+    pub const INDEX_TYPE: u32 = 2;
+    pub const PRIMITIVE_TYPE: u32 = 5;
+    pub const CULL_MODE: u32 = 3;
+    pub const WINDING_ORDER: u32 = 2;
+    pub const POLYGON_MODE: u32 = 2;
+    pub const COMPARE_FUNCTION: u32 = 8;
+    pub const STENCIL_OPERATION: u32 = 8;
+}
+
+/// `LoadAction.load`, and `StoreAction`'s four.
+const LOAD: u32 = 1;
+const DONT_CARE: u32 = 0;
+const STORE: u32 = 1;
+const MULTISAMPLE_RESOLVE: u32 = 2;
+const STORE_AND_MULTISAMPLE_RESOLVE: u32 = 3;
+/// `CompareFunction.always`, `BlendFactor.sourceAlpha` and
+/// `oneMinusSourceAlpha`, `MinMagFilter.linear`, `PolygonMode.line`.
+const ALWAYS: u32 = 1;
+const SOURCE_ALPHA: u32 = 4;
+const ONE_MINUS_SOURCE_ALPHA: u32 = 5;
+const LINEAR: u32 = 1;
+const LINE: u32 = 1;
+
+/// The color attachments a pass may have: what every Vulkan device takes
+/// (`maxColorAttachments`'s least value).
+pub(super) const MAX_COLOR_ATTACHMENTS: usize = 4;
+
+/// The binding sets a pass has slots for (`RenderPass.maxBindingSets`).
+const BINDING_SET_SLOTS: usize = 4;
+
+/// The most draws one command buffer's passes may hold between them. Each
+/// is kept here until the submit, in memory the collector does not see; a
+/// scene is hundreds, and a loop that never submits stops here.
+pub(super) const MAX_DRAWS: usize = 1 << 16;
+
+/// One color attachment of a pass. Every index is one of its enum's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorTarget {
+    pub texture: u64,
+    /// Where its samples are resolved to, with a `store` that resolves.
+    pub resolve: Option<u64>,
+    pub level: u32,
+    pub slice: u32,
+    /// `LoadAction`'s index.
+    pub load: u32,
+    /// `StoreAction`'s index.
+    pub store: u32,
+    pub clear: [f32; 4],
+}
+
+/// The depth and stencil attachment of a pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DepthTarget {
+    pub texture: u64,
+    pub depth_load: u32,
+    pub depth_store: u32,
+    /// From zero to one.
+    pub depth_clear: f32,
+    pub stencil_load: u32,
+    pub stencil_store: u32,
+    pub stencil_clear: u32,
+}
+
+/// How a draw's color is combined with one attachment's. Impeller's
+/// defaults, which are what a pass has until it is told otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blend {
+    pub enabled: bool,
+    pub color_operation: u32,
+    pub source_color: u32,
+    pub destination_color: u32,
+    pub alpha_operation: u32,
+    pub source_alpha: u32,
+    pub destination_alpha: u32,
+}
+
+impl Default for Blend {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color_operation: 0,
+            source_color: SOURCE_ALPHA,
+            destination_color: ONE_MINUS_SOURCE_ALPHA,
+            alpha_operation: 0,
+            source_alpha: SOURCE_ALPHA,
+            destination_alpha: ONE_MINUS_SOURCE_ALPHA,
+        }
+    }
+}
+
+/// The stencil test of one face.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StencilFace {
+    pub compare: u32,
+    pub stencil_failure: u32,
+    pub depth_failure: u32,
+    pub depth_stencil_pass: u32,
+    pub read_mask: u32,
+    pub write_mask: u32,
+}
+
+impl Default for StencilFace {
+    fn default() -> Self {
+        Self {
+            compare: ALWAYS,
+            stencil_failure: 0,
+            depth_failure: 0,
+            depth_stencil_pass: 0,
+            read_mask: u32::MAX,
+            write_mask: u32::MAX,
+        }
+    }
+}
+
+/// What a draw is made with besides its pipeline. Every index is one of
+/// its enum's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawState {
+    pub primitive: u32,
+    pub polygon_mode: u32,
+    pub cull_mode: u32,
+    pub winding: u32,
+    /// By color attachment; one past its end has the default.
+    pub blend: Vec<Blend>,
+    pub depth_write: bool,
+    pub depth_compare: u32,
+    pub stencil_front: StencilFace,
+    pub stencil_back: StencilFace,
+}
+
+impl Default for DrawState {
+    fn default() -> Self {
+        Self {
+            primitive: 0,
+            polygon_mode: 0,
+            cull_mode: 0,
+            winding: 0,
+            blend: Vec::new(),
+            depth_write: false,
+            depth_compare: ALWAYS,
+            stencil_front: StencilFace::default(),
+            stencil_back: StencilFace::default(),
+        }
+    }
+}
+
+/// How a texture is sampled. Every index is one of its enum's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sampler {
+    pub min_filter: u32,
+    pub mag_filter: u32,
+    pub mip_filter: u32,
+    pub width_address_mode: u32,
+    pub height_address_mode: u32,
+}
+
+/// A vertex buffer of a draw: the bytes of `buffer` from `offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VertexBinding {
+    pub slot: u32,
+    pub buffer: u64,
+    pub offset: u64,
+}
+
+/// The indices of a draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexBinding {
+    pub buffer: u64,
+    pub offset: u64,
+    /// 32 bits an index, and not 16.
+    pub wide: bool,
+}
+
+/// A uniform block of a draw: `length` bytes of `buffer` from `offset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UniformBinding {
+    pub binding: u32,
+    pub buffer: u64,
+    pub offset: u64,
+    pub length: u64,
+}
+
+/// A texture of a draw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureBinding {
+    pub binding: u32,
+    pub texture: u64,
+    pub sampler: Sampler,
+}
+
+/// Where in the target a draw lands, as Vulkan has it: `height` is below
+/// zero and `y` the lower edge, which is how Impeller turns clip space the
+/// way up the rest of Flutter has it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub min_depth: f32,
+    pub max_depth: f32,
+}
+
+/// The rectangle of the target a draw may touch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scissor {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// One draw, whole.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draw {
+    pub pipeline: u64,
+    pub state: Arc<DrawState>,
+    /// One for each buffer the pipeline's layout has.
+    pub vertex_buffers: Vec<VertexBinding>,
+    pub indices: Option<IndexBinding>,
+    /// One for each uniform block the pipeline has.
+    pub uniforms: Vec<UniformBinding>,
+    /// One for each texture the pipeline has.
+    pub textures: Vec<TextureBinding>,
+    pub viewport: Viewport,
+    pub scissor: Option<Scissor>,
+    pub stencil_reference: u32,
+    /// Vertices, or indices with `indices`: more than none.
+    pub count: u32,
+    /// More than none.
+    pub instances: u32,
+}
+
+/// A pass: what it draws into, and its draws in order.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Pass {
+    pub colors: Vec<ColorTarget>,
+    pub depth_stencil: Option<DepthTarget>,
+    pub draws: Vec<Draw>,
+}
+
+/// A range of a buffer as it was bound: checked when a draw uses it, since
+/// the natives that bind have no answer to give.
+#[derive(Clone)]
+struct View {
+    buffer: Arc<Buffer>,
+    offset: i64,
+    length: i64,
+}
+
+impl View {
+    /// Its offset and length, if it lies inside its buffer.
+    fn range(&self) -> Option<(u64, u64)> {
+        let offset = u64::try_from(self.offset).ok()?;
+        let length = u64::try_from(self.length).ok()?;
+        (offset.checked_add(length)? <= self.buffer.size).then_some((offset, length))
+    }
+}
+
+/// What a uniform slot of either shader is bound to: `fragment` and the
+/// binding's number name the slot.
+pub(super) type Slot = (bool, u32);
+
+#[derive(Clone)]
+pub(super) struct BoundUniform {
+    buffer: Arc<Buffer>,
+    offset: u64,
+    length: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct BoundTexture {
+    texture: Arc<Texture>,
+    sampler: Sampler,
+}
+
+/// A binding set's contents (`BindingSet`): what a pass that has it bound
+/// draws with, as it is when the draw is made.
+#[derive(Default)]
+pub(super) struct Bindings {
+    pub(super) uniforms: Vec<(Slot, BoundUniform)>,
+    pub(super) textures: Vec<(Slot, BoundTexture)>,
+}
+
+/// A uniform block bound to `shader`'s `index`th, if the shader has one
+/// there and the range is one a draw can read.
+///
+/// # Safety
+/// `shader` and `buffer` are the VM's pointers for a `Shader` and a
+/// `DeviceBuffer`.
+pub(super) unsafe fn uniform(
+    device: &GpuDevice,
+    shader: *mut c_void,
+    index: c_int,
+    buffer: *mut c_void,
+    offset: c_int,
+    length: c_int,
+) -> Option<(Slot, BoundUniform)> {
+    // SAFETY: per this function's contract.
+    let (stage, buffer) = unsafe { (super::shader::stage_of(shader)?, super::buffer::of(buffer)?) };
+    let block = stage.blocks.get(usize::try_from(index).ok()?)?;
+    let view = View {
+        buffer,
+        offset: i64::from(offset),
+        length: i64::from(length),
+    };
+    let (offset, length) = view.range()?;
+    let alignment = u64::from(device.minimum_uniform_byte_alignment.max(1));
+    if length == 0 || offset % alignment != 0 || super::has_failed(view.buffer.id) {
+        return None;
+    }
+    let length = block_range(block, length)?;
+    Some((
+        (stage.stage == Kind::Fragment, block.binding),
+        BoundUniform {
+            buffer: view.buffer,
+            offset,
+            length,
+        },
+    ))
+}
+
+/// How much of `length` bytes bound to `block` a draw is given, or `None`
+/// if they are too few.
+///
+/// The shader reads the block's members, wherever its compiler put the
+/// last: a range that ends before one does would have it read past what
+/// was bound. What is bound past the block is not read at all, so it is
+/// not given either, and a device's limit on a range's length is then one
+/// on a block's.
+fn block_range(block: &super::bundle::Block, length: u64) -> Option<u64> {
+    let used = block
+        .members
+        .iter()
+        .filter_map(|m| m.offset.checked_add(m.bytes))
+        .max()
+        .unwrap_or(block.bytes);
+    (length >= u64::from(used)).then(|| length.min(u64::from(used.max(block.bytes))))
+}
+
+/// The sampler five indices and an anisotropy make, if each is one.
+fn sampler(
+    min_filter: c_int,
+    mag_filter: c_int,
+    mip_filter: c_int,
+    width_address_mode: c_int,
+    height_address_mode: c_int,
+    max_anisotropy: c_int,
+) -> Option<Sampler> {
+    // Anisotropy past what the device has is held to it, as the engine
+    // holds it, and the device here has none: only below one is refused.
+    if max_anisotropy < 1 {
+        return None;
+    }
+    Some(Sampler {
+        min_filter: one_of(min_filter, counts::MIN_MAG_FILTER)?,
+        mag_filter: one_of(mag_filter, counts::MIN_MAG_FILTER)?,
+        mip_filter: one_of(mip_filter, counts::MIP_FILTER)?,
+        width_address_mode: one_of(width_address_mode, counts::SAMPLER_ADDRESS_MODE)?,
+        height_address_mode: one_of(height_address_mode, counts::SAMPLER_ADDRESS_MODE)?,
+    })
+}
+
+/// A texture bound to `shader`'s `index`th, if the shader has one there
+/// and the texture is one a shader samples that way.
+///
+/// # Safety
+/// `shader` and `texture` are the VM's pointers for a `Shader` and a
+/// `Texture`.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn texture(
+    device: &GpuDevice,
+    shader: *mut c_void,
+    index: c_int,
+    texture: *mut c_void,
+    min_filter: c_int,
+    mag_filter: c_int,
+    mip_filter: c_int,
+    width_address_mode: c_int,
+    height_address_mode: c_int,
+    max_anisotropy: c_int,
+) -> Option<(Slot, BoundTexture)> {
+    // SAFETY: per this function's contract.
+    let (stage, texture) = unsafe {
+        (
+            super::shader::stage_of(shader)?,
+            super::texture::of(texture)?,
+        )
+    };
+    let sampled = stage.textures.get(usize::try_from(index).ok()?)?;
+    let sampler = sampler(
+        min_filter,
+        mag_filter,
+        mip_filter,
+        width_address_mode,
+        height_address_mode,
+        max_anisotropy,
+    )?;
+    samples(device, &texture, sampler).then_some((
+        (stage.stage == Kind::Fragment, sampled.binding),
+        BoundTexture { texture, sampler },
+    ))
+}
+
+/// Whether `texture` is one a shader reads through `sampler`.
+fn samples(device: &GpuDevice, texture: &Texture, sampler: Sampler) -> bool {
+    let spec = &texture.spec;
+    let linear = [sampler.min_filter, sampler.mag_filter, sampler.mip_filter].contains(&LINEAR);
+    let filters = device
+        .formats
+        .get(spec.format as usize)
+        .is_some_and(|uses| uses.linear);
+    // A cube is not bound yet: a bundle does not say which of a shader's
+    // samplers is one, and a cube read through a sampler that is not, or
+    // the reverse, is a view the device may not make.
+    spec.shader_read
+        && spec.samples == 1
+        && spec.kind != super::texture::Kind::Cube
+        && (!linear || filters)
+        && !super::has_failed(texture.id)
+}
+
+fn one_of(index: c_int, count: u32) -> Option<u32> {
+    u32::try_from(index).ok().filter(|i| *i < count)
+}
+
+/// What an attachment's store action is for a texture in `storage`: a
+/// transient one's contents end with the pass whatever is asked, and the
+/// engine's default asks that they be stored.
+fn store_for(storage: Storage, store: u32) -> u32 {
+    match (storage, store) {
+        (Storage::DeviceTransient, STORE) => DONT_CARE,
+        (Storage::DeviceTransient, STORE_AND_MULTISAMPLE_RESOLVE) => MULTISAMPLE_RESOLVE,
+        (_, store) => store,
+    }
+}
+
+impl Pass {
+    /// The memory the pass takes while it waits to be drawn, near enough.
+    pub(super) fn size(&self) -> usize {
+        use std::mem::size_of;
+        let draws: usize = self
+            .draws
+            .iter()
+            .map(|draw| {
+                size_of::<Draw>()
+                    + draw.vertex_buffers.len() * size_of::<VertexBinding>()
+                    + draw.uniforms.len() * size_of::<UniformBinding>()
+                    + draw.textures.len() * size_of::<TextureBinding>()
+            })
+            .sum();
+        size_of::<Pass>() + self.colors.len() * size_of::<ColorTarget>() + draws
+    }
+}
+
+/// A pass as it is recorded.
+#[derive(Default)]
+pub(super) struct Recording {
+    colors: Vec<ColorTarget>,
+    depth: Option<DepthTarget>,
+    /// The size and sample count of what it draws into, once begun.
+    shape: Option<((u32, u32), u32)>,
+    /// Submitted: nothing more is recorded.
+    closed: bool,
+    /// The draws left to its command buffer, shared with its other passes.
+    budget: Option<Arc<AtomicUsize>>,
+    state: Arc<DrawState>,
+    pipeline: Option<Arc<Pipeline>>,
+    vertex: [Option<View>; VERTEX_BUFFER_SLOTS],
+    index: Option<(View, bool)>,
+    uniforms: HashMap<Slot, BoundUniform>,
+    textures: HashMap<Slot, BoundTexture>,
+    sets: [Option<Arc<Mutex<Bindings>>>; BINDING_SET_SLOTS],
+    viewport: Option<(Viewport, bool)>,
+    scissor: Option<Option<Scissor>>,
+    stencil_reference: u32,
+    draws: Vec<Draw>,
+    /// Everything the pass names, by id, alive until the pass is.
+    kept: HashMap<u64, Arc<dyn Any + Send + Sync>>,
+}
+
+impl Recording {
+    fn keep<T: Any + Send + Sync>(&mut self, id: u64, what: &Arc<T>) {
+        self.kept
+            .entry(id)
+            .or_insert_with(|| Arc::clone(what) as Arc<dyn Any + Send + Sync>);
+    }
+
+    fn attached(&self, id: u64) -> bool {
+        self.colors
+            .iter()
+            .any(|c| c.texture == id || c.resolve == Some(id))
+            || self.depth.is_some_and(|d| d.texture == id)
+    }
+
+    /// Takes a color attachment, or says why it is none.
+    #[allow(clippy::too_many_arguments)]
+    fn set_color(
+        &mut self,
+        device: &GpuDevice,
+        index: i64,
+        load: i64,
+        store: i64,
+        clear: [f32; 4],
+        texture: &Arc<Texture>,
+        resolve: Option<&Arc<Texture>>,
+        level: i64,
+        slice: i64,
+    ) -> Result<(), String> {
+        if self.shape.is_some() {
+            return Err("ColorAttachment: the render pass has begun.".to_owned());
+        }
+        // The Dart side sets them in order, from the first.
+        if usize::try_from(index).ok() != Some(self.colors.len()) {
+            return Err(format!(
+                "ColorAttachment index {index} does not follow the {} already set.",
+                self.colors.len()
+            ));
+        }
+        if self.colors.len() == MAX_COLOR_ATTACHMENTS {
+            return Err(format!(
+                "A render pass here has at most {MAX_COLOR_ATTACHMENTS} color attachments."
+            ));
+        }
+        let spec = &texture.spec;
+        if super::has_failed(texture.id) {
+            return Err("ColorAttachment texture could not be made on the device.".to_owned());
+        }
+        if !spec.render_target || texture.layout.depth_stencil {
+            return Err(
+                "ColorAttachment texture was not made as a color render target.".to_owned(),
+            );
+        }
+        let (Some(level), Some(slice)) = (
+            u32::try_from(level).ok().filter(|l| *l < spec.mip_levels),
+            u32::try_from(slice).ok().filter(|s| *s < spec.slices()),
+        ) else {
+            return Err("ColorAttachment mipLevel or slice is not one its texture has.".to_owned());
+        };
+        let (Some(load), Some(store)) = (
+            u32::try_from(load)
+                .ok()
+                .filter(|l| *l < counts::LOAD_ACTION),
+            u32::try_from(store)
+                .ok()
+                .filter(|s| *s < counts::STORE_ACTION),
+        ) else {
+            return Err("ColorAttachment load or store action is not one.".to_owned());
+        };
+        if load == LOAD && spec.storage == Storage::DeviceTransient {
+            return Err(
+                "ColorAttachment loadAction must not be load when the texture has a storage \
+                 mode of deviceTransient"
+                    .to_owned(),
+            );
+        }
+        if load == LOAD && !texture.holds_something() {
+            return Err(
+                "ColorAttachment loadAction is load, and nothing has been written to the \
+                 texture or drawn into it."
+                    .to_owned(),
+            );
+        }
+        if load == LOAD && (level, slice) != (0, 0) && !device.subresource_load {
+            return Err(
+                "ColorAttachment loadAction must not be load for a mipLevel or slice other \
+                 than 0 on this device, whose driver loads the texture's base instead."
+                    .to_owned(),
+            );
+        }
+        let store = store_for(spec.storage, store);
+        let resolves = matches!(store, MULTISAMPLE_RESOLVE | STORE_AND_MULTISAMPLE_RESOLVE);
+        match (resolve, resolves) {
+            (Some(to), true) => {
+                if super::has_failed(to.id) {
+                    return Err(
+                        "ColorAttachment resolve texture could not be made on the device."
+                            .to_owned(),
+                    );
+                }
+                if spec.samples == 1
+                    || to.spec.samples != 1
+                    || !to.spec.render_target
+                    || to.spec.format != spec.format
+                    || (to.spec.width, to.spec.height) != (spec.width, spec.height)
+                    || to.spec.storage == Storage::DeviceTransient
+                {
+                    return Err(
+                        "ColorAttachment MSAA resolve must be from a multisampled texture to a \
+                         single-sampled render target of the same format and size that is not \
+                         deviceTransient"
+                            .to_owned(),
+                    );
+                }
+            }
+            (None, false) => {}
+            (Some(_), false) => {
+                return Err("ColorAttachment StoreAction must be multisampleResolve or \
+                     storeAndMultisampleResolve when a resolve texture is set"
+                    .to_owned());
+            }
+            (None, true) => {
+                return Err(
+                    "ColorAttachment StoreAction resolves, and no resolve texture is set"
+                        .to_owned(),
+                );
+            }
+        }
+        let ids = [Some(texture.id), resolve.map(|r| r.id)];
+        if ids.iter().flatten().any(|id| self.attached(*id)) || ids[0] == ids[1] {
+            return Err("A texture is attached to the render pass twice.".to_owned());
+        }
+        self.keep(texture.id, texture);
+        if let Some(resolve) = resolve {
+            self.keep(resolve.id, resolve);
+        }
+        self.colors.push(ColorTarget {
+            texture: texture.id,
+            resolve: resolve.map(|r| r.id),
+            level,
+            slice,
+            load,
+            store,
+            clear,
+        });
+        Ok(())
+    }
+
+    /// Takes the depth and stencil attachment, or says why it is none.
+    #[allow(clippy::too_many_arguments)]
+    fn set_depth_stencil(
+        &mut self,
+        depth_load: i64,
+        depth_store: i64,
+        depth_clear: f32,
+        stencil_load: i64,
+        stencil_store: i64,
+        stencil_clear: i64,
+        texture: &Arc<Texture>,
+        level: i64,
+        slice: i64,
+    ) -> Result<(), String> {
+        if self.shape.is_some() || self.depth.is_some() {
+            return Err(
+                "DepthStencilAttachment: the render pass has one, or has begun.".to_owned(),
+            );
+        }
+        let spec = &texture.spec;
+        if super::has_failed(texture.id) {
+            return Err(
+                "DepthStencilAttachment texture could not be made on the device.".to_owned(),
+            );
+        }
+        if !spec.render_target || !texture.layout.depth_stencil {
+            return Err(
+                "DepthStencilAttachment texture was not made as a depth and stencil render \
+                 target."
+                    .to_owned(),
+            );
+        }
+        if (level, slice) != (0, 0) {
+            return Err(
+                "DepthStencilAttachment mipLevel and slice must be 0: a pass here draws into a \
+                 depth texture's base."
+                    .to_owned(),
+            );
+        }
+        let action = |index: i64, count: u32| u32::try_from(index).ok().filter(|i| *i < count);
+        let (Some(depth_load), Some(stencil_load), Some(depth_store), Some(stencil_store)) = (
+            action(depth_load, counts::LOAD_ACTION),
+            action(stencil_load, counts::LOAD_ACTION),
+            action(depth_store, counts::STORE_ACTION),
+            action(stencil_store, counts::STORE_ACTION),
+        ) else {
+            return Err("DepthStencilAttachment load or store action is not one.".to_owned());
+        };
+        let transient = spec.storage == Storage::DeviceTransient;
+        if transient && (depth_load == LOAD || stencil_load == LOAD) {
+            return Err(
+                "DepthStencilAttachment load actions must not be load when the texture has a \
+                 storage mode of deviceTransient"
+                    .to_owned(),
+            );
+        }
+        if (depth_load == LOAD || stencil_load == LOAD) && !texture.holds_something() {
+            return Err(
+                "DepthStencilAttachment load action is load, and nothing has been drawn into \
+                 the texture."
+                    .to_owned(),
+            );
+        }
+        let (depth_store, stencil_store) = (
+            store_for(spec.storage, depth_store),
+            store_for(spec.storage, stencil_store),
+        );
+        if depth_store >= MULTISAMPLE_RESOLVE || stencil_store >= MULTISAMPLE_RESOLVE {
+            return Err("DepthStencilAttachment is not resolved.".to_owned());
+        }
+        if self.attached(texture.id) {
+            return Err("A texture is attached to the render pass twice.".to_owned());
+        }
+        // A depth is cleared to a value in the range depth has; the engine
+        // leaves one outside it to the driver.
+        if depth_clear.is_nan() {
+            return Err("DepthStencilAttachment depthClearValue is not a number.".to_owned());
+        }
+        self.keep(texture.id, texture);
+        self.depth = Some(DepthTarget {
+            texture: texture.id,
+            depth_load,
+            depth_store,
+            depth_clear: depth_clear.clamp(0.0, 1.0),
+            stencil_load,
+            stencil_store,
+            // A stencil value is its low bits, as Vulkan takes it.
+            stencil_clear: stencil_clear as u32,
+        });
+        Ok(())
+    }
+
+    /// Begins the pass, if its attachments make one: at least one, and all
+    /// of one size and sample count.
+    fn begin(&mut self, budget: Arc<AtomicUsize>) -> Result<(), String> {
+        if self.shape.is_some() {
+            return Err("The render pass has already begun.".to_owned());
+        }
+        let texture = |id: u64| {
+            self.kept
+                .get(&id)
+                .and_then(|kept| kept.downcast_ref::<Texture>())
+        };
+        let mut shape: Option<((u32, u32), u32)> = None;
+        let colors = self.colors.iter().map(|c| (c.texture, c.level));
+        let depth = self.depth.iter().map(|d| (d.texture, 0));
+        for (id, level) in colors.chain(depth) {
+            let Some(texture) = texture(id) else {
+                return Err("Failed to begin RenderPass".to_owned());
+            };
+            let spec = &texture.spec;
+            let extent = (
+                spec.width.checked_shr(level).unwrap_or(0).max(1),
+                spec.height.checked_shr(level).unwrap_or(0).max(1),
+            );
+            match shape {
+                None => shape = Some((extent, spec.samples)),
+                Some(first) if first == (extent, spec.samples) => {}
+                Some(_) => {
+                    return Err(
+                        "All render target attachments must render into the same size, with \
+                         the same sample count."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        let Some(shape) = shape else {
+            return Err("A render pass needs an attachment to draw into.".to_owned());
+        };
+        // From here each holds what the pass leaves in it, for a later
+        // pass to load or sample. A command buffer that is never submitted
+        // leaves this said of textures that hold nothing; the device then
+        // refuses what is asked of them, as it would have.
+        let ids = self
+            .colors
+            .iter()
+            .flat_map(|c| [Some(c.texture), c.resolve]);
+        for id in ids.flatten().chain(self.depth.iter().map(|d| d.texture)) {
+            if let Some(texture) = texture(id) {
+                texture.now_holds_something();
+            }
+        }
+        self.shape = Some(shape);
+        self.budget = Some(budget);
+        Ok(())
+    }
+
+    /// Whether draws are still recorded.
+    fn open(&self) -> bool {
+        self.shape.is_some() && !self.closed
+    }
+
+    fn state(&mut self) -> &mut DrawState {
+        Arc::make_mut(&mut self.state)
+    }
+
+    fn blend(&mut self, attachment: c_int) -> Option<&mut Blend> {
+        let index = usize::try_from(attachment)
+            .ok()
+            .filter(|i| *i < MAX_COLOR_ATTACHMENTS)?;
+        let blend = &mut self.state().blend;
+        if blend.len() <= index {
+            blend.resize(index + 1, Blend::default());
+        }
+        blend.get_mut(index)
+    }
+
+    /// Takes a viewport as the Dart side gives it, from the top left with
+    /// `y` down. One that is no rectangle, or whose depth is outside zero
+    /// to one, refuses the draws made with it; an empty one draws nothing.
+    fn set_viewport(&mut self, x: i64, y: i64, width: i64, height: i64, near: f32, far: f32) {
+        let good =
+            width >= 0 && height >= 0 && (0.0..=1.0).contains(&near) && (0.0..=1.0).contains(&far);
+        let (x, y, width, height) = (x as f32, y as f32, width as f32, height as f32);
+        // Turned over, as the engine turns it for Vulkan: clip space's `y`
+        // goes up, and the target's goes down.
+        let viewport = Viewport {
+            x,
+            y: y + height,
+            width,
+            height: -height,
+            min_depth: near,
+            max_depth: far,
+        };
+        self.viewport = Some((viewport, good));
+    }
+
+    /// Takes a scissor. One with a side below zero refuses the draws made
+    /// with it.
+    fn set_scissor(&mut self, x: i64, y: i64, width: i64, height: i64) {
+        let side = |v: i64| u32::try_from(v).ok();
+        self.scissor = Some((|| {
+            Some(Scissor {
+                x: side(x)?,
+                y: side(y)?,
+                width: side(width)?,
+                height: side(height)?,
+            })
+        })());
+    }
+
+    /// What `slot` is bound to: by the pass itself, or else by the last of
+    /// its binding sets to bind it, as the engine applies the sets first
+    /// and in order.
+    fn bound<T>(&self, own: Option<T>, of_set: impl Fn(&Bindings) -> Option<T>) -> Option<T> {
+        own.or_else(|| {
+            self.sets
+                .iter()
+                .rev()
+                .flatten()
+                .find_map(|set| of_set(&set.lock().unwrap_or_else(|e| e.into_inner())))
+        })
+    }
+
+    /// Records a draw of `count` vertices or indices, `instances` times,
+    /// with everything the pass now has bound and set. False, with nothing
+    /// recorded, if the pass is not open, or anything the draw needs is
+    /// missing or is not what the pipeline reads.
+    fn draw(&mut self, device: &GpuDevice, count: i64, instances: i64, indexed: bool) -> bool {
+        if !self.open() || count < 0 || instances < 0 {
+            return false;
+        }
+        // Nothing drawn is a draw (`RenderPass::Draw`).
+        if count == 0 || instances == 0 {
+            return true;
+        }
+        let (Ok(count), Ok(instances)) = (u32::try_from(count), u32::try_from(instances)) else {
+            return false;
+        };
+        let Some(pipeline) = self.pipeline.clone() else {
+            return false;
+        };
+        if super::has_failed(pipeline.id) {
+            return false;
+        }
+        let spec = &pipeline.spec;
+        if self.state.polygon_mode == LINE && !device.polygon_lines {
+            return false;
+        }
+
+        let mut kept: Vec<(u64, Arc<dyn Any + Send + Sync>)> = Vec::new();
+        let mut vertex_buffers = Vec::with_capacity(spec.strides.len());
+        for (slot, stride) in spec.strides.iter().enumerate() {
+            let Some(view) = &self.vertex[slot] else {
+                return false;
+            };
+            let Some((offset, length)) = view.range() else {
+                return false;
+            };
+            // Without indices the draw reads `count` vertices from the
+            // first; with them, which it reads is in the index data.
+            let needed = if indexed {
+                0
+            } else {
+                u64::from(count) * u64::from(*stride)
+            };
+            if needed > length || super::has_failed(view.buffer.id) {
+                return false;
+            }
+            vertex_buffers.push(VertexBinding {
+                slot: slot as u32,
+                buffer: view.buffer.id,
+                offset,
+            });
+            kept.push((view.buffer.id, view.buffer.clone()));
+        }
+        let indices = if indexed {
+            let Some((view, wide)) = &self.index else {
+                return false;
+            };
+            let Some((offset, length)) = view.range() else {
+                return false;
+            };
+            let size = if *wide { 4 } else { 2 };
+            if offset % size != 0
+                || u64::from(count) * size > length
+                || super::has_failed(view.buffer.id)
+            {
+                return false;
+            }
+            kept.push((view.buffer.id, view.buffer.clone()));
+            Some(IndexBinding {
+                buffer: view.buffer.id,
+                offset,
+                wide: *wide,
+            })
+        } else {
+            None
+        };
+
+        let (mut uniforms, mut textures) = (Vec::new(), Vec::new());
+        for binding in &spec.bindings {
+            // A binding both shaders read is bound through either.
+            let slots = [
+                binding.vertex.then_some((false, binding.binding)),
+                binding.fragment.then_some((true, binding.binding)),
+            ];
+            let mut slots = slots.into_iter().flatten();
+            if binding.texture {
+                let own = slots
+                    .clone()
+                    .find_map(|slot| self.textures.get(&slot).cloned());
+                let Some(bound) = own.or_else(|| {
+                    slots.find_map(|slot| self.bound(None, |set| last(&set.textures, slot)))
+                }) else {
+                    return false;
+                };
+                // Checked when it was bound, but for what only a draw
+                // knows: a pass does not sample what it draws into, nor a
+                // texture that holds nothing yet.
+                if self.attached(bound.texture.id)
+                    || !bound.texture.holds_something()
+                    || super::has_failed(bound.texture.id)
+                {
+                    return false;
+                }
+                textures.push(TextureBinding {
+                    binding: binding.binding,
+                    texture: bound.texture.id,
+                    sampler: bound.sampler,
+                });
+                kept.push((bound.texture.id, bound.texture));
+            } else {
+                let own = slots
+                    .clone()
+                    .find_map(|slot| self.uniforms.get(&slot).cloned());
+                let Some(bound) = own.or_else(|| {
+                    slots.find_map(|slot| self.bound(None, |set| last(&set.uniforms, slot)))
+                }) else {
+                    return false;
+                };
+                if super::has_failed(bound.buffer.id) {
+                    return false;
+                }
+                uniforms.push(UniformBinding {
+                    binding: binding.binding,
+                    buffer: bound.buffer.id,
+                    offset: bound.offset,
+                    length: bound.length,
+                });
+                kept.push((bound.buffer.id, bound.buffer));
+            }
+        }
+
+        let Some(((width, height), _)) = self.shape else {
+            return false;
+        };
+        let viewport = match self.viewport {
+            Some((_, false)) => return false,
+            // Empty: nothing it draws lands anywhere.
+            Some((viewport, true)) if viewport.width == 0.0 || viewport.height == 0.0 => {
+                return true;
+            }
+            Some((viewport, true)) => {
+                // No further out than a texture is long, on any side:
+                // every device places a viewport that far, and one placed
+                // further is nothing an application means.
+                let reach = device.max_texture_size as f32;
+                let (top, bottom) = (viewport.y + viewport.height, viewport.y);
+                if viewport.x < -reach
+                    || viewport.x + viewport.width > reach
+                    || top < -reach
+                    || bottom > reach
+                {
+                    return false;
+                }
+                viewport
+            }
+            None => Viewport {
+                x: 0.0,
+                y: height as f32,
+                width: width as f32,
+                height: -(height as f32),
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+        };
+        let scissor = match self.scissor {
+            Some(None) => return false,
+            Some(Some(scissor)) => Some(scissor),
+            None => None,
+        };
+
+        let Some(budget) = &self.budget else {
+            return false;
+        };
+        let taken = budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.checked_sub(1)
+        });
+        if taken.is_err() {
+            eprintln!(
+                "fl-ui: Flutter GPU: a command buffer holds {MAX_DRAWS} draws, the most it may; \
+                 submit it"
+            );
+            return false;
+        }
+        self.kept
+            .entry(pipeline.id)
+            .or_insert_with(|| pipeline.clone() as Arc<dyn Any + Send + Sync>);
+        for (id, what) in kept {
+            self.kept.entry(id).or_insert(what);
+        }
+        self.draws.push(Draw {
+            pipeline: pipeline.id,
+            state: Arc::clone(&self.state),
+            vertex_buffers,
+            indices,
+            uniforms,
+            textures,
+            viewport,
+            scissor,
+            stencil_reference: self.stencil_reference,
+            count,
+            instances,
+        });
+        true
+    }
+
+    /// Ends the recording and gives what was recorded, with what it names:
+    /// the caller holds that until the pass has been sent.
+    pub(super) fn close(&mut self) -> (Pass, Vec<Arc<dyn Any + Send + Sync>>) {
+        self.closed = true;
+        let pass = Pass {
+            colors: std::mem::take(&mut self.colors),
+            depth_stencil: self.depth.take(),
+            draws: std::mem::take(&mut self.draws),
+        };
+        self.pipeline = None;
+        self.vertex = Default::default();
+        self.index = None;
+        self.uniforms.clear();
+        self.textures.clear();
+        self.sets = Default::default();
+        (pass, self.kept.drain().map(|(_, what)| what).collect())
+    }
+
+    /// Whether the pass was begun, and so is one to send.
+    pub(super) fn begun(&self) -> bool {
+        self.shape.is_some()
+    }
+}
+
+/// The last thing a set bound to `slot`.
+fn last<T: Clone>(bound: &[(Slot, T)], slot: Slot) -> Option<T> {
+    bound
+        .iter()
+        .rev()
+        .find(|(s, _)| *s == slot)
+        .map(|(_, what)| what.clone())
+}
+
+/// The pass's peer: its recording, which its command buffer has too.
+struct PassPeer(Arc<Mutex<Recording>>);
+
+/// What `f` makes of the recording whose peer `raw` is.
+///
+/// # Safety
+/// `raw` is the VM's pointer for a `RenderPass`.
+unsafe fn with<R>(raw: *mut c_void, f: impl FnOnce(&mut Recording) -> R) -> Option<R> {
+    // SAFETY: per this function's contract.
+    let recording = unsafe { peer::with::<PassPeer, _>(raw, |pass| Arc::clone(&pass.0)) }?;
+    let mut recording = recording.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut recording))
+}
+
+/// # Safety
+/// The isolate is current with an API scope open.
+unsafe fn answer(result: Option<Result<(), String>>) -> sys::Dart_Handle {
+    // SAFETY: per this function's contract.
+    unsafe {
+        match result {
+            Some(Ok(())) => args::null(),
+            Some(Err(why)) => sys::Dart_NewStringFromUTF8(why.as_ptr(), why.len() as isize),
+            None => {
+                let why = "RenderPass: not a render pass, or not one of this isolate's.";
+                sys::Dart_NewStringFromUTF8(why.as_ptr(), why.len() as isize)
+            }
+        }
+    }
+}
+
+/// `Void Function(Handle)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_Initialize(wrapper: sys::Dart_Handle) {
+    guard((), || {
+        // Without a device on this thread nothing is made, and every other
+        // native finds no pass.
+        if super::device().is_err() {
+            return;
+        }
+        let pass = PassPeer(Arc::new(Mutex::new(Recording::default())));
+        // SAFETY: a Handle-parameter native: isolate current, scope open.
+        if let Err(e) = unsafe { peer::attach(wrapper, pass, 0) } {
+            eprintln!("fl-ui: RenderPass: {e}");
+        }
+    });
+}
+
+/// `Handle Function(Pointer<Void>, Pointer<Void>, Int, Int, Int, Float,
+/// Float, Float, Float, Pointer<Void>, Handle, Int, Int)`: null, or why the
+/// texture is no color attachment.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetColorAttachment(
+    pass: *mut c_void,
+    _context: *mut c_void,
+    color_attachment_index: c_int,
+    load_action: c_int,
+    store_action: c_int,
+    clear_color_r: f32,
+    clear_color_g: f32,
+    clear_color_b: f32,
+    clear_color_a: f32,
+    texture: *mut c_void,
+    resolve_texture: sys::Dart_Handle,
+    mip_level: c_int,
+    slice: c_int,
+) -> sys::Dart_Handle {
+    // SAFETY: a Handle-parameter native: isolate current, scope open, with
+    // the VM's pointers for the receiver and the texture.
+    guard(unsafe { args::null() }, || unsafe {
+        let Some(texture) = super::texture::of(texture) else {
+            return answer(Some(Err("ColorAttachment: not a texture.".to_owned())));
+        };
+        let resolve = if sys::Dart_IsNull(resolve_texture) {
+            None
+        } else {
+            let Some(resolve) =
+                peer::field(resolve_texture).and_then(|raw| super::texture::of(raw))
+            else {
+                return answer(Some(Err(
+                    "ColorAttachment: the resolve texture is not a texture.".to_owned(),
+                )));
+            };
+            Some(resolve)
+        };
+        let Ok(device) = super::device() else {
+            return answer(None);
+        };
+        answer(with(pass, |recording| {
+            recording.set_color(
+                &device,
+                i64::from(color_attachment_index),
+                i64::from(load_action),
+                i64::from(store_action),
+                [clear_color_r, clear_color_g, clear_color_b, clear_color_a],
+                &texture,
+                resolve.as_ref(),
+                i64::from(mip_level),
+                i64::from(slice),
+            )
+        }))
+    })
+}
+
+/// `Handle Function(Pointer<Void>, Int, Int, Float, Int, Int, Int,
+/// Pointer<Void>, Int, Int)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetDepthStencilAttachment(
+    pass: *mut c_void,
+    depth_load_action: c_int,
+    depth_store_action: c_int,
+    depth_clear_value: f32,
+    stencil_load_action: c_int,
+    stencil_store_action: c_int,
+    stencil_clear_value: c_int,
+    texture: *mut c_void,
+    mip_level: c_int,
+    slice: c_int,
+) -> sys::Dart_Handle {
+    // SAFETY: as `InternalFlutterGpu_RenderPass_SetColorAttachment`.
+    guard(unsafe { args::null() }, || unsafe {
+        let Some(texture) = super::texture::of(texture) else {
+            return answer(Some(Err(
+                "DepthStencilAttachment: not a texture.".to_owned()
+            )));
+        };
+        answer(with(pass, |recording| {
+            recording.set_depth_stencil(
+                i64::from(depth_load_action),
+                i64::from(depth_store_action),
+                depth_clear_value,
+                i64::from(stencil_load_action),
+                i64::from(stencil_store_action),
+                i64::from(stencil_clear_value),
+                &texture,
+                i64::from(mip_level),
+                i64::from(slice),
+            )
+        }))
+    })
+}
+
+/// `Handle Function(Pointer<Void>, Pointer<Void>)`: null, or why the pass
+/// did not begin.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_Begin(
+    pass: *mut c_void,
+    command_buffer: *mut c_void,
+) -> sys::Dart_Handle {
+    // SAFETY: a Handle-result native: isolate current, scope open, with the
+    // VM's pointers for the receiver and the command buffer.
+    guard(unsafe { args::null() }, || unsafe {
+        let Some(recording) = peer::with::<PassPeer, _>(pass, |pass| Arc::clone(&pass.0)) else {
+            return answer(None);
+        };
+        answer(Some(super::command_buffer::begin(
+            command_buffer,
+            recording,
+        )))
+    })
+}
+
+/// Begins `recording` as a pass of a command buffer whose draws are counted
+/// against `budget`.
+pub(super) fn begin_recording(
+    recording: &Mutex<Recording>,
+    budget: Arc<AtomicUsize>,
+) -> Result<(), String> {
+    recording
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .begin(budget)
+}
+
+/// `Void Function(Pointer<Void>, Pointer<Void>)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_BindPipeline(
+    pass: *mut c_void,
+    pipeline: *mut c_void,
+) {
+    guard((), || {
+        // SAFETY: the VM's pointers for the receiver and the pipeline.
+        unsafe {
+            let pipeline = super::pipeline::of(pipeline);
+            with(pass, |recording| recording.pipeline = pipeline);
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>, Pointer<Void>, Int, Int, Int)`. A slot the
+/// pass does not have is not bound, and a range that is not in the buffer
+/// refuses the draw that would read it.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_BindVertexBufferDevice(
+    pass: *mut c_void,
+    buffer: *mut c_void,
+    offset_in_bytes: c_int,
+    length_in_bytes: c_int,
+    slot: c_int,
+) {
+    guard((), || {
+        let Some(slot) = usize::try_from(slot)
+            .ok()
+            .filter(|s| *s < VERTEX_BUFFER_SLOTS)
+        else {
+            return;
+        };
+        // SAFETY: the VM's pointers for the receiver and the buffer.
+        unsafe {
+            let view = super::buffer::of(buffer).map(|buffer| View {
+                buffer,
+                offset: i64::from(offset_in_bytes),
+                length: i64::from(length_in_bytes),
+            });
+            with(pass, |recording| recording.vertex[slot] = view);
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>, Pointer<Void>, Int, Int, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_BindIndexBufferDevice(
+    pass: *mut c_void,
+    buffer: *mut c_void,
+    offset_in_bytes: c_int,
+    length_in_bytes: c_int,
+    index_type: c_int,
+) {
+    guard((), || {
+        // SAFETY: the VM's pointers for the receiver and the buffer.
+        unsafe {
+            let bound = one_of(index_type, counts::INDEX_TYPE).and_then(|ty| {
+                let view = View {
+                    buffer: super::buffer::of(buffer)?,
+                    offset: i64::from(offset_in_bytes),
+                    length: i64::from(length_in_bytes),
+                };
+                Some((view, ty == 1))
+            });
+            with(pass, |recording| recording.index = bound);
+        }
+    });
+}
+
+/// `Bool Function(Pointer<Void>, Pointer<Void>, Int, Pointer<Void>, Int,
+/// Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_BindUniformDeviceIndexed(
+    pass: *mut c_void,
+    shader: *mut c_void,
+    uniform_struct_index: c_int,
+    buffer: *mut c_void,
+    offset_in_bytes: c_int,
+    length_in_bytes: c_int,
+) -> bool {
+    guard(false, || {
+        let Ok(device) = super::device() else {
+            return false;
+        };
+        // SAFETY: the VM's pointers for the receiver, shader and buffer.
+        unsafe {
+            let Some((slot, bound)) = uniform(
+                &device,
+                shader,
+                uniform_struct_index,
+                buffer,
+                offset_in_bytes,
+                length_in_bytes,
+            ) else {
+                return false;
+            };
+            with(pass, |recording| {
+                recording.uniforms.insert(slot, bound);
+            })
+            .is_some()
+        }
+    })
+}
+
+/// `Bool Function(Pointer<Void>, Pointer<Void>, Int, Pointer<Void>, Int,
+/// Int, Int, Int, Int, Int)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn InternalFlutterGpu_RenderPass_BindTextureIndexed(
+    pass: *mut c_void,
+    shader: *mut c_void,
+    uniform_texture_index: c_int,
+    texture_ptr: *mut c_void,
+    min_filter: c_int,
+    mag_filter: c_int,
+    mip_filter: c_int,
+    width_address_mode: c_int,
+    height_address_mode: c_int,
+    max_anisotropy: c_int,
+) -> bool {
+    guard(false, || {
+        let Ok(device) = super::device() else {
+            return false;
+        };
+        // SAFETY: the VM's pointers for the receiver, shader and texture.
+        unsafe {
+            let Some((slot, bound)) = texture(
+                &device,
+                shader,
+                uniform_texture_index,
+                texture_ptr,
+                min_filter,
+                mag_filter,
+                mip_filter,
+                width_address_mode,
+                height_address_mode,
+                max_anisotropy,
+            ) else {
+                return false;
+            };
+            with(pass, |recording| {
+                recording.textures.insert(slot, bound);
+            })
+            .is_some()
+        }
+    })
+}
+
+/// `Void Function(Pointer<Void>, Pointer<Void>, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_BindSet(
+    pass: *mut c_void,
+    binding_set: *mut c_void,
+    slot: c_int,
+) {
+    guard((), || {
+        let Some(slot) = usize::try_from(slot)
+            .ok()
+            .filter(|s| *s < BINDING_SET_SLOTS)
+        else {
+            return;
+        };
+        // SAFETY: the VM's pointers for the receiver and the set.
+        unsafe {
+            let set = super::binding_set::of(binding_set);
+            with(pass, |recording| recording.sets[slot] = set);
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_ClearBindings(pass: *mut c_void) {
+    guard((), || {
+        // SAFETY: the VM's pointer for the receiver.
+        unsafe {
+            with(pass, |recording| {
+                recording.vertex = Default::default();
+                recording.index = None;
+                recording.uniforms.clear();
+                recording.textures.clear();
+                recording.sets = Default::default();
+            });
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>, Int, Bool)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetColorBlendEnable(
+    pass: *mut c_void,
+    color_attachment_index: c_int,
+    enable: bool,
+) {
+    guard((), || {
+        // SAFETY: the VM's pointer for the receiver.
+        unsafe {
+            with(pass, |recording| {
+                if let Some(blend) = recording.blend(color_attachment_index) {
+                    blend.enabled = enable;
+                }
+            });
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>, Int, Int, Int, Int, Int, Int, Int)`. An
+/// equation with a part that is none is not taken.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetColorBlendEquation(
+    pass: *mut c_void,
+    color_attachment_index: c_int,
+    color_blend_operation: c_int,
+    source_color_blend_factor: c_int,
+    destination_color_blend_factor: c_int,
+    alpha_blend_operation: c_int,
+    source_alpha_blend_factor: c_int,
+    destination_alpha_blend_factor: c_int,
+) {
+    guard((), || {
+        let (Some(color_operation), Some(alpha_operation)) = (
+            one_of(color_blend_operation, counts::BLEND_OPERATION),
+            one_of(alpha_blend_operation, counts::BLEND_OPERATION),
+        ) else {
+            return;
+        };
+        let factor = |index| one_of(index, counts::BLEND_FACTOR);
+        let (
+            Some(source_color),
+            Some(destination_color),
+            Some(source_alpha),
+            Some(destination_alpha),
+        ) = (
+            factor(source_color_blend_factor),
+            factor(destination_color_blend_factor),
+            factor(source_alpha_blend_factor),
+            factor(destination_alpha_blend_factor),
+        )
+        else {
+            return;
+        };
+        // SAFETY: the VM's pointer for the receiver.
+        unsafe {
+            with(pass, |recording| {
+                if let Some(blend) = recording.blend(color_attachment_index) {
+                    *blend = Blend {
+                        enabled: blend.enabled,
+                        color_operation,
+                        source_color,
+                        destination_color,
+                        alpha_operation,
+                        source_alpha,
+                        destination_alpha,
+                    };
+                }
+            });
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>, Bool)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetDepthWriteEnable(
+    pass: *mut c_void,
+    enable: bool,
+) {
+    guard((), || {
+        // SAFETY: the VM's pointer for the receiver.
+        unsafe {
+            with(pass, |recording| recording.state().depth_write = enable);
+        }
+    });
+}
+
+/// Sets one index of the pass's state, if it is one of `count`.
+fn set_index(pass: *mut c_void, index: c_int, count: u32, set: impl FnOnce(&mut DrawState, u32)) {
+    guard((), || {
+        let Some(index) = one_of(index, count) else {
+            return;
+        };
+        // SAFETY: `pass` is the VM's pointer for the receiver, as every
+        // caller's is.
+        unsafe {
+            with(pass, |recording| set(recording.state(), index));
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetDepthCompareOperation(
+    pass: *mut c_void,
+    compare_operation: c_int,
+) {
+    set_index(pass, compare_operation, counts::COMPARE_FUNCTION, |s, i| {
+        s.depth_compare = i;
+    });
+}
+
+/// `Void Function(Pointer<Void>, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetStencilReference(
+    pass: *mut c_void,
+    stencil_reference: c_int,
+) {
+    guard((), || {
+        // SAFETY: the VM's pointer for the receiver.
+        unsafe {
+            // Its bits, as the engine takes them.
+            with(pass, |recording| {
+                recording.stencil_reference = stencil_reference as u32;
+            });
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>, Int, Int, Int, Int, Int, Int, Int)`: for
+/// both faces, the front or the back, at `StencilFace`'s index. A
+/// configuration with a part that is none is not taken.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetStencilConfig(
+    pass: *mut c_void,
+    stencil_compare_operation: c_int,
+    stencil_fail_operation: c_int,
+    depth_fail_operation: c_int,
+    depth_stencil_pass_operation: c_int,
+    read_mask: c_int,
+    write_mask: c_int,
+    target_face: c_int,
+) {
+    guard((), || {
+        let operation = |index| one_of(index, counts::STENCIL_OPERATION);
+        let (Some(compare), Some(stencil_failure), Some(depth_failure), Some(depth_stencil_pass)) = (
+            one_of(stencil_compare_operation, counts::COMPARE_FUNCTION),
+            operation(stencil_fail_operation),
+            operation(depth_fail_operation),
+            operation(depth_stencil_pass_operation),
+        ) else {
+            return;
+        };
+        let face = StencilFace {
+            compare,
+            stencil_failure,
+            depth_failure,
+            depth_stencil_pass,
+            read_mask: read_mask as u32,
+            write_mask: write_mask as u32,
+        };
+        // SAFETY: the VM's pointer for the receiver.
+        unsafe {
+            with(pass, |recording| {
+                let state = recording.state();
+                // 0 both, 1 front, 2 back; no other is a face.
+                if matches!(target_face, 0 | 1) {
+                    state.stencil_front = face;
+                }
+                if matches!(target_face, 0 | 2) {
+                    state.stencil_back = face;
+                }
+            });
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>, Int, Int, Int, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetScissor(
+    pass: *mut c_void,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+) {
+    guard((), || {
+        // SAFETY: the VM's pointer for the receiver.
+        unsafe {
+            with(pass, |recording| {
+                recording.set_scissor(
+                    i64::from(x),
+                    i64::from(y),
+                    i64::from(width),
+                    i64::from(height),
+                );
+            });
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>, Int, Int, Int, Int, Float, Float)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetViewport(
+    pass: *mut c_void,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    z_near: f32,
+    z_far: f32,
+) {
+    guard((), || {
+        // SAFETY: the VM's pointer for the receiver.
+        unsafe {
+            with(pass, |recording| {
+                recording.set_viewport(
+                    i64::from(x),
+                    i64::from(y),
+                    i64::from(width),
+                    i64::from(height),
+                    z_near,
+                    z_far,
+                );
+            });
+        }
+    });
+}
+
+/// `Void Function(Pointer<Void>, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetCullMode(pass: *mut c_void, cull_mode: c_int) {
+    set_index(pass, cull_mode, counts::CULL_MODE, |s, i| s.cull_mode = i);
+}
+
+/// `Void Function(Pointer<Void>, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetPrimitiveType(
+    pass: *mut c_void,
+    primitive_type: c_int,
+) {
+    set_index(pass, primitive_type, counts::PRIMITIVE_TYPE, |s, i| {
+        s.primitive = i;
+    });
+}
+
+/// `Void Function(Pointer<Void>, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetWindingOrder(
+    pass: *mut c_void,
+    winding_order: c_int,
+) {
+    set_index(pass, winding_order, counts::WINDING_ORDER, |s, i| {
+        s.winding = i;
+    });
+}
+
+/// `Void Function(Pointer<Void>, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_SetPolygonMode(
+    pass: *mut c_void,
+    polygon_mode: c_int,
+) {
+    set_index(pass, polygon_mode, counts::POLYGON_MODE, |s, i| {
+        s.polygon_mode = i;
+    });
+}
+
+fn draw(pass: *mut c_void, count: c_int, instances: c_int, indexed: bool) -> bool {
+    guard(false, || {
+        let Ok(device) = super::device() else {
+            return false;
+        };
+        // SAFETY: `pass` is the VM's pointer for the receiver, as both
+        // callers' is.
+        unsafe {
+            with(pass, |recording| {
+                recording.draw(&device, i64::from(count), i64::from(instances), indexed)
+            })
+        }
+        .unwrap_or(false)
+    })
+}
+
+/// `Bool Function(Pointer<Void>, Int, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_Draw(
+    pass: *mut c_void,
+    vertex_count: c_int,
+    instance_count: c_int,
+) -> bool {
+    draw(pass, vertex_count, instance_count, false)
+}
+
+/// `Bool Function(Pointer<Void>, Int, Int)`.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_RenderPass_DrawIndexed(
+    pass: *mut c_void,
+    index_count: c_int,
+    instance_count: c_int,
+) -> bool {
+    draw(pass, index_count, instance_count, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::pipeline::tests::spec;
+    use crate::gpu::texture::{Kind as TextureKind, TextureSpec};
+
+    const T: u64 = crate::gpu::TEST_IDS;
+    const RGBA: u32 = 4;
+    const D32S8: u32 = 13;
+
+    fn device() -> GpuDevice {
+        crate::gpu::texture::tests::device()
+    }
+
+    fn texture_spec(format: u32) -> TextureSpec {
+        TextureSpec {
+            storage: Storage::DevicePrivate,
+            format,
+            width: 64,
+            height: 32,
+            samples: 1,
+            kind: TextureKind::Texture2D,
+            render_target: true,
+            shader_read: format == RGBA,
+            mip_levels: 1,
+        }
+    }
+
+    fn color(id: u64) -> Arc<Texture> {
+        Texture::of_spec(id, texture_spec(RGBA))
+    }
+
+    fn depth(id: u64) -> Arc<Texture> {
+        Texture::of_spec(id, texture_spec(D32S8))
+    }
+
+    /// A pass over one color attachment, begun, with the test pipeline
+    /// bound and everything it reads: twenty bytes a vertex in slot 0, a
+    /// block for each shader and the fragment shader's texture.
+    fn ready() -> Recording {
+        let mut pass = Recording::default();
+        pass.set_color(&device(), 0, 2, 1, [0.0; 4], &color(1), None, 0, 0)
+            .unwrap();
+        pass.begin(Arc::new(AtomicUsize::new(MAX_DRAWS))).unwrap();
+        pass.pipeline = Some(Pipeline::of_spec(spec()));
+        pass.vertex[0] = Some(View {
+            buffer: Buffer::of_size(10, 60),
+            offset: 0,
+            length: 60,
+        });
+        let block = BoundUniform {
+            buffer: Buffer::of_size(11, 256),
+            offset: 0,
+            length: 64,
+        };
+        pass.uniforms.insert((false, 0), block.clone());
+        pass.uniforms.insert((true, 64), block);
+        let written = color(2);
+        written.now_holds_something();
+        pass.textures.insert(
+            (true, 65),
+            BoundTexture {
+                texture: written,
+                sampler: sampler(0, 0, 0, 0, 0, 1).unwrap(),
+            },
+        );
+        pass
+    }
+
+    /// A block is bound with at least what its members take, and given no
+    /// more than the block: a shader reads neither past what is bound nor
+    /// past its block.
+    #[test]
+    fn a_block_is_given_what_it_reads() {
+        use crate::gpu::bundle::{Block, Member};
+        let member = |offset, bytes| Member {
+            name: String::new(),
+            offset,
+            bytes,
+        };
+        // As impellerc lays `FrameInfo` out: a matrix and a color, 80
+        // bytes, in a block of 128.
+        let block = Block {
+            name: "FrameInfo".to_owned(),
+            set: 0,
+            binding: 0,
+            bytes: 128,
+            members: vec![member(0, 64), member(64, 16)],
+        };
+        assert_eq!(block_range(&block, 79), None);
+        assert_eq!(block_range(&block, 80), Some(80));
+        assert_eq!(block_range(&block, 128), Some(128));
+        assert_eq!(
+            block_range(&block, 1 << 20),
+            Some(128),
+            "no more than the block"
+        );
+        // A member said to end past the block, or past any number: the
+        // block is what its members take, and never less.
+        let long = Block {
+            members: vec![member(120, 16), member(u32::MAX, 8)],
+            ..block.clone()
+        };
+        assert_eq!(block_range(&long, 128), None);
+        assert_eq!(block_range(&long, 136), Some(136));
+        let bare = Block {
+            members: Vec::new(),
+            ..block
+        };
+        assert_eq!(block_range(&bare, 127), None);
+        assert_eq!(block_range(&bare, 128), Some(128));
+    }
+
+    /// A draw is everything the pass had when it was made: the pipeline's
+    /// buffers and bindings by id, the state, and a viewport over the whole
+    /// target turned the way up Vulkan needs.
+    #[test]
+    fn a_draw_is_recorded_whole() {
+        let mut pass = ready();
+        assert!(pass.draw(&device(), 3, 1, false));
+        let draw = &pass.draws[0];
+        assert_eq!(
+            draw.vertex_buffers,
+            [VertexBinding {
+                slot: 0,
+                buffer: T + 10,
+                offset: 0
+            }]
+        );
+        assert_eq!(draw.indices, None);
+        assert_eq!(
+            draw.uniforms.iter().map(|u| u.binding).collect::<Vec<_>>(),
+            [0, 64]
+        );
+        assert_eq!(
+            (draw.textures[0].binding, draw.textures[0].texture),
+            (65, T + 2)
+        );
+        assert_eq!(
+            draw.viewport,
+            Viewport {
+                x: 0.0,
+                y: 32.0,
+                width: 64.0,
+                height: -32.0,
+                min_depth: 0.0,
+                max_depth: 1.0
+            }
+        );
+        assert_eq!((draw.count, draw.instances), (3, 1));
+        assert_eq!(*draw.state, DrawState::default());
+
+        // State set afterwards is the next draw's, and not this one's.
+        pass.state().cull_mode = 2;
+        pass.set_viewport(8, 4, 16, 8, 0.25, 0.75);
+        pass.set_scissor(1, 2, 3, 4);
+        pass.stencil_reference = 7;
+        assert!(pass.draw(&device(), 3, 2, false));
+        assert_eq!(pass.draws[0].state.cull_mode, 0);
+        let draw = &pass.draws[1];
+        assert_eq!(draw.state.cull_mode, 2);
+        assert_eq!(
+            draw.viewport,
+            Viewport {
+                x: 8.0,
+                y: 12.0,
+                width: 16.0,
+                height: -8.0,
+                min_depth: 0.25,
+                max_depth: 0.75
+            }
+        );
+        assert_eq!(
+            draw.scissor,
+            Some(Scissor {
+                x: 1,
+                y: 2,
+                width: 3,
+                height: 4
+            })
+        );
+        assert_eq!((draw.stencil_reference, draw.instances), (7, 2));
+
+        // Everything it names is kept until the pass is closed: the
+        // attachment, the pipeline, two buffers and the texture.
+        let (closed, kept) = pass.close();
+        assert_eq!(closed.draws.len(), 2);
+        assert_eq!(kept.len(), 5);
+        assert!(!pass.draw(&device(), 3, 1, false), "closed");
+    }
+
+    /// A draw of nothing is one and records nothing; so is one into an
+    /// empty viewport.
+    #[test]
+    fn a_draw_of_nothing_records_nothing() {
+        let mut pass = ready();
+        assert!(pass.draw(&device(), 0, 1, false));
+        assert!(pass.draw(&device(), 3, 0, false));
+        pass.set_viewport(0, 0, 0, 8, 0.0, 1.0);
+        assert!(pass.draw(&device(), 3, 1, false));
+        assert!(pass.draws.is_empty());
+    }
+
+    /// A draw that needs what the pass has not got, or reads past what it
+    /// was given, is refused and nothing is recorded.
+    #[test]
+    fn a_draw_that_cannot_be_made_is_refused() {
+        let refused = |what: &str, change: &dyn Fn(&mut Recording), count: i64, indexed: bool| {
+            let mut pass = ready();
+            change(&mut pass);
+            assert!(!pass.draw(&device(), count, 1, indexed), "{what}");
+            assert!(pass.draws.is_empty(), "{what}");
+        };
+        refused("a count below zero", &|_| {}, -3, false);
+        refused("no pipeline", &|p| p.pipeline = None, 3, false);
+        refused("no vertex buffer", &|p| p.vertex[0] = None, 3, false);
+        refused("four vertices of three", &|_| {}, 4, false);
+        refused(
+            "a count past any buffer",
+            &|_| {},
+            i64::from(i32::MAX),
+            false,
+        );
+        refused(
+            "a view past its buffer",
+            &|p| p.vertex[0].as_mut().unwrap().length = 61,
+            3,
+            false,
+        );
+        refused(
+            "a view from below zero",
+            &|p| p.vertex[0].as_mut().unwrap().offset = -20,
+            1,
+            false,
+        );
+        refused("no index buffer", &|_| {}, 3, true);
+        let indices = |offset, length, wide| {
+            move |p: &mut Recording| {
+                p.index = Some((
+                    View {
+                        buffer: Buffer::of_size(12, 12),
+                        offset,
+                        length,
+                    },
+                    wide,
+                ));
+            }
+        };
+        refused("seven indices of six", &indices(0, 12, false), 7, true);
+        refused("four wide indices of three", &indices(0, 12, true), 4, true);
+        refused("indices from an odd byte", &indices(1, 6, false), 3, true);
+        refused(
+            "no vertex block",
+            &|p| drop(p.uniforms.remove(&(false, 0))),
+            3,
+            false,
+        );
+        refused("no texture", &|p| p.textures.clear(), 3, false);
+        refused(
+            "a texture the pass draws into",
+            &|p| {
+                p.textures.insert(
+                    (true, 65),
+                    BoundTexture {
+                        texture: color(1),
+                        sampler: sampler(0, 0, 0, 0, 0, 1).unwrap(),
+                    },
+                );
+            },
+            3,
+            false,
+        );
+        refused(
+            "a texture nothing was written to",
+            &|p| {
+                p.textures.insert(
+                    (true, 65),
+                    BoundTexture {
+                        texture: color(3),
+                        sampler: sampler(0, 0, 0, 0, 0, 1).unwrap(),
+                    },
+                );
+            },
+            3,
+            false,
+        );
+        refused(
+            "a viewport placed further out than a texture is long",
+            &|p| p.set_viewport(8192, 0, 8, 8, 0.0, 1.0),
+            3,
+            false,
+        );
+        refused(
+            "a viewport of negative width",
+            &|p| p.set_viewport(0, 0, -8, 8, 0.0, 1.0),
+            3,
+            false,
+        );
+        refused(
+            "a depth range past one",
+            &|p| p.set_viewport(0, 0, 8, 8, 0.0, 1.5),
+            3,
+            false,
+        );
+        refused(
+            "a depth range that is not a number",
+            &|p| p.set_viewport(0, 0, 8, 8, f32::NAN, 1.0),
+            3,
+            false,
+        );
+        refused(
+            "a scissor from below zero",
+            &|p| p.set_scissor(-1, 0, 8, 8),
+            3,
+            false,
+        );
+
+        // Lines, on a device that fills only.
+        let mut pass = ready();
+        pass.state().polygon_mode = LINE;
+        assert!(pass.draw(&device(), 3, 1, false));
+        let fills = GpuDevice {
+            polygon_lines: false,
+            ..device()
+        };
+        assert!(!pass.draw(&fills, 3, 1, false));
+    }
+
+    /// Indices bound, an indexed draw reads them and as many vertices as
+    /// they say, so the vertex count is not held to the buffer here.
+    #[test]
+    fn an_indexed_draw_reads_its_indices() {
+        let mut pass = ready();
+        pass.index = Some((
+            View {
+                buffer: Buffer::of_size(12, 64),
+                offset: 4,
+                length: 12,
+            },
+            false,
+        ));
+        assert!(pass.draw(&device(), 6, 1, true));
+        assert_eq!(
+            pass.draws[0].indices,
+            Some(IndexBinding {
+                buffer: T + 12,
+                offset: 4,
+                wide: false
+            })
+        );
+    }
+
+    /// A binding set gives a pass what the pass itself has not bound, the
+    /// later set over the earlier, and the pass's own binding over both.
+    #[test]
+    fn a_binding_set_binds_what_the_pass_has_not() {
+        let block = |id| BoundUniform {
+            buffer: Buffer::of_size(id, 64),
+            offset: 0,
+            length: 64,
+        };
+        let set = |id| {
+            Arc::new(Mutex::new(Bindings {
+                uniforms: vec![((false, 0), block(id))],
+                textures: Vec::new(),
+            }))
+        };
+        let mut pass = ready();
+        pass.uniforms.remove(&(false, 0));
+        assert!(!pass.draw(&device(), 3, 1, false));
+        pass.sets[0] = Some(set(20));
+        assert!(pass.draw(&device(), 3, 1, false));
+        pass.sets[2] = Some(set(22));
+        assert!(pass.draw(&device(), 3, 1, false));
+        pass.uniforms.insert((false, 0), block(30));
+        assert!(pass.draw(&device(), 3, 1, false));
+        let vertex_block = |draw: &Draw| {
+            draw.uniforms
+                .iter()
+                .find(|u| u.binding == 0)
+                .unwrap()
+                .buffer
+        };
+        assert_eq!(
+            pass.draws.iter().map(vertex_block).collect::<Vec<_>>(),
+            [T + 20, T + 22, T + 30]
+        );
+    }
+
+    /// A command buffer's draws are counted, and one past the most it may
+    /// hold is refused.
+    #[test]
+    fn draws_are_counted_against_their_command_buffer() {
+        let mut pass = ready();
+        pass.budget = Some(Arc::new(AtomicUsize::new(2)));
+        assert!(pass.draw(&device(), 3, 1, false));
+        assert!(pass.draw(&device(), 3, 1, false));
+        assert!(!pass.draw(&device(), 3, 1, false));
+        assert_eq!(pass.draws.len(), 2);
+    }
+
+    /// Attachments that make a pass, and each way they do not.
+    #[test]
+    fn a_pass_is_its_attachments() {
+        let budget = || Arc::new(AtomicUsize::new(1));
+        let mut pass = Recording::default();
+        assert!(pass.begin(budget()).is_err(), "nothing to draw into");
+        pass.set_color(
+            &device(),
+            0,
+            2,
+            1,
+            [0.1, 0.2, 0.3, 1.0],
+            &color(1),
+            None,
+            0,
+            0,
+        )
+        .unwrap();
+        pass.set_depth_stencil(2, 0, 4.0, 2, 0, 0x1ff, &depth(2), 0, 0)
+            .unwrap();
+        pass.begin(budget()).unwrap();
+        assert_eq!(pass.shape, Some(((64, 32), 1)));
+        let target = pass.depth.unwrap();
+        assert_eq!(target.depth_clear, 1.0, "held to depth's range");
+        assert_eq!(target.stencil_clear, 0x1ff);
+        assert!(pass.begin(budget()).is_err(), "begun twice");
+        assert!(
+            pass.set_color(&device(), 1, 2, 1, [0.0; 4], &color(3), None, 0, 0)
+                .is_err(),
+            "after it began"
+        );
+
+        let refused_color = |what: &str, f: &dyn Fn(&mut Recording) -> Result<(), String>| {
+            let mut pass = Recording::default();
+            pass.set_color(&device(), 0, 2, 1, [0.0; 4], &color(1), None, 0, 0)
+                .unwrap();
+            assert!(f(&mut pass).is_err(), "{what}");
+        };
+        refused_color("out of order", &|p| {
+            p.set_color(&device(), 2, 2, 1, [0.0; 4], &color(3), None, 0, 0)
+        });
+        refused_color("a depth texture as color", &|p| {
+            p.set_color(&device(), 1, 2, 1, [0.0; 4], &depth(3), None, 0, 0)
+        });
+        refused_color("a level it has not", &|p| {
+            p.set_color(&device(), 1, 2, 1, [0.0; 4], &color(3), None, 1, 0)
+        });
+        refused_color("a slice it has not", &|p| {
+            p.set_color(&device(), 1, 2, 1, [0.0; 4], &color(3), None, 0, 1)
+        });
+        refused_color("a load action that is none", &|p| {
+            p.set_color(&device(), 1, 3, 1, [0.0; 4], &color(3), None, 0, 0)
+        });
+        refused_color("a store action that is none", &|p| {
+            p.set_color(&device(), 1, 2, 4, [0.0; 4], &color(3), None, 0, 0)
+        });
+        refused_color("one texture twice", &|p| {
+            p.set_color(&device(), 1, 2, 1, [0.0; 4], &color(1), None, 0, 0)
+        });
+        refused_color("a resolve with a store that does not", &|p| {
+            p.set_color(
+                &device(),
+                1,
+                2,
+                1,
+                [0.0; 4],
+                &color(3),
+                Some(&color(4)),
+                0,
+                0,
+            )
+        });
+        refused_color("a store that resolves into nothing", &|p| {
+            p.set_color(&device(), 1, 2, 2, [0.0; 4], &color(3), None, 0, 0)
+        });
+        refused_color("a resolve from one sample", &|p| {
+            p.set_color(
+                &device(),
+                1,
+                2,
+                2,
+                [0.0; 4],
+                &color(3),
+                Some(&color(4)),
+                0,
+                0,
+            )
+        });
+        refused_color("a load of a texture that holds nothing", &|p| {
+            p.set_color(
+                &device(),
+                1,
+                LOAD as i64,
+                1,
+                [0.0; 4],
+                &color(3),
+                None,
+                0,
+                0,
+            )
+        });
+        // Written, or drawn into by a pass that has begun, it holds
+        // something to load; and a level past the first only where the
+        // driver loads it.
+        let mut pass = Recording::default();
+        let held = Texture::of_spec(
+            5,
+            TextureSpec {
+                mip_levels: 2,
+                ..texture_spec(RGBA)
+            },
+        );
+        held.now_holds_something();
+        let firsts_only = GpuDevice {
+            subresource_load: false,
+            ..device()
+        };
+        assert!(pass
+            .set_color(&firsts_only, 0, LOAD as i64, 1, [0.0; 4], &held, None, 1, 0)
+            .is_err());
+        pass.set_color(&device(), 0, LOAD as i64, 1, [0.0; 4], &held, None, 1, 0)
+            .unwrap();
+        let drawn = color(6);
+        assert!(!drawn.holds_something());
+        let mut first = Recording::default();
+        first
+            .set_color(&device(), 0, 2, 1, [0.0; 4], &drawn, None, 0, 0)
+            .unwrap();
+        first.begin(budget()).unwrap();
+        assert!(
+            drawn.holds_something(),
+            "a pass that draws into it has begun"
+        );
+        refused_color("a color texture as depth", &|p| {
+            p.set_depth_stencil(2, 0, 1.0, 2, 0, 0, &color(3), 0, 0)
+        });
+        refused_color("a depth level", &|p| {
+            p.set_depth_stencil(2, 0, 1.0, 2, 0, 0, &depth(3), 1, 0)
+        });
+        refused_color("a depth clear that is not a number", &|p| {
+            p.set_depth_stencil(2, 0, f32::NAN, 2, 0, 0, &depth(3), 0, 0)
+        });
+        refused_color("depth resolved", &|p| {
+            p.set_depth_stencil(2, 2, 1.0, 2, 0, 0, &depth(3), 0, 0)
+        });
+        refused_color("two sizes", &|p| {
+            let small = Texture::of_spec(
+                3,
+                TextureSpec {
+                    width: 32,
+                    ..texture_spec(RGBA)
+                },
+            );
+            p.set_color(&device(), 1, 2, 1, [0.0; 4], &small, None, 0, 0)?;
+            p.begin(Arc::new(AtomicUsize::new(1)))
+        });
+        refused_color("five color attachments", &|p| {
+            for index in 1..=4 {
+                p.set_color(
+                    &device(),
+                    index,
+                    2,
+                    1,
+                    [0.0; 4],
+                    &color(10 + index as u64),
+                    None,
+                    0,
+                    0,
+                )?;
+            }
+            Ok(())
+        });
+    }
+
+    /// Four samples resolve into one, and a transient attachment is never
+    /// asked to keep what it cannot: the engine's default store action for
+    /// a color attachment is to store.
+    #[test]
+    fn a_multisampled_attachment_resolves_and_a_transient_one_is_not_stored() {
+        let msaa = Texture::of_spec(
+            1,
+            TextureSpec {
+                storage: Storage::DeviceTransient,
+                samples: 4,
+                kind: TextureKind::Texture2DMultisample,
+                shader_read: false,
+                ..texture_spec(RGBA)
+            },
+        );
+        let mut pass = Recording::default();
+        pass.set_color(&device(), 0, 2, 3, [0.0; 4], &msaa, Some(&color(2)), 0, 0)
+            .unwrap();
+        assert_eq!(pass.colors[0].store, MULTISAMPLE_RESOLVE);
+        assert_eq!(pass.colors[0].resolve, Some(T + 2));
+        let transient_depth = Texture::of_spec(
+            3,
+            TextureSpec {
+                storage: Storage::DeviceTransient,
+                samples: 4,
+                kind: TextureKind::Texture2DMultisample,
+                ..texture_spec(D32S8)
+            },
+        );
+        pass.set_depth_stencil(2, 1, 1.0, 2, 1, 0, &transient_depth, 0, 0)
+            .unwrap();
+        let target = pass.depth.unwrap();
+        assert_eq!(
+            (target.depth_store, target.stencil_store),
+            (DONT_CARE, DONT_CARE)
+        );
+        pass.begin(Arc::new(AtomicUsize::new(1))).unwrap();
+        assert_eq!(pass.shape, Some(((64, 32), 4)));
+
+        let mut pass = Recording::default();
+        assert!(
+            pass.set_color(
+                &device(),
+                0,
+                LOAD as i64,
+                2,
+                [0.0; 4],
+                &msaa,
+                Some(&color(2)),
+                0,
+                0
+            )
+            .is_err(),
+            "a transient attachment holds nothing to load"
+        );
+        // One sample count for the whole pass.
+        pass.set_color(&device(), 0, 2, 2, [0.0; 4], &msaa, Some(&color(2)), 0, 0)
+            .unwrap();
+        pass.set_depth_stencil(2, 0, 1.0, 2, 0, 0, &depth(4), 0, 0)
+            .unwrap();
+        assert!(pass.begin(Arc::new(AtomicUsize::new(1))).is_err());
+    }
+
+    /// A texture is sampled if it was made to be, with one sample, and
+    /// linearly only in a format the device filters.
+    #[test]
+    fn a_texture_is_sampled_as_it_was_made_to_be() {
+        let device = device();
+        let nearest = sampler(0, 0, 0, 0, 0, 1).unwrap();
+        let linear = sampler(1, 1, 1, 1, 2, 16).unwrap();
+        assert!(samples(&device, &color(1), nearest));
+        assert!(samples(&device, &color(1), linear));
+        assert!(!samples(&device, &depth(2), nearest), "not shader read");
+        let cube = Texture::of_spec(
+            4,
+            TextureSpec {
+                width: 32,
+                kind: TextureKind::Cube,
+                ..texture_spec(RGBA)
+            },
+        );
+        assert!(!samples(&device, &cube, nearest), "no cube yet");
+        let unfiltered = Texture::of_spec(
+            3,
+            TextureSpec {
+                format: 10,
+                ..texture_spec(RGBA)
+            },
+        );
+        assert!(!samples(&device, &unfiltered, linear));
+        assert_eq!(sampler(2, 0, 0, 0, 0, 1), None);
+        assert_eq!(sampler(0, 0, 2, 0, 0, 1), None);
+        assert_eq!(sampler(0, 0, 0, 3, 0, 1), None);
+        assert_eq!(sampler(0, 0, 0, 0, -1, 1), None);
+        assert_eq!(sampler(0, 0, 0, 0, 0, 0), None, "no anisotropy below one");
+    }
+
+    #[test]
+    fn blending_starts_as_impeller_s_does() {
+        let mut pass = Recording::default();
+        pass.blend(1).unwrap().enabled = true;
+        assert_eq!(pass.state.blend.len(), 2);
+        assert_eq!(pass.state.blend[0], Blend::default());
+        assert_eq!(
+            (
+                pass.state.blend[1].source_color,
+                pass.state.blend[1].destination_alpha
+            ),
+            (SOURCE_ALPHA, ONE_MINUS_SOURCE_ALPHA)
+        );
+        assert!(pass.blend(4).is_none());
+        assert!(pass.blend(-1).is_none());
+    }
+}

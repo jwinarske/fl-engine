@@ -31,6 +31,9 @@ pub struct FormatUses {
     /// A pass can draw into it: as color, or as depth and stencil for a
     /// format that is one.
     pub render_target: bool,
+    /// A sampler can filter it linearly, and not only take the nearest
+    /// texel.
+    pub linear: bool,
 }
 
 /// A device, as `flutter_gpu`'s context describes one. Taken on the raster
@@ -60,6 +63,12 @@ pub struct GpuDevice {
     pub texture_budget: u64,
     /// The longest side a texture may have.
     pub max_texture_size: u32,
+    /// Whether triangles can be drawn as their edges (`PolygonMode.line`).
+    pub polygon_lines: bool,
+    /// Whether a pass can load what an attachment held when the attachment
+    /// is not its texture's first level and slice: one driver loads the
+    /// first into it instead.
+    pub subresource_load: bool,
 }
 
 impl GpuDevice {
@@ -325,6 +334,8 @@ mod tests {
             buffer_budget: 1 << 20,
             texture_budget: 1 << 20,
             max_texture_size: 4096,
+            polygon_lines: true,
+            subresource_load: true,
         }
     }
 

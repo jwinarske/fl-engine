@@ -1,0 +1,16 @@
+name: gpu_passes
+description: fl-engine test program. Flutter GPU's pipelines, render passes, binding sets and command buffers, recorded and submitted.
+publish_to: none
+environment:
+  sdk: ^3.14.0
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_gpu:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  assets:
+    - assets/

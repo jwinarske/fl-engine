@@ -5,6 +5,7 @@
 #![allow(non_snake_case)]
 
 use std::ffi::{c_int, c_void};
+use std::sync::Arc;
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
@@ -207,11 +208,49 @@ fn describe(device: &GpuDevice, asked: &Asked) -> Option<(TextureSpec, Layout)> 
 }
 
 /// A texture's peer.
-struct Texture {
-    id: u64,
-    spec: TextureSpec,
-    layout: Layout,
+pub(super) struct Texture {
+    pub(super) id: u64,
+    pub(super) spec: TextureSpec,
+    pub(super) layout: Layout,
     held: u64,
+    /// Whether anything was written to it or a pass was begun that draws
+    /// into it: until then it holds nothing to load or to sample.
+    holds: std::sync::atomic::AtomicBool,
+}
+
+impl Texture {
+    pub(super) fn holds_something(&self) -> bool {
+        self.holds.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn now_holds_something(&self) {
+        self.holds.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The texture whose peer `raw` is. Shared, as a buffer is, with every pass
+/// that names it and has not been submitted.
+///
+/// # Safety
+/// `raw` is the VM's pointer for a `Texture`.
+pub(super) unsafe fn of(raw: *mut c_void) -> Option<Arc<Texture>> {
+    // SAFETY: per this function's contract.
+    unsafe { peer::with::<Arc<Texture>, _>(raw, |t| Arc::clone(t)) }
+}
+
+#[cfg(test)]
+impl Texture {
+    /// One for a test: no object, nothing of the budget.
+    pub(super) fn of_spec(id: u64, spec: TextureSpec) -> Arc<Texture> {
+        let layout = super::format::layout(spec.format as usize).expect("a format");
+        Arc::new(Texture {
+            id: crate::gpu::TEST_IDS + id,
+            spec,
+            layout,
+            held: 0,
+            holds: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
 }
 
 impl Drop for Texture {
@@ -286,12 +325,13 @@ pub extern "C" fn InternalFlutterGpu_Texture_Initialize(
             );
             return false;
         }
-        let texture = Texture {
+        let texture = Arc::new(Texture {
             id: super::new_id(),
             spec,
             layout,
             held,
-        };
+            holds: std::sync::atomic::AtomicBool::new(false),
+        });
         let id = texture.id;
         let external = usize::try_from(held).unwrap_or(usize::MAX);
         // SAFETY: a Handle-parameter native. A peer not attached is
@@ -321,7 +361,7 @@ pub extern "C" fn InternalFlutterGpu_Texture_Overwrite(
         let (mip_level, slice) = (i64::from(mip_level), i64::from(slice));
         // SAFETY: `texture` is the VM's pointer for the receiver.
         let Some((id, size)) = (unsafe {
-            peer::with::<Texture, _>(texture, |t| {
+            peer::with::<Arc<Texture>, _>(texture, |t| {
                 (t.id, write_size(&t.spec, t.layout, mip_level, slice))
             })
         }) else {
@@ -344,17 +384,24 @@ pub extern "C" fn InternalFlutterGpu_Texture_Overwrite(
         let (Ok(level), Ok(slice)) = (u32::try_from(mip_level), u32::try_from(slice)) else {
             return false;
         };
-        super::send(Command::WriteTexture {
+        let sent = super::send(Command::WriteTexture {
             id,
             level,
             slice,
             bytes,
-        })
+        });
+        if sent {
+            // SAFETY: `texture` is the VM's pointer for the receiver.
+            if let Some(texture) = unsafe { of(texture) } {
+                texture.now_holds_something();
+            }
+        }
+        sent
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::gpu::{FormatUses, PIXEL_FORMATS};
 
@@ -362,19 +409,22 @@ mod tests {
     const D32S8: i64 = 13;
     const BC1: i64 = 14;
 
-    fn device() -> GpuDevice {
+    pub(crate) fn device() -> GpuDevice {
         let mut formats = [FormatUses::default(); PIXEL_FORMATS];
         formats[RGBA as usize] = FormatUses {
             sampled: true,
             render_target: true,
+            linear: true,
         };
         formats[D32S8 as usize] = FormatUses {
             sampled: false,
             render_target: true,
+            linear: false,
         };
         formats[BC1 as usize] = FormatUses {
             sampled: true,
             render_target: false,
+            linear: true,
         };
         GpuDevice {
             formats,
@@ -386,6 +436,8 @@ mod tests {
             buffer_budget: 1 << 20,
             texture_budget: 1 << 20,
             max_texture_size: 4096,
+            polygon_lines: true,
+            subresource_load: true,
         }
     }
 

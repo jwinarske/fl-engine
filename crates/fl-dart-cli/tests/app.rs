@@ -1081,6 +1081,102 @@ after, a shader not asked for before: true
     );
 }
 
+/// Pipelines are made, passes recorded and a command buffer submitted as
+/// the stock engine's `flutter_tester` answers each call, line for line
+/// (`apps/gpu_passes/test/passes.txt`): shaders of the wrong stages and
+/// layouts that are none are refused in the engine's words, a shader is
+/// clean once a pipeline is made of it, uniforms, textures, indices and a
+/// binding set are bound and drawn with, and a command buffer is submitted
+/// once.
+///
+/// Then what the stock engine is not asked. Its test runner does not
+/// survive a completion callback, so that the callback is told the device
+/// finished is shown here alone; and fl-engine refuses, when a draw is
+/// made, what the engine leaves to the driver: a buffer read once an
+/// instance, an input nothing feeds, a draw with no vertex buffer or
+/// uniform, of more vertices than its buffer has, or sampling what its
+/// pass draws into. What the passes drew is read back in fl-raster's own
+/// test, which has the device.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn flutter_gpu_records_and_submits_passes_as_the_stock_engine_does() {
+    let app = build_app("gpu_passes");
+    let png = common::out_dir().join("apps/gpu_passes.png");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "64x64".as_ref(),
+        "--png".as_ref(),
+        png.as_os_str(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let (log, _frames) = out.split_once("frame 1:").unwrap_or((&out, ""));
+    let (shared, own) = log
+        .split_once("--\n")
+        .unwrap_or_else(|| panic!("no `--` in:\n{log}"));
+    let stock = std::fs::read_to_string(repo().join("apps/gpu_passes/test/passes.txt")).unwrap();
+    assert_eq!(shared, stock, "against the stock engine");
+    assert_eq!(
+        own,
+        "\
+a buffer an instance: Exception: VertexStepMode.instance on buffer at index 0: a buffer read once ...
+an input left out: Exception: Vertex shader input 'color' has no VertexAttribute in the VertexL...
+no vertex buffer: Exception: Failed to append draw
+no uniform: Exception: Failed to append draw
+seven vertices of six: Exception: Failed to append draw
+a uniform off the alignment: Exception: Failed to bind uniform
+a texture the pass draws into: Exception: Failed to append draw
+six of six: done
+with depth: done
+four samples: done
+five color attachments: Exception: A render pass here has at most 4 color attachments.
+submit: done
+finished: true
+a draw after the submit: Exception: Failed to append draw
+nothing submitted: true
+"
+    );
+    // The device was asked for nothing it refused.
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!err.contains("fl-raster: Flutter GPU"), "{err}");
+}
+
+/// What an app's passes made is given back with the app: run and ended
+/// three times in one process, no pipeline, buffer or texture of Flutter
+/// GPU's is left on the device, and nothing of it is still someone's.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn flutter_gpu_s_pipelines_go_with_the_app() {
+    let app = build_app("gpu_passes");
+    let o = common::fl_dart(&[
+        "app-cycle".as_ref(),
+        app.as_os_str(),
+        "3".as_ref(),
+        "64x64".as_ref(),
+        "--png".as_ref(),
+        "/dev/null".as_ref(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("cycles=3 "))
+        .unwrap_or_else(|| panic!("no report in:\n{out}"));
+    for nothing in [
+        " gpu_pipelines=0 ",
+        " gpu_buffers=0 ",
+        " gpu_textures=0 ",
+        " gpu_texture_kb=0 ",
+        " gpu_buffer_kb=0 ",
+        " gpu_live=0 ",
+    ] {
+        assert!(line.contains(nothing), "{nothing}: {line}");
+    }
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!err.contains("fl-raster: Flutter GPU"), "{err}");
+}
+
 /// A run that draws nothing has no device, and the context says so in the
 /// exception `gpu.gpuContext` throws, as the engine does where Flutter GPU
 /// is not enabled. The app goes on without it.
