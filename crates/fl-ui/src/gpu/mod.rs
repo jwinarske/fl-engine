@@ -1,5 +1,5 @@
 //! `package:flutter_gpu`'s natives: the `InternalFlutterGpu_*` functions its
-//! Dart classes call, resolved through [`resolve`].
+//! Dart classes call.
 //!
 //! Flutter GPU is called on the UI thread and the device belongs to the
 //! raster thread, so nothing here touches a device. What an application asks
