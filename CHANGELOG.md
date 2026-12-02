@@ -16,6 +16,7 @@ Not published, no versions yet.
 * `ImageFilter.shader` takes a filter quality for its input, the layer being filtered, which is sampled at the nearest texel whatever it says: `none` is what an application gets unless it says otherwise, and what the goldens draw
 * `PlatformDispatcher.resetInternalState`, a test harness's call between its tests: nothing is dropped
 * Skia's paragraph at 3.50.1, in fl-text: a placeholder's shift is from where shaping put its glyph, so a position inside one is found in it and not past it; placeholders are placed where bidi reordering puts them; and their boxes are returned in the order they were added. `apps/metrics` line for line against the stock engine
+* fl-shader names a stage's SPIR-V entry point `main`, as impellerc leaves it, where it named it for the file as the IPLR does: Flutter 3.47's engine drew with either, and 3.50.1's `flutter_tester` draws with the other and then crashes as it ends. A lane's first run on a new pin has the stock impellerc in its cache and every later one fl-shader, so the stock goldens passed once and then failed. fl-shader's corpus is 3.50.1's impellerc output, 4 of its 127 references changed, and compares the module's entry point too
 * Of the 22 apps with a reference from the stock engine, 20 are unchanged at 3.50.1. `gradients`' golden differs in 386 pixels of one cell and is the new engine's, within the tolerance fl-engine is compared at; `metrics`' differs in the line above
 
 ### Wonderous

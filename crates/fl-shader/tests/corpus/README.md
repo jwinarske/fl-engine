@@ -24,13 +24,13 @@ Flutter's files are under its BSD-3-Clause license,
 [LICENSE-flutter](../../../../LICENSES/LICENSE-flutter), which also covers the parts of
 fl-shader derived from impellerc.
 
-Each `.iplr` is the pinned SDK's impellerc (3.47.8) with the one stage
+Each `.iplr` is the pinned SDK's impellerc (3.50.1) with the one stage
 fl-shader writes. `tools/flutter-app/build.sh` puts fl-shader in the
 release's cache as `impellerc`, keeping the stock one as `impellerc.stock`,
 which is the one to run:
 
 ```sh
-I=.flutter/bin/cache/artifacts/engine/linux-x64
+I=$FLUTTER_ROOT/bin/cache/artifacts/engine/linux-x64
 C=crates/fl-shader/tests/corpus
 for f in $C/*.frag; do
   $I/impellerc.stock --runtime-stage-vulkan --iplr --sl=${f%.frag}.iplr \
