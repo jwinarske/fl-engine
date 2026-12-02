@@ -1,0 +1,10 @@
+name: gpu_context
+description: fl-engine test program. What Flutter GPU's context says of the device, asked before anything is drawn.
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_gpu:
+    sdk: flutter

@@ -23,6 +23,7 @@ mod effect;
 mod fragment;
 #[cfg(test)]
 mod fuzz;
+pub mod gpu;
 mod gradient;
 mod image;
 mod image_filter;

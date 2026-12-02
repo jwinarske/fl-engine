@@ -4,6 +4,12 @@ Not published, no versions yet.
 
 ## Unreleased
 
+### Flutter GPU
+
+* `package:flutter_gpu`'s natives are found: the library is not `dart:ui` and a compiled program's library takes no resolver, so `fl-dart` exports `InternalFlutterGpu_*` and the VM finds each in the process, as it does in the engine. fl-ui's `gpu` has them, 3.50.1's
+* `gpu.gpuContext` answers for the raster thread's device, described once when it is made and read on the UI thread: the default color, stencil and depth-stencil formats in Impeller's order, the uniform alignment, four-sample targets, each compression family, and each pixel format for what the device does with it, where Impeller says yes to every format that is not compressed. A run with no device throws, saying so. `apps/gpu_context` in the app lane
+* emblema 0.6.0, with its `gpu` module: the device as a 3D API over it needs it, at the highest Vulkan version the loader and the device share
+
 ### Wonderous
 
 * Dart plugins bound before `main`, as the engine binds them: `build.sh` compiles in the registrant `flutter build` generates, and fl-shell runs `_PluginRegistrant.register()`. A plugin whose Linux implementation is Dart alone (`path_provider_linux`, `shared_preferences_linux`) works
