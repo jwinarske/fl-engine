@@ -1132,7 +1132,7 @@ a texture the pass draws into: Exception: Failed to append draw
 six of six: done
 with depth: done
 four samples: done
-five color attachments: Exception: A render pass here has at most 4 color attachments.
+more color attachments than any device takes: Exception: A render pass has more color attachments than this device takes: ...
 sampling what another command buffer draws: done
 submitted before it: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...
 the one it waits for: done

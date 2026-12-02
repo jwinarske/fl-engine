@@ -60,10 +60,6 @@ const ONE_MINUS_SOURCE_ALPHA: u32 = 5;
 const LINEAR: u32 = 1;
 const LINE: u32 = 1;
 
-/// The color attachments a pass may have: what every Vulkan device takes
-/// (`maxColorAttachments`'s least value).
-pub(super) const MAX_COLOR_ATTACHMENTS: usize = 4;
-
 /// The binding sets a pass has slots for (`RenderPass.maxBindingSets`).
 const BINDING_SET_SLOTS: usize = 4;
 
@@ -348,7 +344,7 @@ pub(super) unsafe fn uniform(
     if length == 0 || offset % alignment != 0 || super::has_failed(view.buffer.id) {
         return None;
     }
-    let length = block_range(block, length)?;
+    let length = block_range(block, length, device.max_uniform_range)?;
     Some((
         (stage.stage == Kind::Fragment, block.binding),
         BoundUniform {
@@ -365,16 +361,23 @@ pub(super) unsafe fn uniform(
 /// The shader reads the block's members, wherever its compiler put the
 /// last: a range that ends before one does would have it read past what
 /// was bound. What is bound past the block is not read at all, so it is
-/// not given either, and a device's limit on a range's length is then one
-/// on a block's.
-fn block_range(block: &super::bundle::Block, length: u64) -> Option<u64> {
+/// not given either, and a device's limit on a range's length, `longest`,
+/// is then one on a block's.
+fn block_range(block: &super::bundle::Block, length: u64, longest: u32) -> Option<u64> {
     let used = block
         .members
         .iter()
         .filter_map(|m| m.offset.checked_add(m.bytes))
         .max()
         .unwrap_or(block.bytes);
-    (length >= u64::from(used)).then(|| length.min(u64::from(used.max(block.bytes))))
+    // Its members must be bound, all of them, and the device must bind
+    // that much. Past them a block is padding: as much of it as was bound
+    // and the device binds.
+    (u64::from(used) <= length.min(u64::from(longest))).then(|| {
+        length
+            .min(u64::from(used.max(block.bytes)))
+            .min(u64::from(longest))
+    })
 }
 
 /// The sampler five indices and an anisotropy make, if each is one.
@@ -488,7 +491,17 @@ impl Pass {
                     + draw.textures.len() * size_of::<TextureBinding>()
             })
             .sum();
-        size_of::<Pass>() + self.colors.len() * size_of::<ColorTarget>() + draws
+        // Each state once: draws that follow one another with the same
+        // state share it.
+        let mut last: Option<&Arc<DrawState>> = None;
+        let mut states = 0;
+        for draw in &self.draws {
+            if !last.is_some_and(|last| Arc::ptr_eq(last, &draw.state)) {
+                states += size_of::<DrawState>() + draw.state.blend.len() * size_of::<Blend>();
+                last = Some(&draw.state);
+            }
+        }
+        size_of::<Pass>() + self.colors.len() * size_of::<ColorTarget>() + draws + states
     }
 }
 
@@ -617,9 +630,12 @@ impl Recording {
                 self.colors.len()
             ));
         }
-        if self.colors.len() == MAX_COLOR_ATTACHMENTS {
+        let most = device.max_color_attachments as usize;
+        if self.colors.len() >= most {
             return Err(format!(
-                "A render pass here has at most {MAX_COLOR_ATTACHMENTS} color attachments."
+                "A render pass has more color attachments than this device takes: it was \
+                 given a color attachment {}, and the device takes {most}.",
+                self.colors.len() + 1
             ));
         }
         let spec = &texture.spec;
@@ -880,6 +896,10 @@ impl Recording {
         }
         drop(drawn);
         self.unshown.extend(unshown);
+        // An entry for each color attachment, from here on: the device is
+        // sent every one, and fills in none of its own.
+        let colors = self.colors.len();
+        self.state().blend.resize(colors, Blend::default());
         self.place = place;
         self.shape = Some(shape);
         self.commands = Some(commands);
@@ -895,14 +915,14 @@ impl Recording {
         Arc::make_mut(&mut self.state)
     }
 
+    /// The blending of one of the pass's color attachments. There is an
+    /// entry for each the pass has and for no other: what is set for an
+    /// attachment it has not got is not kept.
     fn blend(&mut self, attachment: c_int) -> Option<&mut Blend> {
-        let index = usize::try_from(attachment)
-            .ok()
-            .filter(|i| *i < MAX_COLOR_ATTACHMENTS)?;
+        let colors = self.colors.len();
+        let index = usize::try_from(attachment).ok().filter(|i| *i < colors)?;
         let blend = &mut self.state().blend;
-        if blend.len() <= index {
-            blend.resize(index + 1, Blend::default());
-        }
+        blend.resize(colors, Blend::default());
         blend.get_mut(index)
     }
 
@@ -976,6 +996,12 @@ impl Recording {
         }
         let spec = &pipeline.spec;
         if self.state.polygon_mode == LINE && !device.polygon_lines {
+            return false;
+        }
+        // Every color attachment blends as the first does. One blended
+        // differently needs the device's `independentBlend`, which nothing
+        // here asks it for, and without which a driver does as it likes.
+        if self.state.blend.windows(2).any(|pair| pair[0] != pair[1]) {
             return false;
         }
 
@@ -1105,21 +1131,7 @@ impl Recording {
             Some((viewport, true)) if viewport.width == 0.0 || viewport.height == 0.0 => {
                 return true;
             }
-            Some((viewport, true)) => {
-                // No further out than a texture is long, on any side:
-                // every device places a viewport that far, and one placed
-                // further is nothing an application means.
-                let reach = device.max_texture_size as f32;
-                let (top, bottom) = (viewport.y + viewport.height, viewport.y);
-                if viewport.x < -reach
-                    || viewport.x + viewport.width > reach
-                    || top < -reach
-                    || bottom > reach
-                {
-                    return false;
-                }
-                viewport
-            }
+            Some((viewport, true)) => viewport,
             None => Viewport {
                 x: 0.0,
                 y: height as f32,
@@ -1129,6 +1141,21 @@ impl Recording {
                 max_depth: 1.0,
             },
         };
+        // As large and as far out as the device takes, and no more: what
+        // it would refuse when the pass is drawn, with every other pass of
+        // the command buffer, is refused here. The whole target too, where
+        // none is set: a pass may draw into a texture larger than a
+        // viewport is.
+        let [widest, tallest] = device.max_viewport;
+        let [least, greatest] = device.viewport_bounds;
+        let (top, bottom) = (viewport.y + viewport.height, viewport.y);
+        let edges = [viewport.x, viewport.x + viewport.width, top, bottom];
+        if viewport.width > widest as f32
+            || -viewport.height > tallest as f32
+            || !edges.iter().all(|edge| (least..=greatest).contains(edge))
+        {
+            return false;
+        }
         let scissor = match self.scissor {
             Some(None) => return false,
             Some(Some(scissor)) => Some(scissor),
@@ -2051,11 +2078,11 @@ mod tests {
             bytes: 128,
             members: vec![member(0, 64), member(64, 16)],
         };
-        assert_eq!(block_range(&block, 79), None);
-        assert_eq!(block_range(&block, 80), Some(80));
-        assert_eq!(block_range(&block, 128), Some(128));
+        assert_eq!(block_range(&block, 79, u32::MAX), None);
+        assert_eq!(block_range(&block, 80, u32::MAX), Some(80));
+        assert_eq!(block_range(&block, 128, u32::MAX), Some(128));
         assert_eq!(
-            block_range(&block, 1 << 20),
+            block_range(&block, 1 << 20, u32::MAX),
             Some(128),
             "no more than the block"
         );
@@ -2065,14 +2092,24 @@ mod tests {
             members: vec![member(120, 16), member(u32::MAX, 8)],
             ..block.clone()
         };
-        assert_eq!(block_range(&long, 128), None);
-        assert_eq!(block_range(&long, 136), Some(136));
+        assert_eq!(block_range(&long, 128, u32::MAX), None);
+        assert_eq!(block_range(&long, 136, u32::MAX), Some(136));
+        // The device binds no more than its longest range. Past a block's
+        // members that trims its padding; a block whose members are longer
+        // than that is one the device cannot be given.
+        assert_eq!(block_range(&block, 128, 128), Some(128));
+        assert_eq!(block_range(&block, 128, 127), Some(127));
+        assert_eq!(block_range(&block, 1 << 20, 100), Some(100));
+        assert_eq!(block_range(&block, 80, 100), Some(80));
+        assert_eq!(block_range(&block, 128, 80), Some(80));
+        assert_eq!(block_range(&block, 128, 79), None);
+        assert_eq!(block_range(&block, 1 << 20, 0), None);
         let bare = Block {
             members: Vec::new(),
             ..block
         };
-        assert_eq!(block_range(&bare, 127), None);
-        assert_eq!(block_range(&bare, 128), Some(128));
+        assert_eq!(block_range(&bare, 127, u32::MAX), None);
+        assert_eq!(block_range(&bare, 128, u32::MAX), Some(128));
     }
 
     /// A draw is everything the pass had when it was made: the pipeline's
@@ -2112,7 +2149,14 @@ mod tests {
             }
         );
         assert_eq!((draw.count, draw.instances), (3, 1));
-        assert_eq!(*draw.state, DrawState::default());
+        // One blend entry for the pass's one color attachment, as it starts.
+        assert_eq!(
+            *draw.state,
+            DrawState {
+                blend: vec![Blend::default()],
+                ..DrawState::default()
+            }
+        );
 
         // State set afterwards is the next draw's, and not this one's.
         pass.state().cull_mode = 2;
@@ -2151,6 +2195,22 @@ mod tests {
         assert_eq!(closed.draws.len(), 2);
         assert_eq!(kept.len(), 5);
         assert!(!pass.draw(&device(), 3, 1, false), "closed");
+    }
+
+    /// With no viewport set a draw lands on the whole target, which is held
+    /// to what the device takes of a viewport as one that is set is.
+    #[test]
+    fn the_whole_target_is_a_viewport_the_device_takes() {
+        let small = GpuDevice {
+            max_viewport: [32, 32],
+            ..device()
+        };
+        // The test target is 64 by 32.
+        let mut pass = ready();
+        assert!(!pass.draw(&small, 3, 1, false), "64 wide, of 32");
+        pass.set_viewport(0, 0, 32, 32, 0.0, 1.0);
+        assert!(pass.draw(&small, 3, 1, false));
+        assert!(ready().draw(&device(), 3, 1, false));
     }
 
     /// A draw of nothing is one and records nothing; so is one into an
@@ -2234,12 +2294,52 @@ mod tests {
             3,
             false,
         );
+        // The test device places a viewport's edges from -8192 to 8191
+        // and takes one 4096 on a side.
         refused(
-            "a viewport placed further out than a texture is long",
-            &|p| p.set_viewport(8192, 0, 8, 8, 0.0, 1.0),
+            "a viewport placed further out than the device places one",
+            &|p| p.set_viewport(8184, 0, 8, 8, 0.0, 1.0),
             3,
             false,
         );
+        refused(
+            "a viewport wider than the device takes",
+            &|p| p.set_viewport(0, 0, 4097, 8, 0.0, 1.0),
+            3,
+            false,
+        );
+        refused(
+            "a viewport taller than the device takes",
+            &|p| p.set_viewport(0, 0, 8, 4097, 0.0, 1.0),
+            3,
+            false,
+        );
+        refused(
+            "a viewport from further left than the device places one",
+            &|p| p.set_viewport(-8193, 0, 8, 8, 0.0, 1.0),
+            3,
+            false,
+        );
+        refused(
+            "a viewport from further up than the device places one",
+            &|p| p.set_viewport(0, -8193, 8, 8, 0.0, 1.0),
+            3,
+            false,
+        );
+        // And at each of those, it is one.
+        for (x, y, width, height) in [
+            (8183, 0, 8, 8),
+            (0, 0, 4096, 8),
+            (0, 4095, 8, 4096),
+            (-8192, -8192, 8, 8),
+        ] {
+            let mut pass = ready();
+            pass.set_viewport(x, y, width, height, 0.0, 1.0);
+            assert!(
+                pass.draw(&device(), 3, 1, false),
+                "{x} {y} {width} {height}"
+            );
+        }
         refused(
             "a viewport of negative width",
             &|p| p.set_viewport(0, 0, -8, 8, 0.0, 1.0),
@@ -2630,6 +2730,37 @@ mod tests {
             p.set_color(&device(), 1, 2, 1, [0.0; 4], &small, None, 0, 0)?;
             p.begin(Commands::with_room_for(1))
         });
+        // As many color attachments as the device takes, and no more: the
+        // test device takes four, and one that takes eight takes a fifth.
+        let eight = GpuDevice {
+            max_color_attachments: 8,
+            ..device()
+        };
+        let mut pass = Recording::default();
+        for index in 0..8 {
+            pass.set_color(
+                &eight,
+                index,
+                2,
+                1,
+                [0.0; 4],
+                &color(30 + index as u64),
+                None,
+                0,
+                0,
+            )
+            .unwrap();
+        }
+        assert!(pass
+            .set_color(&eight, 8, 2, 1, [0.0; 4], &color(40), None, 0, 0)
+            .is_err());
+        let none = GpuDevice {
+            max_color_attachments: 0,
+            ..device()
+        };
+        assert!(Recording::default()
+            .set_color(&none, 0, 2, 1, [0.0; 4], &color(41), None, 0, 0)
+            .is_err());
         refused_color("five color attachments", &|p| {
             for index in 1..=4 {
                 p.set_color(
@@ -2745,20 +2876,78 @@ mod tests {
         assert_eq!(sampler(0, 0, 0, 0, 0, 0), None, "no anisotropy below one");
     }
 
+    /// A pass's blending is an entry for each of its color attachments,
+    /// each as Impeller starts it, and what is set for one it has not got
+    /// is not kept. Attachments blended differently are not drawn: that
+    /// needs a device feature nothing here asks for.
     #[test]
-    fn blending_starts_as_impeller_s_does() {
-        let mut pass = Recording::default();
-        pass.blend(1).unwrap().enabled = true;
-        assert_eq!(pass.state.blend.len(), 2);
-        assert_eq!(pass.state.blend[0], Blend::default());
+    fn blending_is_each_attachment_s_and_starts_as_impeller_s_does() {
+        let eight = GpuDevice {
+            max_color_attachments: 8,
+            ..device()
+        };
+        let mut pass = ready();
+        assert_eq!(pass.state.blend, [Blend::default()]);
+        assert!(pass.blend(1).is_none(), "the pass has one");
+        assert!(pass.blend(-1).is_none());
+        assert!(pass.blend(c_int::MAX).is_none());
+        pass.blend(0).unwrap().enabled = true;
         assert_eq!(
             (
-                pass.state.blend[1].source_color,
-                pass.state.blend[1].destination_alpha
+                pass.state.blend[0].source_color,
+                pass.state.blend[0].destination_alpha
             ),
             (SOURCE_ALPHA, ONE_MINUS_SOURCE_ALPHA)
         );
-        assert!(pass.blend(4).is_none());
-        assert!(pass.blend(-1).is_none());
+        assert!(pass.draw(&device(), 3, 1, false));
+
+        let mut two = Recording::default();
+        for index in 0..2 {
+            two.set_color(
+                &eight,
+                index,
+                2,
+                1,
+                [0.0; 4],
+                &color(50 + index as u64),
+                None,
+                0,
+                0,
+            )
+            .unwrap();
+        }
+        two.begin(Commands::with_room_for(8)).unwrap();
+        assert_eq!(two.state.blend.len(), 2, "one for each, sent whole");
+        two.pipeline = Some(Pipeline::of_spec(spec()));
+        two.vertex[0] = Some(View {
+            buffer: Buffer::of_size(10, 60),
+            offset: 0,
+            length: 60,
+        });
+        let block = BoundUniform {
+            buffer: Buffer::of_size(11, 256),
+            offset: 0,
+            length: 64,
+        };
+        two.uniforms.insert((false, 0), block.clone());
+        two.uniforms.insert((true, 64), block);
+        let written = color(52);
+        written.now_holds_something();
+        two.textures.insert(
+            (true, 65),
+            BoundTexture {
+                texture: written,
+                sampler: sampler(0, 0, 0, 0, 0, 1).unwrap(),
+            },
+        );
+        assert!(two.draw(&eight, 3, 1, false), "both as they start");
+        two.blend(1).unwrap().enabled = true;
+        assert!(!two.draw(&eight, 3, 1, false), "one blended, one not");
+        two.blend(0).unwrap().enabled = true;
+        assert!(two.draw(&eight, 3, 1, false), "both alike again");
+        // The states are counted in what a pass takes while it waits.
+        let (pass, _kept) = two.close();
+        let draws_alone = pass.draws.len() * std::mem::size_of::<Draw>();
+        assert!(pass.size() > draws_alone + 2 * std::mem::size_of::<DrawState>());
     }
 }
