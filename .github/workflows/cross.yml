@@ -113,9 +113,19 @@ jobs:
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
           EOF
           sudo apt-get update -qq
-          sudo apt-get install -y -qq pkg-config \
-            libseat-dev:${{ matrix.deb }} libinput-dev:${{ matrix.deb }} \
-            libudev-dev:${{ matrix.deb }} libxkbcommon-dev:${{ matrix.deb }}
+          packages="pkg-config libseat-dev:${{ matrix.deb }} libinput-dev:${{ matrix.deb }} libudev-dev:${{ matrix.deb }} libxkbcommon-dev:${{ matrix.deb }}"
+          # Quiet when it works; when it does not, why: the resolver's own
+          # account of which package it could not place. On 2026-12-02 this
+          # failed on the runners for some two hours, for both targets, with
+          # "you have held broken packages" and nothing more, and then
+          # installed again with no change here. The same step in a container
+          # on Ubuntu's own archives installed when it was tried in between,
+          # which points at the runners; which package it was, nothing
+          # recorded.
+          sudo apt-get install -y -qq $packages || {
+            sudo apt-get install -s -o Debug::pkgProblemResolver=yes $packages || true
+            exit 1
+          }
       # The apps the kit shows on a board's display, compiled by the pinned
       # Flutter release.
       - uses: actions/cache@v4
