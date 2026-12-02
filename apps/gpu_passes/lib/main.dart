@@ -1,0 +1,132 @@
+// `package:flutter_gpu`'s pipelines, render passes, binding sets and command
+// buffers: made, recorded and submitted. What is printed is what each call
+// answered, for fl-engine's own check; what the passes drew is checked where
+// it can be read, in fl-raster's tests.
+//
+// assets/fixture.shaderbundle is impellerc's bundle of the shaders in
+// crates/fl-ui/tests/gpu_shaders. The first lines are lib/passes.dart's,
+// which the stock engine answers in test/passes.txt.
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_gpu/gpu.dart' as gpu;
+
+import 'passes.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final ByteData bundle = await rootBundle.load('assets/fixture.shaderbundle');
+  (await record(bundle)).forEach(print);
+  print('--');
+
+  final gpu.GpuContext context = gpu.gpuContext;
+  final gpu.ShaderLibrary library = (await gpu.ShaderLibrary.fromBytes(bundle))!;
+  final gpu.Shader vertex = library['TexturedVertex']!;
+  final gpu.Shader unlit = library['UnlitFragment']!;
+  final gpu.Shader textured = library['TexturedFragment']!;
+  const gpu.StorageMode private = gpu.StorageMode.devicePrivate;
+  const gpu.StorageMode transient = gpu.StorageMode.deviceTransient;
+
+  // Layouts the engine takes and fl-engine does not: a buffer read once an
+  // instance, and an input that nothing feeds.
+  String given(gpu.VertexLayout layout) => said(() {
+    context.createRenderPipeline(vertex, unlit, vertexLayout: layout);
+    return null;
+  });
+  print(
+    'a buffer an instance: ${given(gpu.VertexLayout(buffers: <gpu.VertexBuffer>[gpu.VertexBuffer(strideInBytes: 36, attributes: attributes(), stepMode: gpu.VertexStepMode.instance)]))}',
+  );
+  print('an input left out: ${given(layout(attributes().sublist(0, 2), stride: 20))}');
+
+  // Draws that cannot be made are refused when they are made.
+  final gpu.RenderPipeline flat = context.createRenderPipeline(vertex, unlit);
+  final gpu.RenderPipeline sampling = context.createRenderPipeline(vertex, textured);
+  final gpu.Texture color = context.createTexture(private, 16, 16);
+  final gpu.DeviceBuffer all = context.createDeviceBufferWithCopy(quad(-1));
+  final gpu.DeviceBuffer info = context.createDeviceBufferWithCopy(frameInfo(<double>[1, 1, 1, 1]));
+  final gpu.DeviceBuffer frag = context.createDeviceBufferWithCopy(fragInfo());
+  final gpu.UniformSlot frame = vertex.getUniformSlot('FrameInfo');
+  final gpu.CommandBuffer commands = context.createCommandBuffer();
+  final gpu.RenderPass pass = commands.createRenderPass(
+    gpu.RenderTarget.singleColor(gpu.ColorAttachment(texture: color)),
+  );
+  pass.bindPipeline(flat);
+  print('no vertex buffer: ${said(() => pass.draw(6))}');
+  pass.bindVertexBuffer(whole(all));
+  print('no uniform: ${said(() => pass.draw(6))}');
+  pass.bindUniform(frame, whole(info));
+  print('seven vertices of six: ${said(() => pass.draw(7))}');
+  print(
+    'a uniform off the alignment: ${said(() => pass.bindUniform(frame, gpu.BufferView(info, offsetInBytes: 1, lengthInBytes: 64)))}',
+  );
+  pass.bindPipeline(sampling);
+  pass.bindUniform(textured.getUniformSlot('FragInfo'), whole(frag));
+  pass.bindTexture(textured.getUniformSlot('base_color'), color);
+  pass.bindTexture(textured.getUniformSlot('detail'), color);
+  print('a texture the pass draws into: ${said(() => pass.draw(6))}');
+  pass.bindPipeline(flat);
+  print('six of six: ${said(() => pass.draw(6))}');
+
+  // Depth and stencil beside the color, and four samples resolved.
+  final gpu.Texture depth = context.createTexture(
+    transient,
+    16,
+    16,
+    format: context.defaultDepthStencilFormat,
+    enableShaderReadUsage: false,
+  );
+  final gpu.RenderPass deep = commands.createRenderPass(
+    gpu.RenderTarget.singleColor(
+      gpu.ColorAttachment(texture: context.createTexture(private, 16, 16)),
+      depthStencilAttachment: gpu.DepthStencilAttachment(texture: depth, depthClearValue: 1),
+    ),
+  );
+  deep.bindPipeline(flat);
+  deep.bindVertexBuffer(whole(all));
+  deep.bindUniform(frame, whole(info));
+  deep.setDepthWriteEnable(true);
+  deep.setDepthCompareOperation(gpu.CompareFunction.less);
+  print('with depth: ${said(() => deep.draw(6))}');
+  if (context.doesSupportOffscreenMSAA) {
+    final gpu.RenderPass smooth = commands.createRenderPass(
+      gpu.RenderTarget.singleColor(
+        gpu.ColorAttachment(
+          texture: context.createTexture(transient, 16, 16, sampleCount: 4, enableShaderReadUsage: false),
+          resolveTexture: context.createTexture(private, 16, 16),
+          storeAction: gpu.StoreAction.multisampleResolve,
+        ),
+      ),
+    );
+    smooth.bindPipeline(flat);
+    smooth.bindVertexBuffer(whole(all));
+    smooth.bindUniform(frame, whole(info));
+    print('four samples: ${said(() => smooth.draw(6))}');
+  } else {
+    print('four samples: done');
+  }
+  print(
+    'five color attachments: ${said(() {
+      commands.createRenderPass(
+        gpu.RenderTarget(
+          colorAttachments: <gpu.ColorAttachment>[
+            for (int i = 0; i < 5; i++) gpu.ColorAttachment(texture: context.createTexture(private, 16, 16)),
+          ],
+        ),
+      );
+      return null;
+    })}',
+  );
+
+  // The callback is told when the device has finished, and a pass records
+  // nothing once its command buffer is submitted.
+  final Completer<bool> finished = Completer<bool>();
+  print('submit: ${said(() => commands.submit(completionCallback: finished.complete))}');
+  print('finished: ${await finished.future}');
+  print('a draw after the submit: ${said(() => pass.draw(6))}');
+  final Completer<bool> nothing = Completer<bool>();
+  context.createCommandBuffer().submit(completionCallback: nothing.complete);
+  print('nothing submitted: ${await nothing.future}');
+  runApp(const ColoredBox(color: Color(0xFF2196F3)));
+}

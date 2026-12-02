@@ -103,6 +103,9 @@ pub struct Input {
     pub component_bytes: u32,
     /// Whether its components are floats, and not integers.
     pub float: bool,
+    /// Whether its components have a sign: a float's, and a signed
+    /// integer's.
+    pub signed: bool,
     pub vec_size: u32,
     pub columns: u32,
     /// Its offset in a vertex laid out as the stage declares its inputs.
@@ -316,8 +319,10 @@ fn shader(t: Table<'_>, budget: &Budget) -> Option<Option<Shader>> {
 }
 
 fn input(t: Table<'_>, budget: &Budget) -> Option<Input> {
-    // `InputDataType`, by its size in bytes and whether it is a float.
-    let (component_bytes, float) = match t.u32(4)? {
+    // `InputDataType`, by its size in bytes and whether it is a float. Of
+    // the integers the odd ones are signed; a boolean is neither.
+    let ty = t.u32(4)?;
+    let (component_bytes, float) = match ty {
         0..=2 => (1, false),
         3 | 4 => (2, false),
         5 | 6 => (4, false),
@@ -326,12 +331,14 @@ fn input(t: Table<'_>, budget: &Budget) -> Option<Input> {
         10 => (8, true),
         _ => return None,
     };
+    let signed = float || ty % 2 == 1;
     let dimension = |v: u64| small(v).filter(|v| (1..=4).contains(v));
     Some(Input {
         name: budget.string(t, 0)??,
         location: small(t.u64(1)?)?,
         component_bytes,
         float,
+        signed,
         vec_size: dimension(t.u64(6)?)?,
         columns: dimension(t.u64(7)?)?,
         offset: small(t.u64(8)?)?,
@@ -676,6 +683,7 @@ mod tests {
                     location: 2,
                     component_bytes: 4,
                     float: true,
+                    signed: true,
                     vec_size: 3,
                     columns: 2,
                     offset: 42,
@@ -685,6 +693,7 @@ mod tests {
                     location: 9,
                     component_bytes: 4,
                     float: true,
+                    signed: true,
                     vec_size: 3,
                     columns: 2,
                     offset: 49,

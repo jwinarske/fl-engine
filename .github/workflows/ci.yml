@@ -218,6 +218,9 @@ jobs:
           # test/reflection.txt: the stock engine has Flutter GPU behind a
           # flag.
           (cd apps/gpu_shaders && "$FLUTTER_ROOT/bin/flutter" test --enable-impeller --enable-flutter-gpu)
+          # And what it answers as pipelines are made, passes recorded and
+          # a command buffer submitted, test/passes.txt.
+          (cd apps/gpu_passes && "$FLUTTER_ROOT/bin/flutter" test --enable-impeller --enable-flutter-gpu)
       - name: Apps
         env:
           GITHUB_TOKEN: ${{ github.token }}
