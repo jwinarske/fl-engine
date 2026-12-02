@@ -79,15 +79,15 @@ pub const ILLEGAL_PORT: Dart_Port = 0;
 
 /// The Dart SDK these bindings were generated from. The build script refuses
 /// an artifact directory whose `VERSION` says otherwise.
-pub const DART_SDK_VERSION: &str = "3.13.7";
+pub const DART_SDK_VERSION: &str = "3.14.0";
 /// The `dart-lang/sdk` commit of [`DART_SDK_VERSION`]: the `dart_revision`
 /// pinned by the tracked Flutter release's engine `DEPS`.
-pub const DART_SDK_REVISION: &str = "416e33b0ffaef062a60ec966bb8c82ed2b83f128";
+pub const DART_SDK_REVISION: &str = "fa8c1270c374c1346931583a17c3b7f278d3822d";
 
 /// The kernel binary format the linked VM reads (`kSupportedKernelFormatVersion`
 /// in `runtime/vm/kernel_binary.h`). A dill's header carries the version it was
 /// written in.
-pub const DART_KERNEL_FORMAT_VERSION: u32 = 138;
+pub const DART_KERNEL_FORMAT_VERSION: u32 = 141;
 
 /// The snapshot version hash of the linked VM (`make_version.py`'s
 /// `MakeSnapshotHashString`, a digest of the VM sources that define the
@@ -95,4 +95,4 @@ pub const DART_KERNEL_FORMAT_VERSION: u32 = 138;
 /// carries it in its header, and the VM accepts no other. Taken from a snapshot
 /// the pinned SDK produced; the artifact pipeline records the same value in
 /// `VERSION` as `snapshot_hash`, and the build script checks the two agree.
-pub const DART_SNAPSHOT_HASH: &str = "0451907c2eaa8467e848c0067bfe8ed4";
+pub const DART_SNAPSHOT_HASH: &str = "6b959e9909a17b8e29b0663a6d99e646";

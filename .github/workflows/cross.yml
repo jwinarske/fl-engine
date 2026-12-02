@@ -21,8 +21,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  FLUTTER_VERSION: 3.47.8
-  FLUTTER_COMMIT: 737ba8f885dc774b53b442759999a312c9461e4e
+  FLUTTER_VERSION: 3.50.1
+  FLUTTER_COMMIT: ae9b586f34a8443573f82ef57c3bf914a908cbf7
   # Inside the workspace: actions/cache refuses paths with "..".
   FLUTTER_ROOT: ${{ github.workspace }}/.flutter
 
@@ -61,13 +61,13 @@ jobs:
         run: ci/annotate-on-fail.sh cargo xtask fetch-prebuilt --target ${{ matrix.target }} --mode aot
       - name: Fetch the pinned stock SDK
         run: |
-          base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.13.7/sdk"
+          base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.0/sdk"
           curl -fsSL --retry 3 -O "$base/dartsdk-linux-x64-release.zip"
           curl -fsSL --retry 3 -O "$base/dartsdk-linux-x64-release.zip.sha256sum"
           sha256sum -c dartsdk-linux-x64-release.zip.sha256sum
           unzip -q dartsdk-linux-x64-release.zip
-          ./dart-sdk/bin/dart --version 2>&1 | grep -F "3.13.7" \
-            || { echo "SDK is not the pinned 3.13.7"; exit 1; }
+          ./dart-sdk/bin/dart --version 2>&1 | grep -F "3.14.0" \
+            || { echo "SDK is not the pinned 3.14.0"; exit 1; }
       # The SDK fetches its cross gen_snapshot and runtime from dart-archive on
       # the first cross compile. Done here, with retries, so a dropped download
       # fails this step by name instead of whichever test compiled first.
@@ -79,7 +79,7 @@ jobs:
             ./dart-sdk/bin/dart compile aot-snapshot --target-os linux --target-arch "$arch" \
               "$RUNNER_TEMP/warm.dart" -o "$RUNNER_TEMP/warm.aot" && exit 0
             echo "attempt $i failed"
-            rm -rf "$HOME/.dart/dartdev/sdk_cache/3.13.7"
+            rm -rf "$HOME/.dart/dartdev/sdk_cache/3.14.0"
             sleep $((i * 10))
           done
           exit 1

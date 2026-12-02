@@ -153,13 +153,16 @@ pub type Dart_NativeAssetsDlopenCallback = ::core::option::Option<
 pub type Dart_NativeAssetsDlopenCallbackNoPath = ::core::option::Option<
     unsafe extern "C" fn(error: *mut *mut ::core::ffi::c_char) -> *mut ::core::ffi::c_void,
 >;
-#[doc = " Callback provided by the embedder that is used by the VM to resolve asset\n ids.\n\n The embedder can freely chose how to bundle asset id to asset path mappings\n and how to perform this lookup.\n\n If the embedder provides this callback, it must also provide\n `Dart_NativeAssetsAvailableAssets`.\n\n If provided, takes precedence over `Dart_NativeAssetsDlopenCallback`.\n\n \\param asset_id The asset id requested by an `@Native` external function.\n\n \\param error Returns NULL if successful, an error message otherwise. The\n   caller is responsible for calling free() on the error message.\n\n \\return The library handle. If |error| is not-null, the return value is\n         undefined."]
+#[doc = " Callback provided by the embedder that is used by the VM to load a native\n asset by id.\n\n The embedder can freely choose how to bundle asset id to asset path mappings\n and how to perform this lookup.\n\n \\param asset_id The asset id requested by an `@Native` external function or\n                 `DynamicLibrary.codeAsset`.\n\n \\param error Returns NULL if successful, an error message otherwise. The\n   caller is responsible for calling free() on the error message.\n\n \\return The library handle. If |error| is not-null, the return value is\n         undefined."]
 pub type Dart_NativeAssetsDlopenAssetId = ::core::option::Option<
     unsafe extern "C" fn(
         asset_id: *const ::core::ffi::c_char,
         error: *mut *mut ::core::ffi::c_char,
     ) -> *mut ::core::ffi::c_void,
 >;
+#[doc = " Callback provided by the embedder that is used by the VM to determine\n whether a native asset id is registered.\n\n The embedder can freely choose how to bundle asset id to asset path mappings\n and how to perform this lookup.\n\n \\param asset_id The asset id requested by an `@Native` external function or\n                 `DynamicLibrary.codeAsset`.\n\n \\return Whether the asset id is registered with the embedder."]
+pub type Dart_NativeAssetsContainsAsset =
+    ::core::option::Option<unsafe extern "C" fn(asset_id: *const ::core::ffi::c_char) -> bool>;
 #[doc = " Callback provided by the embedder that is used  by the VM to request a\n description of the available assets\n\n \\return A malloced string containing all asset ids. The caller must free this\n   string."]
 pub type Dart_NativeAssetsAvailableAssets =
     ::core::option::Option<unsafe extern "C" fn() -> *mut ::core::ffi::c_char>;
@@ -245,6 +248,7 @@ pub struct Dart_IsolateFlags {
     pub use_osr: bool,
     pub obfuscate: bool,
     pub load_vmservice_library: bool,
+    pub modular_aot_mode: bool,
     pub null_safety: bool,
     pub is_system_isolate: bool,
     pub is_service_isolate: bool,
@@ -344,7 +348,8 @@ pub struct NativeAssetsApi {
     pub dlclose: Dart_NativeAssetsDlcloseCallback,
     pub dlopen: Dart_NativeAssetsDlopenAssetId,
     pub available_assets: Dart_NativeAssetsAvailableAssets,
-    pub dlopen_v2: Dart_NativeAssetsDlopenAssetId,
+    pub contains_asset: Dart_NativeAssetsContainsAsset,
+    pub dlopen_asset: Dart_NativeAssetsDlopenAssetId,
 }
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -423,7 +428,7 @@ pub struct _Dart_CObject__bindgen_ty_1__bindgen_ty_6 {
     pub size: isize,
     pub callback: Dart_HandleFinalizer,
 }
-pub const DART_FLAGS_CURRENT_VERSION: u32 = 14;
+pub const DART_FLAGS_CURRENT_VERSION: u32 = 15;
 pub const DART_INITIALIZE_PARAMS_CURRENT_VERSION: u32 = 11;
 pub const DART_KERNEL_ISOLATE_NAME: &[u8; 15] = b"kernel-service\0";
 pub const DART_VM_SERVICE_ISOLATE_NAME: &[u8; 11] = b"vm-service\0";
@@ -451,24 +456,26 @@ const _: () = {
         [::core::mem::offset_of!(Dart_IsolateFlags, obfuscate) - 7usize];
     ["Offset of field: Dart_IsolateFlags::load_vmservice_library"]
         [::core::mem::offset_of!(Dart_IsolateFlags, load_vmservice_library) - 8usize];
+    ["Offset of field: Dart_IsolateFlags::modular_aot_mode"]
+        [::core::mem::offset_of!(Dart_IsolateFlags, modular_aot_mode) - 9usize];
     ["Offset of field: Dart_IsolateFlags::null_safety"]
-        [::core::mem::offset_of!(Dart_IsolateFlags, null_safety) - 9usize];
+        [::core::mem::offset_of!(Dart_IsolateFlags, null_safety) - 10usize];
     ["Offset of field: Dart_IsolateFlags::is_system_isolate"]
-        [::core::mem::offset_of!(Dart_IsolateFlags, is_system_isolate) - 10usize];
+        [::core::mem::offset_of!(Dart_IsolateFlags, is_system_isolate) - 11usize];
     ["Offset of field: Dart_IsolateFlags::is_service_isolate"]
-        [::core::mem::offset_of!(Dart_IsolateFlags, is_service_isolate) - 11usize];
+        [::core::mem::offset_of!(Dart_IsolateFlags, is_service_isolate) - 12usize];
     ["Offset of field: Dart_IsolateFlags::is_kernel_isolate"]
-        [::core::mem::offset_of!(Dart_IsolateFlags, is_kernel_isolate) - 12usize];
+        [::core::mem::offset_of!(Dart_IsolateFlags, is_kernel_isolate) - 13usize];
     ["Offset of field: Dart_IsolateFlags::snapshot_is_dontneed_safe"]
-        [::core::mem::offset_of!(Dart_IsolateFlags, snapshot_is_dontneed_safe) - 13usize];
+        [::core::mem::offset_of!(Dart_IsolateFlags, snapshot_is_dontneed_safe) - 14usize];
     ["Offset of field: Dart_IsolateFlags::branch_coverage"]
-        [::core::mem::offset_of!(Dart_IsolateFlags, branch_coverage) - 14usize];
+        [::core::mem::offset_of!(Dart_IsolateFlags, branch_coverage) - 15usize];
     ["Offset of field: Dart_IsolateFlags::coverage"]
-        [::core::mem::offset_of!(Dart_IsolateFlags, coverage) - 15usize];
+        [::core::mem::offset_of!(Dart_IsolateFlags, coverage) - 16usize];
     ["Offset of field: Dart_IsolateFlags::dwarf_stack_traces"]
-        [::core::mem::offset_of!(Dart_IsolateFlags, dwarf_stack_traces) - 16usize];
+        [::core::mem::offset_of!(Dart_IsolateFlags, dwarf_stack_traces) - 17usize];
     ["Offset of field: Dart_IsolateFlags::code_comments"]
-        [::core::mem::offset_of!(Dart_IsolateFlags, code_comments) - 17usize];
+        [::core::mem::offset_of!(Dart_IsolateFlags, code_comments) - 18usize];
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -590,7 +597,7 @@ pub const kNativeArgTypePos: _bindgen_ty_1 = _bindgen_ty_1(8);
 pub const kNativeArgTypeSize: _bindgen_ty_1 = _bindgen_ty_1(8);
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of NativeAssetsApi"][::core::mem::size_of::<NativeAssetsApi>() - 80usize];
+    ["Size of NativeAssetsApi"][::core::mem::size_of::<NativeAssetsApi>() - 88usize];
     ["Alignment of NativeAssetsApi"][::core::mem::align_of::<NativeAssetsApi>() - 8usize];
     ["Offset of field: NativeAssetsApi::dlopen_absolute"]
         [::core::mem::offset_of!(NativeAssetsApi, dlopen_absolute) - 0usize];
@@ -610,8 +617,10 @@ const _: () = {
         [::core::mem::offset_of!(NativeAssetsApi, dlopen) - 56usize];
     ["Offset of field: NativeAssetsApi::available_assets"]
         [::core::mem::offset_of!(NativeAssetsApi, available_assets) - 64usize];
-    ["Offset of field: NativeAssetsApi::dlopen_v2"]
-        [::core::mem::offset_of!(NativeAssetsApi, dlopen_v2) - 72usize];
+    ["Offset of field: NativeAssetsApi::contains_asset"]
+        [::core::mem::offset_of!(NativeAssetsApi, contains_asset) - 72usize];
+    ["Offset of field: NativeAssetsApi::dlopen_asset"]
+        [::core::mem::offset_of!(NativeAssetsApi, dlopen_asset) - 80usize];
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1367,7 +1376,7 @@ unsafe extern "C" {
         num_native_fields: isize,
         native_fields: *const isize,
     ) -> Dart_Handle;
-    #[doc = " Invokes a method or function.\n\n The 'target' parameter may be an object, type, or library.  If\n 'target' is an object, then this function will invoke an instance\n method.  If 'target' is a type, then this function will invoke a\n static method.  If 'target' is a library, then this function will\n invoke a top-level function from that library.\n NOTE: This API call cannot be used to invoke methods of a type object.\n\n This function ignores visibility (leading underscores in names).\n\n May generate an unhandled exception error.\n\n \\param target An object, type, or library.\n \\param name The name of the function or method to invoke.\n \\param number_of_arguments Size of the arguments array.\n \\param arguments An array of arguments to the function.\n\n \\return If the function or method is called and completes\n   successfully, then the return value is returned. If an error\n   occurs during execution, then an error handle is returned."]
+    #[doc = " Invokes a method or function.\n\n The 'target' parameter may be an object, type, or library.  If\n 'target' is an object, then this function will invoke an instance\n method.  If 'target' is a type, then this function will invoke a\n static method.  If 'target' is a library, then this function will\n invoke a top-level function declared in that library (but not re-exported).\n NOTE: This API call cannot be used to invoke methods of a type object.\n\n This function ignores visibility (leading underscores in names).\n\n May generate an unhandled exception error.\n\n \\param target An object, type, or library.\n \\param name The name of the function or method to invoke.\n \\param number_of_arguments Size of the arguments array.\n \\param arguments An array of arguments to the function.\n\n \\return If the function or method is called and completes\n   successfully, then the return value is returned. If an error\n   occurs during execution, then an error handle is returned."]
     pub fn Dart_Invoke(
         target: Dart_Handle,
         name: Dart_Handle,

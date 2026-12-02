@@ -129,7 +129,7 @@ impl Vm {
     }
 
     /// `Dart_VersionString()` of the linked VM, e.g.
-    /// `3.13.7 (stable) (...) on "linux_x64"`.
+    /// `3.14.0 (stable) (...) on "linux_x64"`.
     pub fn version_string(&self) -> String {
         // SAFETY: returns a static string; callable once the VM is initialized.
         unsafe { crate::error::cstr(sys::Dart_VersionString()) }
