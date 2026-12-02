@@ -94,9 +94,15 @@ naga = { version = "23", default-features = false }
 # is, and adds the 32-bit float formats `Picture.toImageSync` can ask for. 0.5
 # rather than 0.4.8 for new enum variants and struct fields, none of which
 # fl-engine matches exhaustively or builds by its literal.
-emblema = { version = "0.5.0", default-features = false }
-emblema-hal = "0.5.0"
-emblema-present-drm = "0.5.0"
+# 0.6.0 has what a 3D API over the Vulkan device needs, which Flutter GPU is
+# built on: what the device offers such a caller, and a `gpu` module of
+# buffers, textures, programs, passes and copies. It runs a context at the
+# highest Vulkan version it can. 0.6 rather than 0.5.1 for new struct fields
+# and enum variants, none of which fl-engine builds by its literal or matches
+# exhaustively.
+emblema = { version = "0.6.0", default-features = false }
+emblema-hal = "0.6.0"
+emblema-present-drm = "0.6.0"
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }

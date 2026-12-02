@@ -20,8 +20,9 @@ scanout = ["emblema/drm", "dep:emblema-hal", "dep:emblema-present-drm"]
 [dependencies]
 fl-ui = { workspace = true }
 # Vulkan first (docs/m2-dart-ui.md D4). No window-system feature: offscreen,
-# and a display through `scanout`. The pin is the workspace's.
-emblema = { workspace = true, features = ["vulkan"] }
+# and a display through `scanout`. The pin is the workspace's. `gpu` is the
+# device as Flutter GPU uses it.
+emblema = { workspace = true, features = ["vulkan", "gpu"] }
 # The format types of an output's trait, which the facade does not name.
 emblema-hal = { workspace = true, optional = true }
 # The facade's `drm` is this crate; named for its `gbm` feature alone, which

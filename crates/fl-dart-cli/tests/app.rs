@@ -750,6 +750,91 @@ badge.png: cached
     );
 }
 
+/// `package:flutter_gpu`'s natives resolve, though the library is not
+/// `dart:ui`, and its context answers for the raster thread's device: the
+/// default formats Impeller's Vulkan backend would name, and each format
+/// for what the device does with it. Checked for what holds on any Vulkan
+/// device, lavapipe in CI among them, not for one device's list.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn flutter_gpu_s_context_answers_for_the_device() {
+    let app = build_app("gpu_context");
+    let png = common::out_dir().join("apps/gpu_context.png");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "64x64".as_ref(),
+        "--png".as_ref(),
+        png.as_os_str(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let answer = |key: &str| -> &str {
+        out.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(": "))
+            .unwrap_or_else(|| panic!("no `{key}` line in:\n{out}"))
+    };
+    assert_eq!(answer("color"), "r8g8b8a8UNormInt");
+    let depth_stencil = answer("depthStencil");
+    assert!(
+        ["d24UnormS8Uint", "d32FloatS8UInt"].contains(&depth_stencil),
+        "{depth_stencil}"
+    );
+    let stencil = answer("stencil");
+    assert!(stencil == "s8UInt" || stencil == depth_stencil, "{stencil}");
+    let alignment: u32 = answer("uniformAlignment").parse().unwrap();
+    assert!(alignment.is_power_of_two(), "{alignment}");
+    assert_eq!(answer("offscreenMSAA"), "true");
+    assert_eq!(answer("renderMipmap"), "true");
+    assert_eq!(answer("manualMips"), "true");
+    assert_eq!(answer("anisotropy"), "1");
+    for family in ["bc", "etc2", "astc"] {
+        assert!(["true", "false"].contains(&answer(family)), "{family}");
+    }
+    // Every device samples and draws into eight-bit RGBA; none draws color
+    // into a depth format, or anything into a compressed one; and `unknown`
+    // is no format.
+    let sampled: Vec<&str> = answer("sampled").split(' ').collect();
+    let targets: Vec<&str> = answer("targets").split(' ').collect();
+    for format in ["r8g8b8a8UNormInt", "r8UNormInt"] {
+        assert!(sampled.contains(&format), "{format} not in {sampled:?}");
+    }
+    assert!(targets.contains(&"r8g8b8a8UNormInt"), "{targets:?}");
+    assert!(targets.contains(&depth_stencil), "{targets:?}");
+    assert!(
+        !targets
+            .iter()
+            .any(|t| t.starts_with("bc") || t.starts_with("etc2") || t.starts_with("astc")),
+        "{targets:?}"
+    );
+    assert!(!sampled.contains(&"unknown") && !targets.contains(&"unknown"));
+    // A family is supported when every format of it is sampled.
+    for (family, prefix) in [("bc", "bc"), ("etc2", "etc2")] {
+        let any = sampled.iter().any(|f| f.starts_with(prefix));
+        assert_eq!(answer(family) == "true", any, "{family}: {sampled:?}");
+    }
+    assert_eq!(answer("written"), "0");
+}
+
+/// A run that draws nothing has no device, and the context says so in the
+/// exception `gpu.gpuContext` throws, as the engine does where Flutter GPU
+/// is not enabled. The app goes on without it.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT"]
+fn flutter_gpu_has_no_context_without_a_device() {
+    let app = build_app("gpu_context");
+    let o = common::fl_dart(&["run-app".as_ref(), app.as_os_str(), "64x64".as_ref()]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.starts_with(
+            "context: Exception: Flutter GPU needs a Vulkan device, and this run has none to \
+             draw with.\nframe 1:"
+        ),
+        "{out}"
+    );
+}
+
 /// Stage 3: drawShadow as Impeller draws it, against flutter_tester with
 /// Impeller, both at DPR 3.
 #[test]
@@ -2211,6 +2296,46 @@ fn every_native_matches_its_dart_declaration() {
             None => panic!("{}: not declared by this dart:ui", s.name),
         }
     }
+}
+
+/// The same for `package:flutter_gpu`, whose natives the VM finds in the
+/// process by name alone: a count that differs from the Dart declaration's
+/// is a call with the wrong arguments, with nothing to refuse it. Checked
+/// against the pinned release's library, which these apps are built with.
+/// fl-ui implements 3.50.1's natives, so one that release added is not
+/// declared here, and is listed with that as its reason.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT"]
+fn every_flutter_gpu_native_matches_its_dart_declaration() {
+    // 3.50.1's, which 3.47.8's library does not declare.
+    const ADDED_SINCE_THE_PIN: &[&str] = &["InternalFlutterGpu_Context_GetSupportsTextureArrays"];
+    let flutter = PathBuf::from(std::env::var_os("FLUTTER_ROOT").expect("FLUTTER_ROOT"));
+    let lib = flutter.join("bin/cache/pkg/flutter_gpu/lib/src");
+    let mut declared = std::collections::HashMap::new();
+    for entry in std::fs::read_dir(&lib).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "dart") {
+            let src = std::fs::read_to_string(&path).unwrap();
+            declared.extend(natives_declared(&src));
+        }
+    }
+    assert!(
+        declared.len() > 60,
+        "found only {} in {}",
+        declared.len(),
+        lib.display()
+    );
+    let mut added = Vec::new();
+    for s in fl_ui::gpu::NATIVES {
+        match declared.get(s.name) {
+            Some(n) => assert_eq!(*n, s.args, "{}: Dart declares {n} arguments", s.name),
+            None => added.push(s.name),
+        }
+    }
+    assert_eq!(
+        added, ADDED_SINCE_THE_PIN,
+        "natives the pinned library lacks"
+    );
 }
 
 /// `(symbol, parameter count)` of each `@Native<R Function(...)>(symbol: '...')`.

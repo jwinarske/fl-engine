@@ -4,6 +4,11 @@ Not published, no versions yet.
 
 ## Unreleased
 
+### Flutter GPU
+
+* `package:flutter_gpu`'s natives are found: the library is not `dart:ui` and a compiled program's library takes no resolver, so `fl-dart` exports `InternalFlutterGpu_*` and the VM finds each in the process, as it does in the engine. fl-ui's `gpu` has them, 3.50.1's
+* `gpu.gpuContext` answers for the raster thread's device, described once when it is made and read on the UI thread: the default color, stencil and depth-stencil formats in Impeller's order, the uniform alignment, four-sample targets, each compression family, and each pixel format for what the device does with it, where Impeller says yes to every format that is not compressed. A run with no device throws, saying so. `apps/gpu_context` in the app lane
+* emblema 0.6.0, with its `gpu` module: the device as a 3D API over it needs it, at the highest Vulkan version the loader and the device share
 ### Flutter 3.50.1
 
 * The pin moves from Flutter 3.47.8 and Dart 3.13.7 to Flutter 3.50.1 and Dart 3.14.0, the SDK its engine DEPS names: the VM built from `fa8c1270` and published as `dart-prebuilt-3.14.0`, its headers and the bindings from them, and every lane's Flutter and stock SDK. The kernel format is 141
