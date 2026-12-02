@@ -1,0 +1,922 @@
+// Derived in part from Flutter's lib/gpu/shader_library.cc and
+// impeller/shader_bundle/shader_bundle.fbs, Copyright 2013 The Flutter
+// Authors. Used under the BSD-3-Clause license in LICENSES/LICENSE-flutter.
+
+//! impellerc's shader bundles: the `IPSB` flatbuffer `ShaderLibrary` is
+//! made from, read as `lib/gpu/shader_library.cc` reads it.
+//!
+//! The schema is `shader_bundle.fbs`, format version 2. A bundle is bytes
+//! an application supplies, an asset or a `ByteData`, so every offset is
+//! bounds checked and every count is held to a limit: a malformed one is
+//! refused, never read past its end.
+//!
+//! Nor is it made larger than it is. A flatbuffer's offsets may all point
+//! at one thing, so a vector of four thousand shaders can be one shader
+//! four thousand times, each with a thousand blocks that are one block: a
+//! few kilobytes that read as gigabytes. What is read is held to what the
+//! file could honestly hold (`Budget`): no more tables than its bytes
+//! have room for, and no more bytes copied out of it than twice its own.
+//!
+//! Only the Vulkan stage of each shader is read. It is the one drawn with.
+
+use std::cell::Cell;
+
+use crate::flatbuffer::{Buf, Table};
+
+const IDENTIFIER: &[u8; 4] = b"IPSB";
+/// `ShaderBundleFormatVersion.kVersion`.
+const FORMAT_VERSION: u32 = 2;
+/// `Shader.vulkan`.
+const VULKAN: usize = 5;
+/// `kOptimizedOutBinding`: a uniform the compiler dropped from the stage,
+/// which has no slot.
+const OPTIMIZED_OUT: u64 = u32::MAX as u64;
+
+/// The most shaders a bundle may hold, and the most inputs, blocks,
+/// members and textures a shader may: far past any real one.
+const MAX_SHADERS: usize = 4096;
+const MAX_ENTRIES: usize = 1024;
+
+/// What a bundle of some size may cost to read.
+///
+/// The limits above are each of one vector, and offsets that all point at
+/// one table multiply them. This is of the whole bundle: every table that
+/// is looked at and every byte that is copied out is counted, and a file
+/// that asks for more than it could hold if nothing in it were shared is
+/// malformed.
+struct Budget {
+    tables: Cell<usize>,
+    bytes: Cell<usize>,
+}
+
+impl Budget {
+    fn of(len: usize) -> Self {
+        Self {
+            // A table is four bytes at least: the offset to its vtable.
+            tables: Cell::new(len / 4),
+            // Twice, since a compiler may write a name once and point at it
+            // from each place it is used.
+            bytes: Cell::new(len.saturating_mul(2)),
+        }
+    }
+
+    fn spend(left: &Cell<usize>, n: usize) -> Option<()> {
+        left.set(left.get().checked_sub(n)?);
+        Some(())
+    }
+
+    /// One more table looked at.
+    fn table(&self) -> Option<()> {
+        Self::spend(&self.tables, 1)
+    }
+
+    /// `bytes` copied out, as they are.
+    fn copy(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        Self::spend(&self.bytes, bytes.len())?;
+        Some(bytes.to_vec())
+    }
+
+    /// A string copied out.
+    fn string(&self, table: Table<'_>, field: usize) -> Option<Option<String>> {
+        match table.bytes(field)? {
+            Some(bytes) => Some(Some(String::from_utf8(self.copy(bytes)?).ok()?)),
+            None => Some(None),
+        }
+    }
+}
+/// A SPIR-V module's first word.
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+/// `ShaderStage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+}
+
+/// A vertex input (`ShaderInput`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Input {
+    pub name: String,
+    pub location: u32,
+    /// The bytes one component takes (`SizeOfInputType`).
+    pub component_bytes: u32,
+    /// Whether its components are floats, and not integers.
+    pub float: bool,
+    pub vec_size: u32,
+    pub columns: u32,
+    /// Its offset in a vertex laid out as the stage declares its inputs.
+    pub offset: u32,
+}
+
+impl Input {
+    /// The bytes it takes in a vertex.
+    pub fn bytes(&self) -> u32 {
+        self.component_bytes * self.vec_size * self.columns
+    }
+}
+
+/// A member of a uniform block (`ShaderUniformStructField`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub name: String,
+    pub offset: u32,
+    /// The bytes of the whole member, every element of an array.
+    pub bytes: u32,
+}
+
+/// A uniform block (`ShaderUniformStruct`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub name: String,
+    pub set: u32,
+    pub binding: u32,
+    /// Its size with all its padding.
+    pub bytes: u32,
+    pub members: Vec<Member>,
+}
+
+/// A sampled texture (`ShaderUniformTexture`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sampled {
+    pub name: String,
+    pub set: u32,
+    pub binding: u32,
+}
+
+/// One shader of a bundle: its Vulkan stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shader {
+    pub stage: Stage,
+    pub entrypoint: String,
+    /// A vertex stage's inputs, by location.
+    pub inputs: Vec<Input>,
+    /// Its uniform blocks, in the bundle's order: a block's index here is
+    /// what the Dart side names it by.
+    pub blocks: Vec<Block>,
+    /// Its textures, likewise.
+    pub textures: Vec<Sampled>,
+    /// The module, whole words with SPIR-V's magic first. Nothing more is
+    /// known of it here: the device's side checks it before a driver does.
+    pub spirv: Vec<u8>,
+}
+
+impl Shader {
+    pub fn block(&self, name: &str) -> Option<(usize, &Block)> {
+        self.blocks.iter().enumerate().find(|(_, b)| b.name == name)
+    }
+
+    pub fn texture(&self, name: &str) -> Option<(usize, &Sampled)> {
+        self.textures
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.name == name)
+    }
+}
+
+/// The shaders of a bundle by name, in the bundle's order.
+///
+/// An error is why the bundle as a whole is not one. A shader in it with no
+/// Vulkan stage is left out, as the engine leaves it, and so is one whose
+/// stage is a compute stage, which nothing here runs; one whose stage is
+/// malformed makes the bundle malformed.
+pub fn parse(bytes: &[u8]) -> Result<Vec<(String, Shader)>, String> {
+    if bytes.get(4..8) != Some(IDENTIFIER) {
+        return Err("it is not a shader bundle".into());
+    }
+    let malformed = || "it is malformed".to_owned();
+    let budget = Budget::of(bytes.len());
+    let root = Buf(bytes).root().ok_or_else(malformed)?;
+    let version = root.u32(1).ok_or_else(malformed)?;
+    if version != FORMAT_VERSION {
+        return Err(format!(
+            "its format version is {version}, and {FORMAT_VERSION} is read: it was compiled by \
+             another release's impellerc"
+        ));
+    }
+    let mut shaders = Vec::new();
+    if let Some(tables) = root.tables(0).ok_or_else(malformed)? {
+        for (i, table) in tables.enumerate() {
+            // Of the bundle's entries, whichever of them have a stage here.
+            if i >= MAX_SHADERS {
+                return Err(format!("it has more than {MAX_SHADERS} shaders"));
+            }
+            let table = table.ok_or_else(malformed)?;
+            budget.table().ok_or_else(malformed)?;
+            let name = budget
+                .string(table, 0)
+                .ok_or_else(malformed)?
+                .unwrap_or_default();
+            let Some(backend) = table.table(VULKAN).ok_or_else(malformed)? else {
+                continue;
+            };
+            match shader(backend, &budget) {
+                Some(Some(shader)) => shaders.push((name, shader)),
+                Some(None) => {}
+                None => return Err(format!("its shader `{name}` is malformed")),
+            }
+        }
+    }
+    if shaders.is_empty() {
+        return Err("it has no shader for Vulkan".into());
+    }
+    Ok(shaders)
+}
+
+fn small(v: u64) -> Option<u32> {
+    u32::try_from(v).ok()
+}
+
+/// Up to [`MAX_ENTRIES`] tables of a vector, each read by `f`; `None` if
+/// there are more, one is malformed, or the bundle has no more to spend.
+fn entries<'a, T>(
+    table: Table<'a>,
+    field: usize,
+    budget: &Budget,
+    f: impl Fn(Table<'a>) -> Option<Option<T>>,
+) -> Option<Vec<T>> {
+    let mut out = Vec::new();
+    if let Some(tables) = table.tables(field)? {
+        for (i, t) in tables.enumerate() {
+            if i >= MAX_ENTRIES {
+                return None;
+            }
+            budget.table()?;
+            if let Some(v) = f(t?)? {
+                out.push(v);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Whether no two of `names` are the same. A compiler names each input,
+/// block and texture of a stage once; the engine keeps them by name, so of
+/// two with one name it would keep whichever came last, and which that is
+/// is not something to guess at.
+fn distinct<'a>(names: impl Iterator<Item = &'a str>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    names.into_iter().all(|name| seen.insert(name))
+}
+
+/// The stage `t` holds; `Some(None)` for a compute stage, which is left
+/// out; `None` if it is malformed.
+fn shader(t: Table<'_>, budget: &Budget) -> Option<Option<Shader>> {
+    budget.table()?;
+    let stage = match t.u8(0)? {
+        0 => Stage::Vertex,
+        1 => Stage::Fragment,
+        2 => return Some(None),
+        _ => return None,
+    };
+    let spirv = t.bytes(5)??;
+    let magic = spirv
+        .get(..4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    // The header is five words.
+    if spirv.len() < 20 || spirv.len() % 4 != 0 || magic != Some(SPIRV_MAGIC) {
+        return None;
+    }
+    let mut inputs = if stage == Stage::Vertex {
+        entries(t, 2, budget, |i| Some(Some(input(i, budget)?)))?
+    } else {
+        Vec::new()
+    };
+    // The bundle lists them in no order that means anything.
+    inputs.sort_by_key(|i| i.location);
+    let blocks = entries(t, 3, budget, |b| block(b, budget))?;
+    let textures = entries(t, 4, budget, |u| {
+        if u.u64(1)? == OPTIMIZED_OUT {
+            return Some(None);
+        }
+        Some(Some(Sampled {
+            name: budget.string(u, 0)??,
+            set: small(u.u64(2)?)?,
+            binding: small(u.u64(3)?)?,
+        }))
+    })?;
+    if !distinct(inputs.iter().map(|i| i.name.as_str()))
+        || !distinct(
+            blocks
+                .iter()
+                .map(|b| b.name.as_str())
+                .chain(textures.iter().map(|t| t.name.as_str())),
+        )
+    {
+        return None;
+    }
+    Some(Some(Shader {
+        stage,
+        entrypoint: budget.string(t, 1)?.unwrap_or_default(),
+        inputs,
+        blocks,
+        textures,
+        spirv: budget.copy(spirv)?,
+    }))
+}
+
+fn input(t: Table<'_>, budget: &Budget) -> Option<Input> {
+    // `InputDataType`, by its size in bytes and whether it is a float.
+    let (component_bytes, float) = match t.u32(4)? {
+        0..=2 => (1, false),
+        3 | 4 => (2, false),
+        5 | 6 => (4, false),
+        7 | 8 => (8, false),
+        9 => (4, true),
+        10 => (8, true),
+        _ => return None,
+    };
+    let dimension = |v: u64| small(v).filter(|v| (1..=4).contains(v));
+    Some(Input {
+        name: budget.string(t, 0)??,
+        location: small(t.u64(1)?)?,
+        component_bytes,
+        float,
+        vec_size: dimension(t.u64(6)?)?,
+        columns: dimension(t.u64(7)?)?,
+        offset: small(t.u64(8)?)?,
+    })
+}
+
+fn block(t: Table<'_>, budget: &Budget) -> Option<Option<Block>> {
+    if t.u64(1)? == OPTIMIZED_OUT {
+        return Some(None);
+    }
+    let bytes = small(t.u64(4)?)?;
+    let members = entries(t, 5, budget, |m| {
+        let member = Member {
+            name: budget.string(m, 0)??,
+            offset: small(m.u64(2)?)?,
+            bytes: small(m.u64(4)?)?,
+        };
+        // A member lies inside its block.
+        (member.offset.checked_add(member.bytes)? <= bytes).then_some(Some(member))
+    })?;
+    if !distinct(members.iter().map(|m| m.name.as_str())) {
+        return None;
+    }
+    Some(Some(Block {
+        name: budget.string(t, 0)??,
+        set: small(t.u64(2)?)?,
+        binding: small(t.u64(3)?)?,
+        bytes,
+        members,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn fixture() -> Vec<u8> {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/gpu_shaders/fixture.shaderbundle"
+        ))
+        .unwrap()
+    }
+
+    fn named<'a>(shaders: &'a [(String, Shader)], name: &str) -> &'a Shader {
+        &shaders
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .1
+    }
+
+    /// impellerc's bundle of the three fixture shaders, as the engine would
+    /// read it: each stage, its inputs and where they lie in a vertex, its
+    /// blocks with their std140 offsets, and its textures.
+    #[test]
+    fn a_bundle_is_read_as_impellerc_wrote_it() {
+        let shaders = parse(&fixture()).unwrap();
+        let names: Vec<&str> = shaders.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+
+        let vertex = named(&shaders, "TexturedVertex");
+        assert_eq!(vertex.stage, Stage::Vertex);
+        let inputs: Vec<(&str, u32, u32, u32)> = vertex
+            .inputs
+            .iter()
+            .map(|i| (i.name.as_str(), i.location, i.offset, i.bytes()))
+            .collect();
+        assert_eq!(
+            inputs,
+            [
+                ("position", 0, 0, 12),
+                ("texture_coords", 1, 12, 8),
+                ("color", 2, 20, 16)
+            ]
+        );
+        assert!(vertex.inputs.iter().all(|i| i.float));
+        let (index, frame) = vertex.block("FrameInfo").unwrap();
+        // impellerc's size for it, which is what `UniformSlot.sizeInBytes`
+        // answers with in the engine: more than the 80 bytes its members
+        // end at.
+        assert_eq!((index, frame.bytes), (0, 128));
+        // A vertex stage's bindings count from 0 and a fragment stage's
+        // from 64, so a pipeline's two stages never share one.
+        assert_eq!((frame.set, frame.binding), (0, 0));
+        let members: Vec<(&str, u32, u32)> = frame
+            .members
+            .iter()
+            .map(|m| (m.name.as_str(), m.offset, m.bytes))
+            .collect();
+        assert_eq!(members, [("mvp", 0, 64), ("color", 64, 16)]);
+        assert!(vertex.textures.is_empty());
+
+        let fragment = named(&shaders, "TexturedFragment");
+        assert_eq!(fragment.stage, Stage::Fragment);
+        assert!(
+            fragment.inputs.is_empty(),
+            "a fragment stage's are not kept"
+        );
+        let (_, info) = fragment.block("FragInfo").unwrap();
+        let members: Vec<(&str, u32, u32)> = info
+            .members
+            .iter()
+            .map(|m| (m.name.as_str(), m.offset, m.bytes))
+            .collect();
+        // std140: the float after the vec4, then each vec3 of the array on
+        // a 16-byte boundary.
+        assert_eq!(
+            members,
+            [("tint", 0, 16), ("exposure", 16, 4), ("lights", 32, 32)]
+        );
+        assert_eq!((info.bytes, info.binding), (64, 64));
+        let textures: Vec<&str> = fragment.textures.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(textures, ["base_color", "detail"]);
+        assert_eq!(fragment.texture("detail").unwrap().0, 1);
+        assert!(fragment.block("FrameInfo").is_none());
+        // Each block and texture has a binding of its own in its stage.
+        let mut bindings: Vec<u32> = fragment
+            .blocks
+            .iter()
+            .map(|b| b.binding)
+            .chain(fragment.textures.iter().map(|t| t.binding))
+            .collect();
+        bindings.sort_unstable();
+        bindings.dedup();
+        assert_eq!(bindings, [64, 65, 66]);
+        // The stage is named for its file in the bundle, as a runtime
+        // stage is in its IPLR; the module's own entry point is `main`.
+        assert_eq!(vertex.entrypoint, "textured_vertex_main");
+        assert_eq!(fragment.entrypoint, "textured_fragment_main");
+
+        let unlit = named(&shaders, "UnlitFragment");
+        assert!(unlit.blocks.is_empty() && unlit.textures.is_empty());
+        for (name, shader) in &shaders {
+            assert_eq!(shader.spirv.len() % 4, 0, "{name}");
+            assert!(!shader.entrypoint.is_empty(), "{name}");
+        }
+    }
+
+    /// A flatbuffer written by hand, so that a test decides what every
+    /// field holds and what every offset points at.
+    #[derive(Default)]
+    struct Built {
+        bytes: Vec<u8>,
+        /// Where each thing was put, by the label it was given.
+        at: std::collections::HashMap<&'static str, usize>,
+        /// An offset to fill in: where it is, and what it points at.
+        refs: Vec<(usize, &'static str)>,
+    }
+
+    enum Slot {
+        Absent,
+        Ref(&'static str),
+        U8(u8),
+        U32(u32),
+        U64(u64),
+    }
+    use Slot::{Absent, Ref, U32, U64, U8};
+
+    impl Built {
+        fn new() -> Self {
+            let mut b = Self::default();
+            b.refs.push((0, "root"));
+            b.bytes.extend_from_slice(&[0; 4]);
+            b.bytes.extend_from_slice(IDENTIFIER);
+            b
+        }
+
+        fn table(&mut self, label: &'static str, slots: &[Slot]) {
+            let size = |s: &Slot| match s {
+                Absent => 0,
+                Ref(_) | U32(_) => 4,
+                U8(_) => 1,
+                U64(_) => 8,
+            };
+            let vtable = self.bytes.len();
+            let table_len: usize = 4 + slots.iter().map(size).sum::<usize>();
+            self.bytes
+                .extend_from_slice(&((4 + 2 * slots.len()) as u16).to_le_bytes());
+            self.bytes
+                .extend_from_slice(&(table_len as u16).to_le_bytes());
+            let mut offset = 4u16;
+            for slot in slots {
+                let here = if matches!(slot, Absent) { 0 } else { offset };
+                self.bytes.extend_from_slice(&here.to_le_bytes());
+                offset += size(slot) as u16;
+            }
+            let at = self.bytes.len();
+            self.at.insert(label, at);
+            self.bytes
+                .extend_from_slice(&((at - vtable) as i32).to_le_bytes());
+            for slot in slots {
+                match slot {
+                    Absent => {}
+                    Ref(to) => {
+                        self.refs.push((self.bytes.len(), to));
+                        self.bytes.extend_from_slice(&[0; 4]);
+                    }
+                    U8(v) => self.bytes.push(*v),
+                    U32(v) => self.bytes.extend_from_slice(&v.to_le_bytes()),
+                    U64(v) => self.bytes.extend_from_slice(&v.to_le_bytes()),
+                }
+            }
+        }
+
+        /// A vector of offsets, each to what `to` names.
+        fn vector(&mut self, label: &'static str, to: &[&'static str]) {
+            self.at.insert(label, self.bytes.len());
+            self.bytes
+                .extend_from_slice(&(to.len() as u32).to_le_bytes());
+            for to in to {
+                self.refs.push((self.bytes.len(), to));
+                self.bytes.extend_from_slice(&[0; 4]);
+            }
+        }
+
+        fn blob(&mut self, label: &'static str, bytes: &[u8]) {
+            self.at.insert(label, self.bytes.len());
+            self.bytes
+                .extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            self.bytes.extend_from_slice(bytes);
+            self.bytes.push(0);
+        }
+
+        /// A module that is one: the magic and four more words.
+        fn module(&mut self, label: &'static str) {
+            let mut words = SPIRV_MAGIC.to_le_bytes().to_vec();
+            words.extend_from_slice(&[0; 16]);
+            self.blob(label, &words);
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            for (at, to) in std::mem::take(&mut self.refs) {
+                let offset = (self.at[to] - at) as u32;
+                self.bytes[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+            }
+            self.bytes
+        }
+    }
+
+    /// Every field is read from its own place and at its own width: each
+    /// holds a value no other does, and an input's rows and columns, and a
+    /// block's set and binding, are not each other's.
+    #[test]
+    fn each_field_is_read_from_its_own_place() {
+        let mut b = Built::new();
+        b.table("root", &[Ref("shaders"), U32(FORMAT_VERSION)]);
+        b.vector("shaders", &["shader"]);
+        b.table(
+            "shader",
+            &[Ref("name"), Absent, Absent, Absent, Absent, Ref("stage")],
+        );
+        b.blob("name", b"Named");
+        b.table(
+            "stage",
+            &[
+                U8(0),
+                Ref("entry"),
+                Ref("inputs"),
+                Ref("blocks"),
+                Ref("textures"),
+                Ref("module"),
+            ],
+        );
+        b.blob("entry", b"entry_main");
+        // The second by location, listed first.
+        b.vector("inputs", &["late", "early"]);
+        for (label, name, location) in [("late", "late_name", 9), ("early", "early_name", 2)] {
+            b.table(
+                label,
+                &[
+                    Ref(name),
+                    U64(location),
+                    U64(101),
+                    U64(102),
+                    // kFloat
+                    U32(9),
+                    U64(32),
+                    U64(3),
+                    U64(2),
+                    U64(40 + location),
+                ],
+            );
+        }
+        b.blob("late_name", b"late");
+        b.blob("early_name", b"early");
+        b.vector("blocks", &["block", "dropped"]);
+        b.table(
+            "block",
+            &[
+                Ref("block_name"),
+                U64(5),
+                U64(11),
+                U64(12),
+                U64(96),
+                Ref("members"),
+            ],
+        );
+        b.blob("block_name", b"Block");
+        // One the compiler dropped from the stage: no slot, and not kept.
+        b.table(
+            "dropped",
+            &[
+                Ref("dropped_name"),
+                U64(OPTIMIZED_OUT),
+                U64(0),
+                U64(0),
+                U64(0),
+            ],
+        );
+        b.blob("dropped_name", b"Dropped");
+        b.vector("members", &["member"]);
+        b.table(
+            "member",
+            &[
+                Ref("member_name"),
+                U32(10),
+                U64(48),
+                U64(4),
+                U64(24),
+                U64(6),
+                U64(1),
+                U64(1),
+            ],
+        );
+        b.blob("member_name", b"member");
+        b.vector("textures", &["texture"]);
+        b.table("texture", &[Ref("texture_name"), U64(1), U64(21), U64(22)]);
+        b.blob("texture_name", b"texture");
+        b.module("module");
+
+        let shaders = parse(&b.finish()).unwrap();
+        assert_eq!(shaders.len(), 1);
+        let (name, shader) = &shaders[0];
+        assert_eq!((name.as_str(), shader.stage), ("Named", Stage::Vertex));
+        assert_eq!(shader.entrypoint, "entry_main");
+        assert_eq!(
+            shader.inputs,
+            [
+                Input {
+                    name: "early".into(),
+                    location: 2,
+                    component_bytes: 4,
+                    float: true,
+                    vec_size: 3,
+                    columns: 2,
+                    offset: 42,
+                },
+                Input {
+                    name: "late".into(),
+                    location: 9,
+                    component_bytes: 4,
+                    float: true,
+                    vec_size: 3,
+                    columns: 2,
+                    offset: 49,
+                },
+            ]
+        );
+        assert_eq!(shader.inputs[0].bytes(), 24);
+        assert_eq!(
+            shader.blocks,
+            [Block {
+                name: "Block".into(),
+                set: 11,
+                binding: 12,
+                bytes: 96,
+                members: vec![Member {
+                    name: "member".into(),
+                    offset: 48,
+                    bytes: 24,
+                }],
+            }]
+        );
+        assert_eq!(
+            shader.textures,
+            [Sampled {
+                name: "texture".into(),
+                set: 21,
+                binding: 22,
+            }]
+        );
+    }
+
+    /// One shader with one block of one member, and a vector of 64 offsets
+    /// to that shader, 1024 to that block and 1024 to that member: nine
+    /// kilobytes that read as sixty-four shaders of a million members each.
+    /// It is refused, and soon, for asking more than its bytes could hold.
+    /// Read with each vector's own limit alone, 32 such shaders took a
+    /// gigabyte and four thousand would have taken the process.
+    #[test]
+    fn a_bundle_whose_offsets_all_point_at_one_thing_is_refused() {
+        let mut b = Built::new();
+        b.table("root", &[Ref("shaders"), U32(FORMAT_VERSION)]);
+        b.vector("shaders", &["shader"; 64]);
+        b.table(
+            "shader",
+            &[Ref("name"), Absent, Absent, Absent, Absent, Ref("stage")],
+        );
+        b.table(
+            "stage",
+            &[U8(1), Absent, Absent, Ref("blocks"), Absent, Ref("module")],
+        );
+        b.vector("blocks", &["block"; 1024]);
+        b.table(
+            "block",
+            &[Ref("name"), U64(0), U64(0), U64(0), U64(16), Ref("members")],
+        );
+        b.vector("members", &["member"; 1024]);
+        b.table("member", &[Ref("name"), U32(10), U64(0), U64(4), U64(4)]);
+        b.blob("name", b"n");
+        b.module("module");
+        let bytes = b.finish();
+        assert!(bytes.len() < 10_000, "{}", bytes.len());
+        let started = std::time::Instant::now();
+        let why = parse(&bytes).unwrap_err();
+        assert!(why.contains("malformed"), "{why}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The same shader named by many entries is one module copied for each,
+    /// and that too is held to what the file could hold.
+    #[test]
+    fn one_module_is_not_copied_for_every_entry_that_names_it() {
+        let mut b = Built::new();
+        b.table("root", &[Ref("shaders"), U32(FORMAT_VERSION)]);
+        b.vector("shaders", &["shader"; 4096]);
+        b.table(
+            "shader",
+            &[Ref("name"), Absent, Absent, Absent, Absent, Ref("stage")],
+        );
+        b.table(
+            "stage",
+            &[U8(1), Absent, Absent, Absent, Absent, Ref("module")],
+        );
+        b.blob("name", b"n");
+        // A megabyte of module.
+        let mut words = SPIRV_MAGIC.to_le_bytes().to_vec();
+        words.resize(1 << 20, 0);
+        b.blob("module", &words);
+        let bytes = b.finish();
+        let why = parse(&bytes).unwrap_err();
+        assert!(why.contains("malformed"), "{why}");
+    }
+
+    /// More entries than a bundle may have is said, and it is the entries
+    /// that are counted: ones with no stage to read count too, where
+    /// counting the shaders read would have let a bundle past its limit
+    /// with whatever followed dropped unsaid.
+    #[test]
+    fn more_shaders_than_a_bundle_may_have_is_refused() {
+        let mut b = Built::new();
+        b.table("root", &[Ref("shaders"), U32(FORMAT_VERSION)]);
+        b.vector("shaders", &["shader"; MAX_SHADERS + 1]);
+        b.table("shader", &[Absent]);
+        let why = parse(&b.finish()).unwrap_err();
+        assert!(why.contains("more than 4096 shaders"), "{why}");
+
+        // At the limit, with nothing for Vulkan in any of them.
+        let mut b = Built::new();
+        b.table("root", &[Ref("shaders"), U32(FORMAT_VERSION)]);
+        b.vector("shaders", &["shader"; MAX_SHADERS]);
+        b.table("shader", &[Absent]);
+        assert_eq!(
+            parse(&b.finish()).unwrap_err(),
+            "it has no shader for Vulkan"
+        );
+    }
+
+    /// A compute stage is left out and the bundle read without it; a stage
+    /// that is none of the three, a module that is no SPIR-V, and two
+    /// blocks of one name each make their shader, and the bundle,
+    /// malformed.
+    #[test]
+    fn a_stage_that_is_not_drawn_with_is_left_out_and_a_bad_one_refused() {
+        let bundle = |stage: u8, module: &[u8], blocks: &[&'static str]| {
+            let mut b = Built::new();
+            b.table("root", &[Ref("shaders"), U32(FORMAT_VERSION)]);
+            b.vector("shaders", &["good", "other"]);
+            b.table(
+                "good",
+                &[
+                    Ref("good_name"),
+                    Absent,
+                    Absent,
+                    Absent,
+                    Absent,
+                    Ref("good_stage"),
+                ],
+            );
+            b.blob("good_name", b"Good");
+            b.table(
+                "good_stage",
+                &[U8(1), Absent, Absent, Absent, Absent, Ref("good_module")],
+            );
+            b.module("good_module");
+            b.table(
+                "other",
+                &[
+                    Ref("other_name"),
+                    Absent,
+                    Absent,
+                    Absent,
+                    Absent,
+                    Ref("other_stage"),
+                ],
+            );
+            b.blob("other_name", b"Other");
+            b.table(
+                "other_stage",
+                &[
+                    U8(stage),
+                    Absent,
+                    Absent,
+                    Ref("blocks"),
+                    Absent,
+                    Ref("module"),
+                ],
+            );
+            b.vector("blocks", blocks);
+            for label in ["a", "b"] {
+                b.table(label, &[Ref("block_name"), U64(0), U64(0), U64(0), U64(16)]);
+            }
+            b.blob("block_name", b"Block");
+            b.blob("module", module);
+            parse(&b.finish())
+        };
+        let mut spirv = SPIRV_MAGIC.to_le_bytes().to_vec();
+        spirv.extend_from_slice(&[0; 16]);
+
+        let both = bundle(1, &spirv, &["a"]).unwrap();
+        assert_eq!(both.len(), 2);
+        let without = bundle(2, &spirv, &["a"]).unwrap();
+        let names: Vec<&str> = without.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Good"], "the compute stage is left out");
+
+        for (what, bad) in [
+            ("a stage that is none", bundle(3, &spirv, &["a"])),
+            ("a module that is no SPIR-V", bundle(1, &[0; 20], &["a"])),
+            ("a module cut short", bundle(1, &spirv[..16], &["a"])),
+            ("two blocks of one name", bundle(1, &spirv, &["a", "b"])),
+        ] {
+            let why = bad.unwrap_err();
+            assert!(why.contains("`Other` is malformed"), "{what}: {why}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_bundle_says_why() {
+        assert_eq!(parse(b"").unwrap_err(), "it is not a shader bundle");
+        assert_eq!(
+            parse(b"\x10\0\0\0IPLR\0\0\0\0").unwrap_err(),
+            "it is not a shader bundle"
+        );
+        let mut other = fixture();
+        // The version is the root table's second field; find it by value.
+        let root = u32::from_le_bytes(other[..4].try_into().unwrap()) as usize;
+        let at = (root..other.len() - 4)
+            .find(|&i| other[i..i + 4] == FORMAT_VERSION.to_le_bytes())
+            .unwrap();
+        other[at] = 3;
+        let why = parse(&other).unwrap_err();
+        assert!(why.contains("format version is 3"), "{why}");
+    }
+
+    /// A bundle cut short anywhere, or with any one bit flipped, is read or
+    /// refused, and neither panics nor reads past its end: the bytes are
+    /// an application's. What this can show is a panic, and nothing else.
+    #[test]
+    fn every_truncation_and_bit_flip_fails_cleanly() {
+        let bytes = fixture();
+        for len in 0..bytes.len() {
+            let _ = parse(&bytes[..len]);
+        }
+        let mut flipped = bytes.clone();
+        for i in 0..bytes.len() {
+            for bit in 0..8 {
+                flipped[i] ^= 1 << bit;
+                let _ = parse(&flipped);
+                flipped[i] ^= 1 << bit;
+            }
+        }
+    }
+}

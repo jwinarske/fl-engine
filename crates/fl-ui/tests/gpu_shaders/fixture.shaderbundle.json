@@ -1,0 +1,5 @@
+{
+  "TexturedVertex": {"type": "vertex", "file": "textured.vert"},
+  "TexturedFragment": {"type": "fragment", "file": "textured.frag"},
+  "UnlitFragment": {"type": "fragment", "file": "unlit.frag"}
+}

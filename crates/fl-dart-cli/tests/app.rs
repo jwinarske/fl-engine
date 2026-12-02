@@ -1026,6 +1026,61 @@ fn flutter_gpu_s_textures_go_with_the_app() {
     assert!(!err.contains("fl-raster: Flutter GPU"), "{err}");
 }
 
+/// A Flutter GPU shader bundle, impellerc's of three shaders: what its
+/// shaders say of their uniforms is what the stock engine says of the same
+/// bundle, line for line (`apps/gpu_shaders/test/reflection.txt`): each
+/// block's size and its members' offsets, null for a uniform or a member
+/// that is not there, a shader found once and the same object after, and
+/// dirty until a pipeline is made of it; then another bundle read into the
+/// same library, whose shader objects and slots held from before answer
+/// for the new shaders. Then fl-engine's own: the bundle from an asset, and
+/// what is not a bundle refused with the engine's words and why, the
+/// library left with every shader it had.
+///
+/// Nothing here makes a shader clean, since nothing makes a pipeline: that
+/// one stays clean when its bundle is read again unchanged is fl-ui's unit
+/// test alone to show.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn flutter_gpu_reads_a_shader_bundle_as_the_stock_engine_does() {
+    let app = build_app("gpu_shaders");
+    let png = common::out_dir().join("apps/gpu_shaders.png");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "64x64".as_ref(),
+        "--png".as_ref(),
+        png.as_os_str(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let (log, _frames) = out.split_once("frame 1:").unwrap_or((&out, ""));
+    let (shared, own) = log
+        .split_once("--\n")
+        .unwrap_or_else(|| panic!("no `--` in:\n{log}"));
+    let stock =
+        std::fs::read_to_string(repo().join("apps/gpu_shaders/test/reflection.txt")).unwrap();
+    assert_eq!(shared, stock, "against the stock engine");
+    assert_eq!(
+        own,
+        "\
+from the asset FragInfo: 64 bytes lights@32
+the same library twice: true
+no asset: Exception: Failed to initialize ShaderLibrary: Asset 'assets/none.shaderbundle' not \
+         found.
+not a bundle: Exception: Failed to initialize ShaderLibrary: Failed to parse the shader bundle \
+         bytes. The bytes must be a shader bundle compiled by a compatible impellerc. (it is not \
+         a shader bundle)
+cut short: Exception: Failed to initialize ShaderLibrary: Failed to parse the shader bundle \
+         bytes. The bytes must be a shader bundle compiled by a compatible impellerc. (it is \
+         malformed)
+reread with what is not one: Shader bundle could not be parsed. (it is not a shader bundle)
+after FragInfo: 64 bytes
+after, a shader not asked for before: true
+"
+    );
+}
+
 /// A run that draws nothing has no device, and the context says so in the
 /// exception `gpu.gpuContext` throws, as the engine does where Flutter GPU
 /// is not enabled. The app goes on without it.
