@@ -4,7 +4,7 @@
 // The natives are named as the engine exports them.
 #![allow(non_snake_case)]
 
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
@@ -105,15 +105,20 @@ unsafe fn make(
 }
 
 /// `Bool Function(Handle, Pointer<Void>, Int, Int)`.
+///
+/// Dart's `Int` is C's `int`, 32 bits: taken as one, since the rest of the
+/// register or stack slot it arrives in is whatever was there before.
 #[no_mangle]
 pub extern "C" fn InternalFlutterGpu_DeviceBuffer_Initialize(
     wrapper: sys::Dart_Handle,
     context: *mut c_void,
-    storage_mode: i64,
-    size_in_bytes: i64,
+    storage_mode: c_int,
+    size_in_bytes: c_int,
 ) -> bool {
     guard(false, || {
-        let Some((host_visible, size)) = describes_a_buffer(storage_mode, size_in_bytes) else {
+        let Some((host_visible, size)) =
+            describes_a_buffer(i64::from(storage_mode), i64::from(size_in_bytes))
+        else {
             return false;
         };
         // SAFETY: a Handle-parameter native, with the VM's pointer for the
@@ -155,7 +160,7 @@ pub extern "C" fn InternalFlutterGpu_DeviceBuffer_InitializeWithHostData(
 pub extern "C" fn InternalFlutterGpu_DeviceBuffer_Overwrite(
     buffer: *mut c_void,
     source_byte_data: sys::Dart_Handle,
-    destination_offset_in_bytes: i64,
+    destination_offset_in_bytes: c_int,
 ) -> bool {
     guard(false, || {
         // SAFETY: `buffer` is the VM's pointer for the receiver.
@@ -171,7 +176,7 @@ pub extern "C" fn InternalFlutterGpu_DeviceBuffer_Overwrite(
         let Some(bytes) = (unsafe { args::bytes(source_byte_data) }) else {
             return false;
         };
-        let Some(offset) = inside(size, destination_offset_in_bytes, bytes.len()) else {
+        let Some(offset) = inside(size, i64::from(destination_offset_in_bytes), bytes.len()) else {
             return false;
         };
         if bytes.is_empty() {
@@ -186,8 +191,8 @@ pub extern "C" fn InternalFlutterGpu_DeviceBuffer_Overwrite(
 #[no_mangle]
 pub extern "C" fn InternalFlutterGpu_DeviceBuffer_Flush(
     _buffer: *mut c_void,
-    _offset_in_bytes: i64,
-    _size_in_bytes: i64,
+    _offset_in_bytes: c_int,
+    _size_in_bytes: c_int,
 ) {
 }
 

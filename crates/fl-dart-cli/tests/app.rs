@@ -885,6 +885,7 @@ flush: done
 0 bytes: Exception: DeviceBuffer creation failed
 257 MiB: Exception: DeviceBuffer creation failed
 16 MiB buffers before one is refused: 3 (Exception: DeviceBuffer creation failed)
+200 writes of a megabyte: 200 sent
 hostBuffer: 24 bytes at 0
 another isolate: Exception: Flutter GPU is used from the root isolate, and this is another: \
          what it made would reach the device out of order with what the root isolate makes.
@@ -920,6 +921,10 @@ fn flutter_gpu_s_buffers_go_with_the_app() {
         .unwrap_or_else(|| panic!("no report in:\n{out}"));
     assert!(line.contains(" gpu_buffers=0 "), "{line}");
     assert!(line.contains(" gpu_buffer_kb=0 "), "{line}");
+    // Nothing still waits to be carried out, and nothing is still counted
+    // as someone's: 200 MiB went through the queue each run.
+    assert!(line.contains(" gpu_queued_kb=0 "), "{line}");
+    assert!(line.contains(" gpu_live=0 "), "{line}");
     // Each run was refused its fourth 16 MiB buffer and none its third: the
     // budget one run took was there for the next.
     let err = String::from_utf8_lossy(&o.stderr);
@@ -929,6 +934,95 @@ fn flutter_gpu_s_buffers_go_with_the_app() {
         3,
         "{err}"
     );
+}
+
+/// Flutter GPU's textures, each call's answer: the default, a chain and a
+/// cube, each written a level and a face at a time and refused a level or a
+/// face it has not got; attachments of four samples and of depth and
+/// stencil; one asked to be transient and sampled, which is made and keeps
+/// its contents; and no texture of no size, past the device's, written by a
+/// shader, of four samples that is not a target, of no format, or past what
+/// they may hold together. The library refuses some of these itself, and
+/// what it says is cut to its first sixty characters.
+///
+/// The arguments are thirteen, so most arrive on the stack: each is Dart's
+/// `Int`, C's `int`, and read as 64 bits they were whatever the stack held.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn flutter_gpu_makes_writes_and_refuses_textures() {
+    let app = build_app("gpu_textures");
+    let png = common::out_dir().join("apps/gpu_textures.png");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "64x64".as_ref(),
+        "--png".as_ref(),
+        png.as_os_str(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let (log, _frames) = out.split_once("frame 1:").unwrap_or((&out, ""));
+    assert_eq!(
+        log,
+        "\
+default: true 64x32 r8g8b8a8UNormInt
+write: written
+write short: Exception: The length of sourceBytes (bytes: 8191) must exac...
+write level 1 of 1: Exception: mipLevel (1) must be in the range [0, 0] for this...
+chain: true 5 levels
+write level 4: written
+cube: true 6 faces
+write face 5: written
+write face 6: Exception: slice (6) must be in the range [0, 5] for texture...
+four samples: made
+depth and stencil: true
+transient and sampled: made
+transient, no target: Exception: Texture creation failed
+0 wide: Exception: Texture creation failed
+65536 wide: Exception: Texture creation failed
+shader write: Exception: Texture creation failed
+four samples, no target: Exception: Texture creation failed
+unknown format: Exception: Texture creation failed
+64 MiB textures before one is refused: 7 (Exception: Texture creation failed)
+"
+    );
+    // The device was asked for nothing it refused.
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!err.contains("fl-raster: Flutter GPU"), "{err}");
+}
+
+/// What an app's textures held is given back with the app, as its buffers
+/// are: run and ended three times in one process, nothing of Flutter GPU's
+/// is left on the device or against the budget, and each run is refused
+/// its eighth 64 MiB texture and none before it.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn flutter_gpu_s_textures_go_with_the_app() {
+    let app = build_app("gpu_textures");
+    let o = common::fl_dart(&[
+        "app-cycle".as_ref(),
+        app.as_os_str(),
+        "3".as_ref(),
+        "64x64".as_ref(),
+        "--png".as_ref(),
+        "/dev/null".as_ref(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("cycles=3 "))
+        .unwrap_or_else(|| panic!("no report in:\n{out}"));
+    assert!(line.contains(" gpu_textures=0 "), "{line}");
+    assert!(line.contains(" gpu_texture_kb=0 "), "{line}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(
+        err.matches("is past what Flutter GPU's textures may hold")
+            .count(),
+        3,
+        "{err}"
+    );
+    assert!(!err.contains("fl-raster: Flutter GPU"), "{err}");
 }
 
 /// A run that draws nothing has no device, and the context says so in the

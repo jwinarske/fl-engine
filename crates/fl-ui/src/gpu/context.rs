@@ -3,7 +3,7 @@
 // The natives are named as the engine exports them.
 #![allow(non_snake_case)]
 
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::sync::Arc;
 
 use fl_dart_ffi::{args, guard, peer, sys};
@@ -55,6 +55,11 @@ pub struct GpuDevice {
     /// that would take them past it is refused when it is made, where the
     /// device would be asked for memory it may not have.
     pub buffer_budget: u64,
+    /// The same for its textures, each counted at what it takes on the
+    /// device: every level, slice and sample.
+    pub texture_budget: u64,
+    /// The longest side a texture may have.
+    pub max_texture_size: u32,
 }
 
 impl GpuDevice {
@@ -133,8 +138,16 @@ unsafe fn with<R>(raw: *mut c_void, default: R, f: impl FnOnce(&GpuDevice) -> R)
     unsafe { peer::with::<Context, R>(raw, |c| f(&c.0)) }.unwrap_or(default)
 }
 
-fn index(format: usize) -> i64 {
-    i64::try_from(format).unwrap_or(0)
+/// A format's index as the native returns it. Dart's `Int` is C's `int`,
+/// in a native's result as in its parameters: 32 bits, whose upper half of
+/// a register or a stack slot is whatever was there.
+fn index(format: usize) -> c_int {
+    c_int::try_from(format).unwrap_or(0)
+}
+
+/// A count as the native returns it, held to what an `int` has.
+fn count(n: u32) -> c_int {
+    c_int::try_from(n).unwrap_or(c_int::MAX)
 }
 
 /// `Handle Function(Handle)`: null, or why there is no context.
@@ -174,7 +187,7 @@ unsafe fn string(msg: &str) -> sys::Dart_Handle {
 
 /// `Int Function(Pointer<Void>)`.
 #[no_mangle]
-pub extern "C" fn InternalFlutterGpu_Context_GetDefaultColorFormat(raw: *mut c_void) -> i64 {
+pub extern "C" fn InternalFlutterGpu_Context_GetDefaultColorFormat(raw: *mut c_void) -> c_int {
     // SAFETY: `raw` is the VM's pointer for the `GpuContext` argument.
     guard(0, || unsafe {
         with(raw, 0, |d| index(d.default_color_format()))
@@ -183,7 +196,7 @@ pub extern "C" fn InternalFlutterGpu_Context_GetDefaultColorFormat(raw: *mut c_v
 
 /// `Int Function(Pointer<Void>)`.
 #[no_mangle]
-pub extern "C" fn InternalFlutterGpu_Context_GetDefaultStencilFormat(raw: *mut c_void) -> i64 {
+pub extern "C" fn InternalFlutterGpu_Context_GetDefaultStencilFormat(raw: *mut c_void) -> c_int {
     // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
     guard(0, || unsafe {
         with(raw, 0, |d| index(d.default_stencil_format()))
@@ -192,7 +205,9 @@ pub extern "C" fn InternalFlutterGpu_Context_GetDefaultStencilFormat(raw: *mut c
 
 /// `Int Function(Pointer<Void>)`.
 #[no_mangle]
-pub extern "C" fn InternalFlutterGpu_Context_GetDefaultDepthStencilFormat(raw: *mut c_void) -> i64 {
+pub extern "C" fn InternalFlutterGpu_Context_GetDefaultDepthStencilFormat(
+    raw: *mut c_void,
+) -> c_int {
     // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
     guard(0, || unsafe {
         with(raw, 0, |d| index(d.default_depth_stencil_format()))
@@ -203,10 +218,10 @@ pub extern "C" fn InternalFlutterGpu_Context_GetDefaultDepthStencilFormat(raw: *
 #[no_mangle]
 pub extern "C" fn InternalFlutterGpu_Context_GetMinimumUniformByteAlignment(
     raw: *mut c_void,
-) -> i64 {
+) -> c_int {
     // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
     guard(1, || unsafe {
-        with(raw, 1, |d| i64::from(d.minimum_uniform_byte_alignment))
+        with(raw, 1, |d| count(d.minimum_uniform_byte_alignment))
     })
 }
 
@@ -245,10 +260,10 @@ pub extern "C" fn InternalFlutterGpu_Context_GetSupportsTextureArrays(raw: *mut 
 
 /// `Int Function(Pointer<Void>)`.
 #[no_mangle]
-pub extern "C" fn InternalFlutterGpu_Context_GetMaxSamplerAnisotropy(raw: *mut c_void) -> i64 {
+pub extern "C" fn InternalFlutterGpu_Context_GetMaxSamplerAnisotropy(raw: *mut c_void) -> c_int {
     // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
     guard(1, || unsafe {
-        with(raw, 1, |d| i64::from(d.max_sampler_anisotropy.max(1)))
+        with(raw, 1, |d| count(d.max_sampler_anisotropy.max(1)))
     })
 }
 
@@ -256,7 +271,7 @@ pub extern "C" fn InternalFlutterGpu_Context_GetMaxSamplerAnisotropy(raw: *mut c
 #[no_mangle]
 pub extern "C" fn InternalFlutterGpu_Context_SupportsTextureCompression(
     raw: *mut c_void,
-    family: i64,
+    family: c_int,
 ) -> bool {
     // SAFETY: as `InternalFlutterGpu_Context_GetDefaultColorFormat`.
     guard(false, || unsafe {
@@ -273,7 +288,7 @@ pub extern "C" fn InternalFlutterGpu_Context_SupportsTextureCompression(
 #[no_mangle]
 pub extern "C" fn InternalFlutterGpu_Context_SupportsTextureFormat(
     raw: *mut c_void,
-    format: i64,
+    format: c_int,
     render_target: bool,
     shader_read: bool,
     shader_write: bool,
@@ -308,6 +323,8 @@ mod tests {
             texture_arrays: false,
             max_sampler_anisotropy: 1,
             buffer_budget: 1 << 20,
+            texture_budget: 1 << 20,
+            max_texture_size: 4096,
         }
     }
 

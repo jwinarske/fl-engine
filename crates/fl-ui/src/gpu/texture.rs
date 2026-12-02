@@ -1,0 +1,599 @@
+//! `Texture`: an image on the device, for a shader to sample and a pass to
+//! draw into.
+
+// The natives are named as the engine exports them.
+#![allow(non_snake_case)]
+
+use std::ffi::{c_int, c_void};
+
+use fl_dart_ffi::{args, guard, peer, sys};
+
+use super::format::{self, Layout};
+use super::{Command, GpuDevice};
+
+/// Where a texture's memory is, at `StorageMode`'s index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Storage {
+    /// Mapped by the host.
+    HostVisible,
+    /// The device's alone.
+    DevicePrivate,
+    /// The device's, for the length of a pass: an attachment nothing reads
+    /// afterwards.
+    DeviceTransient,
+}
+
+/// What a texture is, at `TextureType`'s index. Its fourth value,
+/// `textureExternalOES`, is OpenGL ES's and no texture here, and its fifth,
+/// `texture2DArray`, waits on a device that says it has arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Texture2D,
+    Texture2DMultisample,
+    /// Six square faces.
+    Cube,
+}
+
+/// A texture as the application described it, every part of it checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureSpec {
+    pub storage: Storage,
+    /// `PixelFormat`'s index, never 0.
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    /// 1, or 4 for [`Kind::Texture2DMultisample`].
+    pub samples: u32,
+    pub kind: Kind,
+    pub render_target: bool,
+    pub shader_read: bool,
+    pub mip_levels: u32,
+}
+
+impl TextureSpec {
+    /// How many slices a level has: a cube's six faces, or one.
+    pub fn slices(&self) -> u32 {
+        match self.kind {
+            Kind::Cube => 6,
+            _ => 1,
+        }
+    }
+
+    /// The size of `level`, each side halved a level and never below one.
+    fn level_extent(&self, level: u32) -> (u32, u32) {
+        (
+            self.width.checked_shr(level).unwrap_or(0).max(1),
+            self.height.checked_shr(level).unwrap_or(0).max(1),
+        )
+    }
+
+    /// The bytes it takes on the device: every level of every slice, each
+    /// sample of them.
+    fn held(&self, layout: Layout) -> u64 {
+        let levels: u64 = (0..self.mip_levels)
+            .map(|level| {
+                let (w, h) = self.level_extent(level);
+                layout.level_held(w, h)
+            })
+            .sum();
+        levels
+            .saturating_mul(u64::from(self.slices()))
+            .saturating_mul(u64::from(self.samples))
+    }
+}
+
+/// How many levels a texture of this size has at most: down to one texel
+/// on its longer side.
+fn full_mip_count(width: u32, height: u32) -> u32 {
+    u32::BITS - width.max(height).leading_zeros()
+}
+
+/// The arguments of `Texture_Initialize` after the wrapper and the context.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    storage_mode: i64,
+    format: i64,
+    width: i64,
+    height: i64,
+    sample_count: i64,
+    texture_type: i64,
+    render_target: bool,
+    shader_read: bool,
+    shader_write: bool,
+    mip_level_count: i64,
+    layer_count: i64,
+}
+
+/// The texture `asked` describes, if `device` makes one like it, with the
+/// format's layout.
+///
+/// Everything the device would refuse for the shape of what is asked is
+/// refused here, where the refusal is the call's answer. What is left for
+/// the device is what only it knows: whether it has the memory.
+fn describe(device: &GpuDevice, asked: &Asked) -> Option<(TextureSpec, Layout)> {
+    let storage = match asked.storage_mode {
+        0 => Storage::HostVisible,
+        1 => Storage::DevicePrivate,
+        // A transient texture's contents do not outlive its pass, so one a
+        // shader is to read is not transient, whatever was asked: the
+        // engine makes it, and `createTexture` says a shader reads a
+        // texture unless told it does not. It keeps its contents here.
+        2 if asked.shader_read => Storage::DevicePrivate,
+        2 => Storage::DeviceTransient,
+        _ => return None,
+    };
+    let kind = match asked.texture_type {
+        0 => Kind::Texture2D,
+        1 => Kind::Texture2DMultisample,
+        2 => Kind::Cube,
+        _ => return None,
+    };
+    let format = usize::try_from(asked.format).ok()?;
+    let layout = format::layout(format)?;
+    let uses = device.formats.get(format)?;
+    let side = |v: i64| {
+        u32::try_from(v)
+            .ok()
+            .filter(|v| (1..=device.max_texture_size).contains(v))
+    };
+    let (width, height) = (side(asked.width)?, side(asked.height)?);
+    let mip_levels = u32::try_from(asked.mip_level_count)
+        .ok()
+        .filter(|n| (1..=full_mip_count(width, height)).contains(n))?;
+    // An array is a type this does not make yet, so every texture has one
+    // layer.
+    if asked.layer_count != 1 {
+        return None;
+    }
+    // Nothing here lets a shader write a texture.
+    if asked.shader_write {
+        return None;
+    }
+    let samples = match (kind, asked.sample_count) {
+        (Kind::Texture2DMultisample, 4) => {
+            if !device.offscreen_msaa
+                || mip_levels != 1
+                || !asked.render_target
+                || layout.compressed()
+            {
+                return None;
+            }
+            4
+        }
+        (Kind::Texture2DMultisample, _) | (_, 4) => return None,
+        (_, 1) => 1,
+        _ => return None,
+    };
+    if kind == Kind::Cube && width != height {
+        return None;
+    }
+    if layout.compressed() {
+        // Sampled, and nothing else; and whole blocks, as the library asks.
+        if asked.render_target
+            || !asked.shader_read
+            || asked.storage_mode == 2
+            || width % layout.block != 0
+            || height % layout.block != 0
+        {
+            return None;
+        }
+    }
+    // A transient one is an attachment, and nothing else.
+    if asked.storage_mode == 2 && !asked.render_target {
+        return None;
+    }
+    if (asked.shader_read && !uses.sampled) || (asked.render_target && !uses.render_target) {
+        return None;
+    }
+    // A use, or a format that is written and copied: a texture of neither
+    // is one nothing could do anything with.
+    if !asked.shader_read && !asked.render_target && layout.bytes.is_none() {
+        return None;
+    }
+    Some((
+        TextureSpec {
+            storage,
+            format: u32::try_from(format).ok()?,
+            width,
+            height,
+            samples,
+            kind,
+            render_target: asked.render_target,
+            shader_read: asked.shader_read,
+            mip_levels,
+        },
+        layout,
+    ))
+}
+
+/// A texture's peer.
+struct Texture {
+    id: u64,
+    spec: TextureSpec,
+    layout: Layout,
+    held: u64,
+}
+
+impl Drop for Texture {
+    /// The object was collected, or never finished being made.
+    fn drop(&mut self) {
+        super::send(Command::DestroyTexture { id: self.id });
+        super::forget(self.id);
+        super::release_texture(self.held);
+    }
+}
+
+/// The bytes a write of `level` and `slice` takes, if the texture has
+/// them and is one an application writes.
+fn write_size(spec: &TextureSpec, layout: Layout, level: i64, slice: i64) -> Option<u64> {
+    let level = u32::try_from(level).ok().filter(|l| *l < spec.mip_levels)?;
+    u32::try_from(slice).ok().filter(|s| *s < spec.slices())?;
+    // A multisampled texture is resolved from, and a transient one has no
+    // contents between passes.
+    if spec.samples != 1 || spec.storage == Storage::DeviceTransient {
+        return None;
+    }
+    let (width, height) = spec.level_extent(level);
+    layout.level_bytes(width, height)
+}
+
+/// `Bool Function(Handle, Pointer<Void>, Int, Int, Int, Int, Int, Int, Bool,
+/// Bool, Bool, Int, Int)`.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn InternalFlutterGpu_Texture_Initialize(
+    wrapper: sys::Dart_Handle,
+    context: *mut c_void,
+    storage_mode: c_int,
+    format: c_int,
+    width: c_int,
+    height: c_int,
+    sample_count: c_int,
+    texture_type: c_int,
+    enable_render_target_usage: bool,
+    enable_shader_read_usage: bool,
+    enable_shader_write_usage: bool,
+    mip_level_count: c_int,
+    layer_count: c_int,
+) -> bool {
+    guard(false, || {
+        // SAFETY: `context` is the VM's pointer for the `GpuContext`.
+        let Some(device) = (unsafe { super::context::device_of(context) }) else {
+            return false;
+        };
+        let asked = Asked {
+            storage_mode: i64::from(storage_mode),
+            format: i64::from(format),
+            width: i64::from(width),
+            height: i64::from(height),
+            sample_count: i64::from(sample_count),
+            texture_type: i64::from(texture_type),
+            render_target: enable_render_target_usage,
+            shader_read: enable_shader_read_usage,
+            shader_write: enable_shader_write_usage,
+            mip_level_count: i64::from(mip_level_count),
+            layer_count: i64::from(layer_count),
+        };
+        let Some((spec, layout)) = describe(&device, &asked) else {
+            return false;
+        };
+        let held = spec.held(layout);
+        if !super::hold_texture(held, device.texture_budget) {
+            eprintln!(
+                "fl-ui: a {}x{} texture of {held} bytes is past what Flutter GPU's textures may \
+                 hold, {} bytes",
+                spec.width, spec.height, device.texture_budget
+            );
+            return false;
+        }
+        let texture = Texture {
+            id: super::new_id(),
+            spec,
+            layout,
+            held,
+        };
+        let id = texture.id;
+        let external = usize::try_from(held).unwrap_or(usize::MAX);
+        // SAFETY: a Handle-parameter native. A peer not attached is
+        // dropped, which gives the budget back.
+        if let Err(e) = unsafe { peer::attach(wrapper, texture, external) } {
+            eprintln!("fl-ui: Texture: {e}");
+            return false;
+        }
+        super::send(Command::CreateTexture { id, spec })
+    })
+}
+
+/// `Bool Function(Pointer<Void>, Pointer<Void>, Handle, Int, Int)`: one
+/// level of one slice, whole.
+///
+/// The engine submits the copy here and now. This sends the bytes after
+/// whatever was sent before them.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Texture_Overwrite(
+    texture: *mut c_void,
+    _context: *mut c_void,
+    source_byte_data: sys::Dart_Handle,
+    mip_level: c_int,
+    slice: c_int,
+) -> bool {
+    guard(false, || {
+        let (mip_level, slice) = (i64::from(mip_level), i64::from(slice));
+        // SAFETY: `texture` is the VM's pointer for the receiver.
+        let Some((id, size)) = (unsafe {
+            peer::with::<Texture, _>(texture, |t| {
+                (t.id, write_size(&t.spec, t.layout, mip_level, slice))
+            })
+        }) else {
+            return false;
+        };
+        let Some(size) = size else {
+            return false;
+        };
+        if super::has_failed(id) {
+            return false;
+        }
+        // SAFETY: a Handle-parameter native; a live handle.
+        let Some(bytes) = (unsafe { args::bytes(source_byte_data) }) else {
+            return false;
+        };
+        if u64::try_from(bytes.len()).ok() != Some(size) {
+            return false;
+        }
+        // In range: both were checked against the texture above.
+        let (Ok(level), Ok(slice)) = (u32::try_from(mip_level), u32::try_from(slice)) else {
+            return false;
+        };
+        super::send(Command::WriteTexture {
+            id,
+            level,
+            slice,
+            bytes,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::{FormatUses, PIXEL_FORMATS};
+
+    const RGBA: i64 = 4;
+    const D32S8: i64 = 13;
+    const BC1: i64 = 14;
+
+    fn device() -> GpuDevice {
+        let mut formats = [FormatUses::default(); PIXEL_FORMATS];
+        formats[RGBA as usize] = FormatUses {
+            sampled: true,
+            render_target: true,
+        };
+        formats[D32S8 as usize] = FormatUses {
+            sampled: false,
+            render_target: true,
+        };
+        formats[BC1 as usize] = FormatUses {
+            sampled: true,
+            render_target: false,
+        };
+        GpuDevice {
+            formats,
+            compression: [true, false, false, false],
+            minimum_uniform_byte_alignment: 16,
+            offscreen_msaa: true,
+            texture_arrays: false,
+            max_sampler_anisotropy: 1,
+            buffer_budget: 1 << 20,
+            texture_budget: 1 << 20,
+            max_texture_size: 4096,
+        }
+    }
+
+    /// `createTexture`'s defaults: a private 2D render target a shader
+    /// samples, one level.
+    fn asked() -> Asked {
+        Asked {
+            storage_mode: 1,
+            format: RGBA,
+            width: 64,
+            height: 32,
+            sample_count: 1,
+            texture_type: 0,
+            render_target: true,
+            shader_read: true,
+            shader_write: false,
+            mip_level_count: 1,
+            layer_count: 1,
+        }
+    }
+
+    fn made(change: impl FnOnce(&mut Asked)) -> bool {
+        let mut a = asked();
+        change(&mut a);
+        describe(&device(), &a).is_some()
+    }
+
+    #[test]
+    fn a_texture_is_made_as_it_is_described() {
+        let (spec, layout) = describe(&device(), &asked()).unwrap();
+        assert_eq!((spec.width, spec.height, spec.samples), (64, 32, 1));
+        assert_eq!(spec.slices(), 1);
+        assert_eq!(spec.held(layout), 64 * 32 * 4);
+        // A full chain of a 64x32: seven levels, down to 1x1.
+        assert!(made(|a| a.mip_level_count = 7));
+        let mut chain = asked();
+        chain.mip_level_count = 7;
+        let (spec, layout) = describe(&device(), &chain).unwrap();
+        assert_eq!(
+            spec.held(layout),
+            4 * (64 * 32 + 32 * 16 + 16 * 8 + 8 * 4 + 4 * 2 + 2 + 1)
+        );
+        // A cube: six square faces.
+        let mut cube = asked();
+        cube.texture_type = 2;
+        cube.height = 64;
+        let (spec, layout) = describe(&device(), &cube).unwrap();
+        assert_eq!(spec.slices(), 6);
+        assert_eq!(spec.held(layout), 6 * 64 * 64 * 4);
+    }
+
+    /// Each thing a texture cannot be, refused by its shape before the
+    /// device is asked for anything.
+    #[test]
+    fn a_texture_that_is_not_one_is_refused() {
+        assert!(!made(|a| a.width = 0));
+        assert!(!made(|a| a.height = -1));
+        assert!(!made(|a| a.width = 4097), "past the device's side");
+        assert!(!made(|a| a.width = i64::MAX));
+        assert!(!made(|a| a.format = 0), "unknown");
+        assert!(!made(|a| a.format = 31));
+        assert!(
+            !made(|a| a.format = 2),
+            "a format the device has no use for"
+        );
+        assert!(!made(|a| a.storage_mode = 3));
+        assert!(
+            !made(|a| a.texture_type = 3),
+            "an OpenGL ES external texture"
+        );
+        assert!(!made(|a| a.texture_type = 4), "an array");
+        assert!(!made(|a| a.layer_count = 2));
+        assert!(!made(|a| a.layer_count = 0));
+        assert!(!made(|a| a.mip_level_count = 0));
+        assert!(!made(|a| a.mip_level_count = 8), "past a 64x32's chain");
+        assert!(!made(|a| a.shader_write = true));
+        assert!(!made(|a| a.sample_count = 2));
+        assert!(
+            !made(|a| a.sample_count = 4),
+            "four samples of a 2D texture"
+        );
+        assert!(!made(|a| a.texture_type = 1), "a multisampled one of one");
+        assert!(
+            !made(|a| {
+                a.texture_type = 2;
+            }),
+            "a cube that is not square"
+        );
+        // Depth and stencil is drawn into and not sampled on this device.
+        assert!(made(|a| {
+            a.format = D32S8;
+            a.shader_read = false;
+        }));
+        assert!(!made(|a| a.format = D32S8));
+        // Neither read nor drawn into, and not a format that is written.
+        assert!(!made(|a| {
+            a.format = D32S8;
+            a.shader_read = false;
+            a.render_target = false;
+        }));
+    }
+
+    #[test]
+    fn a_multisampled_texture_is_a_render_target_of_one_level() {
+        let msaa = |change: fn(&mut Asked)| {
+            made(|a| {
+                a.texture_type = 1;
+                a.sample_count = 4;
+                change(a);
+            })
+        };
+        assert!(msaa(|_| {}));
+        assert!(msaa(|a| {
+            a.storage_mode = 2;
+            a.shader_read = false;
+        }));
+        assert!(!msaa(|a| a.render_target = false));
+        assert!(!msaa(|a| a.mip_level_count = 2));
+        let mut none = device();
+        none.offscreen_msaa = false;
+        let mut a = asked();
+        a.texture_type = 1;
+        a.sample_count = 4;
+        assert!(describe(&none, &a).is_none());
+    }
+
+    #[test]
+    fn a_transient_texture_is_only_an_attachment() {
+        let transient = |change: fn(&mut Asked)| {
+            made(|a| {
+                a.storage_mode = 2;
+                a.shader_read = false;
+                change(a);
+            })
+        };
+        assert!(transient(|_| {}));
+        assert!(!transient(|a| a.render_target = false));
+        // One a shader reads is made, and is not transient.
+        let mut read = asked();
+        read.storage_mode = 2;
+        let (spec, _) = describe(&device(), &read).unwrap();
+        assert_eq!(spec.storage, Storage::DevicePrivate);
+        read.shader_read = false;
+        let (spec, _) = describe(&device(), &read).unwrap();
+        assert_eq!(spec.storage, Storage::DeviceTransient);
+    }
+
+    #[test]
+    fn a_compressed_texture_is_sampled_and_whole_blocks() {
+        let bc1 = |change: fn(&mut Asked)| {
+            made(|a| {
+                a.format = BC1;
+                a.render_target = false;
+                change(a);
+            })
+        };
+        assert!(bc1(|_| {}));
+        assert!(!bc1(|a| a.render_target = true));
+        assert!(!bc1(|a| a.shader_read = false));
+        assert!(!bc1(|a| a.width = 66));
+        assert!(!bc1(|a| a.storage_mode = 2));
+    }
+
+    /// A write is one level of one slice the texture has, of a texture that
+    /// keeps what is written, and its size is that level's.
+    #[test]
+    fn a_write_is_of_a_level_and_slice_the_texture_has() {
+        let mut a = asked();
+        a.mip_level_count = 3;
+        let (spec, layout) = describe(&device(), &a).unwrap();
+        assert_eq!(write_size(&spec, layout, 0, 0), Some(64 * 32 * 4));
+        assert_eq!(write_size(&spec, layout, 2, 0), Some(16 * 8 * 4));
+        assert_eq!(write_size(&spec, layout, 3, 0), None);
+        assert_eq!(write_size(&spec, layout, -1, 0), None);
+        assert_eq!(
+            write_size(&spec, layout, 0, 1),
+            None,
+            "a 2D texture has one slice"
+        );
+        assert_eq!(write_size(&spec, layout, 0, -1), None);
+        assert_eq!(write_size(&spec, layout, i64::MAX, 0), None);
+
+        let mut cube = asked();
+        cube.texture_type = 2;
+        cube.height = 64;
+        let (spec, layout) = describe(&device(), &cube).unwrap();
+        assert_eq!(write_size(&spec, layout, 0, 5), Some(64 * 64 * 4));
+        assert_eq!(write_size(&spec, layout, 0, 6), None);
+
+        // Not written: four samples, transient, and depth with stencil.
+        for change in [
+            (|a: &mut Asked| {
+                a.texture_type = 1;
+                a.sample_count = 4;
+            }) as fn(&mut Asked),
+            |a| {
+                a.storage_mode = 2;
+                a.shader_read = false;
+            },
+            |a| {
+                a.format = D32S8;
+                a.shader_read = false;
+            },
+        ] {
+            let mut a = asked();
+            change(&mut a);
+            let (spec, layout) = describe(&device(), &a).unwrap();
+            assert_eq!(write_size(&spec, layout, 0, 0), None);
+        }
+    }
+}
