@@ -1103,6 +1103,17 @@ after, a shader not asked for before: true
 /// reads a texture nothing has written is refused at the submit. What the
 /// passes drew and the copies moved is read back in fl-raster's own tests,
 /// which have the device.
+///
+/// Then textures as `dart:ui` images and the surfaces that hand them out
+/// (lib/images.dart): what each call answers and what each image holds
+/// and is drawn as, texel for texel what the stock engine says. An image
+/// is its texture and no copy, so it is what the texture is written or
+/// drawn to next. fl-engine's own: an image of a texture with nothing in
+/// it is drawn as nothing until there is; a surface of a format that is
+/// not drawn as an image, an image of a one-channel texture, and the
+/// texture of an image Flutter GPU did not make are refused; a texture
+/// of sixteen-bit floats is drawn, and read back as thirty-two. The frame
+/// shows a texture as an image in a widget.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn flutter_gpu_records_and_submits_passes_as_the_stock_engine_does() {
@@ -1123,6 +1134,34 @@ fn flutter_gpu_records_and_submits_passes_as_the_stock_engine_does() {
         .unwrap_or_else(|| panic!("no `--` in:\n{log}"));
     let stock = std::fs::read_to_string(repo().join("apps/gpu_passes/test/passes.txt")).unwrap();
     assert_eq!(shared, stock, "against the stock engine");
+    // Then the images and surfaces, the stock engine's answers and its
+    // pixels among them, and fl-engine's own about those.
+    let (own, images) = own
+        .split_once("==\n")
+        .unwrap_or_else(|| panic!("no `==` in:\n{own}"));
+    let (shared_images, own_images) = images
+        .split_once("--\n")
+        .unwrap_or_else(|| panic!("no second `--` in:\n{images}"));
+    let stock = std::fs::read_to_string(repo().join("apps/gpu_passes/test/images.txt")).unwrap();
+    assert_eq!(shared_images, stock, "against the stock engine");
+    assert_eq!(
+        own_images,
+        "\
+a format no surface has: Exception: Unsupported GpuSurface pixel format.
+an image of one channel: Texture.asImage: only a single-sampled 2D texture a shader reads, of an RGBA...
+the texture of a picture: Exception: Texture.fromImage could not wrap the image because it is not back...
+nothing in it yet: 0 0 0 0
+once a pass has drawn it: 255 128 0 255
+sixteen-bit floats: 0.0 1.0 0.5 1.0, drawn 0 255 128 255
+"
+    );
+    // The frame: a texture a pass cleared to red, as an image in a widget
+    // over the upper left quarter, and the app's blue around it.
+    let frame = read_png(&png, (64, 64));
+    let at = |x: usize, y: usize| &frame[(y * 64 + x) * 4..][..4];
+    assert_eq!(at(16, 16), [255, 0, 0, 255], "the texture, in the widget");
+    assert_eq!(at(48, 16), [0x21, 0x96, 0xf3, 255]);
+    assert_eq!(at(16, 48), [0x21, 0x96, 0xf3, 255]);
     assert_eq!(
         own,
         "\

@@ -194,6 +194,7 @@ impl Scanout {
             ctx,
             images,
             glyphs,
+            gpu,
             width,
             height,
             stages,
@@ -212,6 +213,7 @@ impl Scanout {
             ctx,
             images,
             glyphs,
+            gpu,
             (*width, *height),
             format,
             scene,
@@ -281,11 +283,13 @@ impl Target for Scanout {
         self.target.as_ref().map_or(0, DrmScanoutTarget::cpu_waits)
     }
 
-    fn settle(&mut self) {
+    fn settle(&mut self) -> bool {
         // A wait that fails is the next frame's to report: it submits to the
-        // same ring.
-        if let Some(target) = &self.target {
-            let _ = target.wait_for_rendering();
+        // same ring. Whoever asked is told that the frames may be drawing
+        // still.
+        match &self.target {
+            Some(target) => target.wait_for_rendering().is_ok(),
+            None => true,
         }
     }
 }

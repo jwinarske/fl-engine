@@ -194,12 +194,21 @@ impl Device {
             ctx,
             images,
             glyphs,
+            gpu,
             ..
         } = self;
+        // A Flutter GPU texture is read as that: it is no image of the
+        // renderer's to read.
+        if let Some(texture) = image.texture() {
+            return gpu
+                .read(ctx, texture.id(), texture.format())
+                .map_err(RasterError::Unsupported);
+        }
         draw_snapshots(
             ctx,
             images,
             glyphs,
+            gpu,
             format,
             &[Arc::clone(image)],
             &mut || Ok(()),
@@ -470,10 +479,12 @@ fn textures(
 /// destroyed or written: an image nothing refers to now, the glyph atlas when
 /// this frame adds to it. A target that waits for each frame has nothing to
 /// settle; one that does not waits for its frames there.
+#[allow(clippy::too_many_arguments)]
 fn record<'a>(
     ctx: &mut Context,
     images: &'a mut GpuImages,
     glyphs: &'a mut Glyphs,
+    gpu: &mut gpu::Resources,
     (width, height): (u32, u32),
     format: PixelFormat,
     scene: &Scene,
@@ -491,6 +502,10 @@ fn record<'a>(
                 images_in(picture, &mut found);
                 programs_in(picture, &mut programs);
             }
+            LayerOp::PushShaderMask {
+                shader: Some(shader),
+                ..
+            } => images_of_shader(shader, &mut found),
             LayerOp::PushImageFilter {
                 filter: Some(f), ..
             }
@@ -500,7 +515,8 @@ fn record<'a>(
             _ => {}
         }
     }
-    draw_snapshots(ctx, images, glyphs, format, &found, settle)?;
+    draw_snapshots(ctx, images, glyphs, gpu, format, &found, settle)?;
+    lend_textures(ctx, images, gpu, &found, settle)?;
     for image in &found {
         images.upload(ctx, image)?;
     }
@@ -550,8 +566,11 @@ trait Target {
     }
     /// Waits for the frames it is still drawing, before an image one of
     /// them may be drawn from is destroyed. Nothing, for a target that waits
-    /// for each frame.
-    fn settle(&mut self) {}
+    /// for each frame. False if they could not be waited for, and may be
+    /// drawing still.
+    fn settle(&mut self) -> bool {
+        true
+    }
     /// [`Rastered::fence_waits`].
     fn fence_waits(&self) -> u64 {
         0
@@ -751,6 +770,7 @@ impl Offscreen {
             ctx,
             images,
             glyphs,
+            gpu,
             width,
             height,
             stages,
@@ -762,6 +782,7 @@ impl Offscreen {
             ctx,
             images,
             glyphs,
+            gpu,
             (*width, *height),
             PixelFormat::Rgba8Unorm,
             scene,
@@ -817,6 +838,33 @@ impl Drop for Offscreen {
     }
 }
 
+/// Gives the 2D renderer the Flutter GPU textures among `found`, the
+/// images `Texture.asImage` and a `GpuImageSurface` made: each is drawn as
+/// what its texture holds now, and one with nothing in it yet as nothing.
+/// Said for every frame that draws one, since the application draws into
+/// the texture between them.
+fn lend_textures(
+    ctx: &mut Context,
+    images: &mut GpuImages,
+    gpu: &mut gpu::Resources,
+    found: &[Arc<ImageData>],
+    settle: &mut dyn FnMut() -> Result<(), RasterError>,
+) -> Result<(), RasterError> {
+    for data in found {
+        let Some(texture) = data.texture() else {
+            continue;
+        };
+        let image = gpu.lend(ctx, texture.id());
+        // The texel it was drawn as while it held nothing goes, and a
+        // frame may still be drawing from that.
+        if image.is_some() && images.lent_nothing(data) {
+            settle()?;
+        }
+        images.lend(ctx, data, image)?;
+    }
+    Ok(())
+}
+
 /// Every image `picture` draws, its nested pictures' and its shaders'
 /// included, into `out`.
 /// Draws each snapshot in `found` not drawn yet, and the snapshots its scene
@@ -832,6 +880,7 @@ fn draw_snapshots(
     ctx: &mut Context,
     images: &mut GpuImages,
     glyphs: &mut Glyphs,
+    gpu: &mut gpu::Resources,
     format: PixelFormat,
     found: &[Arc<ImageData>],
     settle: &mut dyn FnMut() -> Result<(), RasterError>,
@@ -867,7 +916,7 @@ fn draw_snapshots(
     for (data, what) in order {
         let drawn = match what {
             Snapshot::Scene(scene) => {
-                draw_snapshot(ctx, images, glyphs, format, &data, &scene, settle)
+                draw_snapshot(ctx, images, glyphs, gpu, format, &data, &scene, settle)
             }
             Snapshot::Failed(why) => Err(RasterError::Unsupported(why)),
         };
@@ -899,10 +948,12 @@ fn snapshot_format(format: TexelFormat, target: PixelFormat) -> PixelFormat {
 /// `scene` drawn into a surface `data`'s size, scaled down to the device's
 /// largest texture where it is larger, as Impeller's snapshot controller
 /// does: the image and its device memory.
+#[allow(clippy::too_many_arguments)]
 fn draw_snapshot(
     ctx: &mut Context,
     images: &mut GpuImages,
     glyphs: &mut Glyphs,
+    gpu: &mut gpu::Resources,
     target: PixelFormat,
     data: &Arc<ImageData>,
     scene: &Arc<Scene>,
@@ -941,7 +992,7 @@ fn draw_snapshot(
     };
     let mut surface = ctx.create_surface(Extent2D::new(size.0, size.1), format)?;
     let drawn = (|| {
-        let (recording, slots) = record(ctx, images, glyphs, size, target, scene, settle)?;
+        let (recording, slots) = record(ctx, images, glyphs, gpu, size, target, scene, settle)?;
         ctx.draw_with_images(&mut surface, &recording, &slots.table)?;
         Ok::<_, RasterError>(())
     })();
@@ -953,12 +1004,29 @@ fn draw_snapshot(
     Ok((surface.into_image(), format, bytes))
 }
 
-/// Every image `scene`'s pictures draw, into `out`.
+/// Every image `scene`'s pictures and shader masks draw, into `out`.
 fn images_in_scene(scene: &Scene, out: &mut Vec<Arc<ImageData>>) {
     for op in &scene.ops {
-        if let LayerOp::AddPicture { picture, .. } = op {
-            images_in(picture, out);
+        match op {
+            LayerOp::AddPicture { picture, .. } => images_in(picture, out),
+            LayerOp::PushShaderMask {
+                shader: Some(shader),
+                ..
+            } => images_of_shader(shader, out),
+            _ => {}
         }
+    }
+}
+
+/// The images `shader` samples, into `out`: a shader mask's, which is on
+/// no draw of a picture's. A decoded one is on the device by the time it
+/// is drawn whoever names it; a snapshot and a Flutter GPU texture are put
+/// there by the frame that finds them.
+fn images_of_shader(shader: &Shader, out: &mut Vec<Arc<ImageData>>) {
+    match shader {
+        Shader::Image(shader) => out.push(Arc::clone(&shader.image)),
+        Shader::Fragment(f) => out.extend(f.images.iter().flatten().cloned()),
+        _ => {}
     }
 }
 
@@ -1528,7 +1596,23 @@ fn raster_main<T: Target>(
                 // After a failure the device is not asked for more; what
                 // the application made is let go of all the same.
                 let bytes = command.bytes();
-                if r.error.is_none() || command.destroys() {
+                // A texture a frame was given to draw outlasts that frame.
+                // Where the frame cannot be waited for, the texture stays
+                // on the device until the device goes: kept too long, and
+                // not sampled once it is gone.
+                let mut kept = false;
+                if let fl_ui::gpu::Command::DestroyTexture { id } = &command {
+                    if target.device().gpu.shown(*id) {
+                        if target.settle() {
+                            target.device().gpu.settled();
+                        } else {
+                            kept = true;
+                        }
+                    }
+                }
+                if kept {
+                    // Nothing to say it to: its `Texture` is gone.
+                } else if r.error.is_none() || command.destroys() {
                     let Device { ctx, gpu, .. } = target.device();
                     gpu.apply(ctx, command);
                 } else {
@@ -1599,8 +1683,37 @@ fn raster_main<T: Target>(
         }
     }
     // What is still referenced once the UI side is done: a leak shows here.
-    target.settle();
+    let settled = target.settle();
+    // The scenes kept to draw again are the last to name an image, and an
+    // image `Texture.asImage` made is the last to name its texture. Let go
+    // of here, a texture says so through the way in this thread reads
+    // from, with no turn of the loop left to hear it, or to no one at all
+    // once the application has ended. What is waiting is heard now, and
+    // what was said to no one is found below, so the texture goes with
+    // the application and not with the device.
+    drop(last_scene);
+    drop(textured);
+    while let Ok(work) = rx.try_recv() {
+        let Work::Gpu(command) = work else {
+            continue;
+        };
+        let bytes = command.bytes();
+        // A texture goes only once the frames that may draw it are done;
+        // otherwise it goes with the device.
+        let waits = !settled && matches!(command, fl_ui::gpu::Command::DestroyTexture { .. });
+        if waits {
+        } else if command.destroys() {
+            let Device { ctx, gpu, .. } = target.device();
+            gpu.apply(ctx, command);
+        } else {
+            command.refused();
+        }
+        fl_ui::gpu::carried_out(bytes);
+    }
     let d = target.device();
+    if settled {
+        d.gpu.sweep(&mut d.ctx);
+    }
     // Producers whose textures went in the last frames are told.
     d.release_textures();
     d.images.sweep(&mut d.ctx);
@@ -3793,6 +3906,7 @@ mod tests {
                     }),
                 ],
                 done: None,
+                presents: Vec::new(),
             },
         );
         for id in [1, 2] {
@@ -3832,6 +3946,7 @@ mod tests {
                     }),
                 ],
                 done: None,
+                presents: Vec::new(),
             },
         );
         for id in [1, 2] {
@@ -3861,6 +3976,7 @@ mod tests {
                         draws: vec![copy.clone()],
                     })],
                     done: None,
+                    presents: Vec::new(),
                 },
             );
             assert!(gpu.unfinished() <= 4, "{}", gpu.unfinished());
@@ -3870,6 +3986,7 @@ mod tests {
             Command::Submit {
                 steps: Vec::new(),
                 done: Some(u64::MAX),
+                presents: Vec::new(),
             },
         );
         assert_eq!(gpu.unfinished(), 0);
@@ -3930,6 +4047,7 @@ mod tests {
                     }),
                 ],
                 done: None,
+                presents: Vec::new(),
             },
         );
         // Not waited for when it is submitted, and waited for when the
@@ -4045,6 +4163,7 @@ mod tests {
                     }),
                 ],
                 done: None,
+                presents: Vec::new(),
             },
         );
         assert_eq!(gpu.read_texture(ctx, 1, 0, 0).as_ref(), Some(&texels));
@@ -4101,6 +4220,7 @@ mod tests {
                     }),
                 ],
                 done: None,
+                presents: Vec::new(),
             },
         );
         assert_eq!(
@@ -4108,6 +4228,158 @@ mod tests {
             vec![0x55; 64],
             "as it was written, not as the copy would have left it"
         );
+    }
+
+    /// `Texture.asImage`: a frame draws a Flutter GPU texture as what it
+    /// holds when the frame is drawn, the texture itself and no copy of
+    /// it. Nothing, before anything is in it; what was written; then what
+    /// a pass drew, by the same image. It reads back as the texture, and
+    /// is noted as shown until the frames that drew it are done.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_flutter_gpu_texture_is_drawn_as_an_image() {
+        use fl_ui::gpu::{
+            ColorTarget, Command, Pass, Step, TextureKind, TextureRef, TextureSpec, TextureStorage,
+        };
+        const ID: u64 = 7;
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let format = target.format();
+        let spec = TextureSpec {
+            storage: TextureStorage::DevicePrivate,
+            // r8g8b8a8UNormInt
+            format: 4,
+            width: 4,
+            height: 4,
+            samples: 1,
+            kind: TextureKind::Texture2D,
+            render_target: true,
+            shader_read: true,
+            mip_levels: 1,
+        };
+        let image = Arc::new(ImageData::of_texture(
+            TextureRef::for_test(ID, spec).unwrap(),
+        ));
+        let scene = scene_of(picture(vec![draw_image(&image, [0.0, 0.0, 16.0, 16.0])]));
+        let apply = |target: &mut Offscreen, command| {
+            let Device { ctx, gpu, .. } = &mut target.device;
+            gpu.apply(ctx, command);
+        };
+
+        // Not on the device at all, and then with nothing in it: drawn as
+        // nothing, and the frame goes on.
+        let drawn = target.render(&scene).unwrap();
+        assert_eq!(pixel(&drawn, 16, 8, 8), [0, 0, 0, 0]);
+        apply(&mut target, Command::CreateTexture { id: ID, spec });
+        let drawn = target.render(&scene).unwrap();
+        assert_eq!(pixel(&drawn, 16, 8, 8), [0, 0, 0, 0]);
+        assert!(!target.device.gpu.shown(ID), "nothing of it was drawn");
+        assert!(target.device.read_back(&image, format).is_err());
+
+        // Written: its left half red and its right blue.
+        let texels: Vec<u8> = (0..16)
+            .flat_map(|i| {
+                if i % 4 < 2 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                }
+            })
+            .collect();
+        apply(
+            &mut target,
+            Command::WriteTexture {
+                id: ID,
+                level: 0,
+                slice: 0,
+                bytes: texels.clone(),
+            },
+        );
+        let drawn = target.render(&scene).unwrap();
+        assert_eq!(pixel(&drawn, 16, 3, 8), [255, 0, 0, 255]);
+        assert_eq!(pixel(&drawn, 16, 12, 8), [0, 0, 255, 255]);
+        assert!(target.device.gpu.shown(ID));
+        let (read, layout) = target.device.read_back(&image, format).unwrap();
+        assert_eq!(layout, fl_ui::Texels::Rgba8);
+        assert_eq!(read, texels);
+        // The image is the texture's, and none of the renderer's memory.
+        assert_eq!(target.device.images.bytes(), 0);
+
+        // Drawn by a pass: the same image is what the pass left.
+        apply(
+            &mut target,
+            Command::Submit {
+                steps: vec![Step::Pass(Pass {
+                    colors: vec![ColorTarget {
+                        texture: ID,
+                        resolve: None,
+                        level: 0,
+                        slice: 0,
+                        // Clear, and store.
+                        load: 2,
+                        store: 1,
+                        clear: [0.0, 1.0, 0.0, 1.0],
+                    }],
+                    depth_stencil: None,
+                    draws: Vec::new(),
+                })],
+                done: None,
+                presents: Vec::new(),
+            },
+        );
+        let drawn = target.render(&scene).unwrap();
+        assert_eq!(pixel(&drawn, 16, 3, 8), [0, 255, 0, 255]);
+        assert_eq!(pixel(&drawn, 16, 12, 8), [0, 255, 0, 255]);
+
+        // As a shader mask's, where no draw of a picture names it: it is
+        // found all the same, and the frame is drawn. The mask is the
+        // texture's green over a white square, in `modulate`; and the
+        // image another of the same texture, which no frame has drawn.
+        let unseen = Arc::new(ImageData::of_texture(
+            TextureRef::for_test(ID, spec).unwrap(),
+        ));
+        let masked = Arc::new(Scene {
+            ops: vec![
+                LayerOp::PushShaderMask {
+                    shader: Some(fl_ui::Shader::Image(Arc::new(fl_ui::ImageShader {
+                        image: Arc::clone(&unseen),
+                        tile: [0, 0],
+                        quality: None,
+                        matrix: [
+                            4.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                            0.0, 1.0,
+                        ],
+                    }))),
+                    rect: [0.0, 0.0, 16.0, 16.0],
+                    // BlendMode.modulate
+                    blend_mode: 13,
+                    quality: 0,
+                },
+                LayerOp::AddPicture {
+                    dx: 0.0,
+                    dy: 0.0,
+                    picture: picture(vec![Draw::Rect {
+                        ltrb: [0.0, 0.0, 16.0, 16.0],
+                        paint: Paint {
+                            color: [1.0, 1.0, 1.0, 1.0],
+                            anti_alias: false,
+                            ..Paint::default()
+                        },
+                    }]),
+                },
+                LayerOp::Pop,
+            ],
+        });
+        let drawn = target.render(&masked).unwrap();
+        assert_eq!(pixel(&drawn, 16, 8, 8), [0, 255, 0, 255]);
+
+        // Its frames waited for, it is shown no longer, and goes; an image
+        // that outlives its texture on the device is drawn as nothing.
+        target.device.gpu.settled();
+        assert!(!target.device.gpu.shown(ID));
+        apply(&mut target, Command::DestroyTexture { id: ID });
+        let drawn = target.render(&scene).unwrap();
+        assert_eq!(pixel(&drawn, 16, 8, 8), [0, 0, 0, 0]);
+        assert_eq!(target.device.gpu.textures(), 0);
     }
 
     /// `Image.toByteData`'s read: a decoded image comes back as the pixels

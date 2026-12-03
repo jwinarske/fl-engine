@@ -103,9 +103,9 @@ naga = { version = "23", default-features = false }
 # GPU draws through as Impeller does. 0.6.2 says what the device takes of a
 # pass and a draw, which Flutter GPU refuses at its own calls, and keeps
 # fewer pipelines for what an application varies.
-emblema = { version = "0.6.2", default-features = false }
-emblema-hal = "0.6.2"
-emblema-present-drm = "0.6.2"
+emblema = { version = "0.6.4", default-features = false }
+emblema-hal = "0.6.4"
+emblema-present-drm = "0.6.4"
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }
