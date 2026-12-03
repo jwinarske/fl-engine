@@ -64,6 +64,31 @@ struct CommandBuffer {
     /// them, and what they draw into.
     shared: Arc<Commands>,
     submitted: bool,
+    /// The surface frames presented with this, which wait for as long as
+    /// its submission does.
+    presents: Vec<super::Presented>,
+}
+
+/// Presents a surface's frame with the command buffer behind `raw`: the
+/// frame waits until what the buffer submits has been taken. False for
+/// one already submitted, as the engine's `AddCompletionCallback` is.
+///
+/// # Safety
+/// `raw` is the `Pointer<Void>` the VM passed for a `CommandBuffer`.
+pub(super) unsafe fn present(raw: *mut c_void, frame: super::Presented) -> bool {
+    // SAFETY: per this function's contract.
+    unsafe {
+        peer::with::<CommandBuffer, _>(raw, |commands| {
+            // As many as the surfaces have frames out, and no more: a
+            // frame is presented once.
+            if commands.submitted {
+                return false;
+            }
+            commands.presents.push(frame);
+            true
+        })
+    }
+    .unwrap_or(false)
 }
 
 impl Drop for CommandBuffer {
@@ -234,6 +259,7 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Initialize(
                 copies: 0,
                 shared: Commands::new(),
                 submitted: false,
+                presents: Vec::new(),
             };
             match peer::attach(wrapper, commands, 0) {
                 Ok(()) => true,
@@ -289,9 +315,12 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
                  one. If another command buffer draws into it, submit that one first.",
             );
         }
-        let Some(items) = peer::with::<CommandBuffer, _>(command_buffer, |commands| {
+        let Some((items, presents)) = peer::with::<CommandBuffer, _>(command_buffer, |commands| {
             commands.submitted = true;
-            std::mem::take(&mut commands.items)
+            (
+                std::mem::take(&mut commands.items),
+                std::mem::take(&mut commands.presents),
+            )
         }) else {
             return string("Failed to submit CommandBuffer");
         };
@@ -331,7 +360,11 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
             token
         });
         let drawn = super::pass::drawn_by(&steps);
-        let sent = super::send(Command::Submit { steps, done });
+        let sent = super::send(Command::Submit {
+            steps,
+            done,
+            presents,
+        });
         if sent {
             // Sent to be drawn: from here each texture the passes draw into
             // holds something, to any command buffer.
@@ -527,6 +560,7 @@ mod tests {
             copies: 0,
             shared: Commands::new(),
             submitted: false,
+            presents: Vec::new(),
         }
     }
 

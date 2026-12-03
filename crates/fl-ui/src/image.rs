@@ -43,6 +43,9 @@ pub struct ImageData {
     pixels: Mutex<Option<Vec<u8>>>,
     snapshot: Mutex<Option<Snapshot>>,
     is_snapshot: bool,
+    /// The Flutter GPU texture this is, if it is one: `Texture.asImage`.
+    /// Held, so the texture lasts as long as the image does.
+    texture: Option<crate::gpu::TextureRef>,
 }
 
 /// What an image's texels hold.
@@ -91,7 +94,29 @@ impl ImageData {
             pixels: Mutex::new(Some(pixels)),
             snapshot: Mutex::new(None),
             is_snapshot: false,
+            texture: None,
         }
+    }
+
+    /// A Flutter GPU texture as an image: `Texture.asImage`. Nothing is
+    /// copied. The image is the texture, drawn as whatever the texture
+    /// holds when a frame draws it, and it keeps the texture.
+    pub fn of_texture(texture: crate::gpu::TextureRef) -> ImageData {
+        let (width, height) = texture.size();
+        ImageData {
+            width,
+            height,
+            format: texture.texels(),
+            pixels: Mutex::new(None),
+            snapshot: Mutex::new(None),
+            is_snapshot: false,
+            texture: Some(texture),
+        }
+    }
+
+    /// The Flutter GPU texture this is, if it is one.
+    pub fn texture(&self) -> Option<&crate::gpu::TextureRef> {
+        self.texture.as_ref()
     }
 
     /// A snapshot of `width` by `height` in `format`, drawn from `what`.
@@ -103,6 +128,7 @@ impl ImageData {
             pixels: Mutex::new(None),
             snapshot: Mutex::new(Some(what)),
             is_snapshot: true,
+            texture: None,
         }
     }
 
@@ -138,6 +164,10 @@ impl ImageData {
 
     /// The bytes it takes, here or on the device: what the Dart GC is told.
     pub(crate) fn size(&self) -> usize {
+        // A texture's own wrapper has told of its bytes already.
+        if self.texture.is_some() {
+            return 0;
+        }
         self.width as usize * self.height as usize * self.format.bytes()
     }
 }
@@ -714,6 +744,59 @@ pub(crate) unsafe fn new_image(image: &Arc<ImageData>) -> Result<sys::Dart_Handl
         }
         peer::attach(obj, Arc::clone(image), image.size())?;
         Ok(obj)
+    }
+}
+
+/// A `dart:ui` `Image` over `image`, the object an application holds:
+/// [`new_image`]'s `_Image` in the wrapper `_wrapImage` gives it, as the
+/// engine's `CanvasImage::CreateOuterWrapping` does.
+///
+/// # Safety
+/// The isolate is current with an API scope open.
+pub(crate) unsafe fn new_wrapped_image(image: &Arc<ImageData>) -> Result<sys::Dart_Handle, String> {
+    // SAFETY: per this function's contract.
+    unsafe {
+        let mut inner = [new_image(image)?];
+        let ui = sys::Dart_LookupLibrary(sys::Dart_NewStringFromCString(c"dart:ui".as_ptr()));
+        let wrap = sys::Dart_NewStringFromCString(c"_wrapImage".as_ptr());
+        let outer = sys::Dart_Invoke(ui, wrap, 1, inner.as_mut_ptr());
+        if sys::Dart_IsError(outer) {
+            return Err("dart:ui's _wrapImage failed".into());
+        }
+        Ok(outer)
+    }
+}
+
+/// The image behind a `dart:ui` `Image`, the object an application holds:
+/// its `_image`'s. `None` for null, and for anything that is not one.
+///
+/// # Safety
+/// The isolate is current with an API scope open, and `wrapper` is a live
+/// handle in it.
+pub(crate) unsafe fn image_of_wrapper(wrapper: sys::Dart_Handle) -> Option<Arc<ImageData>> {
+    // SAFETY: per this function's contract.
+    unsafe {
+        if sys::Dart_IsNull(wrapper) {
+            return None;
+        }
+        let inner = sys::Dart_GetField(wrapper, sys::Dart_NewStringFromCString(c"_image".as_ptr()));
+        if sys::Dart_IsError(inner) || sys::Dart_IsNull(inner) {
+            return None;
+        }
+        // An `_Image` and nothing else: a class of an application's that
+        // implements `Image` has an `_image` of its own making, whose
+        // native field is not a peer of ours to read.
+        let ui = sys::Dart_LookupLibrary(sys::Dart_NewStringFromCString(c"dart:ui".as_ptr()));
+        let class = sys::Dart_NewStringFromCString(c"_Image".as_ptr());
+        let ty = sys::Dart_GetNonNullableType(ui, class, 0, std::ptr::null_mut());
+        let mut is_image = false;
+        if sys::Dart_IsError(ty)
+            || sys::Dart_IsError(sys::Dart_ObjectIsType(inner, ty, &mut is_image))
+            || !is_image
+        {
+            return None;
+        }
+        image_of(peer::field(inner)?)
     }
 }
 

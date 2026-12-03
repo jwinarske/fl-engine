@@ -2,7 +2,7 @@
 //! there: each command the UI thread sends is carried out here, in the
 //! order it was sent.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -116,6 +116,25 @@ struct Made {
     fragment: Shader,
 }
 
+/// A sixteen-bit float as the thirty-two-bit one of the same value.
+fn widened(half: u16) -> f32 {
+    let sign = u32::from(half >> 15) << 31;
+    let exponent = u32::from(half >> 10) & 0x1f;
+    let fraction = u32::from(half) & 0x3ff;
+    let bits = match (exponent, fraction) {
+        (0, 0) => 0,
+        // Subnormal: made normal, the exponent taking up each shift.
+        (0, _) => {
+            let shift = fraction.leading_zeros() - 21;
+            ((113 - shift) << 23) | ((fraction << shift) & 0x3ff) << 13
+        }
+        // Infinity and not-a-number keep what they carry.
+        (0x1f, _) => (0xff << 23) | (fraction << 13),
+        _ => ((exponent + 112) << 23) | (fraction << 13),
+    };
+    f32::from_bits(sign | bits)
+}
+
 /// A submission the device has not been seen to finish, and the buffers a
 /// copy in it fills: until it has, those bytes are the device's to write,
 /// and not the application's.
@@ -132,6 +151,9 @@ pub(crate) struct Resources {
     pipelines: HashMap<u64, Made>,
     /// Submissions the device has not been seen to finish, oldest first.
     unfinished: VecDeque<Unfinished>,
+    /// The textures given to the 2D renderer to draw since its frames were
+    /// last waited for.
+    shown: HashSet<u64>,
     /// What the device has refused, each different thing as it was said.
     said: Vec<String>,
     /// How many times it has refused anything.
@@ -160,7 +182,7 @@ impl Resources {
                 }
                 return;
             }
-            Command::Submit { steps, done } => {
+            Command::Submit { steps, done, .. } => {
                 let drawn = self.submit(vulkan, &steps, done.is_some());
                 if let Err(why) = &drawn {
                     self.say(why);
@@ -708,6 +730,75 @@ impl Resources {
         self.pipelines.len()
     }
 
+    /// Texture `id` as the 2D renderer samples it, for an image
+    /// `Texture.asImage` made of it: the texture itself. `None` for one
+    /// with nothing in it yet, one the device never made, and one of a
+    /// kind the renderer has no image of.
+    ///
+    /// The texture must outlast the frames that draw the image: it is
+    /// noted as shown, and [`Resources::shown`] says so to whoever is
+    /// about to destroy it.
+    pub(crate) fn lend(&mut self, ctx: &Context, id: u64) -> Option<emblema::Image> {
+        #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
+        let vulkan = match ctx {
+            Context::Vulkan(vulkan) => vulkan,
+            _ => return None,
+        };
+        let image = vulkan.gpu_texture_image(self.textures.get(&id)?).ok()?;
+        self.shown.insert(id);
+        Some(emblema::Image::Vulkan(image))
+    }
+
+    /// Whether a frame may still be drawing texture `id`: one was given it
+    /// since the frames were last waited for ([`Resources::settled`]).
+    pub(crate) fn shown(&self, id: u64) -> bool {
+        self.shown.contains(&id)
+    }
+
+    /// Every frame drawn so far is done.
+    pub(crate) fn settled(&mut self) {
+        self.shown.clear();
+    }
+
+    /// Texture `id`'s first level read back, and how its texels are laid
+    /// out: `Image.toByteData` of an image `Texture.asImage` made.
+    pub(crate) fn read(
+        &mut self,
+        ctx: &mut Context,
+        id: u64,
+        format: u32,
+    ) -> Result<(Vec<u8>, fl_ui::Texels), String> {
+        // `flutter_gpu`'s `PixelFormat`, by index.
+        let texels = match format {
+            4 | 5 => fl_ui::Texels::Rgba8,
+            6 | 7 => fl_ui::Texels::Bgra8,
+            // Sixteen-bit floats are read as thirty-two, which an image's
+            // bytes can be given as.
+            8 | 9 => fl_ui::Texels::Rgba32Float,
+            10 => fl_ui::Texels::R32Float,
+            other => return Err(format!("reading back a texture of format {other}")),
+        };
+        #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
+        let vulkan = match ctx {
+            Context::Vulkan(vulkan) => vulkan,
+            _ => return Err("no device of Flutter GPU's".into()),
+        };
+        let texture = self
+            .textures
+            .get(&id)
+            .ok_or("a texture the device never made")?;
+        let mut bytes = vulkan
+            .gpu_read_texture(texture, 0, 0)
+            .map_err(|e| e.to_string())?;
+        if format == 9 {
+            bytes = bytes
+                .chunks_exact(2)
+                .flat_map(|half| widened(u16::from_le_bytes([half[0], half[1]])).to_le_bytes())
+                .collect();
+        }
+        Ok((bytes, texels))
+    }
+
     /// How many submissions the device has not been seen to finish.
     #[cfg(test)]
     pub(crate) fn unfinished(&self) -> usize {
@@ -755,6 +846,30 @@ impl Resources {
         self.filled(vulkan, id);
         let buffer = self.buffers.get(&id)?;
         vulkan.gpu_read_buffer(buffer, 0, buffer.size()).ok()
+    }
+
+    /// Destroys the textures that are no one's any more and that no
+    /// command said so of: at an application's end, when the last to name
+    /// one was a scene let go of after anyone was there to be told. The
+    /// frames that drew them are done.
+    pub(crate) fn sweep(&mut self, ctx: &mut Context) {
+        #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
+        let vulkan = match ctx {
+            Context::Vulkan(vulkan) => vulkan,
+            _ => return,
+        };
+        let gone: Vec<u64> = self
+            .textures
+            .keys()
+            .copied()
+            .filter(|id| !fl_ui::gpu::is_live(*id))
+            .collect();
+        for id in gone {
+            self.shown.remove(&id);
+            if let Some(texture) = self.textures.remove(&id) {
+                vulkan.gpu_destroy_texture(texture);
+            }
+        }
     }
 
     /// Destroys everything, before the context goes.
@@ -871,6 +986,27 @@ fn sampler(sampler: &fl_ui::gpu::Sampler) -> Option<device::SamplerDescriptor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sixteen-bit float is read as the thirty-two-bit one of its value:
+    /// zero of either sign, the smallest there is, one, the largest, and
+    /// what is not a number at all.
+    #[test]
+    fn a_half_float_widens_to_its_value() {
+        assert_eq!(widened(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(widened(0x8000).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(widened(0x3c00), 1.0);
+        assert_eq!(widened(0xc000), -2.0);
+        assert_eq!(widened(0x3800), 0.5);
+        assert_eq!(widened(0x3555), 0.333_251_95);
+        assert_eq!(widened(0x7bff), 65504.0);
+        // The smallest subnormal, 2^-24, and the largest, just under 2^-14.
+        assert_eq!(widened(0x0001), 2.0f32.powi(-24));
+        assert_eq!(widened(0x03ff), 1023.0 * 2.0f32.powi(-24));
+        assert_eq!(widened(0x0400), 2.0f32.powi(-14));
+        assert_eq!(widened(0x7c00), f32::INFINITY);
+        assert_eq!(widened(0xfc00), f32::NEG_INFINITY);
+        assert!(widened(0x7e00).is_nan());
+    }
 
     /// A refusal is said the first time, counted after that, and no more
     /// than a few different ones are said at all.

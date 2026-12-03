@@ -20,8 +20,12 @@ struct Entry {
     image: Image,
     size: Extent2D,
     bytes: u64,
-    /// A snapshot that could not be drawn, kept as one transparent texel.
+    /// A snapshot that could not be drawn, or a Flutter GPU texture with
+    /// nothing in it yet, kept as one transparent texel.
     failed: bool,
+    /// A Flutter GPU texture's, lent by `crate::gpu::Resources`: the
+    /// image is the texture, and destroying it lets go of nothing.
+    lent: bool,
     /// What its texels are held as: what a readback finds.
     format: PixelFormat,
 }
@@ -136,8 +140,9 @@ impl GpuImages {
             self.remove(ctx, k);
         }
         // A snapshot is drawn, not uploaded: by `crate::draw_snapshots`, in
-        // the frame that first draws it.
-        if data.is_snapshot() {
+        // the frame that first draws it. And a Flutter GPU texture is on
+        // the device already: lent, by `crate::lend_textures`.
+        if data.is_snapshot() || data.texture().is_some() {
             return Ok(());
         }
         let size = Extent2D::new(data.width, data.height);
@@ -193,6 +198,7 @@ impl GpuImages {
                 size,
                 bytes,
                 failed: false,
+                lent: false,
                 format,
             },
         );
@@ -231,9 +237,63 @@ impl GpuImages {
                 size: Extent2D::new(data.width, data.height),
                 bytes,
                 failed: false,
+                lent: false,
                 format,
             },
         );
+    }
+
+    /// Whether `data`, a Flutter GPU texture's image, is held as nothing:
+    /// what it is drawn as until the texture has something in it. Putting
+    /// the texture in its place destroys that texel, which a frame may
+    /// still be drawing from.
+    pub(crate) fn lent_nothing(&self, data: &Arc<ImageData>) -> bool {
+        self.map
+            .get(&key(data))
+            .is_some_and(|e| e.failed && e.data.strong_count() > 0)
+    }
+
+    /// Keeps `image`, a Flutter GPU texture as the renderer samples it, as
+    /// `data`'s for the frame about to be drawn, or one transparent texel
+    /// where the texture has nothing in it yet, as a snapshot that could
+    /// not be drawn is kept. Each frame that draws `data` says again: the
+    /// texture is the application's to draw into between them.
+    pub(crate) fn lend(
+        &mut self,
+        ctx: &mut Context,
+        data: &Arc<ImageData>,
+        image: Option<Image>,
+    ) -> Result<(), RasterError> {
+        let k = key(data);
+        let Some(image) = image else {
+            // Nothing still, and held as that already.
+            if !self.lent_nothing(data) {
+                self.insert_failed(ctx, data)?;
+            }
+            return Ok(());
+        };
+        let format = match &image {
+            #[allow(unreachable_patterns)]
+            Image::Vulkan(texture) => texture.format(),
+            #[allow(unreachable_patterns)]
+            _ => PixelFormat::Rgba8Unorm,
+        };
+        // What was lent before, or a stale entry at a reused address.
+        self.remove(ctx, k);
+        self.map.insert(
+            k,
+            Entry {
+                data: Arc::downgrade(data),
+                image,
+                size: Extent2D::new(data.width, data.height),
+                // The texture's, and counted as Flutter GPU's.
+                bytes: 0,
+                failed: false,
+                lent: true,
+                format,
+            },
+        );
+        Ok(())
     }
 
     /// `data`'s texels read back from the device, and how they are laid
@@ -253,6 +313,12 @@ impl GpuImages {
         if e.failed {
             return Err(RasterError::Unsupported(
                 "a snapshot that could not be drawn".into(),
+            ));
+        }
+        if e.lent {
+            // Read as the texture it is, by `crate::gpu::Resources::read`.
+            return Err(RasterError::Unsupported(
+                "a Flutter GPU texture read back as an image of the renderer's".into(),
             ));
         }
         let extent = e.image.extent();

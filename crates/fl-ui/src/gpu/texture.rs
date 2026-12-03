@@ -91,18 +91,18 @@ fn full_mip_count(width: u32, height: u32) -> u32 {
 
 /// The arguments of `Texture_Initialize` after the wrapper and the context.
 #[derive(Debug, Clone, Copy)]
-struct Asked {
-    storage_mode: i64,
-    format: i64,
-    width: i64,
-    height: i64,
-    sample_count: i64,
-    texture_type: i64,
-    render_target: bool,
-    shader_read: bool,
-    shader_write: bool,
-    mip_level_count: i64,
-    layer_count: i64,
+pub(super) struct Asked {
+    pub(super) storage_mode: i64,
+    pub(super) format: i64,
+    pub(super) width: i64,
+    pub(super) height: i64,
+    pub(super) sample_count: i64,
+    pub(super) texture_type: i64,
+    pub(super) render_target: bool,
+    pub(super) shader_read: bool,
+    pub(super) shader_write: bool,
+    pub(super) mip_level_count: i64,
+    pub(super) layer_count: i64,
 }
 
 /// The texture `asked` describes, if `device` makes one like it, with the
@@ -111,7 +111,7 @@ struct Asked {
 /// Everything the device would refuse for the shape of what is asked is
 /// refused here, where the refusal is the call's answer. What is left for
 /// the device is what only it knows: whether it has the memory.
-fn describe(device: &GpuDevice, asked: &Asked) -> Option<(TextureSpec, Layout)> {
+pub(super) fn describe(device: &GpuDevice, asked: &Asked) -> Option<(TextureSpec, Layout)> {
     let storage = match asked.storage_mode {
         0 => Storage::HostVisible,
         1 => Storage::DevicePrivate,
@@ -220,6 +220,11 @@ pub(super) struct Texture {
 }
 
 impl Texture {
+    /// The bytes it holds on the device, as nearly as is known here.
+    pub(super) fn held(&self) -> u64 {
+        self.held
+    }
+
     pub(super) fn holds_something(&self) -> bool {
         self.holds.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -237,6 +242,145 @@ impl Texture {
 pub(super) unsafe fn of(raw: *mut c_void) -> Option<Arc<Texture>> {
     // SAFETY: per this function's contract.
     unsafe { peer::with::<Arc<Texture>, _>(raw, |t| Arc::clone(t)) }
+}
+
+/// A Flutter GPU texture held by something that is not its `Texture`: the
+/// image `Texture.asImage` made of it. The texture is let go of on the
+/// device once this and every other holder is gone.
+#[derive(Clone)]
+pub struct TextureRef(Arc<Texture>);
+
+impl TextureRef {
+    /// What the raster thread knows the texture by.
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    pub(crate) fn size(&self) -> (u32, u32) {
+        (self.0.spec.width, self.0.spec.height)
+    }
+
+    /// How an image says its texels are laid out, as nearly as it can.
+    pub(crate) fn texels(&self) -> crate::TexelFormat {
+        match self.0.spec.format {
+            R32G32B32A32_FLOAT => crate::TexelFormat::Rgba32Float,
+            R32_FLOAT => crate::TexelFormat::R32Float,
+            _ => crate::TexelFormat::Rgba8,
+        }
+    }
+
+    /// `flutter_gpu`'s index for its pixel format.
+    pub fn format(&self) -> u32 {
+        self.0.spec.format
+    }
+
+    /// One for a test of whoever draws it: texture `id` of `spec`, which
+    /// the test makes on the device itself. Nothing of the budget, and no
+    /// `Texture` of an application's.
+    #[doc(hidden)]
+    pub fn for_test(id: u64, spec: TextureSpec) -> Option<TextureRef> {
+        let layout = format::layout(spec.format as usize)?;
+        Some(TextureRef(Arc::new(Texture {
+            id,
+            spec,
+            layout,
+            held: 0,
+            holds: std::sync::atomic::AtomicBool::new(false),
+        })))
+    }
+}
+
+impl std::fmt::Debug for TextureRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TextureRef({})", self.0.id)
+    }
+}
+
+const R8G8B8A8: u32 = 4;
+const B8G8R8A8_SRGB: u32 = 7;
+const R32G32B32A32_FLOAT: u32 = 8;
+const R16G16B16A16_FLOAT: u32 = 9;
+const R32_FLOAT: u32 = 10;
+
+/// Whether the 2D renderer draws a texture of `spec` as an image: a
+/// single-sampled 2D texture a shader reads, of four channels of eight
+/// bits, of four floats, or of one.
+pub(super) fn drawn_as_an_image(spec: &TextureSpec) -> bool {
+    spec.kind == Kind::Texture2D
+        && spec.samples == 1
+        && spec.shader_read
+        && spec.storage != Storage::DeviceTransient
+        && matches!(
+            spec.format,
+            R8G8B8A8..=B8G8R8A8_SRGB | R32G32B32A32_FLOAT | R16G16B16A16_FLOAT | R32_FLOAT
+        )
+}
+
+/// What `Texture.fromImage` is told of an image's texture, in the order
+/// `Texture._fromImage` reads it.
+fn image_info(spec: &TextureSpec) -> [i32; 11] {
+    let int = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+    [
+        match spec.storage {
+            Storage::HostVisible => 0,
+            Storage::DevicePrivate => 1,
+            Storage::DeviceTransient => 2,
+        },
+        int(spec.format),
+        int(spec.width),
+        int(spec.height),
+        int(spec.samples),
+        match spec.kind {
+            Kind::Texture2D => 0,
+            Kind::Texture2DMultisample => 1,
+            Kind::Cube => 2,
+        },
+        i32::from(spec.render_target),
+        i32::from(spec.shader_read),
+        // Nothing here lets a shader write a texture.
+        0,
+        int(spec.mip_levels),
+        1,
+    ]
+}
+
+/// A texture of `spec` with no `Texture` of an application's yet: a
+/// surface's. `None` past what Flutter GPU's textures may hold, or with
+/// no one to make it.
+pub(super) fn make(device: &GpuDevice, spec: TextureSpec, layout: Layout) -> Option<Arc<Texture>> {
+    let held = spec.held(layout);
+    if !super::hold_texture(held, device.texture_budget) {
+        eprintln!(
+            "fl-ui: a {}x{} texture of {held} bytes is past what Flutter GPU's textures may \
+             hold, {} bytes",
+            spec.width, spec.height, device.texture_budget
+        );
+        return None;
+    }
+    let texture = Arc::new(Texture {
+        id: super::new_id(),
+        spec,
+        layout,
+        held,
+        holds: std::sync::atomic::AtomicBool::new(false),
+    });
+    // Dropped where it is not sent, which gives the budget back. A unit
+    // test has no one to send to, and what it tests is what is kept.
+    let sent = super::send(Command::CreateTexture {
+        id: texture.id,
+        spec,
+    });
+    (sent || cfg!(test)).then_some(texture)
+}
+
+/// The image `Texture.asImage` gives of `texture`, or `None` where the 2D
+/// renderer has no image of such a texture.
+pub(super) fn as_image(texture: &Arc<Texture>) -> Option<Arc<crate::ImageData>> {
+    drawn_as_an_image(&texture.spec).then(|| {
+        Arc::new(crate::ImageData::of_texture(TextureRef(Arc::clone(
+            texture,
+        ))))
+    })
 }
 
 #[cfg(test)]
@@ -398,6 +542,87 @@ pub extern "C" fn InternalFlutterGpu_Texture_Overwrite(
             }
         }
         sent
+    })
+}
+
+/// `Handle Function(Pointer<Void>)`: the texture as a `dart:ui` image, the
+/// texture itself and not a copy. Where the 2D renderer has no image of
+/// such a texture, an exception: the engine makes an image of any.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Texture_AsImage(texture: *mut c_void) -> sys::Dart_Handle {
+    // An exception the caller can catch, as a handle to return: nothing
+    // of this frame's is skipped over, as a throw from here would skip it.
+    // SAFETY: a Handle-returning native: isolate current, scope open; the
+    // bytes are valid UTF-8 of that length.
+    let fail = |why: &str| unsafe {
+        sys::Dart_NewUnhandledExceptionError(sys::Dart_NewStringFromUTF8(
+            why.as_ptr(),
+            why.len() as isize,
+        ))
+    };
+    guard(fail("Texture.asImage failed"), || {
+        // SAFETY: `texture` is the VM's pointer for the receiver.
+        let Some(image) = (unsafe { of(texture) }).and_then(|t| as_image(&t)) else {
+            return fail(
+                "Texture.asImage: only a single-sampled 2D texture a shader reads, of an RGBA, \
+                 BGRA or float format, is drawn as an image here.",
+            );
+        };
+        // SAFETY: a Handle-returning native.
+        match unsafe { crate::image::new_wrapped_image(&image) } {
+            Ok(handle) => handle,
+            Err(e) => fail(&format!("Texture.asImage: {e}")),
+        }
+    })
+}
+
+/// `Handle Function(Pointer<Void>, Handle)`: what the texture behind
+/// `image` is, as an `Int32List` of eleven, or an empty one for an image
+/// that is not a Flutter GPU texture. Here that is every image but one
+/// `Texture.asImage` or a `GpuImageSurface` made: a decoded image and a
+/// snapshot are the 2D renderer's own.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Texture_ImageTextureInfo(
+    _context: *mut c_void,
+    image: sys::Dart_Handle,
+) -> sys::Dart_Handle {
+    // SAFETY: a Handle-returning native; the isolate is current.
+    let list = |info: &[i32]| unsafe { args::new_i32s(info) };
+    guard(list(&[]), || {
+        // SAFETY: a Handle-parameter native; a live handle.
+        let texture = unsafe { crate::image::image_of_wrapper(image) }
+            .and_then(|image| image.texture().cloned());
+        match texture {
+            Some(texture) => list(&image_info(&texture.0.spec)),
+            None => list(&[]),
+        }
+    })
+}
+
+/// `Bool Function(Handle, Pointer<Void>, Handle)`: makes `wrapper` the
+/// texture behind `image`, the same one and not a copy.
+#[no_mangle]
+pub extern "C" fn InternalFlutterGpu_Texture_InitializeFromImage(
+    wrapper: sys::Dart_Handle,
+    _context: *mut c_void,
+    image: sys::Dart_Handle,
+) -> bool {
+    guard(false, || {
+        // SAFETY: a Handle-parameter native; a live handle.
+        let Some(texture) = (unsafe { crate::image::image_of_wrapper(image) })
+            .and_then(|image| image.texture().cloned())
+        else {
+            return false;
+        };
+        // Its first wrapper told the collector of its bytes.
+        // SAFETY: a Handle-parameter native.
+        match unsafe { peer::attach(wrapper, texture.0, 0) } {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("fl-ui: Texture.fromImage: {e}");
+                false
+            }
+        }
     })
 }
 

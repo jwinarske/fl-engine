@@ -1,0 +1,30 @@
+an image of a texture: 4 by 4
+its left: 255 0 0 255
+its right: 0 0 255 255
+drawn, its left: 255 0 0 255
+drawn, its right: 0 0 255 255
+written again: 0 255 0 255
+and drawn: 0 255 0 255
+what a pass drew: 255 255 0 255
+and drawn: 255 255 0 255
+the texture of an image: 8 by 8, r8g8b8a8UNormInt, devicePrivate, texture2D, 1 sample, 1 level, drawn into true, read true
+drawn into through it: 0 255 255 255
+an image of a texture no shader reads: Exception: Only shader readable Flutter GPU textures can be used as UI Image...
+a surface: 8 by 8, 0 textures
+before a frame: null
+a frame: 8 by 8, 1 texture
+resized with a frame out: Bad state: GpuSurface.resize cannot be called while a SurfaceFrame is acquir...
+presented: success
+presented again: Bad state: GpuSurfaceFrame has already been presented or discarded.
+a frame before the submit: Bad state: The command buffer used to present the previous GpuSurfaceFrame w...
+the frame: 255 0 255 255
+and drawn: 255 0 255 255
+a second frame: 2 textures
+discarded: 255 0 255 255
+presented after it was discarded: Bad state: GpuSurfaceFrame has already been presented or discarded.
+with a submitted command buffer: Exception: SurfaceFrame.present must be called before submitting the command...
+the next frame: 0 0 255 255
+the image of the one before: 255 0 255 255
+nothing wide: Invalid argument (width): Must be greater than zero.: 0
+resized: 4 by 2, shown 8 by 8
+a frame of the new size: 4 by 2, 255 255 255 255

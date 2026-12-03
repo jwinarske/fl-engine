@@ -42,6 +42,7 @@ mod format;
 mod pass;
 mod pipeline;
 mod shader;
+mod surface;
 mod texture;
 
 pub use command_buffer::submitted;
@@ -54,7 +55,8 @@ pub use pass::{
     StencilFace, Step, TextureBinding, UniformBinding, VertexBinding, Viewport,
 };
 pub use pipeline::{Attribute, Binding, PipelineSpec, Scalar};
-pub use texture::{Kind as TextureKind, Storage as TextureStorage, TextureSpec};
+pub use surface::Presented;
+pub use texture::{Kind as TextureKind, Storage as TextureStorage, TextureRef, TextureSpec};
 
 /// Every `package:flutter_gpu` native this crate implements.
 pub static NATIVES: &[Symbol] = &[
@@ -147,6 +149,56 @@ pub static NATIVES: &[Symbol] = &[
         "InternalFlutterGpu_Texture_Overwrite",
         5,
         texture::InternalFlutterGpu_Texture_Overwrite
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Texture_AsImage",
+        1,
+        texture::InternalFlutterGpu_Texture_AsImage
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Texture_ImageTextureInfo",
+        2,
+        texture::InternalFlutterGpu_Texture_ImageTextureInfo
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Texture_InitializeFromImage",
+        3,
+        texture::InternalFlutterGpu_Texture_InitializeFromImage
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Surface_Initialize",
+        5,
+        surface::InternalFlutterGpu_Surface_Initialize
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Surface_AcquireNextFrame",
+        2,
+        surface::InternalFlutterGpu_Surface_AcquireNextFrame
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Surface_PresentFrame",
+        3,
+        surface::InternalFlutterGpu_Surface_PresentFrame
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Surface_DiscardFrame",
+        2,
+        surface::InternalFlutterGpu_Surface_DiscardFrame
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Surface_GetCurrentImage",
+        1,
+        surface::InternalFlutterGpu_Surface_GetCurrentImage
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Surface_Resize",
+        3,
+        surface::InternalFlutterGpu_Surface_Resize
+    ),
+    fl_dart_ffi::symbol!(
+        "InternalFlutterGpu_Surface_GetBackingTextureCount",
+        1,
+        surface::InternalFlutterGpu_Surface_GetBackingTextureCount
     ),
     fl_dart_ffi::symbol!(
         "InternalFlutterGpu_ShaderLibrary_InitializeWithAsset",
@@ -456,8 +508,13 @@ pub enum Command {
     /// Draw these passes and make these copies, in order, with what every
     /// buffer and texture they name holds now. All of them or none: one
     /// the device refuses leaves the others undone. `done` names a
-    /// callback to tell ([`submitted`]).
-    Submit { steps: Vec<Step>, done: Option<u64> },
+    /// callback to tell ([`submitted`]). `presents` are the surface frames
+    /// presented with it, which wait for as long as this does.
+    Submit {
+        steps: Vec<Step>,
+        done: Option<u64>,
+        presents: Vec<Presented>,
+    },
 }
 
 impl Command {
@@ -708,6 +765,14 @@ pub(crate) fn forget(id: u64) {
     live(|l| {
         l.remove(&id);
     });
+}
+
+/// Whether the resource `id` is still someone's. One that is not, and is
+/// still on the device, was let go of with no one to say so to: the last
+/// to name a texture can be a scene the thread that draws is done with,
+/// once the application has ended.
+pub fn is_live(id: u64) -> bool {
+    live(|l| l.contains_key(&id))
 }
 
 /// How many resources are someone's, for a run to report: none, once the

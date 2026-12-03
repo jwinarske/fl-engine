@@ -5,14 +5,18 @@
 //
 // assets/fixture.shaderbundle is impellerc's bundle of the shaders in
 // crates/fl-ui/tests/gpu_shaders. The first lines are lib/passes.dart's,
-// which the stock engine answers in test/passes.txt.
+// which the stock engine answers in test/passes.txt. After `==` come
+// lib/images.dart's, answered in test/images.txt, and then fl-engine's own
+// about images; the frame shows a texture as an image in a widget.
 import 'dart:async';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_gpu/gpu.dart' as gpu;
 
+import 'images.dart';
 import 'passes.dart';
 
 Future<void> main() async {
@@ -179,5 +183,63 @@ Future<void> main() async {
   final Completer<bool> nothing = Completer<bool>();
   context.createCommandBuffer().submit(completionCallback: nothing.complete);
   print('nothing submitted: ${await nothing.future}');
-  runApp(const ColoredBox(color: Color(0xFF2196F3)));
+  print('==');
+  (await images()).forEach(print);
+  print('--');
+
+  // What the engine takes and fl-engine does not: a surface of a format
+  // that is not drawn as an image, which the engine makes and gives no
+  // frame of; an image of a texture the 2D renderer has no image of; and
+  // the texture of an image that Flutter GPU did not make, which here is
+  // the 2D renderer's own and no texture of Flutter GPU's.
+  print(
+    'a format no surface has: ${said(() => context.createImageSurface(4, 4, format: gpu.PixelFormat.d32FloatS8UInt))}',
+  );
+  print(
+    'an image of one channel: ${said(() => context.createTexture(private, 4, 4, format: gpu.PixelFormat.r8UNormInt, enableRenderTargetUsage: false).asImage())}',
+  );
+  final ui.PictureRecorder recorder = ui.PictureRecorder();
+  ui.Canvas(recorder).drawPaint(ui.Paint()..color = const Color(0xFFFF0000));
+  final ui.Image picture = await recorder.endRecording().toImage(4, 4);
+  print('the texture of a picture: ${said(() => gpu.Texture.fromImage(context, picture))}');
+
+  // An image of a texture with nothing in it yet is drawn as nothing, and
+  // then as what the texture comes to hold.
+  final gpu.Texture later = context.createTexture(private, 4, 4);
+  final ui.Image early = later.asImage();
+  print('nothing in it yet: ${await drawn(early, 4, 2, 2)}');
+  final gpu.CommandBuffer filling = context.createCommandBuffer();
+  clear(filling, later, <double>[1, 0.5, 0, 1]);
+  filling.submit();
+  print('once a pass has drawn it: ${await drawn(early, 4, 2, 2)}');
+
+  // A texture of sixteen-bit floats, as an image: drawn, and read back.
+  final gpu.Texture halves = context.createTexture(private, 4, 4, format: gpu.PixelFormat.r16g16b16a16Float);
+  final gpu.CommandBuffer halving = context.createCommandBuffer();
+  clear(halving, halves, <double>[0, 1, 0.5, 1]);
+  halving.submit();
+  final ByteData floats = (await halves.asImage().toByteData(format: ui.ImageByteFormat.rawExtendedRgba128))!;
+  print(
+    'sixteen-bit floats: ${<double>[for (int i = 0; i < 4; i++) floats.getFloat32(i * 4, Endian.host)].join(' ')}, '
+    'drawn ${await drawn(halves.asImage(), 4, 2, 2)}',
+  );
+
+  // In a widget: a texture a pass cleared, over the upper left quarter.
+  final gpu.Texture shown = context.createTexture(private, 8, 8);
+  final gpu.CommandBuffer showing = context.createCommandBuffer();
+  clear(showing, shown, <double>[1, 0, 0, 1]);
+  showing.submit();
+  runApp(
+    ColoredBox(
+      color: const Color(0xFF2196F3),
+      child: Align(
+        alignment: Alignment.topLeft,
+        child: FractionallySizedBox(
+          widthFactor: 0.5,
+          heightFactor: 0.5,
+          child: RawImage(image: shown.asImage(), fit: BoxFit.fill, filterQuality: FilterQuality.none),
+        ),
+      ),
+    ),
+  );
 }

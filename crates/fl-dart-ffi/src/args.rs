@@ -175,6 +175,15 @@ pub unsafe fn new_f64s(values: &[f64]) -> sys::Dart_Handle {
     unsafe { new_typed(sys::Dart_TypedData_Type::Dart_TypedData_kFloat64, values) }
 }
 
+/// A new `Int32List` holding `values`; as [`new_f32s`].
+///
+/// # Safety
+/// As [`new_f32s`].
+pub unsafe fn new_i32s(values: &[i32]) -> sys::Dart_Handle {
+    // SAFETY: per this function's contract.
+    unsafe { new_typed(sys::Dart_TypedData_Type::Dart_TypedData_kInt32, values) }
+}
+
 /// A new `Int64List` holding `values`, which is a Dart `List<int>`; as
 /// [`new_f32s`].
 ///
