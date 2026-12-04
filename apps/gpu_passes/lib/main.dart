@@ -39,9 +39,6 @@ Future<void> main() async {
     context.createRenderPipeline(vertex, unlit, vertexLayout: layout);
     return null;
   });
-  print(
-    'a buffer an instance: ${given(gpu.VertexLayout(buffers: <gpu.VertexBuffer>[gpu.VertexBuffer(strideInBytes: 36, attributes: attributes(), stepMode: gpu.VertexStepMode.instance)]))}',
-  );
   print('an input left out: ${given(layout(attributes().sublist(0, 2), stride: 20))}');
 
   // Draws that cannot be made are refused when they are made.

@@ -1,15 +1,17 @@
 # A shader bundle fixture
 
-`fixture.shaderbundle` is impellerc's bundle of four of the shaders here, as
+`fixture.shaderbundle` is impellerc's bundle of five of the shaders here, as
 `fixture.shaderbundle.json` lists them: what `gpu::bundle`'s tests read.
-`CubeFragment` (`cube.frag`) samples a `samplerCube`.
+`CubeFragment` (`cube.frag`) samples a `samplerCube`, and `InstancedVertex`
+(`instanced.vert`) reads an offset and a color once an instance.
 `reloaded.shaderbundle` is the same bundle after an edit, as
 `reloaded.shaderbundle.json` lists it: `TexturedFragment` is
 `textured_reloaded.frag`, with another block and one texture fewer,
 `UnlitFragment` is gone and `ExtraFragment` is new; it was made before
-`CubeFragment`, which it does not have. `apps/gpu_shaders/assets`
-has a copy of each, which that app loads, the second into the library made
-of the first, and `apps/gpu_passes/assets` a copy of the first.
+`CubeFragment` and `InstancedVertex`, which it does not have.
+`apps/gpu_shaders/assets` has a copy of each, which that app loads, the
+second into the library made of the first, and `apps/gpu_passes/assets` a
+copy of the first.
 
 It is the pinned SDK's impellerc (3.50.1). `tools/flutter-app/build.sh` puts
 fl-shader in the release's cache as `impellerc`, keeping the stock one as

@@ -55,6 +55,9 @@ pub struct PipelineSpec {
     /// The bytes from one vertex to the next in each vertex buffer slot,
     /// from slot 0.
     pub strides: Vec<u32>,
+    /// Which of those slots are read once an instance
+    /// (`VertexStepMode.instance`) rather than once a vertex.
+    pub instanced: Vec<bool>,
     pub attributes: Vec<Attribute>,
     pub bindings: Vec<Binding>,
 }
@@ -66,6 +69,10 @@ impl PipelineSpec {
         describe(vertex, fragment, None)
     }
 }
+
+/// A pipeline's vertex input: each slot's stride and whether it is read once
+/// an instance, and the attributes.
+type Layout = (Vec<u32>, Vec<bool>, Vec<Attribute>);
 
 /// The slots a pass has for vertex buffers (`RenderPass::kMaxVertexBufferSlots`).
 pub(super) const VERTEX_BUFFER_SLOTS: usize = 16;
@@ -276,7 +283,7 @@ fn custom_layout(
     buffers: &[i32],
     attributes: &[i32],
     names: &[u8],
-) -> Result<(Vec<u32>, Vec<Attribute>), String> {
+) -> Result<Layout, String> {
     if buffers.len() / 3 > VERTEX_BUFFER_SLOTS {
         return Err(format!(
             "VertexLayout has {} buffers, and a render pass has {VERTEX_BUFFER_SLOTS} slots \
@@ -291,6 +298,7 @@ fn custom_layout(
         ));
     }
     let mut strides = Vec::with_capacity(buffers.len() / 3);
+    let mut instanced = Vec::with_capacity(buffers.len() / 3);
     let mut made: Vec<Attribute> = Vec::with_capacity(attributes.len() / 3);
     let mut rows = attributes.chunks_exact(3);
     let mut name_cursor = 0usize;
@@ -311,21 +319,16 @@ fn custom_layout(
                      buffer at index {buffer_index}."
                 )
             })?;
-        match step_mode {
-            0 => {}
-            1 => {
-                return Err(format!(
-                    "VertexStepMode.instance on buffer at index {buffer_index}: a buffer read \
-                     once an instance is not drawn here yet."
-                ));
-            }
+        let instance = match step_mode {
+            0 => false,
+            1 => true,
             _ => {
                 return Err(format!(
                     "VertexBuffer.stepMode is out of range (got {step_mode}) on buffer at index \
                      {buffer_index}."
                 ));
             }
-        }
+        };
         if count < 0 {
             return Err(
                 "Internal error: attribute count overruns the packed attributes blob.".to_owned(),
@@ -399,6 +402,7 @@ fn custom_layout(
             });
         }
         strides.push(stride);
+        instanced.push(instance);
     }
     if rows.next().is_some() {
         return Err(
@@ -422,7 +426,7 @@ fn custom_layout(
             unfed.name
         ));
     }
-    Ok((strides, made))
+    Ok((strides, instanced, made))
 }
 
 /// What the two shaders read besides vertices, as one list: the device has
@@ -487,15 +491,21 @@ fn describe(
     if fragment.stage != Kind::Fragment {
         return Err("The shader given for the fragment stage is not a fragment shader.".to_owned());
     }
-    let (strides, attributes) = match layout {
+    let (strides, instanced, attributes) = match layout {
         Some((buffers, attributes, names)) => custom_layout(&vertex, buffers, attributes, names)?,
-        None => default_layout(&vertex)?,
+        None => {
+            // The shader's own: every slot read once a vertex.
+            let (strides, attributes) = default_layout(&vertex)?;
+            let instanced = vec![false; strides.len()];
+            (strides, instanced, attributes)
+        }
     };
     let bindings = bindings(&vertex, &fragment)?;
     Ok(PipelineSpec {
         vertex,
         fragment,
         strides,
+        instanced,
         attributes,
         bindings,
     })
@@ -749,6 +759,10 @@ pub(super) mod tests {
         // float32x3 is format 2 and float32x2 format 1.
         let spec = custom(&[(12, 0, &[("position", 0, 2)]), (16, 0, &[("uv", 8, 1)])]).unwrap();
         assert_eq!(spec.strides, [12, 16]);
+        assert_eq!(spec.instanced, [false, false]);
+        // A buffer read once an instance (`VertexStepMode.instance`, 1).
+        let spec = custom(&[(12, 0, &[("position", 0, 2)]), (16, 1, &[("uv", 8, 1)])]).unwrap();
+        assert_eq!(spec.instanced, [false, true]);
         assert_eq!(
             spec.attributes[1],
             Attribute {
@@ -768,7 +782,6 @@ pub(super) mod tests {
         refused(&[(0, 0, both)], "strideInBytes must be positive");
         refused(&[(4096, 0, both)], "strideInBytes must be at most 2048");
         refused(&[(20, 2, both)], "stepMode is out of range");
-        refused(&[(20, 1, both)], "VertexStepMode.instance");
         refused(&[(16, 0, both)], "overruns stride of 16");
         refused(
             &[(20, 0, &[("position", 0, 2), ("uv", 8, 1)])],

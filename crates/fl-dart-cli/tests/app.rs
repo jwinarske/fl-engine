@@ -1086,25 +1086,24 @@ after, a shader not asked for before: true
 /// (`apps/gpu_passes/test/passes.txt`): shaders of the wrong stages and
 /// layouts that are none are refused in the engine's words, a shader is
 /// clean once a pipeline is made of it, uniforms, textures, indices and a
-/// binding set are bound and drawn with, and a command buffer is submitted
-/// once.
+/// binding set are bound and drawn with, a buffer read once an instance is
+/// drawn twice, and a command buffer is submitted once.
 ///
-/// Then what the stock engine is not asked. Its test runner does not
-/// survive a completion callback, so that the callback is told the device
-/// finished is shown here alone; and fl-engine refuses, when a draw is
-/// made, what the engine leaves to the driver: a buffer read once an
-/// instance, an input nothing feeds, a draw with no vertex buffer or
-/// uniform, of more vertices than its buffer has, sampling what its pass
-/// draws into, or a texture given to a sampler of the other kind, a 2D
-/// texture for a `samplerCube` or a cube for a `sampler2D`. A cube is
-/// sampled through a `samplerCube`, as the stock engine answers. A pass
-/// may sample what another command buffer draws before that one is
-/// submitted, and its own is then refused until it has been. Copies are made in their place among the passes, as the stock
-/// engine answers them; a copy from a buffer offset that is no texel's, or
-/// of a texture onto itself, is refused when it is made, and one that
-/// reads a texture nothing has written is refused at the submit. What the
-/// passes drew and the copies moved is read back in fl-raster's own tests,
-/// which have the device.
+/// Then what the stock engine is not asked. Its test runner does not survive
+/// a completion callback, so that the callback is told the device finished
+/// is shown here alone; and fl-engine refuses, when a draw is made, what the
+/// engine leaves to the driver: an input nothing feeds, a draw with no
+/// vertex buffer or uniform, of more vertices than its buffer has, sampling
+/// what its pass draws into, or a texture given to a sampler of the other
+/// kind, a 2D texture for a `samplerCube` or a cube for a `sampler2D`. A
+/// cube is sampled through a `samplerCube`, as the stock engine answers. A
+/// pass may sample what another command buffer draws before that one is
+/// submitted, and its own is then refused until it has been. Copies are made
+/// in their place among the passes, as the stock engine answers them; a copy
+/// from a buffer offset that is no texel's, or of a texture onto itself, is
+/// refused when it is made, and one that reads a texture nothing has written
+/// is refused at the submit. What the passes drew and the copies moved is
+/// read back in fl-raster's own tests, which have the device.
 ///
 /// Then textures as `dart:ui` images and the surfaces that hand them out
 /// (lib/images.dart): what each call answers and what each image holds
@@ -1167,7 +1166,6 @@ sixteen-bit floats: 0.0 1.0 0.5 1.0, drawn 0 255 128 255
     assert_eq!(
         own,
         "\
-a buffer an instance: Exception: VertexStepMode.instance on buffer at index 0: a buffer read once ...
 an input left out: Exception: Vertex shader input 'color' has no VertexAttribute in the VertexL...
 no vertex buffer: Exception: Failed to append draw
 no uniform: Exception: Failed to append draw

@@ -288,13 +288,25 @@ impl Resources {
                 .gpu_create_shader(stage, &words, ENTRY_POINT)
                 .map_err(|e| format!("{what} '{ENTRY_POINT}': {e}"))
         };
+        debug_assert_eq!(
+            spec.strides.len(),
+            spec.instanced.len(),
+            "a step for each slot"
+        );
         let layout = device::VertexLayout {
             buffers: (0u32..)
-                .zip(&spec.strides)
-                .map(|(binding, stride)| device::VertexBufferLayout {
-                    binding,
-                    stride: *stride,
-                })
+                .zip(spec.strides.iter().zip(&spec.instanced))
+                .map(
+                    |(binding, (stride, instanced))| device::VertexBufferLayout {
+                        binding,
+                        stride: *stride,
+                        step: if *instanced {
+                            device::VertexStep::Instance
+                        } else {
+                            device::VertexStep::Vertex
+                        },
+                    },
+                )
                 .collect(),
             attributes: spec
                 .attributes
@@ -477,8 +489,11 @@ impl Resources {
                 });
             }
             let depth_stencil = match &pass.depth_stencil {
+                // At its texture's base: fl-ui takes no other yet (#140).
                 Some(depth) => Some(device::DepthStencilAttachment {
                     texture: texture(depth.texture)?,
+                    level: 0,
+                    slice: 0,
                     depth_load: load(depth.depth_load)?,
                     depth_store: store(depth.depth_store)?,
                     depth_clear: depth.depth_clear,
