@@ -37,9 +37,10 @@ struct Copied {
     copy: GpuCopy,
     /// The buffer and textures it names, alive until it is sent.
     kept: Vec<Arc<dyn Any + Send + Sync>>,
-    /// The texture it reads, if that was not seen to hold anything when
-    /// the copy was made: it must by the submit.
-    unshown: Option<Arc<Texture>>,
+    /// The texture it reads, and the level and slice, if that was not
+    /// seen to hold anything when the copy was made: it must by the
+    /// submit.
+    unshown: Option<(Arc<Texture>, u32, u32)>,
     /// Its command buffer's, where it is counted as waiting until it goes.
     shared: Arc<Commands>,
 }
@@ -164,9 +165,17 @@ impl CommandBuffer {
         // What it reads must hold something by the time it is carried out:
         // it does, or something before it in this command buffer writes
         // it, or it is asked of again at the submit.
-        let unshown = reads
-            .filter(|t| !t.holds_something() && !self.shared.written_before(t.id, place))
-            .cloned();
+        debug_assert_eq!(
+            reads.is_some(),
+            copy.reads().is_some(),
+            "a copy that reads is given what it reads"
+        );
+        let unshown = reads.zip(copy.reads()).and_then(|(t, (id, level, slice))| {
+            debug_assert_eq!(t.id, id, "the copy reads the texture it was given");
+            let holds =
+                t.holds(level, slice) || self.shared.written_before((t.id, level, slice), place);
+            (!holds).then(|| (Arc::clone(t), level, slice))
+        });
         if let Some(written) = copy.writes() {
             self.shared.writes(written, place);
         }
@@ -302,7 +311,7 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
                     Item::Copy(copied) => copied
                         .unshown
                         .as_ref()
-                        .is_some_and(|t| !t.holds_something()),
+                        .is_some_and(|(t, level, slice)| !t.holds(*level, *slice)),
                 })
             })
         }) else {
@@ -627,13 +636,33 @@ mod tests {
         assert_eq!(unshown(&commands), [true, false, false, false, false, true]);
         assert_eq!(commands.copies, 6);
 
+        // Its second level written is not its first: a copy reads level 0.
+        let leveled = Texture::of_spec(
+            5,
+            TextureSpec {
+                mip_levels: 2,
+                ..texture(5).spec
+            },
+        );
+        commands
+            .copy(
+                buffer_to_texture(&buffer, 0, 16, &leveled, (0, 0, 2, 2), 1, 0).unwrap(),
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        commands
+            .copy(out_of(&leveled), Some(&leveled), Vec::new())
+            .unwrap();
+        assert!(unshown(&commands)[7], "level 1 written, level 0 read");
+
         // Written by another command buffer's submit, the third holds
         // something, and a copy made after that needs nothing shown.
         third.now_holds_something();
         commands
             .copy(out_of(&third), Some(&third), Vec::new())
             .unwrap();
-        assert!(!unshown(&commands)[6]);
+        assert!(!unshown(&commands)[8]);
 
         commands.submitted = true;
         assert!(commands.copy(into(&first), None, Vec::new()).is_err());

@@ -50,13 +50,29 @@ pub enum GpuCopy {
 }
 
 impl GpuCopy {
-    /// The texture it writes, if it writes one: from then it holds
-    /// something.
-    pub fn writes(&self) -> Option<u64> {
+    /// The texture it writes, and the level and slice, if it writes one:
+    /// from then that holds something.
+    pub fn writes(&self) -> Option<(u64, u32, u32)> {
         match self {
-            Self::BufferToTexture { texture, .. } => Some(*texture),
-            Self::TextureToTexture { destination, .. } => Some(*destination),
+            Self::BufferToTexture {
+                texture, region, ..
+            } => Some((*texture, region.level, region.slice)),
+            Self::TextureToTexture {
+                destination, to, ..
+            } => Some((*destination, to.level, to.slice)),
             Self::TextureToBuffer { .. } => None,
+        }
+    }
+
+    /// The texture it reads, and the level and slice, if it reads one:
+    /// that must hold something by the time it is carried out.
+    pub fn reads(&self) -> Option<(u64, u32, u32)> {
+        match self {
+            Self::TextureToBuffer {
+                texture, region, ..
+            } => Some((*texture, region.level, region.slice)),
+            Self::TextureToTexture { source, from, .. } => Some((*source, from.level, from.slice)),
+            Self::BufferToTexture { .. } => None,
         }
     }
 
@@ -411,7 +427,8 @@ mod tests {
             "past the buffer"
         );
         let copy = texture_to_texture(&rgba, &other, (8, 0, 8, 8), (0, 0)).unwrap();
-        assert_eq!(copy.writes(), Some(T + 3));
+        assert_eq!(copy.writes(), Some((T + 3, 0, 0)));
+        assert_eq!(copy.reads(), Some((rgba.id, 0, 0)));
         assert!(!copy.fills_a_buffer());
         assert!(
             texture_to_texture(&rgba, &other, (0, 0, 16, 8), (0, 0)).is_err(),

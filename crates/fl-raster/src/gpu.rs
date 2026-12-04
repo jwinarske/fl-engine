@@ -487,11 +487,10 @@ impl Resources {
                 });
             }
             let depth_stencil = match &pass.depth_stencil {
-                // At its texture's base: fl-ui takes no other yet (#140).
                 Some(depth) => Some(device::DepthStencilAttachment {
                     texture: texture(depth.texture)?,
-                    level: 0,
-                    slice: 0,
+                    level: depth.level,
+                    slice: depth.slice,
                     depth_load: load(depth.depth_load)?,
                     depth_store: store(depth.depth_store)?,
                     depth_clear: depth.depth_clear,
