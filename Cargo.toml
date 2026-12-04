@@ -106,10 +106,12 @@ naga = { version = "23", default-features = false }
 # Until 0.7.0 is published: emblema main, for a vertex buffer read once an
 # instance (emblema #342), which Flutter GPU's `VertexStepMode.instance`
 # needs. 0.7.0 breaks literals of `VertexBufferLayout`,
-# `DepthStencilAttachment` and `ImageFilter::Runtime`, which fl-engine builds.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "c6a351b", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "c6a351b" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "c6a351b" }
+# `DepthStencilAttachment` and `ImageFilter::Runtime`, which fl-engine builds,
+# and makes the gpu module's texture and sampler descriptors non-exhaustive,
+# which fl-engine builds from a starting value with every field set.
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "1d1b738", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "1d1b738" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "1d1b738" }
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }

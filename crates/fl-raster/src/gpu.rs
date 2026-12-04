@@ -708,27 +708,25 @@ impl Resources {
         let what = || format!("a {}x{} texture", spec.width, spec.height);
         let format = PixelFormat::from_index(spec.format)
             .ok_or_else(|| format!("{}: format {} is none", what(), spec.format))?;
-        let desc = TextureDescriptor {
-            storage: match spec.storage {
-                TextureStorage::HostVisible => StorageMode::HostVisible,
-                TextureStorage::DevicePrivate => StorageMode::DevicePrivate,
-                TextureStorage::DeviceTransient => StorageMode::DeviceTransient,
-            },
-            format,
-            width: spec.width,
-            height: spec.height,
-            sample_count: spec.samples,
-            ty: match spec.kind {
-                TextureKind::Texture2D => TextureType::Texture2D,
-                TextureKind::Texture2DMultisample => TextureType::Texture2DMultisample,
-                TextureKind::Cube => TextureType::Cube,
-            },
-            render_target: spec.render_target,
-            shader_read: spec.shader_read,
-            shader_write: false,
-            mip_levels: spec.mip_levels,
-            layers: 1,
+        // From a sampled texture, every field then set: the descriptor is
+        // emblema's to grow (non-exhaustive).
+        let mut desc = TextureDescriptor::sampled(format, spec.width, spec.height);
+        desc.storage = match spec.storage {
+            TextureStorage::HostVisible => StorageMode::HostVisible,
+            TextureStorage::DevicePrivate => StorageMode::DevicePrivate,
+            TextureStorage::DeviceTransient => StorageMode::DeviceTransient,
         };
+        desc.sample_count = spec.samples;
+        desc.ty = match spec.kind {
+            TextureKind::Texture2D => TextureType::Texture2D,
+            TextureKind::Texture2DMultisample => TextureType::Texture2DMultisample,
+            TextureKind::Cube => TextureType::Cube,
+        };
+        desc.render_target = spec.render_target;
+        desc.shader_read = spec.shader_read;
+        desc.shader_write = false;
+        desc.mip_levels = spec.mip_levels;
+        desc.layers = 1;
         let texture = vulkan
             .gpu_create_texture(&desc)
             .map_err(|e| format!("{}: {e}", what()))?;
@@ -987,13 +985,14 @@ fn draw_state(state: &fl_ui::gpu::DrawState) -> Option<device::DrawState> {
 }
 
 fn sampler(sampler: &fl_ui::gpu::Sampler) -> Option<device::SamplerDescriptor> {
-    Some(device::SamplerDescriptor {
-        min_filter: device::MinMagFilter::from_index(sampler.min_filter)?,
-        mag_filter: device::MinMagFilter::from_index(sampler.mag_filter)?,
-        mip_filter: device::MipFilter::from_index(sampler.mip_filter)?,
-        width_address_mode: device::SamplerAddressMode::from_index(sampler.width_address_mode)?,
-        height_address_mode: device::SamplerAddressMode::from_index(sampler.height_address_mode)?,
-    })
+    // Every field set on the default: the descriptor is emblema's to grow.
+    let mut desc = device::SamplerDescriptor::default();
+    desc.min_filter = device::MinMagFilter::from_index(sampler.min_filter)?;
+    desc.mag_filter = device::MinMagFilter::from_index(sampler.mag_filter)?;
+    desc.mip_filter = device::MipFilter::from_index(sampler.mip_filter)?;
+    desc.width_address_mode = device::SamplerAddressMode::from_index(sampler.width_address_mode)?;
+    desc.height_address_mode = device::SamplerAddressMode::from_index(sampler.height_address_mode)?;
+    Some(desc)
 }
 
 #[cfg(test)]
