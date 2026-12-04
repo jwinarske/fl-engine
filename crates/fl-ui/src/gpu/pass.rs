@@ -1065,11 +1065,10 @@ impl Recording {
 
         let mut kept: Vec<(u64, Arc<dyn Any + Send + Sync>)> = Vec::new();
         let mut vertex_buffers = Vec::with_capacity(spec.strides.len());
-        debug_assert_eq!(
-            spec.strides.len(),
-            spec.instanced.len(),
-            "a step for each slot"
-        );
+        // A step for each slot, or the slots past the shorter go unchecked.
+        if spec.strides.len() != spec.instanced.len() {
+            return false;
+        }
         for (slot, (stride, instanced)) in spec.strides.iter().zip(&spec.instanced).enumerate() {
             let Some(view) = &self.vertex[slot] else {
                 return false;
@@ -2220,6 +2219,15 @@ mod tests {
             !pass.draw(&device(), 6, 4, true),
             "indexed, a fourth instance"
         );
+
+        // A spec without a step for each slot is refused, not drawn with
+        // its extra slots unchecked.
+        let mut pass = ready();
+        pass.pipeline = Some(Pipeline::of_spec(crate::gpu::PipelineSpec {
+            instanced: Vec::new(),
+            ..spec()
+        }));
+        assert!(!pass.draw(&device(), 3, 1, false));
 
         // Read once a vertex, the same buffer bounds the vertices.
         let mut pass = ready();

@@ -288,11 +288,9 @@ impl Resources {
                 .gpu_create_shader(stage, &words, ENTRY_POINT)
                 .map_err(|e| format!("{what} '{ENTRY_POINT}': {e}"))
         };
-        debug_assert_eq!(
-            spec.strides.len(),
-            spec.instanced.len(),
-            "a step for each slot"
-        );
+        if spec.strides.len() != spec.instanced.len() {
+            return Err("a vertex layout without a step for each buffer".to_owned());
+        }
         let layout = device::VertexLayout {
             buffers: (0u32..)
                 .zip(spec.strides.iter().zip(&spec.instanced))
