@@ -1,0 +1,7 @@
+name: gpu_hooked_workspace
+description: fl-engine test program. A pub workspace whose member builds a Flutter GPU shader bundle with a build hook, as flutter_scene's examples are laid out.
+publish_to: none
+environment:
+  sdk: ^3.14.0
+workspace:
+  - gpu_hooked

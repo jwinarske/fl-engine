@@ -1201,6 +1201,53 @@ nothing submitted: true
     assert!(!err.contains("fl-raster: Flutter GPU"), "{err}");
 }
 
+/// A Flutter GPU app in a pub workspace (`apps/gpu_hooked`, laid out as
+/// flutter_scene's examples are), whose shader bundle a build hook makes
+/// with `flutter_gpu_shaders`: `build.sh` finds the workspace's package
+/// config, the flutter tool runs the hook, and the hook runs the release's
+/// impellerc, which is fl-shader. The bundle holds the Vulkan stage alone,
+/// no GLSL the stock impellerc would write for GLES; its shaders say what
+/// their blocks hold; and a pass draws with them, the texture shown in a
+/// widget over the upper left quarter.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn a_bundle_a_build_hook_makes_is_fl_shader_s_and_draws() {
+    let app = build_app("gpu_hooked/gpu_hooked");
+    let bundle = app
+        .with_extension("assets")
+        .join("build/shaderbundles/hooked.shaderbundle");
+    let bytes = std::fs::read(&bundle).unwrap();
+    assert_eq!(&bytes[4..8], b"IPSB", "a shader bundle");
+    assert!(
+        !bytes.windows(8).any(|w| w == b"#version"),
+        "no GLES stage: fl-shader compiled it"
+    );
+    let png = common::out_dir().join("apps/gpu_hooked.png");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "64x64".as_ref(),
+        "--png".as_ref(),
+        png.as_os_str(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let (log, _frames) = out.split_once("frame 1:").unwrap_or((&out, ""));
+    assert_eq!(
+        log, "FrameInfo: 64 bytes mvp@0\nTintInfo: 16 bytes color@0\ndrawn: true\n",
+        "what the hook's bundle says, and the pass drawn before the frame"
+    );
+    let frame = read_png(&png, (64, 64));
+    let at = |x: usize, y: usize| &frame[(y * 64 + x) * 4..][..4];
+    assert_eq!(
+        at(16, 16),
+        [255, 0, 0, 255],
+        "drawn with the hook's shaders"
+    );
+    assert_eq!(at(48, 16), [0x21, 0x96, 0xf3, 255]);
+    assert_eq!(at(16, 48), [0x21, 0x96, 0xf3, 255]);
+}
+
 /// What an app's passes made is given back with the app: run and ended
 /// three times in one process, no pipeline, buffer or texture of Flutter
 /// GPU's is left on the device, and nothing of it is still someone's.
