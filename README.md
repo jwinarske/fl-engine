@@ -143,6 +143,15 @@ With `--times`, a run ends by saying where its frames' time went: the UI thread'
 
     fl-dart run-app out/counter.so --kms --frames 600 --times
 
+A frame's antialiased edges are drawn at four samples. `FL_CANVAS_SAMPLES` sets
+how many, 1, 2, 4, 8 or 16; where the device has not that many, the most it
+has below it. `FL_CANVAS_SAMPLES=1` draws without multisampling, for a driver
+whose multisampled passes go wrong (Mesa's `pvr` on a BeaglePlay: a frame that
+reads back empty but for its top-left corner) or a GPU too small for the frames
+at four:
+
+    FL_CANVAS_SAMPLES=1 fl-dart run-app out/counter.so --kms
+
 Notes:
 
 * A snapshot from another SDK is refused, with both versions named
