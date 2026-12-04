@@ -8,6 +8,9 @@
 # Flutter apps: pub's working state. pubspec.lock is kept.
 /apps/*/.dart_tool/
 /apps/*/build/
+# And a pub workspace's members, one level down (apps/gpu_hooked).
+/apps/*/*/.dart_tool/
+/apps/*/*/build/
 # The app lane's Flutter checkout (ci.yml).
 /.flutter/
 # flutter test leaves these when a golden differs

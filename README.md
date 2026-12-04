@@ -121,6 +121,11 @@ Flutter GPU shader bundle too, which a build hook asks for (`impellerc
 --shader-bundle`, as `flutter_gpu_shaders` and flutter_scene run it): each
 vertex and fragment shader's Vulkan stage, with impellerc's reflection.
 
+An app in a pub workspace, as flutter_scene's examples are, builds the same
+way from its own directory: `build.sh` reads the workspace's package config.
+`apps/gpu_hooked` is one, its member's shader bundle made by a
+`flutter_gpu_shaders` build hook.
+
 `build.sh` also lays the app out as `flutter build linux` lays out a bundle,
 `out/colored_box/` with `lib/libapp.so` and `data/flutter_assets` (and the
 pubspec's `version.json`), and `run-app` takes the directory as well. A

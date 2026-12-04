@@ -1,0 +1,4 @@
+{
+  "TintVertex": {"type": "vertex", "file": "shaders/tint.vert"},
+  "TintFragment": {"type": "fragment", "file": "shaders/tint.frag"}
+}

@@ -1,0 +1,17 @@
+name: gpu_hooked
+description: fl-engine test program. A Flutter GPU shader bundle built by a build hook (flutter_gpu_shaders), which fl-shader compiles, drawn with and shown in a widget.
+publish_to: none
+resolution: workspace
+environment:
+  sdk: ^3.14.0
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_gpu:
+    sdk: flutter
+  flutter_gpu_shaders: ^0.5.3
+  hooks: ^2.0.0
+  vector_math: any
+flutter:
+  assets:
+    - build/shaderbundles/hooked.shaderbundle

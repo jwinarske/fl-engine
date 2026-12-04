@@ -80,10 +80,21 @@ install_fl_shader() {
   [[ -x "$shader" ]] || { echo "build.sh: no fl-shader at $shader" >&2; exit 1; }
   dir="$cache/artifacts/engine/$host"
   [[ -d "$dir" ]] || { echo "build.sh: $dir missing; run 'flutter precache --linux' at $flutter_root" >&2; exit 1; }
-  # The stock impellerc kept once, before the first install over it.
-  if [[ -f "$dir/impellerc" && ! -e "$dir/impellerc.stock" ]] &&
-    ! "$dir/impellerc" --help 2>/dev/null | grep -q fl-shader; then
-    cp -p "$dir/impellerc" "$dir/impellerc.stock"
+  # The stock impellerc kept beside it, from whichever stock one is in place:
+  # the first install's, or one a Flutter upgrade or `flutter precache` has
+  # since unpacked over fl-shader, whose engine the kept one may not be. It
+  # is what fl-shader's references are made with, and what the stock
+  # engine's runs need back. The copy is what is checked, and is not run:
+  # a check of the file in place could see fl-shader another build has just
+  # put there, or one that fails to run, and keep it as the stock one. By
+  # rename, as below.
+  if [[ -f "$dir/impellerc" ]] && ! cmp -s "$shader" "$dir/impellerc"; then
+    cp -p "$dir/impellerc" "$dir/impellerc.stock.part.$$"
+    if grep -qa fl-shader "$dir/impellerc.stock.part.$$"; then
+      rm -f "$dir/impellerc.stock.part.$$"
+    else
+      mv -f "$dir/impellerc.stock.part.$$" "$dir/impellerc.stock"
+    fi
   fi
   # In place by rename, so a build running the old one keeps it whole.
   if ! cmp -s "$shader" "$dir/impellerc"; then
@@ -103,6 +114,18 @@ install_fl_shader
 dart="$cache/dart-sdk/bin/dartaotruntime"
 fes="$cache/dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot"
 (cd "$app" && "$flutter_root/bin/flutter" pub get >/dev/null)
+# The package config pub wrote: for a member of a pub workspace
+# (flutter_scene's examples), the workspace's, at the root its
+# .dart_tool/pub/workspace_ref.json names relative to that directory, ahead
+# of any of the app's own left from before it joined one; otherwise the
+# app's own.
+packages="$app/.dart_tool/package_config.json"
+workspace_ref="$app/.dart_tool/pub/workspace_ref.json"
+if [[ -f "$workspace_ref" ]]; then
+  workspace_root="$(sed -n 's/.*"workspaceRoot"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$workspace_ref")"
+  packages="$(cd "$app/.dart_tool/pub/$workspace_root" && pwd)/.dart_tool/package_config.json"
+fi
+[[ -f "$packages" ]] || { echo "build.sh: no package config at $packages after pub get" >&2; exit 1; }
 
 # The asset bundle, both modes. Release, so no kernel_blob.bin rides along.
 # For the target's platform: the build hooks make its code assets, which go
@@ -163,7 +186,7 @@ if [[ "$target" == kernel ]]; then
     --sdk-root "$sdk_root/" --target=flutter --no-print-incremental-dependencies \
     -Ddart.vm.profile=false -Ddart.vm.product=false \
     --link-platform \
-    --packages "$app/.dart_tool/package_config.json" \
+    --packages "$packages" \
     "${plugins[@]}" \
     --output-dill "$out/$name.dill" \
     "$app/lib/main.dart" >/dev/null
@@ -198,7 +221,7 @@ done
   --sdk-root "$sdk_root/" --target=flutter --no-print-incremental-dependencies \
   -Ddart.vm.profile=false -Ddart.vm.product=true \
   --aot --tfa \
-  --packages "$app/.dart_tool/package_config.json" \
+  --packages "$packages" \
   "${plugins[@]}" \
   --output-dill "$work/app.dill" \
   "$app/lib/main.dart"

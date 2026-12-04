@@ -165,6 +165,12 @@ pub fn build_app(name: &str) -> PathBuf {
     if let Some((_, so)) = built.iter().find(|(n, _)| n == name) {
         return so.clone();
     }
+    // build.sh names its output for the app's last directory: two apps of
+    // one such name would write the same files.
+    let stem = |n: &str| Path::new(n).file_name().map(ToOwned::to_owned);
+    if let Some((other, _)) = built.iter().find(|(n, _)| stem(n) == stem(name)) {
+        panic!("apps {other} and {name} build to the same files");
+    }
     let so = build_app_now(name);
     built.push((name.to_owned(), so.clone()));
     so
@@ -176,10 +182,16 @@ fn build_app_now(name: &str) -> PathBuf {
     let repo = repo();
     let out = out_dir().join("apps");
     // What this build of fl-dart runs: AOT, libapp.so; JIT, kernel.
+    // build.sh names it for the app's directory: an app in a pub workspace
+    // (`gpu_hooked/gpu_hooked`) for its last part.
+    let stem = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
     let (kind, file) = if cfg!(feature = "jit") {
-        (Some("kernel"), format!("{name}.dill"))
+        (Some("kernel"), format!("{stem}.dill"))
     } else {
-        (None, format!("{name}.so"))
+        (None, format!("{stem}.so"))
     };
     let st = Command::new(repo.join("tools/flutter-app/build.sh"))
         .arg(&flutter)
