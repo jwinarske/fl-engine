@@ -6,6 +6,14 @@
 //!   --include=<shader dir> --include=<impellerc dir>/shader_lib [--depfile=<d>]
 //! ```
 //!
+//! And for a Flutter GPU shader bundle, as a build hook runs it
+//! (`flutter_gpu_shaders`, flutter_scene's):
+//!
+//! ```text
+//! impellerc --sl=<out.shaderbundle> --shader-bundle=<manifest JSON> \
+//!   [--include=<dir>]... [--depfile=<d>] [--gles-language-version=<n>]
+//! ```
+//!
 //! Only the Vulkan stage is written. The other targets are accepted and left
 //! out, since fl-engine reads the Vulkan stage on every backend. A flag it
 //! does not know is an error naming it, so a flutter tool that starts
@@ -117,10 +125,92 @@ fn run(a: &Args) -> Result<Vec<String>, String> {
     Ok(out.warnings)
 }
 
+/// A shader bundle's run.
+#[derive(Default)]
+struct BundleArgs {
+    sl: Option<PathBuf>,
+    manifest: Option<String>,
+    includes: Vec<PathBuf>,
+    depfile: Option<PathBuf>,
+}
+
+/// Whether this is a shader bundle's run.
+fn is_bundle_run(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| a == "--shader-bundle" || a.starts_with("--shader-bundle="))
+}
+
+fn parse_bundle(args: impl Iterator<Item = String>) -> Result<BundleArgs, String> {
+    let mut a = BundleArgs::default();
+    for arg in args {
+        let (flag, value) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg.as_str(), None),
+        };
+        let path = || {
+            value
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("{flag} needs a value: {flag}=<path>"))
+        };
+        match flag {
+            "--sl" => a.sl = Some(path()?),
+            "--shader-bundle" => {
+                a.manifest = Some(
+                    value
+                        .ok_or("--shader-bundle needs the manifest: --shader-bundle=<JSON>")?
+                        .to_owned(),
+                )
+            }
+            "--include" => a.includes.push(path()?),
+            "--depfile" => a.depfile = Some(path()?),
+            // The GLES stage's, which is not written; and impellerc's own
+            // help says it ignores --spirv for a bundle.
+            "--gles-language-version" | "--spirv" => {}
+            _ => {
+                return Err(format!(
+                    "unknown flag {flag} for a shader bundle; fl-shader takes the flags a \
+                     build hook passes impellerc"
+                ))
+            }
+        }
+    }
+    if a.sl.is_none() {
+        return Err("--sl is missing".to_owned());
+    }
+    Ok(a)
+}
+
+fn run_bundle(a: &BundleArgs) -> Result<(), String> {
+    let (Some(sl), Some(manifest)) = (&a.sl, &a.manifest) else {
+        return Err(BUNDLE_USAGE.to_owned());
+    };
+    let out = fl_shader::compile_bundle(manifest, &a.includes).map_err(|e| e.0)?;
+    write(sl, &out.bundle)?;
+    if let Some(depfile) = &a.depfile {
+        let line = format!("{}: {}\n", sl.display(), out.included.join(" "));
+        write(depfile, line.as_bytes())?;
+    }
+    Ok(())
+}
+
+const BUNDLE_USAGE: &str = "usage: fl-shader --sl=<out.shaderbundle> --shader-bundle=<JSON> \
+[--include=<dir>]... [--depfile=<out.d>] [--gles-language-version=<n>]";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if is_bundle_run(&args) && !args.iter().any(|a| a == "--help") {
+        let result = parse_bundle(args.into_iter()).and_then(|a| run_bundle(&a));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("fl-shader: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.iter().any(|a| a == "--help") {
-        println!("{USAGE}");
+        println!("{USAGE}\n{BUNDLE_USAGE}");
         return ExitCode::SUCCESS;
     }
     let parsed = match parse(args.into_iter()) {

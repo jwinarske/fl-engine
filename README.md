@@ -116,7 +116,10 @@ An app's shaders are compiled by fl-shader, not the engine's `impellerc`:
 `impellerc` from (`bin/cache/artifacts/engine/linux-x64/impellerc` in the
 Flutter release given), keeping the stock one beside it as `impellerc.stock`.
 Each run puts it back if `flutter precache` has restored the stock one.
-`FL_SHADER=/path/to/fl-shader` takes one built elsewhere.
+`FL_SHADER=/path/to/fl-shader` takes one built elsewhere. It compiles a
+Flutter GPU shader bundle too, which a build hook asks for (`impellerc
+--shader-bundle`, as `flutter_gpu_shaders` and flutter_scene run it): each
+vertex and fragment shader's Vulkan stage, with impellerc's reflection.
 
 `build.sh` also lays the app out as `flutter build linux` lays out a bundle,
 `out/colored_box/` with `lib/libapp.so` and `data/flutter_assets` (and the
@@ -221,7 +224,7 @@ On the board:
 * fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
 * fl-raster - dart:ui scenes drawn by emblema
 * fl-dart-cli - `fl-dart` binary
-* fl-shader - a Flutter fragment shader compiled to the IPLR runtime stage fl-engine loads, in Rust on naga, to stand in for the engine's `impellerc`. Its uniform tables match impellerc's over Flutter's own FragmentProgram fixtures (`crates/fl-shader/tests/corpus`); `tools/flutter-app/build.sh` installs it as the Flutter release's `impellerc`
+* fl-shader - Flutter's shaders compiled as the engine's `impellerc` compiles them, in Rust on naga: a fragment shader to the IPLR runtime stage a `FragmentProgram` loads, and a Flutter GPU shader bundle, both the Vulkan stage fl-engine reads. Its uniform tables match impellerc's over Flutter's own FragmentProgram fixtures (`crates/fl-shader/tests/corpus`), and its bundles' reflection impellerc's over fl-engine's fixture bundles and flutter_scene's shaders (`crates/fl-shader/tests/bundles`); `tools/flutter-app/build.sh` installs it as the Flutter release's `impellerc`
 * xtask - `cargo xtask bindgen`, `cargo xtask fetch-prebuilt`
 
 Isolate thread affinity, enter/exit pairing and handle lifetime are compile errors when misused. See `crates/fl-dart-vm/tests/compile_fail`.
@@ -257,15 +260,16 @@ Built from dart-lang/sdk at a pinned revision, consumed as a prebuilt static arc
 BSD-3-Clause, see [LICENSE](LICENSE)
 
 Some of fl-engine is ported or copied from other projects, and that code
-stays under its project's BSD-3-Clause license. Each such source file names
+stays under its project's license. Each such source file names
 what it derives from at its top, and the licenses are in
 [LICENSES](LICENSES):
 
 | Upstream | Copyright | What in fl-engine | License |
 |---|---|---|---|
-| Flutter engine | 2013 The Flutter Authors | `fl-input`'s keys, text input and pointers (the Linux embedder's, with their tests); `fl-ui`'s pointer packet converter, runtime stage reader and fragment programs; `fl-text`'s font and style handling in part; `fl-shader`'s reflection, IPLR, includes and entry points, its test corpus and `shader_lib/` | [LICENSE-flutter](LICENSES/LICENSE-flutter) |
+| Flutter engine | 2013 The Flutter Authors | `fl-input`'s keys, text input and pointers (the Linux embedder's, with their tests); `fl-ui`'s pointer packet converter, runtime stage reader and fragment programs; `fl-text`'s font and style handling in part; `fl-shader`'s reflection, IPLR, shader bundles, includes and entry points, its test corpora and `shader_lib/` | [LICENSE-flutter](LICENSES/LICENSE-flutter) |
 | Skia | Google Inc. | `fl-text`'s paragraph layout, line breaking, painting, queries and shaping (SkParagraph, SkShaper, SkUnicode) | [LICENSE-skia](LICENSES/LICENSE-skia) |
 | glslang | 3Dlabs, LunarG, Google, ARM | `fl-shader`'s error messages, in glslang's words as impellerc prints them | [LICENSE-glslang](LICENSES/LICENSE-glslang) |
+| flutter_scene | 2023 Brandon DeRosier | 14 of its shaders, and what they include, in `fl-shader`'s bundle corpus (`crates/fl-shader/tests/bundles`) | [LICENSE-flutter_scene](LICENSES/LICENSE-flutter_scene) |
 | Dart SDK | 2012, the Dart project authors | the embedding headers in `third_party/dart-prebuilt/<version>/include`, `fl-dart-sys`'s bindings generated from them, and the patches in `tools/dart-prebuilt/patches` | [LICENSE-dart](LICENSES/LICENSE-dart) |
 
 `fl-dart` links the Dart VM statically, and with it ICU, zlib, BoringSSL,
