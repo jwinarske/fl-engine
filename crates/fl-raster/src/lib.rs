@@ -156,7 +156,10 @@ impl Device {
     /// memory is taken by ([`memory_blocks`]); the target's own is set by
     /// whoever makes it.
     fn new(width: u32, height: u32, memory: Option<memory::Kept>) -> Result<Device, RasterError> {
-        let memory = memory.map(|kept| memory::Record::load(kept, width, height));
+        let memory = memory.map(|kept| {
+            let key = memory::key_at_samples(kept.key, requested_samples());
+            memory::Record::load(memory::Kept { key, ..kept }, width, height)
+        });
         let blocks = memory_blocks(
             width,
             height,
@@ -269,9 +272,11 @@ impl Device {
     }
 
     /// Makes the pass's multisample and stencil buffers, for a target of
-    /// `format` at the device's size, before a frame needs them. Each is the
-    /// target's size at four samples, 127 MiB apiece at 3840x2160 and most
-    /// of the 256 a block is held to there, and emblema makes them in the
+    /// `format` at the device's size, before a frame needs them; at one
+    /// sample ([`canvas_samples`]) the stencil buffer alone. Each is the
+    /// target's size at the canvas's samples, at four 127 MiB apiece at
+    /// 3840x2160 and most of the 256 a block is held to there, and emblema
+    /// makes them in the
     /// first frame that draws, the stencil buffer in the first that clips.
     /// Where the app needs more than its block, the second is made for the
     /// stencil buffer, and the frame that makes it pays for it: on a Pi 5,
@@ -294,7 +299,7 @@ impl Device {
     fn make_pass_buffers(&mut self, format: PixelFormat) -> Option<Duration> {
         let begun = Instant::now();
         let extent = Extent2D::new(self.width, self.height);
-        let mut canvas = Canvas::new(extent);
+        let mut canvas = Canvas::new(extent).with_samples(canvas_samples(&self.ctx));
         canvas.clear(Color::TRANSPARENT);
         // An empty rectangle taken out: no scissor can say that, so it is
         // written to the stencil, and it leaves everything drawn. Then a
@@ -543,8 +548,9 @@ fn record<'a>(
     // it the first `colorBurn` or `luminosity` is refused and nothing after it
     // is drawn.
     let in_shader = !ctx.capabilities().advanced_blend;
-    let mut canvas =
-        Canvas::new(Extent2D::new(width, height)).with_advanced_blends_in_shader(in_shader);
+    let mut canvas = Canvas::new(Extent2D::new(width, height))
+        .with_advanced_blends_in_shader(in_shader)
+        .with_samples(canvas_samples(ctx));
     canvas.clear(Color::TRANSPARENT);
     let mut slots = Slots::drawing(images, glyphs);
     replay(&mut canvas, scene, &mut slots)?;
@@ -610,8 +616,8 @@ impl Offscreen {
     }
 
     /// Builds the pipelines an app's first frames need, ahead of them:
-    /// source-over at one sample and at the canvas's four, with and without
-    /// a clip, for solid colors, gradients and glyphs, for rounded
+    /// source-over at one sample and at the canvas's (four, or what
+    /// `FL_CANVAS_SAMPLES` sets), with and without a clip, for solid colors, gradients and glyphs, for rounded
     /// rectangles and shadows, and for images and layers; and a clip's mask.
     /// On a device without advanced blending, those three again blending in
     /// the shader, for the advanced modes: on a Pi 4 with Mesa's shader cache
@@ -631,6 +637,7 @@ impl Offscreen {
         // (see `record`), whatever the mode: one more each for what those
         // draws are filled with. Where it has them, nothing draws with it.
         let in_shader = !ctx.capabilities().advanced_blend;
+        let samples = canvas_samples(ctx);
         // A pipeline is built for its target's format, and a driver's cache
         // may keep it by that: this target's and a display's.
         for format in [
@@ -638,7 +645,7 @@ impl Offscreen {
             PixelFormat::Bgra8Unorm,
             PixelFormat::Rgb10A2Unorm,
         ] {
-            ctx.prepare_pipelines(format, CANVAS_SAMPLES)?;
+            ctx.prepare_pipelines(format, samples)?;
             // What a Material app's first frames draw with besides: rounded
             // rectangles and shadows, and a layer or an image composited.
             for material in [MaterialVariant::Shape, MaterialVariant::Image] {
@@ -646,7 +653,7 @@ impl Offscreen {
                     material,
                     ..ShaderVariant::CORE
                 };
-                ctx.prepare_variant(format, CANVAS_SAMPLES, variant)?;
+                ctx.prepare_variant(format, samples, variant)?;
             }
             if in_shader {
                 for material in [
@@ -659,7 +666,7 @@ impl Offscreen {
                         reads_destination: true,
                         ..ShaderVariant::CORE
                     };
-                    ctx.prepare_variant(format, CANVAS_SAMPLES, variant)?;
+                    ctx.prepare_variant(format, samples, variant)?;
                 }
             }
         }
@@ -672,7 +679,8 @@ impl Offscreen {
     /// builds a runtime effect's pipeline at the first draw that names it
     /// and offers no other way, so each is drawn once offscreen in each
     /// format a frame goes to: alone, which is a pass at one sample; beside
-    /// an antialiased path, which multisamples it; and under a clip written
+    /// an antialiased path, which multisamples it where the canvas's samples
+    /// are more than one; and under a clip written
     /// to the stencil. One that samples images is drawn with none, so it
     /// reads emblema's placeholder: the pipeline is the same. A program that
     /// can be `ImageFilter.shader` is also run over a layer, as its filter
@@ -704,6 +712,7 @@ impl Offscreen {
             });
             let extent = Extent2D::new(4, 4);
             let square = Rect::new(0.0, 0.0, 4.0, 4.0);
+            let samples = canvas_samples(&device.ctx);
             for format in [
                 PixelFormat::Rgba8Unorm,
                 PixelFormat::Bgra8Unorm,
@@ -718,7 +727,7 @@ impl Offscreen {
                     let Some(paint) = &paint else {
                         break;
                     };
-                    let mut canvas = Canvas::new(extent);
+                    let mut canvas = Canvas::new(extent).with_samples(samples);
                     canvas.clear(Color::TRANSPARENT);
                     if setting == 2 {
                         canvas.clip_out_rect(Rect::new(0.0, 0.0, 0.0, 0.0))?;
@@ -736,7 +745,7 @@ impl Offscreen {
                     device.ctx.draw(&mut surface, &canvas.finish())?;
                 }
                 if let Some(filter) = &filter {
-                    let mut canvas = Canvas::new(extent);
+                    let mut canvas = Canvas::new(extent).with_samples(samples);
                     canvas.clear(Color::TRANSPARENT);
                     canvas.save_layer_filtered(Layer::opacity(1.0), Some(square), filter)?;
                     canvas.draw_rect(square, &EPaint::fill(Color::WHITE))?;
@@ -1193,8 +1202,72 @@ impl InFlight {
 /// Scenes queued or drawing before [`RasterThread::submit`] waits.
 const PIPELINE_DEPTH: usize = 2;
 
-/// The sample count emblema's `Canvas` antialiases at, its default.
+/// The sample count a canvas antialiases at where `FL_CANVAS_SAMPLES` names
+/// none: emblema's `Canvas` default.
 const CANVAS_SAMPLES: u32 = 4;
+
+/// The sample count `ctx`'s canvases antialias at: `FL_CANVAS_SAMPLES` or
+/// [`CANVAS_SAMPLES`], and where the device has not that count, the most it
+/// has below it.
+///
+/// `FL_CANVAS_SAMPLES=1` draws every frame without multisampling: a path's
+/// edges are whole pixels (rounded rectangles and strokes stay smooth,
+/// drawn from their distance), and a frame's pass needs no multisample
+/// buffer. For a
+/// driver whose multisampled passes go wrong, as Mesa's `pvr` on a
+/// BeaglePlay does where a fragment shader needs more than 64 temps (only
+/// the first 16x16 tile written, the rest zero), and for a GPU too small
+/// for the frames at four.
+fn canvas_samples(ctx: &Context) -> u32 {
+    let counts = ctx.capabilities().sample_counts;
+    let requested = requested_samples();
+    let samples = supported_samples(requested, |n| counts.supports(n));
+    if samples != requested {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!(
+                "fl-raster: this device has no {requested}-sample canvas; drawing at {samples}"
+            );
+        });
+    }
+    samples
+}
+
+/// `FL_CANVAS_SAMPLES` as read once, at the first canvas.
+fn requested_samples() -> u32 {
+    static REQUESTED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        let value = std::env::var("FL_CANVAS_SAMPLES").ok();
+        parse_samples(value.as_deref()).unwrap_or_else(|value| {
+            eprintln!(
+                "fl-raster: FL_CANVAS_SAMPLES={value:?} is not 1, 2, 4, 8 or 16; \
+                 taking {CANVAS_SAMPLES}"
+            );
+            CANVAS_SAMPLES
+        })
+    })
+}
+
+/// A sample count as `FL_CANVAS_SAMPLES` names it: [`CANVAS_SAMPLES`] where
+/// it is unset or empty, and the value back where it names no count.
+fn parse_samples(value: Option<&str>) -> Result<u32, &str> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(CANVAS_SAMPLES),
+        Some(v) => match v.parse() {
+            Ok(n @ (1 | 2 | 4 | 8 | 16)) => Ok(n),
+            _ => Err(v),
+        },
+    }
+}
+
+/// `requested`, or the most below it that `supports`; one at least.
+fn supported_samples(requested: u32, supports: impl Fn(u32) -> bool) -> u32 {
+    let mut n = requested;
+    while n > 1 && !supports(n) {
+        n /= 2;
+    }
+    n.max(1)
+}
 
 /// What a raster thread did, from [`RasterThread::finish`].
 #[derive(Debug, Default)]
@@ -3006,6 +3079,33 @@ mod tests {
     }
 
     #[test]
+    fn fl_canvas_samples_names_a_count_or_is_refused() {
+        assert_eq!(parse_samples(None), Ok(CANVAS_SAMPLES));
+        assert_eq!(parse_samples(Some("")), Ok(CANVAS_SAMPLES));
+        assert_eq!(parse_samples(Some(" ")), Ok(CANVAS_SAMPLES));
+        for n in [1, 2, 4, 8, 16] {
+            assert_eq!(parse_samples(Some(&n.to_string())), Ok(n));
+        }
+        assert_eq!(parse_samples(Some(" 1\n")), Ok(1));
+        for bad in ["0", "3", "32", "-4", "four", "4x"] {
+            assert_eq!(parse_samples(Some(bad)), Err(bad));
+        }
+    }
+
+    #[test]
+    fn a_count_the_device_has_not_falls_to_the_most_below_it() {
+        // Mesa's pvr: 1, 2 and 4.
+        let pvr = |n: u32| matches!(n, 1 | 2 | 4);
+        assert_eq!(supported_samples(4, pvr), 4);
+        assert_eq!(supported_samples(1, pvr), 1);
+        assert_eq!(supported_samples(16, pvr), 4);
+        assert_eq!(supported_samples(8, |n| matches!(n, 1 | 8)), 8);
+        assert_eq!(supported_samples(4, |n| matches!(n, 1 | 8)), 1);
+        // A device that says it has none still draws, at one.
+        assert_eq!(supported_samples(4, |_| false), 1);
+    }
+
+    #[test]
     fn a_device_s_memory_blocks_are_sized_by_its_target() {
         const MIB: u64 = 1 << 20;
         let device = |w, h| memory_blocks(w, h, None).device / MIB;
@@ -4421,6 +4521,7 @@ mod tests {
     /// draw with: a frame that clips and antialiases, as a Material app's
     /// hover does, makes none of its own. Made at one sample, as a pass of
     /// a clip alone is, they would not be, and the frame would make two.
+    /// At `FL_CANVAS_SAMPLES=1` there is only the stencil buffer to make.
     #[test]
     #[ignore = "app lane: needs a Vulkan driver"]
     fn a_frame_draws_with_the_pass_s_buffers_made_ahead() {
@@ -4432,7 +4533,14 @@ mod tests {
         };
         let format = target.format();
         assert!(target.device.make_pass_buffers(format).is_some());
-        assert_eq!(kept(&target), 2, "a multisample and a stencil buffer");
+        // At one sample (`FL_CANVAS_SAMPLES=1`) a pass has no multisample
+        // buffer, only the stencil buffer.
+        let made = if canvas_samples(&target.device.ctx) > 1 {
+            2
+        } else {
+            1
+        };
+        assert_eq!(kept(&target), made, "the pass's buffers made ahead");
 
         let mut path = fl_ui::Path::default();
         path.move_to([4.0, 4.0]);
@@ -4457,7 +4565,7 @@ mod tests {
         };
         let pixels = target.render(&scene).unwrap();
         assert!(pixels.chunks(4).any(|p| p[3] > 0), "nothing drawn");
-        assert_eq!(kept(&target), 2, "the frame made buffers of its own");
+        assert_eq!(kept(&target), made, "the frame made buffers of its own");
     }
 
     /// What crosses from the UI thread to the raster thread is only scenes

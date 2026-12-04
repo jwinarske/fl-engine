@@ -50,19 +50,36 @@ pub fn key(app: &Path) -> u64 {
             .map_or(0, |d| d.as_nanos() as u64);
         (m.len(), written)
     });
-    // FNV-1a: the same number for the same app on every run, which the
-    // standard library's hasher does not promise.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |bytes: &[u8]| {
-        for b in bytes {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    feed(path.as_os_str().as_encoded_bytes());
-    feed(&len.to_le_bytes());
-    feed(&written.to_le_bytes());
+    let mut hash = FNV_BASIS;
+    fnv(&mut hash, path.as_os_str().as_encoded_bytes());
+    fnv(&mut hash, &len.to_le_bytes());
+    fnv(&mut hash, &written.to_le_bytes());
     hash
+}
+
+/// `key` for a run whose canvases draw at `samples`. What a frame needs
+/// is by its samples, the multisample buffer being the target's size that
+/// many times, so another count is another line; the default is the key as
+/// it was, and the lines kept before it stay.
+pub(crate) fn key_at_samples(key: u64, samples: u32) -> u64 {
+    if samples == crate::CANVAS_SAMPLES {
+        return key;
+    }
+    let mut hash = key;
+    fnv(&mut hash, b"samples");
+    fnv(&mut hash, &samples.to_le_bytes());
+    hash
+}
+
+// FNV-1a: the same number for the same app on every run, which the
+// standard library's hasher does not promise.
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn fnv(hash: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *hash ^= u64::from(*b);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
 }
 
 /// A file and the app whose line in it is this run's.
@@ -192,6 +209,20 @@ mod tests {
         let path = dir.join(name);
         let _ = fs::remove_file(&path);
         path
+    }
+
+    #[test]
+    fn a_count_besides_the_default_is_another_line() {
+        let key = 0x0123_4567_89ab_cdef;
+        assert_eq!(key_at_samples(key, crate::CANVAS_SAMPLES), key);
+        let others: Vec<u64> = [1, 2, 8, 16]
+            .into_iter()
+            .map(|n| key_at_samples(key, n))
+            .collect();
+        for (i, k) in others.iter().enumerate() {
+            assert_ne!(*k, key);
+            assert!(!others[i + 1..].contains(k));
+        }
     }
 
     fn kept(path: &Path, key: u64) -> Kept {
