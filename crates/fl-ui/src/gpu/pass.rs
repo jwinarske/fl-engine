@@ -22,6 +22,7 @@ use fl_dart_ffi::{args, guard, peer, sys};
 
 use super::buffer::Buffer;
 use super::bundle::Stage as Kind;
+use super::bundle::View as SamplerView;
 use super::pipeline::{Pipeline, VERTEX_BUFFER_SLOTS};
 use super::texture::{Storage, Texture};
 use super::GpuDevice;
@@ -455,26 +456,30 @@ pub(super) unsafe fn texture(
         height_address_mode,
         max_anisotropy,
     )?;
-    samples(device, &texture, sampler).then_some((
+    samples(device, &texture, sampler, sampled.view).then_some((
         (stage.stage == Kind::Fragment, sampled.binding),
         BoundTexture { texture, sampler },
     ))
 }
 
-/// Whether `texture` is one a shader reads through `sampler`.
-fn samples(device: &GpuDevice, texture: &Texture, sampler: Sampler) -> bool {
+/// Whether `texture` is one a shader reads through `sampler`, as `view`:
+/// a 2D texture as a `sampler2D`, a cube as a `samplerCube`. A cube read
+/// as a 2D image, or the reverse, is a view the device may not make.
+fn samples(device: &GpuDevice, texture: &Texture, sampler: Sampler, view: SamplerView) -> bool {
+    use super::texture::Kind as TextureKind;
     let spec = &texture.spec;
     let linear = [sampler.min_filter, sampler.mag_filter, sampler.mip_filter].contains(&LINEAR);
     let filters = device
         .formats
         .get(spec.format as usize)
         .is_some_and(|uses| uses.linear);
-    // A cube is not bound yet: a bundle does not say which of a shader's
-    // samplers is one, and a cube read through a sampler that is not, or
-    // the reverse, is a view the device may not make.
+    let kind = matches!(
+        (spec.kind, view),
+        (TextureKind::Texture2D, SamplerView::Texture2D) | (TextureKind::Cube, SamplerView::Cube)
+    );
     spec.shader_read
         && spec.samples == 1
-        && spec.kind != super::texture::Kind::Cube
+        && kind
         && (!linear || filters)
         && !super::has_failed(texture.id)
 }
@@ -2901,16 +2906,21 @@ mod tests {
         assert!(pass.begin(Commands::with_room_for(1)).is_err());
     }
 
-    /// A texture is sampled if it was made to be, with one sample, and
-    /// linearly only in a format the device filters.
+    /// A texture is sampled if it was made to be, with one sample, by a
+    /// sampler of its kind, and linearly only in a format the device
+    /// filters.
     #[test]
     fn a_texture_is_sampled_as_it_was_made_to_be() {
         let device = device();
         let nearest = sampler(0, 0, 0, 0, 0, 1).unwrap();
         let linear = sampler(1, 1, 1, 1, 2, 16).unwrap();
-        assert!(samples(&device, &color(1), nearest));
-        assert!(samples(&device, &color(1), linear));
-        assert!(!samples(&device, &depth(2), nearest), "not shader read");
+        let flat = SamplerView::Texture2D;
+        assert!(samples(&device, &color(1), nearest, flat));
+        assert!(samples(&device, &color(1), linear, flat));
+        assert!(
+            !samples(&device, &depth(2), nearest, flat),
+            "not shader read"
+        );
         let cube = Texture::of_spec(
             4,
             TextureSpec {
@@ -2919,7 +2929,19 @@ mod tests {
                 ..texture_spec(RGBA)
             },
         );
-        assert!(!samples(&device, &cube, nearest), "no cube yet");
+        assert!(samples(&device, &cube, linear, SamplerView::Cube));
+        assert!(
+            !samples(&device, &cube, nearest, flat),
+            "a cube as a 2D image"
+        );
+        assert!(
+            !samples(&device, &color(1), nearest, SamplerView::Cube),
+            "a 2D image as a cube"
+        );
+        assert!(
+            !samples(&device, &color(1), nearest, SamplerView::Other),
+            "an array"
+        );
         let unfiltered = Texture::of_spec(
             3,
             TextureSpec {
@@ -2927,7 +2949,7 @@ mod tests {
                 ..texture_spec(RGBA)
             },
         );
-        assert!(!samples(&device, &unfiltered, linear));
+        assert!(!samples(&device, &unfiltered, linear, flat));
         assert_eq!(sampler(2, 0, 0, 0, 0, 1), None);
         assert_eq!(sampler(0, 0, 2, 0, 0, 1), None);
         assert_eq!(sampler(0, 0, 0, 3, 0, 1), None);

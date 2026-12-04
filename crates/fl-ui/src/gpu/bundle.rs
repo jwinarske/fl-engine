@@ -145,6 +145,99 @@ pub struct Sampled {
     pub name: String,
     pub set: u32,
     pub binding: u32,
+    /// What the shader reads it as, from the module: the bundle says only
+    /// that it is a texture.
+    pub view: View,
+}
+
+/// What a shader samples a texture as: the image type of the variable at
+/// its set and binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// A `sampler2D`.
+    Texture2D,
+    /// A `samplerCube`.
+    Cube,
+    /// Anything else, or no such variable: an array, a 3D or a multisampled
+    /// image, which no texture here is bound to.
+    Other,
+}
+
+// SPIR-V opcodes, decorations and dimensions `views` reads.
+const OP_TYPE_IMAGE: u32 = 25;
+const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_VARIABLE: u32 = 59;
+const OP_DECORATE: u32 = 71;
+const DECORATION_BINDING: u32 = 33;
+const DECORATION_DESCRIPTOR_SET: u32 = 34;
+const DIM_2D: u32 = 1;
+const DIM_CUBE: u32 = 3;
+
+/// What each of a module's image variables is sampled as, by its set and
+/// binding; `None` if the module's instructions run past its end. The
+/// module is whole words with the magic first.
+///
+/// impellerc declares each texture as one variable of a combined image and
+/// sampler, or of an image alone; either way its image type says the
+/// dimension, and whether it is an array or multisampled.
+fn views(spirv: &[u8]) -> Option<std::collections::HashMap<(u32, u32), View>> {
+    use std::collections::HashMap;
+    let words: Vec<u32> = spirv
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    // An image type's view; a sampled image's, through its image; a
+    // pointer's, through what it points at. A variable's, through its type,
+    // is kept with it.
+    let mut views: HashMap<u32, View> = HashMap::new();
+    let mut sets: HashMap<u32, u32> = HashMap::new();
+    let mut bindings: HashMap<u32, u32> = HashMap::new();
+    let mut variables: Vec<(u32, View)> = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let op = words[at] & 0xffff;
+        if count == 0 {
+            return None;
+        }
+        let args = words.get(at + 1..at.checked_add(count)?)?;
+        match (op, args) {
+            // Result, sampled type, dim, depth, arrayed, multisampled.
+            (OP_TYPE_IMAGE, [id, _, dim, _, arrayed, ms, ..]) => {
+                let view = match (*dim, *arrayed, *ms) {
+                    (DIM_2D, 0, 0) => View::Texture2D,
+                    (DIM_CUBE, 0, 0) => View::Cube,
+                    _ => View::Other,
+                };
+                views.insert(*id, view);
+            }
+            (OP_TYPE_SAMPLED_IMAGE, [id, image]) | (OP_TYPE_POINTER, [id, _, image]) => {
+                if let Some(view) = views.get(image).copied() {
+                    views.insert(*id, view);
+                }
+            }
+            (OP_VARIABLE, [ty, id, ..]) => {
+                if let Some(view) = views.get(ty).copied() {
+                    variables.push((*id, view));
+                }
+            }
+            (OP_DECORATE, [id, DECORATION_DESCRIPTOR_SET, set]) => {
+                sets.insert(*id, *set);
+            }
+            (OP_DECORATE, [id, DECORATION_BINDING, binding]) => {
+                bindings.insert(*id, *binding);
+            }
+            _ => {}
+        }
+        at += count;
+    }
+    Some(
+        variables
+            .into_iter()
+            .filter_map(|(id, view)| Some(((*sets.get(&id)?, *bindings.get(&id)?), view)))
+            .collect(),
+    )
 }
 
 /// One shader of a bundle: its Vulkan stage.
@@ -288,14 +381,17 @@ fn shader(t: Table<'_>, budget: &Budget) -> Option<Option<Shader>> {
     // The bundle lists them in no order that means anything.
     inputs.sort_by_key(|i| i.location);
     let blocks = entries(t, 3, budget, |b| block(b, budget))?;
+    let views = views(spirv)?;
     let textures = entries(t, 4, budget, |u| {
         if u.u64(1)? == OPTIMIZED_OUT {
             return Some(None);
         }
+        let (set, binding) = (small(u.u64(2)?)?, small(u.u64(3)?)?);
         Some(Some(Sampled {
             name: budget.string(u, 0)??,
-            set: small(u.u64(2)?)?,
-            binding: small(u.u64(3)?)?,
+            set,
+            binding,
+            view: views.get(&(set, binding)).copied().unwrap_or(View::Other),
         }))
     })?;
     if !distinct(inputs.iter().map(|i| i.name.as_str()))
@@ -391,14 +487,14 @@ mod tests {
             .1
     }
 
-    /// impellerc's bundle of the three fixture shaders, as the engine would
+    /// impellerc's bundle of the four fixture shaders, as the engine would
     /// read it: each stage, its inputs and where they lie in a vertex, its
     /// blocks with their std140 offsets, and its textures.
     #[test]
     fn a_bundle_is_read_as_impellerc_wrote_it() {
         let shaders = parse(&fixture()).unwrap();
         let names: Vec<&str> = shaders.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names.len(), 3, "{names:?}");
+        assert_eq!(names.len(), 4, "{names:?}");
 
         let vertex = named(&shaders, "TexturedVertex");
         assert_eq!(vertex.stage, Stage::Vertex);
@@ -721,8 +817,87 @@ mod tests {
                 name: "texture".into(),
                 set: 21,
                 binding: 22,
+                // The module declares nothing at that set and binding.
+                view: View::Other,
             }]
         );
+    }
+
+    /// Each texture is sampled as its module declares it: the fixture's
+    /// `sampler2D`s as 2D images, `CubeFragment`'s `samplerCube` as a cube.
+    #[test]
+    fn a_texture_s_view_is_read_from_its_module() {
+        let shaders = parse(&fixture()).unwrap();
+        let textured = named(&shaders, "TexturedFragment");
+        assert!(textured.textures.iter().all(|t| t.view == View::Texture2D));
+        let cube = named(&shaders, "CubeFragment");
+        let views: Vec<(&str, View)> = cube
+            .textures
+            .iter()
+            .map(|t| (t.name.as_str(), t.view))
+            .collect();
+        assert_eq!(views, [("environment", View::Cube)]);
+        assert!(cube.block("CubeInfo").is_some());
+    }
+
+    /// A module of a few instructions, words after the header.
+    fn module(instructions: &[&[u32]]) -> Vec<u8> {
+        let mut words = vec![SPIRV_MAGIC, 0x0001_0000, 0, 100, 0];
+        for (op, args) in instructions.iter().map(|i| (i[0], &i[1..])) {
+            words.push(((args.len() as u32 + 1) << 16) | op);
+            words.extend_from_slice(args);
+        }
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// An image's view is its dimension, unless it is an array or
+    /// multisampled; found through a sampled image and a pointer to the
+    /// variable, at the set and binding it is decorated with.
+    #[test]
+    fn a_view_is_the_variable_s_image_type() {
+        // image (dim, arrayed, ms) 1, sampled image 2, pointer 3, variable 4
+        // at set 0 binding 7.
+        let of = |dim: u32, arrayed: u32, ms: u32| {
+            views(&module(&[
+                &[OP_DECORATE, 4, DECORATION_DESCRIPTOR_SET, 0],
+                &[OP_DECORATE, 4, DECORATION_BINDING, 7],
+                &[OP_TYPE_IMAGE, 1, 9, dim, 0, arrayed, ms, 1, 0],
+                &[OP_TYPE_SAMPLED_IMAGE, 2, 1],
+                &[OP_TYPE_POINTER, 3, 0, 2],
+                &[OP_VARIABLE, 3, 4, 0],
+            ]))
+            .unwrap()
+            .get(&(0, 7))
+            .copied()
+        };
+        assert_eq!(of(DIM_2D, 0, 0), Some(View::Texture2D));
+        assert_eq!(of(DIM_CUBE, 0, 0), Some(View::Cube));
+        assert_eq!(of(DIM_2D, 1, 0), Some(View::Other), "an array");
+        assert_eq!(of(DIM_2D, 0, 1), Some(View::Other), "multisampled");
+        assert_eq!(of(DIM_CUBE, 1, 0), Some(View::Other), "an array of cubes");
+        assert_eq!(of(2, 0, 0), Some(View::Other), "3D");
+        // Not decorated: nothing to bind it at.
+        let bare = views(&module(&[
+            &[OP_TYPE_IMAGE, 1, 9, DIM_2D, 0, 0, 0, 1, 0],
+            &[OP_TYPE_POINTER, 3, 0, 1],
+            &[OP_VARIABLE, 3, 4, 0],
+        ]))
+        .unwrap();
+        assert!(bare.is_empty());
+    }
+
+    /// Instructions that run past the module's end, or one of no words,
+    /// are a malformed module.
+    #[test]
+    fn a_module_whose_instructions_overrun_it_is_refused() {
+        let mut overrun = module(&[&[OP_VARIABLE, 3, 4, 0]]);
+        // The instruction says four words and has three.
+        overrun.truncate(overrun.len() - 4);
+        assert!(views(&overrun).is_none());
+        let mut empty = module(&[]);
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        assert!(views(&empty).is_none(), "an instruction of no words");
+        assert!(views(&module(&[])).unwrap().is_empty());
     }
 
     /// One shader with one block of one member, and a vector of 64 offsets
@@ -782,8 +957,13 @@ mod tests {
         );
         b.blob("name", b"n");
         // A megabyte of module.
+        // The header, then OpNop to a megabyte: a module whose
+        // instructions are whole, so it is the budget that refuses it.
         let mut words = SPIRV_MAGIC.to_le_bytes().to_vec();
-        words.resize(1 << 20, 0);
+        words.extend_from_slice(&[0; 16]);
+        while words.len() < 1 << 20 {
+            words.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        }
         b.blob("module", &words);
         let bytes = b.finish();
         let why = parse(&bytes).unwrap_err();

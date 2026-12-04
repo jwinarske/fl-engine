@@ -4175,6 +4175,218 @@ mod tests {
         assert_eq!(gpu.pipelines(), 1);
     }
 
+    /// A Flutter GPU cube is sampled through a `samplerCube` along a
+    /// direction, each direction reading its own face: `+x`, `-x`, `+y`,
+    /// `-y`, `+z` and `-z` are the six slices in that order.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_flutter_gpu_cube_is_sampled_along_a_direction() {
+        use fl_ui::gpu::{
+            ColorTarget, Command, Draw, DrawState, Pass, PipelineSpec, Sampler, Step,
+            TextureBinding, TextureKind, TextureSpec, TextureStorage, UniformBinding,
+            VertexBinding, Viewport,
+        };
+        const SIDE: u32 = 4;
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+
+        let bundle = fl_ui::gpu::bundle::parse(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fl-ui/tests/gpu_shaders/fixture.shaderbundle"
+        )))
+        .unwrap();
+        let stage = |name: &str| {
+            let (_, stage) = bundle.iter().find(|(n, _)| n == name).unwrap();
+            Arc::new(stage.clone())
+        };
+        let spec =
+            Arc::new(PipelineSpec::of(stage("TexturedVertex"), stage("CubeFragment")).unwrap());
+        let binding = |texture: bool, fragment: bool| {
+            spec.bindings
+                .iter()
+                .find(|b| b.texture == texture && b.fragment == fragment)
+                .unwrap()
+                .binding
+        };
+        gpu.apply(
+            ctx,
+            Command::CreatePipeline {
+                id: 30,
+                spec: Arc::clone(&spec),
+            },
+        );
+
+        let target_spec = TextureSpec {
+            storage: TextureStorage::DevicePrivate,
+            // r8g8b8a8UNormInt
+            format: 4,
+            width: SIDE,
+            height: SIDE,
+            samples: 1,
+            kind: TextureKind::Texture2D,
+            render_target: true,
+            shader_read: true,
+            mip_levels: 1,
+        };
+        gpu.apply(
+            ctx,
+            Command::CreateTexture {
+                id: 1,
+                spec: target_spec,
+            },
+        );
+        // A cube of one texel a face, each face its own color.
+        let faces: [[u8; 4]; 6] = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+            [0, 255, 255, 255],
+            [255, 0, 255, 255],
+        ];
+        let cube = TextureSpec {
+            width: 1,
+            height: 1,
+            kind: TextureKind::Cube,
+            render_target: false,
+            ..target_spec
+        };
+        gpu.apply(ctx, Command::CreateTexture { id: 2, spec: cube });
+        for (slice, color) in faces.iter().enumerate() {
+            gpu.apply(
+                ctx,
+                Command::WriteTexture {
+                    id: 2,
+                    level: 0,
+                    slice: slice as u32,
+                    bytes: color.to_vec(),
+                },
+            );
+        }
+
+        let floats =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let buffer = |gpu: &mut gpu::Resources, ctx: &mut Context, id: u64, bytes: Vec<u8>| {
+            gpu.apply(
+                ctx,
+                Command::CreateBuffer {
+                    id,
+                    size: bytes.len() as u64,
+                    host_visible: true,
+                    bytes: Some(bytes),
+                },
+            );
+        };
+        // All of clip space, white: position, texture coordinates, color.
+        let quad: Vec<f32> = [
+            (-1.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 1.0),
+            (-1.0, -1.0),
+            (1.0, 1.0),
+            (-1.0, 1.0),
+        ]
+        .iter()
+        .flat_map(|&(x, y): &(f32, f32)| [x, y, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+        .collect();
+        buffer(gpu, ctx, 10, floats(&quad));
+        // `FrameInfo`: the identity, and white at byte 64.
+        let mut frame_info = vec![0.0f32; 32];
+        for diagonal in [0, 5, 10, 15] {
+            frame_info[diagonal] = 1.0;
+        }
+        frame_info[16..20].copy_from_slice(&[1.0; 4]);
+        buffer(gpu, ctx, 11, floats(&frame_info));
+
+        let directions: [[f32; 4]; 6] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+        ];
+        for (face, (direction, color)) in directions.iter().zip(faces).enumerate() {
+            // `CubeInfo`: the direction, in a buffer of its own.
+            let id = 20 + face as u64;
+            buffer(gpu, ctx, id, floats(direction));
+            let draw = Draw {
+                pipeline: 30,
+                state: Arc::new(DrawState::default()),
+                vertex_buffers: vec![VertexBinding {
+                    slot: 0,
+                    buffer: 10,
+                    offset: 0,
+                }],
+                indices: None,
+                uniforms: vec![
+                    UniformBinding {
+                        binding: binding(false, false),
+                        buffer: 11,
+                        offset: 0,
+                        length: 128,
+                    },
+                    UniformBinding {
+                        binding: binding(false, true),
+                        buffer: id,
+                        offset: 0,
+                        length: 16,
+                    },
+                ],
+                textures: vec![TextureBinding {
+                    binding: binding(true, true),
+                    texture: 2,
+                    sampler: Sampler {
+                        min_filter: 0,
+                        mag_filter: 0,
+                        mip_filter: 0,
+                        width_address_mode: 0,
+                        height_address_mode: 0,
+                    },
+                }],
+                viewport: Viewport {
+                    x: 0.0,
+                    y: SIDE as f32,
+                    width: SIDE as f32,
+                    height: -(SIDE as f32),
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                scissor: None,
+                stencil_reference: 0,
+                count: 6,
+                instances: 1,
+            };
+            gpu.apply(
+                ctx,
+                Command::Submit {
+                    steps: vec![Step::Pass(Pass {
+                        colors: vec![ColorTarget {
+                            texture: 1,
+                            resolve: None,
+                            level: 0,
+                            slice: 0,
+                            // Clear to black, and store.
+                            load: 2,
+                            store: 1,
+                            clear: [0.0, 0.0, 0.0, 1.0],
+                        }],
+                        depth_stencil: None,
+                        draws: vec![draw],
+                    })],
+                    done: None,
+                    presents: Vec::new(),
+                },
+            );
+            let pixels = gpu.read_texture(ctx, 1, 0, 0).unwrap();
+            assert_eq!(
+                pixel(&pixels, SIDE, 1, 1),
+                color,
+                "direction {direction:?} reads face {face}"
+            );
+        }
+    }
+
     /// Flutter GPU's copies move what they name, in their place among a
     /// command buffer's passes: bytes into a texture, part of that texture
     /// into another, and part of that into a buffer, which is then written

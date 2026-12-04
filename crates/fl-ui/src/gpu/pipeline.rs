@@ -613,7 +613,7 @@ pub extern "C" fn InternalFlutterGpu_RenderPipeline_Initialize(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::gpu::bundle::{Block, Sampled};
+    use crate::gpu::bundle::{Block, Sampled, View};
 
     fn input(name: &str, location: u32, vec_size: u32, offset: u32) -> Input {
         Input {
@@ -664,6 +664,7 @@ pub(super) mod tests {
                 name: "tex".to_owned(),
                 set: 0,
                 binding: 65,
+                view: View::Texture2D,
             }],
             spirv: vec![5, 6, 7, 8],
         }

@@ -72,6 +72,21 @@ Future<void> main() async {
   print('a texture the pass draws into: ${said(() => pass.draw(6))}');
   pass.bindPipeline(flat);
   print('six of six: ${said(() => pass.draw(6))}');
+  // A texture of one kind for a sampler of the other: a view the device
+  // may not make, which the engine leaves to the driver.
+  final gpu.Shader cubic = library['CubeFragment']!;
+  final gpu.Texture cube = context.createTexture(
+    private,
+    1,
+    1,
+    textureType: gpu.TextureType.textureCube,
+    enableRenderTargetUsage: false,
+  );
+  pass.bindPipeline(context.createRenderPipeline(vertex, cubic));
+  print('a 2D texture for a cube: ${said(() => pass.bindTexture(cubic.getUniformSlot('environment'), color))}');
+  pass.bindPipeline(sampling);
+  print('a cube for a 2D texture: ${said(() => pass.bindTexture(textured.getUniformSlot('detail'), cube))}');
+  pass.bindPipeline(flat);
 
   // Depth and stencil beside the color, and four samples resolved.
   final gpu.Texture depth = context.createTexture(

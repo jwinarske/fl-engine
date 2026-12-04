@@ -1094,10 +1094,12 @@ after, a shader not asked for before: true
 /// finished is shown here alone; and fl-engine refuses, when a draw is
 /// made, what the engine leaves to the driver: a buffer read once an
 /// instance, an input nothing feeds, a draw with no vertex buffer or
-/// uniform, of more vertices than its buffer has, or sampling what its
-/// pass draws into. A pass may sample what another command buffer draws
-/// before that one is submitted, and its own is then refused until it has
-/// been. Copies are made in their place among the passes, as the stock
+/// uniform, of more vertices than its buffer has, sampling what its pass
+/// draws into, or a texture given to a sampler of the other kind, a 2D
+/// texture for a `samplerCube` or a cube for a `sampler2D`. A cube is
+/// sampled through a `samplerCube`, as the stock engine answers. A pass
+/// may sample what another command buffer draws before that one is
+/// submitted, and its own is then refused until it has been. Copies are made in their place among the passes, as the stock
 /// engine answers them; a copy from a buffer offset that is no texel's, or
 /// of a texture onto itself, is refused when it is made, and one that
 /// reads a texture nothing has written is refused at the submit. What the
@@ -1173,6 +1175,8 @@ seven vertices of six: Exception: Failed to append draw
 a uniform off the alignment: Exception: Failed to bind uniform
 a texture the pass draws into: Exception: Failed to append draw
 six of six: done
+a 2D texture for a cube: Exception: Failed to bind texture
+a cube for a 2D texture: Exception: Failed to bind texture
 with depth: done
 four samples: done
 more color attachments than any device takes: Exception: A render pass has more color attachments than this device takes: ...
