@@ -1,6 +1,6 @@
 [package]
 name = "fl-shader"
-description = "Compiles a Flutter fragment shader to the IPLR runtime stage fl-engine loads, in impellerc's place"
+description = "Compiles Flutter's fragment shaders and Flutter GPU shader bundles for fl-engine, in impellerc's place"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

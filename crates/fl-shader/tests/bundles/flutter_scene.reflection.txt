@@ -1,0 +1,270 @@
+CoverageFragment fragment flutter_scene_coverage_entry_fragment_main
+  block MaskInfo set=0 binding=64 size=48
+    params type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    uv_transform type=10 offset=16 element=16 total=16 array=0 vec=4 columns=1
+    uv_rotation type=10 offset=32 element=16 total=16 array=0 vec=4 columns=1
+  block CoverageInfo set=0 binding=66 size=4
+    fade type=10 offset=0 element=4 total=4 array=0 vec=1 columns=1
+  texture mask_texture set=0 binding=65
+DepthDownsampleFragment fragment flutter_scene_depth_downsample_entry_fragment_main
+  block DownsampleInfo set=0 binding=65 size=16
+    params type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+  texture source set=0 binding=64
+IrradianceShFragment fragment flutter_scene_irradiance_sh_entry_fragment_main
+  block ShInfo set=0 binding=64 size=48
+    counts type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    anchor type=10 offset=16 element=16 total=16 array=0 vec=4 columns=1
+    packing type=10 offset=32 element=16 total=16 array=0 vec=4 columns=1
+  texture atlas set=0 binding=65
+MorphedSkinnedVertex vertex flutter_scene_morphed_skinned_entry_vertex_main
+  in position location=0 type=9 bits=32 vec=3 columns=1 offset=0
+  in normal location=1 type=9 bits=32 vec=3 columns=1 offset=12
+  in texture_coords location=2 type=9 bits=32 vec=2 columns=1 offset=24
+  in texture_coords_1 location=3 type=9 bits=32 vec=2 columns=1 offset=32
+  in color location=4 type=9 bits=32 vec=4 columns=1 offset=40
+  in tangent location=5 type=9 bits=32 vec=4 columns=1 offset=56
+  in joints location=6 type=9 bits=32 vec=4 columns=1 offset=72
+  in weights location=7 type=9 bits=32 vec=4 columns=1 offset=88
+  block FrameInfo set=0 binding=0 size=192
+    model_transform type=10 offset=0 element=64 total=64 array=0 vec=4 columns=4
+    camera_transform type=10 offset=64 element=64 total=64 array=0 vec=4 columns=4
+    camera_position type=10 offset=128 element=12 total=12 array=0 vec=3 columns=1
+    enable_skinning type=10 offset=140 element=4 total=4 array=0 vec=1 columns=1
+    joint_texture_size type=10 offset=144 element=4 total=4 array=0 vec=1 columns=1
+    depth_bias type=10 offset=148 element=4 total=4 array=0 vec=1 columns=1
+    depth_offset type=10 offset=160 element=16 total=16 array=0 vec=4 columns=1
+  block JointRemap set=0 binding=1 size=512
+    slots type=6 offset=0 element=16 total=512 array=32 vec=0 columns=0
+  block JointPalette set=0 binding=2 size=4608
+    rows type=10 offset=0 element=16 total=4608 array=288 vec=4 columns=1
+  block MorphInfo set=0 binding=3 size=144
+    morph_params type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    morph_pairs type=10 offset=16 element=16 total=128 array=8 vec=4 columns=1
+  texture morph_texture set=0 binding=4
+MorphedUnskinnedVertex vertex flutter_scene_morphed_unskinned_entry_vertex_main
+  in position location=0 type=9 bits=32 vec=3 columns=1 offset=0
+  in normal location=1 type=9 bits=32 vec=3 columns=1 offset=12
+  in texture_coords location=2 type=9 bits=32 vec=2 columns=1 offset=24
+  in texture_coords_1 location=3 type=9 bits=32 vec=2 columns=1 offset=32
+  in color location=4 type=9 bits=32 vec=4 columns=1 offset=40
+  in tangent location=5 type=9 bits=32 vec=4 columns=1 offset=56
+  in model_transform_0 location=6 type=9 bits=32 vec=4 columns=1 offset=72
+  in model_transform_1 location=7 type=9 bits=32 vec=4 columns=1 offset=88
+  in model_transform_2 location=8 type=9 bits=32 vec=4 columns=1 offset=104
+  in model_transform_3 location=9 type=9 bits=32 vec=4 columns=1 offset=120
+  in instance_color location=10 type=9 bits=32 vec=4 columns=1 offset=136
+  block FrameInfo set=0 binding=0 size=128
+    camera_transform type=10 offset=0 element=64 total=64 array=0 vec=4 columns=4
+    camera_position type=10 offset=64 element=12 total=12 array=0 vec=3 columns=1
+    depth_bias type=10 offset=76 element=4 total=4 array=0 vec=1 columns=1
+    depth_offset type=10 offset=80 element=16 total=16 array=0 vec=4 columns=1
+    depth_slope type=10 offset=96 element=16 total=16 array=0 vec=4 columns=1
+  block MorphInfo set=0 binding=1 size=144
+    morph_params type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    morph_pairs type=10 offset=16 element=16 total=128 array=8 vec=4 columns=1
+  texture morph_texture set=0 binding=2
+RippleFragment fragment example_ripple_fragment_main
+  block TintInfo set=0 binding=64 size=32
+    crest type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    trough type=10 offset=16 element=16 total=16 array=0 vec=4 columns=1
+RippleVertex vertex example_ripple_vertex_main
+  in position location=0 type=9 bits=32 vec=3 columns=1 offset=0
+  in normal location=1 type=9 bits=32 vec=3 columns=1 offset=12
+  in texture_coords location=2 type=9 bits=32 vec=2 columns=1 offset=24
+  in texture_coords_1 location=3 type=9 bits=32 vec=2 columns=1 offset=32
+  in color location=4 type=9 bits=32 vec=4 columns=1 offset=40
+  in tangent location=5 type=9 bits=32 vec=4 columns=1 offset=56
+  in model_transform_0 location=6 type=9 bits=32 vec=4 columns=1 offset=72
+  in model_transform_1 location=7 type=9 bits=32 vec=4 columns=1 offset=88
+  in model_transform_2 location=8 type=9 bits=32 vec=4 columns=1 offset=104
+  in model_transform_3 location=9 type=9 bits=32 vec=4 columns=1 offset=120
+  in instance_color location=10 type=9 bits=32 vec=4 columns=1 offset=136
+  block FrameInfo set=0 binding=0 size=128
+    camera_transform type=10 offset=0 element=64 total=64 array=0 vec=4 columns=4
+    camera_position type=10 offset=64 element=12 total=12 array=0 vec=3 columns=1
+  block RippleInfo set=0 binding=1 size=16
+    time type=10 offset=0 element=4 total=4 array=0 vec=1 columns=1
+    amplitude type=10 offset=4 element=4 total=4 array=0 vec=1 columns=1
+    wavelength type=10 offset=8 element=4 total=4 array=0 vec=1 columns=1
+    speed type=10 offset=12 element=4 total=4 array=0 vec=1 columns=1
+SkinnedVertex vertex flutter_scene_skinned_entry_vertex_main
+  in position location=0 type=9 bits=32 vec=3 columns=1 offset=0
+  in normal location=1 type=9 bits=32 vec=3 columns=1 offset=12
+  in texture_coords location=2 type=9 bits=32 vec=2 columns=1 offset=24
+  in texture_coords_1 location=3 type=9 bits=32 vec=2 columns=1 offset=32
+  in color location=4 type=9 bits=32 vec=4 columns=1 offset=40
+  in tangent location=5 type=9 bits=32 vec=4 columns=1 offset=56
+  in joints location=6 type=9 bits=32 vec=4 columns=1 offset=72
+  in weights location=7 type=9 bits=32 vec=4 columns=1 offset=88
+  block FrameInfo set=0 binding=0 size=192
+    model_transform type=10 offset=0 element=64 total=64 array=0 vec=4 columns=4
+    camera_transform type=10 offset=64 element=64 total=64 array=0 vec=4 columns=4
+    camera_position type=10 offset=128 element=12 total=12 array=0 vec=3 columns=1
+    enable_skinning type=10 offset=140 element=4 total=4 array=0 vec=1 columns=1
+    joint_texture_size type=10 offset=144 element=4 total=4 array=0 vec=1 columns=1
+    depth_bias type=10 offset=148 element=4 total=4 array=0 vec=1 columns=1
+    depth_offset type=10 offset=160 element=16 total=16 array=0 vec=4 columns=1
+  block JointRemap set=0 binding=1 size=512
+    slots type=6 offset=0 element=16 total=512 array=32 vec=0 columns=0
+  block JointPalette set=0 binding=2 size=4608
+    rows type=10 offset=0 element=16 total=4608 array=288 vec=4 columns=1
+SsaoFragment fragment flutter_scene_ssao_entry_fragment_main
+  block SsaoInfo set=0 binding=68 size=128
+    viewport type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    proj type=10 offset=16 element=16 total=16 array=0 vec=4 columns=1
+    params type=10 offset=32 element=16 total=16 array=0 vec=4 columns=1
+    params2 type=10 offset=48 element=16 total=16 array=0 vec=4 columns=1
+    params3 type=10 offset=64 element=16 total=16 array=0 vec=4 columns=1
+    contact type=10 offset=80 element=16 total=16 array=0 vec=4 columns=1
+    proj_offset type=10 offset=96 element=16 total=16 array=0 vec=4 columns=1
+    depth_uv type=10 offset=112 element=16 total=16 array=0 vec=4 columns=1
+  texture linear_depth set=0 binding=64
+  texture depth_mip1 set=0 binding=65
+  texture depth_mip2 set=0 binding=66
+  texture depth_mip3 set=0 binding=67
+StandardLeanCubeFragment fragment flutter_scene_standard_lean_cube_entry_fragment_main
+  block ViewInfo set=0 binding=64 size=16
+    camera_forward type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+  block FragInfo set=0 binding=65 size=896
+    color type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    emissive_factor type=10 offset=16 element=16 total=16 array=0 vec=4 columns=1
+    punctual_dims type=10 offset=32 element=16 total=16 array=0 vec=4 columns=1
+    shadow_atlas_params type=10 offset=48 element=16 total=16 array=0 vec=4 columns=1
+    scene_inputs type=10 offset=64 element=16 total=16 array=0 vec=4 columns=1
+    camera_forward type=10 offset=80 element=16 total=16 array=0 vec=4 columns=1
+    camera_right type=10 offset=96 element=16 total=16 array=0 vec=4 columns=1
+    camera_up type=10 offset=112 element=16 total=16 array=0 vec=4 columns=1
+    transmission_info type=10 offset=128 element=16 total=16 array=0 vec=4 columns=1
+    probe_box type=10 offset=144 element=16 total=16 array=0 vec=4 columns=1
+    probe_extents type=10 offset=160 element=16 total=16 array=0 vec=4 columns=1
+    directional_light_direction type=10 offset=176 element=16 total=16 array=0 vec=4 columns=1
+    directional_light_color type=10 offset=192 element=16 total=16 array=0 vec=4 columns=1
+    light_space_matrix type=10 offset=208 element=64 total=256 array=4 vec=4 columns=4
+    cascade_box_sizes type=10 offset=464 element=16 total=16 array=0 vec=4 columns=1
+    vertex_color_weight type=10 offset=480 element=4 total=4 array=0 vec=1 columns=1
+    metallic_factor type=10 offset=484 element=4 total=4 array=0 vec=1 columns=1
+    roughness_factor type=10 offset=488 element=4 total=4 array=0 vec=1 columns=1
+    has_normal_map type=10 offset=492 element=4 total=4 array=0 vec=1 columns=1
+    normal_scale type=10 offset=496 element=4 total=4 array=0 vec=1 columns=1
+    occlusion_strength type=10 offset=500 element=4 total=4 array=0 vec=1 columns=1
+    environment_intensity type=10 offset=504 element=4 total=4 array=0 vec=1 columns=1
+    has_directional_light type=10 offset=508 element=4 total=4 array=0 vec=1 columns=1
+    casts_shadow type=10 offset=512 element=4 total=4 array=0 vec=1 columns=1
+    shadow_bias type=10 offset=516 element=4 total=4 array=0 vec=1 columns=1
+    shadow_normal_bias type=10 offset=520 element=4 total=4 array=0 vec=1 columns=1
+    shadow_texel_size type=10 offset=524 element=4 total=4 array=0 vec=1 columns=1
+    alpha_mode type=10 offset=528 element=4 total=4 array=0 vec=1 columns=1
+    alpha_cutoff type=10 offset=532 element=4 total=4 array=0 vec=1 columns=1
+    shadow_fade type=10 offset=536 element=4 total=4 array=0 vec=1 columns=1
+    shadow_softness type=10 offset=540 element=4 total=4 array=0 vec=1 columns=1
+    shadow_cascade_count type=10 offset=544 element=4 total=4 array=0 vec=1 columns=1
+    fade type=10 offset=548 element=4 total=4 array=0 vec=1 columns=1
+    specular_aa_variance type=10 offset=552 element=4 total=4 array=0 vec=1 columns=1
+    specular_aa_threshold type=10 offset=556 element=4 total=4 array=0 vec=1 columns=1
+    environment_transform type=10 offset=560 element=64 total=64 array=0 vec=4 columns=4
+    ssao_params type=10 offset=624 element=16 total=16 array=0 vec=4 columns=1
+    radiance_blend type=10 offset=640 element=16 total=16 array=0 vec=4 columns=1
+    ssao_lighting type=10 offset=656 element=16 total=16 array=0 vec=4 columns=1
+    model_scale type=10 offset=672 element=16 total=16 array=0 vec=4 columns=1
+    dielectric_f0 type=10 offset=688 element=16 total=16 array=0 vec=4 columns=1
+    gi_grid type=10 offset=704 element=16 total=16 array=0 vec=4 columns=1
+    gi_anchor type=10 offset=720 element=16 total=16 array=0 vec=4 columns=1
+    gi_counts type=10 offset=736 element=16 total=16 array=0 vec=4 columns=1
+    gi_atlas type=10 offset=752 element=16 total=16 array=0 vec=4 columns=1
+    gi_visibility type=10 offset=768 element=16 total=16 array=0 vec=4 columns=1
+    froxel_grid type=10 offset=784 element=16 total=16 array=0 vec=4 columns=1
+    view_projection type=10 offset=800 element=16 total=16 array=0 vec=4 columns=1
+    camera_position type=10 offset=816 element=16 total=16 array=0 vec=4 columns=1
+    cloud_shadow_params type=10 offset=832 element=16 total=16 array=0 vec=4 columns=1
+    cloud_shadow_offset type=10 offset=848 element=16 total=16 array=0 vec=4 columns=1
+  block FogInfo set=0 binding=74 size=96
+    params0 type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    params1 type=10 offset=16 element=16 total=16 array=0 vec=4 columns=1
+    params2 type=10 offset=32 element=16 total=16 array=0 vec=4 columns=1
+    color type=10 offset=48 element=16 total=16 array=0 vec=4 columns=1
+    sun type=10 offset=64 element=16 total=16 array=0 vec=4 columns=1
+    sun_dir type=10 offset=80 element=16 total=16 array=0 vec=4 columns=1
+  block TextureTransforms set=0 binding=80 size=160
+    base_color_transform type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    base_color_rotation type=10 offset=16 element=16 total=16 array=0 vec=4 columns=1
+    metallic_roughness_transform type=10 offset=32 element=16 total=16 array=0 vec=4 columns=1
+    metallic_roughness_rotation type=10 offset=48 element=16 total=16 array=0 vec=4 columns=1
+    normal_transform type=10 offset=64 element=16 total=16 array=0 vec=4 columns=1
+    normal_rotation type=10 offset=80 element=16 total=16 array=0 vec=4 columns=1
+    emissive_transform type=10 offset=96 element=16 total=16 array=0 vec=4 columns=1
+    emissive_rotation type=10 offset=112 element=16 total=16 array=0 vec=4 columns=1
+    occlusion_transform type=10 offset=128 element=16 total=16 array=0 vec=4 columns=1
+    occlusion_rotation type=10 offset=144 element=16 total=16 array=0 vec=4 columns=1
+  texture prefiltered_radiance set=0 binding=66
+  texture brdf_lut set=0 binding=67
+  texture shadow_map set=0 binding=68
+  texture irradiance_field set=0 binding=69
+  texture prefiltered_radiance_b set=0 binding=70
+  texture ssao_texture set=0 binding=71
+  texture punctual_lights set=0 binding=72
+  texture punctual_index set=0 binding=73
+  texture base_color_texture set=0 binding=75
+  texture emissive_texture set=0 binding=76
+  texture metallic_roughness_texture set=0 binding=77
+  texture normal_texture set=0 binding=78
+  texture occlusion_texture set=0 binding=79
+ToonFragment fragment example_toon_fragment_main
+  block ToonInfo set=0 binding=64 size=64
+    base_color type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    rim_color type=10 offset=16 element=16 total=16 array=0 vec=4 columns=1
+    light_direction type=10 offset=32 element=16 total=16 array=0 vec=4 columns=1
+    band_count type=10 offset=48 element=4 total=4 array=0 vec=1 columns=1
+    rim_strength type=10 offset=52 element=4 total=4 array=0 vec=1 columns=1
+    rim_width type=10 offset=56 element=4 total=4 array=0 vec=1 columns=1
+    ambient type=10 offset=60 element=4 total=4 array=0 vec=1 columns=1
+  texture base_color_texture set=0 binding=65
+UnlitFragment fragment flutter_scene_unlit_entry_fragment_main
+  block FragInfo set=0 binding=64 size=32
+    color type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    vertex_color_weight type=10 offset=16 element=4 total=4 array=0 vec=1 columns=1
+    fade type=10 offset=20 element=4 total=4 array=0 vec=1 columns=1
+    display_referred type=10 offset=24 element=4 total=4 array=0 vec=1 columns=1
+    alpha_mode type=10 offset=28 element=4 total=4 array=0 vec=1 columns=1
+  block TextureTransform set=0 binding=66 size=32
+    uv_transform type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    uv_rotation type=10 offset=16 element=16 total=16 array=0 vec=4 columns=1
+  block ViewInfo set=0 binding=67 size=16
+    camera_forward type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+  block FogInfo set=0 binding=68 size=96
+    params0 type=10 offset=0 element=16 total=16 array=0 vec=4 columns=1
+    params1 type=10 offset=16 element=16 total=16 array=0 vec=4 columns=1
+    params2 type=10 offset=32 element=16 total=16 array=0 vec=4 columns=1
+    color type=10 offset=48 element=16 total=16 array=0 vec=4 columns=1
+    sun type=10 offset=64 element=16 total=16 array=0 vec=4 columns=1
+    sun_dir type=10 offset=80 element=16 total=16 array=0 vec=4 columns=1
+  texture base_color_texture set=0 binding=65
+UnskinnedVertex vertex flutter_scene_unskinned_entry_vertex_main
+  in position location=0 type=9 bits=32 vec=3 columns=1 offset=0
+  in normal location=1 type=9 bits=32 vec=3 columns=1 offset=12
+  in texture_coords location=2 type=9 bits=32 vec=2 columns=1 offset=24
+  in texture_coords_1 location=3 type=9 bits=32 vec=2 columns=1 offset=32
+  in color location=4 type=9 bits=32 vec=4 columns=1 offset=40
+  in tangent location=5 type=9 bits=32 vec=4 columns=1 offset=56
+  in model_transform_0 location=6 type=9 bits=32 vec=4 columns=1 offset=72
+  in model_transform_1 location=7 type=9 bits=32 vec=4 columns=1 offset=88
+  in model_transform_2 location=8 type=9 bits=32 vec=4 columns=1 offset=104
+  in model_transform_3 location=9 type=9 bits=32 vec=4 columns=1 offset=120
+  in instance_color location=10 type=9 bits=32 vec=4 columns=1 offset=136
+  block FrameInfo set=0 binding=0 size=128
+    camera_transform type=10 offset=0 element=64 total=64 array=0 vec=4 columns=4
+    camera_position type=10 offset=64 element=12 total=12 array=0 vec=3 columns=1
+    depth_bias type=10 offset=76 element=4 total=4 array=0 vec=1 columns=1
+    depth_offset type=10 offset=80 element=16 total=16 array=0 vec=4 columns=1
+    depth_slope type=10 offset=96 element=16 total=16 array=0 vec=4 columns=1
+WaveFragment fragment example_wave_fragment_main
+  block PostFrameInfo set=0 binding=65 size=24
+    resolution type=10 offset=0 element=8 total=8 array=0 vec=2 columns=1
+    texel_size type=10 offset=8 element=8 total=8 array=0 vec=2 columns=1
+    time type=10 offset=16 element=4 total=4 array=0 vec=1 columns=1
+    _pad0 type=10 offset=20 element=4 total=4 array=0 vec=1 columns=1
+  block WaveInfo set=0 binding=66 size=16
+    amplitude type=10 offset=0 element=4 total=4 array=0 vec=1 columns=1
+    frequency type=10 offset=4 element=4 total=4 array=0 vec=1 columns=1
+    speed type=10 offset=8 element=4 total=4 array=0 vec=1 columns=1
+    _pad1 type=10 offset=12 element=4 total=4 array=0 vec=1 columns=1
+  texture input_color set=0 binding=64

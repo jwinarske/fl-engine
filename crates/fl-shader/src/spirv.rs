@@ -1,8 +1,10 @@
 //! naga's SPIR-V given impellerc's interface, on the words:
 //!
-//! - Each texture and sampler pair the rewrite split a `sampler2D` into is
-//!   one combined image-sampler variable again, at the texture's binding,
-//!   loaded where it is sampled; fl-ui's `spirv_images` reads that shape.
+//! - Each texture and sampler pair the rewrite split a `sampler2D` or a
+//!   `samplerCube` into is one combined image-sampler variable again, at the
+//!   texture's binding, loaded where it is sampled; fl-ui's `spirv_images`
+//!   reads that shape. A texture only fetched from has no sampler left in
+//!   naga's output, and is made one all the same.
 //! - naga wraps a uniform block's struct in another struct decorated
 //!   `Block`. The inner struct becomes the block, so its members are the
 //!   block's, as impellerc writes it and fl-ui reads it.
@@ -109,8 +111,8 @@ pub(crate) fn interface(words: &[u32], wanted: &[u32]) -> Result<Vec<u32>, Error
         }
     }
 
-    // Texture variable -> (image type, its sampler variable).
-    let mut pairs: HashMap<u32, (u32, u32)> = HashMap::new();
+    // Texture variable -> its image type.
+    let mut pairs: HashMap<u32, u32> = HashMap::new();
     let mut sampler_vars: HashSet<u32> = HashSet::new();
     for &(var, ptr) in &handles {
         let ty = *pointee.get(&ptr).ok_or_else(malformed)?;
@@ -118,16 +120,18 @@ pub(crate) fn interface(words: &[u32], wanted: &[u32]) -> Result<Vec<u32>, Error
             continue;
         }
         let b = *binding.get(&var).ok_or_else(malformed)?;
+        // None for a texture only fetched from (`texelFetch`): naga leaves
+        // out a sampler nothing samples with, and the texture is still made
+        // one combined variable.
         let sampler = handles
             .iter()
             .find(|&&(v, p)| {
                 pointee.get(&p).is_some_and(|t| samplers.contains(t))
                     && binding.get(&v) == Some(&(b + SAMPLER_OFFSET))
             })
-            .map(|&(v, _)| v)
-            .ok_or_else(malformed)?;
-        pairs.insert(var, (ty, sampler));
-        sampler_vars.insert(sampler);
+            .map(|&(v, _)| v);
+        pairs.insert(var, ty);
+        sampler_vars.extend(sampler);
     }
 
     // The block naga wrapped: { inner } decorated Block.
@@ -161,7 +165,7 @@ pub(crate) fn interface(words: &[u32], wanted: &[u32]) -> Result<Vec<u32>, Error
     // float one for the missing.
     let mut new_types: Vec<Inst> = Vec::new();
     let mut image_types: Vec<u32> = Vec::new();
-    for &(ty, _) in pairs.values() {
+    for &ty in pairs.values() {
         if !image_types.contains(&ty) {
             image_types.push(ty);
         }
@@ -313,7 +317,7 @@ pub(crate) fn interface(words: &[u32], wanted: &[u32]) -> Result<Vec<u32>, Error
             OP_TYPE_POINTER
                 if inst.a[1] == STORAGE_UNIFORM_CONSTANT && samplers.contains(&inst.a[2]) => {}
             OP_VARIABLE if pairs.contains_key(&inst.a[1]) => {
-                let ty = pairs[&inst.a[1]].0;
+                let ty = pairs[&inst.a[1]];
                 out.push(Inst {
                     op: OP_VARIABLE,
                     a: vec![combined_ptr[&ty], inst.a[1], STORAGE_UNIFORM_CONSTANT],
@@ -323,7 +327,7 @@ pub(crate) fn interface(words: &[u32], wanted: &[u32]) -> Result<Vec<u32>, Error
             OP_LOAD if pairs.contains_key(&inst.a[2]) => {
                 // The image, out of a load of the combined variable.
                 let var = inst.a[2];
-                let ty = pairs[&var].0;
+                let ty = pairs[&var];
                 let combined = fresh();
                 out.push(Inst {
                     op: OP_LOAD,

@@ -77,7 +77,30 @@ fn append(
         if let Some(rest) = trimmed.strip_prefix('#') {
             let rest = rest.trim_start();
             if let Some(name) = rest.strip_prefix("include") {
+                // A comment may follow the name, as glslang's preprocessor
+                // reads the line: `#include <texture.glsl>  // why`. It
+                // starts after the name's closing delimiter, so a `//` in
+                // a quoted path is the path's.
                 let name = name.trim();
+                let close = match name.as_bytes().first() {
+                    Some(b'<') => name.find('>'),
+                    Some(b'"') => name[1..].find('"').map(|i| i + 1),
+                    _ => None,
+                };
+                let name = match close {
+                    Some(c) => {
+                        let rest = name[c + 1..].trim_start();
+                        let comment = rest.is_empty()
+                            || rest.starts_with("//")
+                            || (rest.starts_with("/*") && rest.trim_end().ends_with("*/"));
+                        if comment {
+                            &name[..=c]
+                        } else {
+                            name
+                        }
+                    }
+                    None => name,
+                };
                 let requested = name
                     .strip_prefix('<')
                     .and_then(|n| n.strip_suffix('>'))

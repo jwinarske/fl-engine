@@ -28,6 +28,31 @@
 //!   assigned at the start of `main()`, where glslang runs it; naga takes
 //!   constant initializers only.
 //! - A uniform array's `length()` is its declared size, a constant.
+//! - A half-float literal's suffix (`0.5hf`) is blanked before lexing:
+//!   Impeller's shader library writes them for `float16_t`, which its
+//!   `types.glsl` makes `float` on every target but Metal for iOS, and
+//!   pp-rs refuses the suffix.
+//!
+//! A Flutter GPU bundle's stage ([`Mode::Bundle`]) differs, as impellerc's
+//! shader bundles do from its runtime stages:
+//!
+//! - `IMPELLER_TARGET_VULKAN` is defined, as `shader_bundle.cc` defines it
+//!   for the Vulkan stage.
+//! - Uniforms are declared in blocks, which are kept, each std140 at set
+//!   0. A loose uniform is refused.
+//! - Bindings go in declaration order, blocks and samplers alike, from 0 in
+//!   a vertex stage and from 64 in a fragment stage. A declaration nothing
+//!   uses still takes its number.
+//! - A `samplerCube` is split and recombined as a `sampler2D` is, as a
+//!   uniform and as a function's parameter.
+//! - The samplers are declared first: a shader's helpers, in the files it
+//!   includes, come before the samplers they are copied for.
+//! - What glslang takes and naga does not: `gl_VertexIndex` and
+//!   `gl_InstanceIndex` are `int` (naga's are `uint`); a `const int`
+//!   shifted left past its sign is shifted as a `uint`, wrapping as glslang
+//!   wraps it where naga's constant folding refuses; and `texture()` in a
+//!   vertex stage is `textureLod(.., 0.0)`, the level it reads there, where
+//!   naga takes it for a sample that needs derivatives.
 //!
 //! Every token is written back on the line it came from, one line down for
 //! the `#version` written first, so naga's errors name the right line.
@@ -184,13 +209,59 @@ fn line_of(starts: &[usize], offset: usize) -> usize {
     }
 }
 
-fn preprocess(src: &Resolved) -> Result<Vec<Tok>, Error> {
+/// `text` with each float literal's `hf` or `h` suffix blanked. Impeller's
+/// shader library writes half literals for `float16_t`, which its
+/// `types.glsl` makes `float` everywhere but Metal on iOS, and pp-rs
+/// refuses the suffix. Spaces keep every offset and line where it was.
+fn without_half_suffixes(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = b.to_vec();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = 0;
+    while i < b.len() {
+        let starts = (b[i].is_ascii_digit()
+            || (b[i] == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)))
+            && (i == 0 || !(ident(b[i - 1]) || b[i - 1] == b'.'));
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let hex = b[i] == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X'));
+        let mut j = i;
+        while j < b.len()
+            && (ident(b[j])
+                || b[j] == b'.'
+                || (!hex && matches!(b[j], b'+' | b'-') && matches!(b[j - 1], b'e' | b'E')))
+        {
+            j += 1;
+        }
+        let literal = &b[i..j];
+        if !hex {
+            if literal.ends_with(b"hf") || literal.ends_with(b"HF") {
+                out[j - 2] = b' ';
+                out[j - 1] = b' ';
+            } else if literal.ends_with(b"h") || literal.ends_with(b"H") {
+                out[j - 1] = b' ';
+            }
+        }
+        i = j;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
+}
+
+fn preprocess(src: &Resolved, bundle: bool) -> Result<Vec<Tok>, Error> {
     let mut starts = vec![0usize];
     starts.extend(src.text.match_indices('\n').map(|(i, _)| i + 1));
-    let mut pp = Preprocessor::new(&src.text);
+    let text = without_half_suffixes(&src.text);
+    let mut pp = Preprocessor::new(&text);
     for name in DEFINES {
         pp.add_define(name, "")
             .map_err(|(e, _)| Error(format!("defining {name}: {e:?}")))?;
+    }
+    // What impellerc's shader_bundle.cc defines for a bundle's Vulkan stage.
+    if bundle {
+        pp.add_define("IMPELLER_TARGET_VULKAN", "")
+            .map_err(|(e, _)| Error(format!("defining IMPELLER_TARGET_VULKAN: {e:?}")))?;
     }
     let mut out = Vec::new();
     for item in pp {
@@ -535,7 +606,7 @@ fn normalize(mut t: Vec<Tok>, src: &Resolved) -> Result<Normalized, Error> {
             if let Some(d) = parse_decl(&t, start, end) {
                 if d.qualifiers.iter().any(|q| q == "uniform") {
                     uniform_stmts.push((start, end));
-                    if d.ty == "sampler2D" {
+                    if d.ty == "sampler2D" || d.ty == "samplerCube" {
                         sampler_uniforms.extend(d.names.into_iter().map(|n| n.0));
                     }
                 }
@@ -601,7 +672,9 @@ fn normalize_samplers(
         let params: Vec<_> = split_args(&t, open + 1, close)
             .into_iter()
             .map(|(a, b)| {
-                let sampler = t[a..b].iter().any(|x| x.is("sampler2D"));
+                let sampler = t[a..b]
+                    .iter()
+                    .any(|x| x.is("sampler2D") || x.is("samplerCube"));
                 let name = sampler
                     .then(|| t[a..b].iter().rev().find_map(Tok::ident).map(str::to_owned))
                     .flatten();
@@ -829,12 +902,163 @@ fn normalize_samplers(
     Ok(Normalized { t: out, first_use })
 }
 
-pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
-    let mut t = preprocess(src)?;
+/// Expressions glslang takes and naga does not, in a bundle's stage:
+///
+/// - A `const int` shifted left past its sign: glslang wraps it, naga's
+///   constant folding refuses it. Shifted as a `uint`, it wraps the same.
+///   Only where precedence makes `K << N` the whole shift, and only a
+///   constant no other declaration shadows; anything else is left to naga,
+///   which refuses it rather than computing something else.
+/// - `texture()` in a vertex stage, which reads the base level there and
+///   which naga takes for an implicit-level sample, needing derivatives a
+///   vertex stage has none of: `textureLod(.., 0.0)`.
+fn bundle_expressions(t: Vec<Tok>, vertex: bool) -> Vec<Tok> {
+    let consts = shiftable_consts(&t);
+    expressions(&t, vertex, &consts)
+}
+
+/// GLSL's scalar and vector types, which a shadowing declaration names.
+fn builtin_type(s: &str) -> bool {
+    matches!(s, "int" | "uint" | "float" | "double" | "bool")
+        || ["vec", "ivec", "uvec", "bvec", "dvec"].iter().any(|p| {
+            s.strip_prefix(p)
+                .is_some_and(|n| matches!(n, "2" | "3" | "4"))
+        })
+}
+
+/// The `const int`s declared once and nowhere else, which a shift may be
+/// rewritten for.
+fn shiftable_consts(t: &[Tok]) -> Vec<String> {
+    let declared = |i: usize| {
+        builtin_type(&t[i].text)
+            && t.get(i + 1).is_some_and(|x| x.kind == Kind::Ident)
+            && t.get(i + 2)
+                .is_some_and(|x| ["=", ";", ",", ")", "["].contains(&x.text.as_str()))
+    };
+    let mut names: Vec<(String, usize)> = Vec::new();
+    for i in 0..t.len() {
+        if declared(i) {
+            let name = t[i + 1].text.clone();
+            match names.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, count)) => *count += 1,
+                None => names.push((name, 1)),
+            }
+        }
+    }
+    t.windows(3)
+        .filter(|w| w[0].is("const") && w[1].is("int"))
+        .filter_map(|w| w[2].ident().map(str::to_owned))
+        .filter(|name| names.iter().any(|(n, count)| n == name && *count == 1))
+        .collect()
+}
+
+/// Tokens that bind no tighter than `<<` on its left: what may come before
+/// a shift's left operand for `K << N` to be the whole shift.
+const BEFORE_SHIFT: [&str; 30] = [
+    "(", ",", "=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "^=", "|=", "return", "?",
+    ":", "[", "{", ";", "&", "^", "|", "&&", "||", "<", ">", "<=", ">=", "==", "!=",
+];
+/// And on its right, after `N`: `<<` and `>>` too, being left associative.
+const AFTER_SHIFT: [&str; 20] = [
+    ")", ",", ";", "]", "}", "?", ":", "&", "^", "|", "&&", "||", "<", ">", "<=", ">=", "==", "!=",
+    "<<", ">>",
+];
+
+fn expressions(t: &[Tok], vertex: bool, consts: &[String]) -> Vec<Tok> {
+    let tok = |kind: Kind, text: &str, line: usize| Tok {
+        kind,
+        text: text.to_owned(),
+        line,
+    };
+    let open = |line| tok(Kind::Punct(Punct::LeftParen), "(", line);
+    let close = |line| tok(Kind::Punct(Punct::RightParen), ")", line);
+    let mut out: Vec<Tok> = Vec::with_capacity(t.len());
+    let mut i = 0;
+    while i < t.len() {
+        let line = t[i].line;
+        let before = i.checked_sub(1).map(|k| t[k].text.as_str());
+        let after = t.get(i + 3).map(|x| x.text.as_str());
+        let shifted = t[i].ident().is_some_and(|n| consts.iter().any(|c| c == n))
+            && t.get(i + 1).is_some_and(|x| x.is("<<"))
+            && t.get(i + 2).is_some_and(|x| x.kind == Kind::Number)
+            && before.is_none_or(|b| BEFORE_SHIFT.contains(&b))
+            && after.is_none_or(|a| AFTER_SHIFT.contains(&a));
+        if shifted {
+            out.push(tok(Kind::Ident, "int", line));
+            out.push(open(line));
+            out.push(tok(Kind::Ident, "uint", line));
+            out.push(open(line));
+            out.push(t[i].clone());
+            out.push(close(line));
+            out.push(t[i + 1].clone());
+            out.push(t[i + 2].clone());
+            out.push(close(line));
+            i += 3;
+            continue;
+        }
+        let sample = vertex
+            && t[i].is("texture")
+            && !(i > 0 && t[i - 1].is("."))
+            && t.get(i + 1).is_some_and(|x| x.is("("));
+        if sample {
+            if let Some(end) = group(t, i + 1, t.len()) {
+                let args = split_args(t, i + 2, end);
+                // A vertex stage's texture() takes no bias: the sampler and
+                // the coordinate, then the level.
+                if args.len() == 2 {
+                    out.push(tok(Kind::Ident, "textureLod", line));
+                    out.push(t[i + 1].clone());
+                    let (a, b) = (args[0].0, args[1].1);
+                    out.extend(expressions(&t[a..b], vertex, consts));
+                    out.push(tok(Kind::Punct(Punct::Comma), ",", line));
+                    out.push(tok(Kind::Number, "0.0", line));
+                    out.push(t[end].clone());
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(t[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// What the source is compiled for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// A `FragmentProgram`: loose uniforms gathered into impellerc's block.
+    Program,
+    /// A Flutter GPU bundle's stage: declared blocks kept, bindings from 0
+    /// for a vertex stage and from 64 for a fragment stage.
+    Bundle { vertex: bool },
+}
+
+/// `src` rewritten for `mode`.
+pub(crate) fn rewrite_as(src: &Resolved, mode: Mode) -> Result<Rewritten, Error> {
+    let bundle = matches!(mode, Mode::Bundle { .. });
+    // Bundle: each block's statement start, and the order of blocks and
+    // samplers as declared, for bindings.
+    let mut blocks: Vec<usize> = Vec::new();
+    let mut declared: Vec<Option<String>> = Vec::new();
+    let mut cubes: Vec<String> = Vec::new();
+    let mut t = preprocess(src, bundle)?;
     // Precision qualifiers mean nothing to 4.60 core, and naga refuses them
     // on parameters; a precision statement goes with them.
     t.retain(|x| !PRECISION.contains(&x.text.as_str()) || x.kind != Kind::Ident);
-    let Normalized { t, first_use } = normalize(t, src)?;
+    let Normalized { mut t, first_use } = normalize(t, src)?;
+    if bundle {
+        // naga's vertex and instance indices are `uint`; GLSL's, and
+        // glslang's, are `int`.
+        for tok in t.iter_mut() {
+            if tok.kind == Kind::Ident
+                && (tok.text == "gl_VertexIndex" || tok.text == "gl_InstanceIndex")
+            {
+                tok.text = format!("int({})", tok.text);
+            }
+        }
+        t = bundle_expressions(t, matches!(mode, Mode::Bundle { vertex: true }));
+    }
     let stmts = statements(&t, src)?;
 
     let at = |i: usize| src.locate(t[i].line);
@@ -858,6 +1082,21 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
             continue;
         };
         let has = |q: &str| decl.qualifiers.iter().any(|x| x == q);
+        if has("uniform") && bundle && decl.block {
+            // Its binding is the rewrite's, as glslang's automatic mapping
+            // gives impellerc's: a block that says its own is refused.
+            if let Some((key, _)) = decl.layout.iter().find(|(k, _)| k != "std140") {
+                return Err(Error(format!(
+                    "{}: error: the uniform block '{}' declares layout({key}); a Flutter GPU \
+                     shader's blocks are given their set and binding",
+                    at(start),
+                    decl.ty
+                )));
+            }
+            blocks.push(start);
+            declared.push(None);
+            continue;
+        }
         if has("uniform") {
             if decl.block {
                 return Err(Error(format!(
@@ -877,7 +1116,11 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
                         at(start)
                     )));
                 }
-                if decl.ty == "sampler2D" {
+                if decl.ty == "sampler2D" || (bundle && decl.ty == "samplerCube") {
+                    if decl.ty == "samplerCube" {
+                        cubes.push(name.clone());
+                    }
+                    declared.push(Some(name.clone()));
                     if array.is_some() {
                         return Err(Error(format!(
                             "{}: error: '{name}' is an array of sampler2D; Flutter binds one \
@@ -896,6 +1139,12 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
                         "{}: error: uniform '{name}' is a {}; fl-engine samples sampler2D only",
                         at(start),
                         decl.ty
+                    )));
+                } else if bundle {
+                    return Err(Error(format!(
+                        "{}: error: uniform '{name}' is outside a block; a Flutter GPU shader's \
+                         uniforms are in blocks",
+                        at(start)
                     )));
                 } else if !plain_type(&decl.ty) {
                     return Err(Error(format!(
@@ -977,10 +1226,32 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
             sampler_decls.push(s.clone());
         }
     }
+    let base = match mode {
+        Mode::Bundle { vertex: true } => 0,
+        _ => BINDING_BASE,
+    };
     let binding_of = |name: Option<&String>| {
+        if bundle {
+            return base
+                + declared
+                    .iter()
+                    .position(|o| o.as_ref() == name)
+                    .unwrap_or(0) as u32;
+        }
         BINDING_BASE + order.iter().position(|o| o.as_ref() == name).unwrap_or(0) as u32
     };
     let block_binding = binding_of(None);
+    // A bundle's blocks, each at its place in the order.
+    let mut nth_block = 0;
+    for (k, d) in declared.iter().enumerate() {
+        if d.is_none() {
+            locations.push((
+                blocks[nth_block],
+                format!("layout(std140, set = 0, binding = {})", base + k as u32),
+            ));
+            nth_block += 1;
+        }
+    }
 
     // A global whose initializer reads a uniform: glslang runs such an
     // initializer at the start of main(), and naga takes only constant
@@ -1038,7 +1309,17 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
 
     // Uses: everything outside the uniform statements.
     let in_dropped = |i: usize| dropped.iter().any(|&(s, e)| i >= s && i < e);
-    let sampler_names: Vec<&str> = sampler_decls.iter().map(|s| s.0.as_str()).collect();
+    let sampler_names: Vec<(&str, &str)> = sampler_decls
+        .iter()
+        .map(|s| {
+            let ctor = if cubes.contains(&s.0) {
+                "samplerCube"
+            } else {
+                "sampler2D"
+            };
+            (s.0.as_str(), ctor)
+        })
+        .collect();
 
     // Unsized arrays: one more than the highest constant index used.
     for (m, array) in members.iter_mut() {
@@ -1085,10 +1366,14 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
     // A sampler2D written anywhere but in a uniform's declaration is a
     // parameter or local of that type, which naga has none of.
     for i in 0..t.len() {
-        if !in_dropped(i) && t[i].is("sampler2D") && !t.get(i + 1).is_some_and(|x| x.is("(")) {
+        if !in_dropped(i)
+            && (t[i].is("sampler2D") || (bundle && t[i].is("samplerCube")))
+            && !t.get(i + 1).is_some_and(|x| x.is("("))
+        {
             return Err(Error(format!(
-                "{}: error: a sampler2D can only be a uniform, not a parameter or variable",
-                at(i)
+                "{}: error: a {} can only be a uniform, not a parameter or variable",
+                at(i),
+                t[i].text
             )));
         }
     }
@@ -1118,8 +1403,13 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
     let mut samplers = Vec::new();
     for (name, location) in &sampler_decls {
         let binding = binding_of(Some(name));
+        let image = if cubes.contains(name) {
+            "textureCube"
+        } else {
+            "texture2D"
+        };
         decl.push_str(&format!(
-            "layout(set = 0, binding = {binding}) uniform texture2D {name}_flTex; \
+            "layout(set = 0, binding = {binding}) uniform {image} {name}_flTex; \
              layout(set = 0, binding = {}) uniform sampler {name}_flSmp; ",
             binding + SAMPLER_OFFSET
         ));
@@ -1135,7 +1425,11 @@ pub(crate) fn rewrite(src: &Resolved) -> Result<Rewritten, Error> {
 
     // Where the declarations go: after the last uniform, unless a function
     // between the first and the last could use one; then before the first.
+    // A bundle's go first, after any directives before the first
+    // declaration: its helpers, in included files, are written before the
+    // shader declares the samplers they are copied for.
     let insert_at = match (uniforms.first(), uniforms.last()) {
+        (Some(_), Some(_)) if bundle => t.iter().position(|x| x.kind != Kind::Directive),
         (Some(first), Some(last)) => {
             let function_between = stmts[first.stmt..=last.stmt]
                 .iter()
@@ -1199,7 +1493,7 @@ fn write_use(
     t: &[Tok],
     i: usize,
     w: &mut Writer,
-    samplers: &[&str],
+    samplers: &[(&str, &str)],
     mat2s: &[&str],
     members: &[(Member, Option<Vec<Tok>>)],
     src: &Resolved,
@@ -1233,8 +1527,8 @@ fn write_use(
                 return Ok(i + 5);
             }
         }
-        if samplers.contains(&name) {
-            w.text(&format!("sampler2D({name}_flTex, {name}_flSmp)"));
+        if let Some((_, ctor)) = samplers.iter().find(|(n, _)| *n == name) {
+            w.text(&format!("{ctor}({name}_flTex, {name}_flSmp)"));
             return Ok(i + 1);
         }
         if mat2s.contains(&name) {
@@ -1309,5 +1603,23 @@ impl Writer {
         self.out.push_str(s);
         self.out.push('\n');
         self.line += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A half-float literal's suffix is blanked, nothing else, every
+    /// offset kept.
+    #[test]
+    fn a_half_float_suffix_is_blanked_in_place() {
+        let text = "float16_t a = 0.5hf, b = 1.0H, c = 2e-3hf; int h = 0x1h; v.h; x1h;";
+        let out = without_half_suffixes(text);
+        assert_eq!(out.len(), text.len());
+        assert_eq!(
+            out,
+            "float16_t a = 0.5  , b = 1.0 , c = 2e-3  ; int h = 0x1h; v.h; x1h;"
+        );
     }
 }

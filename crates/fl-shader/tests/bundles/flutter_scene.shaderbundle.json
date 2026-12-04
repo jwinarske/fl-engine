@@ -1,0 +1,58 @@
+{
+  "ToonFragment": {
+    "type": "fragment",
+    "file": "flutter_scene/shaders/example_toon.frag"
+  },
+  "WaveFragment": {
+    "type": "fragment",
+    "file": "flutter_scene/shaders/example_wave.frag"
+  },
+  "RippleVertex": {
+    "type": "vertex",
+    "file": "flutter_scene/shaders/example_ripple.vert"
+  },
+  "RippleFragment": {
+    "type": "fragment",
+    "file": "flutter_scene/shaders/example_ripple.frag"
+  },
+  "UnskinnedVertex": {
+    "type": "vertex",
+    "file": "flutter_scene/entries/flutter_scene_unskinned_entry.vert"
+  },
+  "SkinnedVertex": {
+    "type": "vertex",
+    "file": "flutter_scene/entries/flutter_scene_skinned_entry.vert"
+  },
+  "MorphedUnskinnedVertex": {
+    "type": "vertex",
+    "file": "flutter_scene/entries/flutter_scene_morphed_unskinned_entry.vert"
+  },
+  "MorphedSkinnedVertex": {
+    "type": "vertex",
+    "file": "flutter_scene/entries/flutter_scene_morphed_skinned_entry.vert"
+  },
+  "UnlitFragment": {
+    "type": "fragment",
+    "file": "flutter_scene/entries/flutter_scene_unlit_entry.frag"
+  },
+  "StandardLeanCubeFragment": {
+    "type": "fragment",
+    "file": "flutter_scene/entries/flutter_scene_standard_lean_cube_entry.frag"
+  },
+  "DepthDownsampleFragment": {
+    "type": "fragment",
+    "file": "flutter_scene/entries/flutter_scene_depth_downsample_entry.frag"
+  },
+  "CoverageFragment": {
+    "type": "fragment",
+    "file": "flutter_scene/entries/flutter_scene_coverage_entry.frag"
+  },
+  "IrradianceShFragment": {
+    "type": "fragment",
+    "file": "flutter_scene/entries/flutter_scene_irradiance_sh_entry.frag"
+  },
+  "SsaoFragment": {
+    "type": "fragment",
+    "file": "flutter_scene/entries/flutter_scene_ssao_entry.frag"
+  }
+}

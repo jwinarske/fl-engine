@@ -4,8 +4,10 @@
 // ConvertToEntrypointName), Copyright 2013 The Flutter Authors. Used under the
 // BSD-3-Clause license in LICENSES/LICENSE-flutter.
 
-//! fl-shader: a Flutter fragment shader compiled to the IPLR runtime stage
-//! fl-engine loads, in impellerc's place, in Rust.
+//! fl-shader: Flutter's shaders compiled as impellerc compiles them, in
+//! Rust, for what fl-engine loads: a fragment shader to the IPLR runtime
+//! stage a `FragmentProgram` reads ([`compile`]), and a Flutter GPU shader
+//! bundle ([`compile_bundle`], [`bundle`]).
 //!
 //! fl-engine replaces the Flutter engine, and `flutter build` runs the
 //! engine's `impellerc` for every `.frag` an app lists. This writes what
@@ -23,9 +25,13 @@
 //! Parts are derived from Flutter's impellerc, which is Copyright 2013 The
 //! Flutter Authors under the BSD-3-Clause license; each such file says so,
 //! and the license is `LICENSES/LICENSE-flutter` at the repository's root.
-//! So are the shaders of the test corpus and `shader_lib/`.
+//! So are the shaders of the FragmentProgram corpus (`tests/corpus`) and
+//! `shader_lib/`. The bundle corpus (`tests/bundles`) is flutter_scene's
+//! shaders, under the MIT license in `LICENSES/LICENSE-flutter_scene`.
 
+pub mod bundle;
 mod diagnostic;
+mod fb;
 mod include;
 pub mod iplr;
 mod reflect;
@@ -69,6 +75,12 @@ const SPIRV_ENTRY_POINT: &str = "main";
 /// `<stem>_fragment_main`, the stem kept to letters, digits and `_`, with
 /// `i_` before it if it does not start with a letter.
 pub fn entry_point_name(input: &Path) -> String {
+    entry_point_name_for(input, "fragment")
+}
+
+/// The entry point impellerc names for a `stage` (`vertex`, `fragment`)
+/// shader at `input`, as [`entry_point_name`] names a fragment shader's.
+pub(crate) fn entry_point_name_for(input: &Path, stage: &str) -> String {
     let stem = input
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -81,46 +93,16 @@ pub fn entry_point_name(input: &Path) -> String {
         stem.chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_'),
     );
-    name.push_str("_fragment_main");
+    name.push('_');
+    name.push_str(stage);
+    name.push_str("_main");
     name
 }
 
 /// Compiles the fragment shader at `input`, resolving `#include` against
 /// the working directory and then `includes`, as impellerc does.
 pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
-    // impellerc reports each mistake in the GLSL under one header, as
-    // glslang counts them; what it refuses after, under another.
-    let glsl = |lines: &[&str]| Error(diagnostic::compile_failed(input, lines));
-    let framed = |e: Error| glsl(&e.0.lines().collect::<Vec<_>>());
-    let src = include::resolve(input, includes).map_err(|e| {
-        if e.0 == diagnostic::OPEN_FAILED {
-            e
-        } else {
-            framed(e)
-        }
-    })?;
-    let rw = rewrite::rewrite(&src).map_err(framed)?;
-
-    let options = naga::front::glsl::Options::from(naga::ShaderStage::Fragment);
-    let mut module = naga::front::glsl::Frontend::default()
-        .parse(&options, &rw.source)
-        .map_err(|e| {
-            let lines: Vec<String> = e
-                .errors
-                .iter()
-                .map(|err| {
-                    let message = diagnostic::front(&err.kind);
-                    // A link error, which glslang gives no line.
-                    if message == diagnostic::MISSING_ENTRY_POINT {
-                        return format!("{}: error: {message}", input.display());
-                    }
-                    let line = err.meta.location(&rw.source).line_number as usize;
-                    let at = src.locate(line.saturating_sub(rewrite::LINE_OFFSET));
-                    format!("{at}: error: {message}")
-                })
-                .collect();
-            glsl(&lines.iter().map(String::as_str).collect::<Vec<_>>())
-        })?;
+    let (src, rw, mut module) = front(input, includes, rewrite::Mode::Program)?;
 
     let size = reflect::block_size(&module);
     if size > MAX_UNIFORM_BUFFER_SIZE {
@@ -131,54 +113,9 @@ pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
     }
 
     let entry = entry_point_name(input);
-    let fragments = module
-        .entry_points
-        .iter()
-        .filter(|e| e.stage == naga::ShaderStage::Fragment)
-        .count();
-    if fragments != 1 || module.entry_points.len() != 1 {
-        return Err(glsl(&[&format!(
-            "{}: error: {}",
-            input.display(),
-            diagnostic::MISSING_ENTRY_POINT
-        )]));
-    }
-    // The stage's entry point is named for its file in the IPLR and is
-    // `main` in the SPIR-V, as glslang wrote it and impellerc leaves it.
-    // The module's was named for the file here too, which the engine of
-    // Flutter 3.47 drew with and that of 3.50 draws with and then crashes
-    // on as it ends: `flutter_tester`, on lavapipe.
-    module.entry_points[0].name = SPIRV_ENTRY_POINT.to_owned();
-
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&module)
-    .map_err(|e| {
-        let (line, message) = diagnostic::validation(&module, &e, &rw.source);
-        let at = line.map_or_else(
-            || input.display().to_string(),
-            |line| src.locate(line.saturating_sub(rewrite::LINE_OFFSET)),
-        );
-        glsl(&[&format!("{at}: error: {message}")])
-    })?;
-
-    let spv_options = naga::back::spv::Options {
-        lang_version: (1, 3),
-        flags: naga::back::spv::WriterFlags::empty(),
-        ..Default::default()
-    };
-    let pipeline = naga::back::spv::PipelineOptions {
-        shader_stage: naga::ShaderStage::Fragment,
-        entry_point: SPIRV_ENTRY_POINT.to_owned(),
-    };
-    let words = naga::back::spv::write_vec(&module, &info, &spv_options, Some(&pipeline))
-        .map_err(|e| Error(diagnostic::failed(input, &format!("writing SPIR-V: {e}"))))?;
-    let wanted: Vec<u32> = rw.samplers.iter().map(|s| s.binding).collect();
-    let words =
-        spirv::interface(&words, &wanted).map_err(|e| Error(diagnostic::failed(input, &e.0)))?;
-    let spirv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    one_entry_point(input, &mut module, naga::ShaderStage::Fragment)?;
+    let info = validate(input, &src, &rw, &module)?;
+    let spirv = write_spirv(input, &module, &info, naga::ShaderStage::Fragment, &rw)?;
 
     // impellerc's reflector logs why, then says it has no stage to write.
     let uniforms = reflect::uniforms(&module, &rw)
@@ -207,6 +144,181 @@ pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
         included: src.included,
         warnings,
     })
+}
+
+/// A Flutter GPU shader bundle, compiled.
+#[derive(Debug, Clone)]
+pub struct CompiledBundle {
+    /// The bundle (`shader_bundle.fbs`), each shader's Vulkan stage.
+    pub bundle: Vec<u8>,
+    /// Each file read, as a depfile names it: the shaders' and what they
+    /// include.
+    pub included: Vec<String>,
+}
+
+/// Compiles the shader bundle `manifest` describes, impellerc's
+/// `--shader-bundle` JSON: `{"Name": {"type": "vertex", "file": "a.vert"}}`.
+/// Files and `#include` are resolved as [`compile`] resolves them. A
+/// compute shader is left out: fl-engine reads no compute stage.
+pub fn compile_bundle(manifest: &str, includes: &[PathBuf]) -> Result<CompiledBundle, Error> {
+    let entries = bundle::manifest(manifest)?;
+    let mut stages = Vec::new();
+    let mut included = Vec::new();
+    for entry in entries {
+        let vertex = match entry.kind {
+            bundle::Kind::Vertex => true,
+            bundle::Kind::Fragment => false,
+            bundle::Kind::Compute => continue,
+        };
+        let input = Path::new(&entry.file);
+        let (src, rw, mut module) = front(input, includes, rewrite::Mode::Bundle { vertex })?;
+        let stage = if vertex {
+            naga::ShaderStage::Vertex
+        } else {
+            naga::ShaderStage::Fragment
+        };
+        one_entry_point(input, &mut module, stage)?;
+        let info = validate(input, &src, &rw, &module)?;
+        let spirv = write_spirv(input, &module, &info, stage, &rw)?;
+        let reflected = bundle::reflect(input, &module, &info, vertex, spirv)?;
+        included.extend(src.included);
+        included.push(entry.file.clone());
+        stages.push((entry.name, reflected));
+    }
+    included.sort();
+    included.dedup();
+    Ok(CompiledBundle {
+        bundle: bundle::write(&stages),
+        included,
+    })
+}
+
+/// The source at `input` resolved, rewritten for `mode` and parsed by
+/// naga, each mistake reported as impellerc reports it.
+fn front(
+    input: &Path,
+    includes: &[PathBuf],
+    mode: rewrite::Mode,
+) -> Result<(include::Resolved, rewrite::Rewritten, naga::Module), Error> {
+    // impellerc reports each mistake in the GLSL under one header, as
+    // glslang counts them; what it refuses after, under another.
+    let glsl = |lines: &[&str]| Error(diagnostic::compile_failed(input, lines));
+    let framed = |e: Error| glsl(&e.0.lines().collect::<Vec<_>>());
+    let src = include::resolve(input, includes).map_err(|e| {
+        if e.0 == diagnostic::OPEN_FAILED {
+            e
+        } else {
+            framed(e)
+        }
+    })?;
+    let rw = rewrite::rewrite_as(&src, mode).map_err(framed)?;
+
+    let stage = match mode {
+        rewrite::Mode::Bundle { vertex: true } => naga::ShaderStage::Vertex,
+        _ => naga::ShaderStage::Fragment,
+    };
+    let options = naga::front::glsl::Options::from(stage);
+    let module = naga::front::glsl::Frontend::default()
+        .parse(&options, &rw.source)
+        .map_err(|e| {
+            let lines: Vec<String> = e
+                .errors
+                .iter()
+                .map(|err| {
+                    let message = diagnostic::front(&err.kind);
+                    // A link error, which glslang gives no line.
+                    if message == diagnostic::MISSING_ENTRY_POINT {
+                        return format!("{}: error: {message}", input.display());
+                    }
+                    let line = err.meta.location(&rw.source).line_number as usize;
+                    let at = src.locate(line.saturating_sub(rewrite::LINE_OFFSET));
+                    format!("{at}: error: {message}")
+                })
+                .collect();
+            glsl(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+        })?;
+    Ok((src, rw, module))
+}
+
+/// The module's one entry point, of `stage`, named `main`.
+///
+/// The stage's entry point is named for its file in the IPLR or bundle and
+/// is `main` in the SPIR-V, as glslang wrote it and impellerc leaves it.
+/// The module's was named for the file here too, which the engine of
+/// Flutter 3.47 drew with and that of 3.50 draws with and then crashes on
+/// as it ends: `flutter_tester`, on lavapipe.
+fn one_entry_point(
+    input: &Path,
+    module: &mut naga::Module,
+    stage: naga::ShaderStage,
+) -> Result<(), Error> {
+    let of_stage = module
+        .entry_points
+        .iter()
+        .filter(|e| e.stage == stage)
+        .count();
+    if of_stage != 1 || module.entry_points.len() != 1 {
+        return Err(Error(diagnostic::compile_failed(
+            input,
+            &[&format!(
+                "{}: error: {}",
+                input.display(),
+                diagnostic::MISSING_ENTRY_POINT
+            )],
+        )));
+    }
+    module.entry_points[0].name = SPIRV_ENTRY_POINT.to_owned();
+    Ok(())
+}
+
+/// naga's validation of the module, a failure reported at its line.
+fn validate(
+    input: &Path,
+    src: &include::Resolved,
+    rw: &rewrite::Rewritten,
+    module: &naga::Module,
+) -> Result<naga::valid::ModuleInfo, Error> {
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(module)
+    .map_err(|e| {
+        let (line, message) = diagnostic::validation(module, &e, &rw.source);
+        let at = line.map_or_else(
+            || input.display().to_string(),
+            |line| src.locate(line.saturating_sub(rewrite::LINE_OFFSET)),
+        );
+        Error(diagnostic::compile_failed(
+            input,
+            &[&format!("{at}: error: {message}")],
+        ))
+    })
+}
+
+/// The module's SPIR-V, given impellerc's interface ([`spirv`]).
+fn write_spirv(
+    input: &Path,
+    module: &naga::Module,
+    info: &naga::valid::ModuleInfo,
+    stage: naga::ShaderStage,
+    rw: &rewrite::Rewritten,
+) -> Result<Vec<u8>, Error> {
+    let spv_options = naga::back::spv::Options {
+        lang_version: (1, 3),
+        flags: naga::back::spv::WriterFlags::empty(),
+        ..Default::default()
+    };
+    let pipeline = naga::back::spv::PipelineOptions {
+        shader_stage: stage,
+        entry_point: SPIRV_ENTRY_POINT.to_owned(),
+    };
+    let words = naga::back::spv::write_vec(module, info, &spv_options, Some(&pipeline))
+        .map_err(|e| Error(diagnostic::failed(input, &format!("writing SPIR-V: {e}"))))?;
+    let wanted: Vec<u32> = rw.samplers.iter().map(|s| s.binding).collect();
+    let words =
+        spirv::interface(&words, &wanted).map_err(|e| Error(diagnostic::failed(input, &e.0)))?;
+    Ok(words.iter().flat_map(|w| w.to_le_bytes()).collect())
 }
 
 /// Whether `main()`'s body says `return`, comments aside, as impellerc's
