@@ -181,6 +181,32 @@ Future<List<String>> record(ByteData bundle) async {
   lines.add('a texture for a block: ${said(() => next.bindTexture(fragSlot, detail))}');
   lines.add('draw again: ${said(() => next.draw(6))}');
 
+  // A cube, sampled along a direction through a samplerCube.
+  final gpu.Shader cubic = library['CubeFragment']!;
+  final gpu.Texture cube = context.createTexture(
+    gpu.StorageMode.devicePrivate,
+    1,
+    1,
+    textureType: gpu.TextureType.textureCube,
+    enableRenderTargetUsage: false,
+  );
+  for (int face = 0; face < 6; face++) {
+    cube.overwrite(ByteData.sublistView(Uint8List.fromList(<int>[255, 255, 255, 255])), slice: face);
+  }
+  final gpu.DeviceBuffer direction = context.createDeviceBufferWithCopy(
+    ByteData.sublistView(Float32List.fromList(<double>[1, 0, 0, 0])),
+  );
+  final gpu.UniformSlot environment = cubic.getUniformSlot('environment');
+  final gpu.RenderPass around = commands.createRenderPass(
+    gpu.RenderTarget.singleColor(gpu.ColorAttachment(texture: second)),
+  );
+  around.bindPipeline(context.createRenderPipeline(vertex, cubic));
+  around.bindVertexBuffer(whole(all));
+  around.bindUniform(frame, whole(white));
+  around.bindUniform(cubic.getUniformSlot('CubeInfo'), whole(direction));
+  lines.add('a cube: ${said(() => around.bindTexture(environment, cube))}');
+  lines.add('draw with a cube: ${said(() => around.draw(6))}');
+
   // Copies, in their place among the passes: bytes into a texture, part
   // of what the first pass drew into that texture, and the texture into a
   // buffer.
