@@ -31,12 +31,56 @@ const MAX_UNFINISHED: usize = 4;
 /// How many different refusals of the device's are said, each once.
 const SAID: usize = 16;
 
+/// The fewest bytes an application's buffers may hold at once, whatever
+/// the device: what flutter_scene's Particles example holds at its
+/// height, 230 MiB, with room over.
+const BUFFER_BUDGET: u64 = 256 << 20;
+
 /// The most bytes an application's buffers may hold at once, which the UI
-/// thread refuses a buffer past. A quarter of what emblema takes for images
-/// in one block by default: a scene's meshes and a frame's uniforms are
-/// megabytes, and a buffer made in a loop by mistake stops here and not at
-/// whatever the driver does when its memory is gone.
-const BUFFER_BUDGET: u64 = 64 << 20;
+/// thread refuses a buffer past: a quarter of the device's largest heap of
+/// its own memory, and never less than [`BUFFER_BUDGET`]. A buffer made in
+/// a loop by mistake stops here, with a Dart error, and not at whatever
+/// the driver does when its memory is gone. On a board whose GPU shares
+/// the system's memory that heap is the RAM the GPU may use, a quarter to
+/// half of it on the boards measured: 256 MiB on an i.MX 8M Plus's 904 MiB
+/// heap (of 3.5 GiB) and a BeaglePlay's 1 GiB (of 2 GiB), 490 MiB on an
+/// RK3566's 1.92 GiB (of 4 GiB), leaving the rest to textures, the 2D
+/// renderer, the display and the application itself.
+fn buffer_budget(device_local: u64) -> u64 {
+    (device_local / 4).max(BUFFER_BUDGET)
+}
+
+/// `FL_GPU_BUFFER_MIB` as read once: the bytes an application's buffers may
+/// hold at once, in place of [`buffer_budget`]'s, for a board that must
+/// keep Flutter GPU to less, or a test that must reach the end of it.
+fn requested_budget() -> Option<u64> {
+    static REQUESTED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        let value = std::env::var("FL_GPU_BUFFER_MIB").ok();
+        parse_budget(value.as_deref()).unwrap_or_else(|value| {
+            eprintln!(
+                "fl-raster: FL_GPU_BUFFER_MIB={value:?} is not a number of MiB above 0; \
+                 taking a quarter of the device's memory, and never less than 256 MiB"
+            );
+            None
+        })
+    })
+}
+
+/// A budget as `FL_GPU_BUFFER_MIB` names it, in bytes: `None` where it is
+/// unset or empty, and the value back where it names no size.
+fn parse_budget(value: Option<&str>) -> Result<Option<u64>, &str> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|&mib| mib > 0)
+            .and_then(|mib| mib.checked_mul(1 << 20))
+            .map(Some)
+            .ok_or(v),
+    }
+}
 
 /// The same for its textures. A 1920x1080 target of eight-bit color is
 /// 8 MiB, and with four samples and a depth and stencil attachment beside
@@ -96,7 +140,8 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         texture_arrays: false,
         // No sampler here asks for any.
         max_sampler_anisotropy: 1,
-        buffer_budget: BUFFER_BUDGET,
+        buffer_budget: requested_budget()
+            .unwrap_or_else(|| buffer_budget(caps.gpu.device_local_memory)),
         texture_budget: TEXTURE_BUDGET,
         max_texture_size: caps.max_texture_size,
         polygon_lines: caps.gpu.fill_mode_non_solid,
@@ -996,6 +1041,37 @@ fn sampler(sampler: &fl_ui::gpu::Sampler) -> Option<device::SamplerDescriptor> {
 
 #[cfg(test)]
 mod tests {
+    /// A quarter of the device's own memory, and never less than 256 MiB.
+    #[test]
+    fn an_app_s_buffers_may_hold_a_quarter_of_the_device_s_memory() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(buffer_budget(0), 256 * MIB, "a device that reports none");
+        // i.MX 8M Plus (Vivante), BeaglePlay (PowerVR) and RK3566 (PanVK),
+        // as their drivers report.
+        assert_eq!(buffer_budget(948_032_512), 256 * MIB);
+        assert_eq!(buffer_budget(1_073_741_824), 256 * MIB);
+        assert_eq!(buffer_budget(2_056_257_536), 514_064_384);
+        assert_eq!(buffer_budget(u64::MAX), u64::MAX / 4);
+    }
+
+    /// `FL_GPU_BUFFER_MIB` names a budget in MiB; anything else is no
+    /// budget, and is said so.
+    #[test]
+    fn a_buffer_budget_is_named_in_mib() {
+        assert_eq!(parse_budget(None), Ok(None));
+        assert_eq!(parse_budget(Some(" ")), Ok(None));
+        assert_eq!(parse_budget(Some("64")), Ok(Some(64 << 20)));
+        assert_eq!(parse_budget(Some(" 1024 ")), Ok(Some(1 << 30)));
+        assert_eq!(parse_budget(Some("0")), Err("0"));
+        assert_eq!(parse_budget(Some("-1")), Err("-1"));
+        assert_eq!(parse_budget(Some("64M")), Err("64M"));
+        assert_eq!(
+            parse_budget(Some("18446744073709551615")),
+            Err("18446744073709551615"),
+            "too many MiB to be bytes"
+        );
+    }
+
     use super::*;
 
     /// A sixteen-bit float is read as the thirty-two-bit one of its value:

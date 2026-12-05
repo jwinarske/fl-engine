@@ -160,6 +160,15 @@ at four:
 
     FL_CANVAS_SAMPLES=1 fl-dart run-app out/counter.so --kms
 
+An application's Flutter GPU buffers may hold a quarter of the GPU's largest
+heap of its own memory at once, and never less than 256 MiB; past that, the
+buffer is refused with a Dart error. On a board whose GPU shares the system's
+memory that heap is the RAM the GPU may use, a quarter to half of it on the
+boards measured. `FL_GPU_BUFFER_MIB` sets the budget in
+MiB instead, for a board that must keep Flutter GPU to less:
+
+    FL_GPU_BUFFER_MIB=128 fl-dart run-app out/scene.so --kms
+
 Notes:
 
 * A snapshot from another SDK is refused, with both versions named
