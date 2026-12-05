@@ -150,10 +150,57 @@ fn parse(bytes: &[u8]) -> Result<(Vec<u32>, Vec<Inst>), String> {
                 "its SPIR-V has a malformed instruction at word {at}"
             ));
         }
-        insts.push(Inst::new(op, words[at + 1..at + count].to_vec()));
+        let args = &words[at + 1..at + count];
+        // What follows reads an instruction's operands by place, up to the
+        // fewest its opcode has: one with fewer is no instruction, and is
+        // refused here rather than read past (#164).
+        if args.len() < fewest_operands(op) {
+            return Err(format!(
+                "its SPIR-V has an instruction short of its operands at word {at}"
+            ));
+        }
+        insts.push(Inst::new(op, args.to_vec()));
         at += count;
     }
     Ok((words[..5].to_vec(), insts))
+}
+
+/// The fewest operands, after the opcode's word, SPIR-V gives each opcode
+/// this module names: those it reads by place, and those it only writes or
+/// scans, held to the same. 0 for the rest, which are copied unread.
+/// `OpImageSampleExplicitLod` has six, its image operands among them, but
+/// only its first four are read by place.
+const fn fewest_operands(op: u16) -> usize {
+    match op {
+        OP_CAPABILITY | OP_TYPE_SAMPLER | OP_TYPE_STRUCT => 1,
+        OP_EXT_INST_IMPORT
+        | OP_MEMORY_MODEL
+        | OP_TYPE_FLOAT
+        | OP_TYPE_SAMPLED_IMAGE
+        | OP_CONSTANT_COMPOSITE
+        | OP_STORE
+        | OP_DECORATE
+        | OP_COMPOSITE_CONSTRUCT
+        | OP_SELECTION_MERGE
+        | OP_SWITCH => 2,
+        OP_ENTRY_POINT | OP_TYPE_INT | OP_TYPE_VECTOR | OP_TYPE_POINTER | OP_CONSTANT
+        | OP_VARIABLE | OP_LOAD | OP_ACCESS_CHAIN | OP_MEMBER_DECORATE | OP_COMPOSITE_EXTRACT
+        | OP_IMAGE | OP_CONVERT_S_TO_F | OP_DPDX | OP_DPDY | OP_LOOP_MERGE => 3,
+        OP_EXT_INST
+        | OP_FUNCTION
+        | OP_VECTOR_SHUFFLE
+        | OP_COMPOSITE_INSERT
+        | OP_SAMPLED_IMAGE
+        | OP_IMAGE_SAMPLE_IMPLICIT_LOD
+        | OP_IMAGE_SAMPLE_EXPLICIT_LOD
+        | OP_IMAGE_QUERY_SIZE_LOD
+        | OP_F_ADD
+        | OP_F_MUL
+        | OP_F_DIV
+        | OP_VECTOR_TIMES_SCALAR => 4,
+        OP_TYPE_IMAGE => 8,
+        _ => 0,
+    }
 }
 
 fn literal_string(words: &[u32]) -> String {
@@ -162,14 +209,21 @@ fn literal_string(words: &[u32]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-/// Ids handed out past the module's bound.
+/// Ids handed out past the module's bound. The bound is the module's own,
+/// so it may leave no room: then the count stays at the last id there is,
+/// and the module is refused before it is written (#164).
 struct Ids(u32);
 
 impl Ids {
     fn next(&mut self) -> u32 {
         let id = self.0;
-        self.0 += 1;
+        self.0 = self.0.saturating_add(1);
         id
+    }
+
+    /// Whether every id handed out was one of its own.
+    fn fit(&self) -> bool {
+        self.0 < u32::MAX
     }
 }
 
@@ -819,10 +873,19 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize, filter: bool) -> Result<S
         out.insert(0, Inst::new(OP_CAPABILITY, vec![CAPABILITY_IMAGE_QUERY]));
     }
 
+    if !ids.fit() {
+        return Err("its SPIR-V's id bound leaves no room for the ids its images need".to_owned());
+    }
     header[3] = ids.0;
     let mut words = header;
     for inst in out {
-        words.push(((inst.args.len() as u32 + 1) << 16) | u32::from(inst.op));
+        // An instruction's word count is sixteen bits; one the rewrite has
+        // grown past that is no instruction.
+        let count = u32::try_from(inst.args.len() + 1)
+            .ok()
+            .filter(|count| *count <= 0xffff)
+            .ok_or("its SPIR-V has an instruction too long to rewrite")?;
+        words.push((count << 16) | u32::from(inst.op));
         words.extend(inst.args);
     }
     Ok(Split {
@@ -884,6 +947,106 @@ mod tests {
             Some("its SPIR-V samples an image but declares no vec4"),
             "a sampler2D"
         );
+    }
+
+    /// Every opcode this module names has its fewest operands: one added
+    /// later without them would have its operands read unchecked.
+    #[test]
+    fn every_opcode_named_has_its_fewest_operands() {
+        let named: Vec<(&str, u16)> = include_str!("spirv_images.rs")
+            .lines()
+            .filter_map(|line| line.strip_prefix("const OP_"))
+            .filter_map(|rest| {
+                let (name, value) = rest.split_once(": u16 = ")?;
+                Some((name, value.strip_suffix(';')?.parse().ok()?))
+            })
+            .collect();
+        assert!(named.len() >= 41, "{} opcodes found", named.len());
+        for (name, op) in named {
+            assert!(fewest_operands(op) > 0, "OP_{name} has none");
+        }
+    }
+
+    /// Ids past a module's bound stop at the last there is, and a rewrite
+    /// that reached it is refused rather than wrapped to ids the module has
+    /// (#164).
+    #[test]
+    fn ids_past_the_bound_do_not_wrap() {
+        let mut ids = Ids(u32::MAX - 2);
+        assert_eq!((ids.next(), ids.next()), (u32::MAX - 2, u32::MAX - 1));
+        assert!(!ids.fit(), "the bound is the last id");
+        assert_eq!(ids.next(), u32::MAX, "and stays there");
+        assert!(Ids(7).fit());
+    }
+
+    /// Each opcode this module names, given one operand fewer than SPIR-V
+    /// gives it, is refused as a malformed module: no operand is read past
+    /// its instruction (#164).
+    #[test]
+    fn a_short_instruction_is_refused_not_read_past() {
+        const READ: [u16; 41] = [
+            OP_EXT_INST_IMPORT,
+            OP_EXT_INST,
+            OP_MEMORY_MODEL,
+            OP_ENTRY_POINT,
+            OP_CAPABILITY,
+            OP_TYPE_INT,
+            OP_TYPE_FLOAT,
+            OP_TYPE_VECTOR,
+            OP_TYPE_IMAGE,
+            OP_TYPE_SAMPLER,
+            OP_TYPE_SAMPLED_IMAGE,
+            OP_TYPE_STRUCT,
+            OP_TYPE_POINTER,
+            OP_CONSTANT,
+            OP_CONSTANT_COMPOSITE,
+            OP_FUNCTION,
+            OP_VARIABLE,
+            OP_LOAD,
+            OP_STORE,
+            OP_ACCESS_CHAIN,
+            OP_DECORATE,
+            OP_MEMBER_DECORATE,
+            OP_VECTOR_SHUFFLE,
+            OP_COMPOSITE_CONSTRUCT,
+            OP_COMPOSITE_EXTRACT,
+            OP_COMPOSITE_INSERT,
+            OP_SAMPLED_IMAGE,
+            OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+            OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+            OP_IMAGE,
+            OP_IMAGE_QUERY_SIZE_LOD,
+            OP_CONVERT_S_TO_F,
+            OP_F_ADD,
+            OP_F_MUL,
+            OP_F_DIV,
+            OP_VECTOR_TIMES_SCALAR,
+            OP_DPDX,
+            OP_DPDY,
+            OP_LOOP_MERGE,
+            OP_SELECTION_MERGE,
+            OP_SWITCH,
+        ];
+        for op in READ {
+            let fewest = fewest_operands(op);
+            assert!(fewest > 0, "opcode {op} has its fewest operands");
+            let mut words = vec![MAGIC, 0x0001_0000, 0, 100, 0];
+            // One operand short, each an id within the bound.
+            words.push(((fewest as u32) << 16) | u32::from(op));
+            words.extend(std::iter::repeat_n(1, fewest - 1));
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let refused = split(&bytes, 0, false).err().unwrap_or_default();
+            assert!(
+                refused.starts_with("its SPIR-V has an instruction short of its operands"),
+                "opcode {op}: {refused:?}"
+            );
+            // With all of them, it is read as an instruction.
+            let mut whole = vec![MAGIC, 0x0001_0000, 0, 100, 0];
+            whole.push((((fewest + 1) as u32) << 16) | u32::from(op));
+            whole.extend(std::iter::repeat_n(1, fewest));
+            let bytes: Vec<u8> = whole.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert!(parse(&bytes).is_ok(), "opcode {op} whole");
+        }
     }
 
     /// The words a check for uses of a sampled image looks at: never a
