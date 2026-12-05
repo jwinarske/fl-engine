@@ -128,6 +128,7 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
                 support.color_target
             },
             linear: support.filter,
+            zeroable: support.transfer && !format.is_compressed(),
         };
     }
     let compression = FAMILIES.map(|family| family.into_iter().all(|f| formats[f].sampled));
@@ -857,6 +858,7 @@ impl Resources {
         desc.shader_write = false;
         desc.mip_levels = spec.mip_levels;
         desc.layers = 1;
+        desc.zeroed = spec.zeroed;
         let texture = vulkan
             .gpu_create_texture(&desc)
             .map_err(|e| format!("{}: {e}", what()))?;
