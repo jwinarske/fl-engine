@@ -172,6 +172,8 @@ pub enum View {
     Texture2D,
     /// A `samplerCube`, of floats.
     Cube,
+    /// A `sampler2DArray`, of floats: an array texture's layers (#121).
+    Texture2DArray,
     /// A `usampler2D`: unsigned integers, which only an `s8UInt` texture's
     /// stencil reads as.
     Stencil2D,
@@ -244,6 +246,7 @@ fn views(spirv: &[u8]) -> Option<std::collections::HashMap<(u32, u32), View>> {
                 let view = match (*dim, *arrayed, *ms, *depth == 1) {
                     (DIM_2D, 0, 0, false) if float => View::Texture2D,
                     (DIM_CUBE, 0, 0, false) if float => View::Cube,
+                    (DIM_2D, 1, 0, false) if float => View::Texture2DArray,
                     (DIM_2D, 0, 0, false) if unsigned => View::Stencil2D,
                     _ => View::Other,
                 };
@@ -998,7 +1001,7 @@ mod tests {
         };
         assert_eq!(of(DIM_2D, 0, 0), Some(View::Texture2D));
         assert_eq!(of(DIM_CUBE, 0, 0), Some(View::Cube));
-        assert_eq!(of(DIM_2D, 1, 0), Some(View::Other), "an array");
+        assert_eq!(of(DIM_2D, 1, 0), Some(View::Texture2DArray), "an array");
         assert_eq!(of(DIM_2D, 0, 1), Some(View::Other), "multisampled");
         assert_eq!(of(DIM_CUBE, 1, 0), Some(View::Other), "an array of cubes");
         assert_eq!(of(2, 0, 0), Some(View::Other), "3D");

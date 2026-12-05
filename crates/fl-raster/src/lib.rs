@@ -4394,6 +4394,56 @@ mod tests {
         }
     }
 
+    /// A Flutter GPU array is made of its layers, each written and read
+    /// back as its own slice, at every level (#121).
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_flutter_gpu_array_holds_each_layer() {
+        use fl_ui::gpu::{Command, TextureKind, TextureSpec, TextureStorage};
+        const LAYERS: u32 = 9;
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        let spec = TextureSpec {
+            storage: TextureStorage::DevicePrivate,
+            // r8g8b8a8UNormInt
+            format: 4,
+            width: 2,
+            height: 2,
+            samples: 1,
+            kind: TextureKind::Texture2DArray(LAYERS),
+            render_target: false,
+            shader_read: true,
+            mip_levels: 2,
+            zeroed: false,
+        };
+        gpu.apply(ctx, Command::CreateTexture { id: 1, spec });
+        for level in 0..2u32 {
+            let texels = if level == 0 { 4 } else { 1 };
+            for layer in 0..LAYERS {
+                let value = (level * 100 + layer) as u8;
+                gpu.apply(
+                    ctx,
+                    Command::WriteTexture {
+                        id: 1,
+                        level,
+                        slice: layer,
+                        bytes: vec![value; texels * 4],
+                    },
+                );
+            }
+        }
+        for level in 0..2u32 {
+            for layer in 0..LAYERS {
+                let pixels = gpu.read_texture(ctx, 1, level, layer).unwrap();
+                let value = (level * 100 + layer) as u8;
+                assert!(
+                    !pixels.is_empty() && pixels.iter().all(|b| *b == value),
+                    "level {level} layer {layer}: {pixels:?}"
+                );
+            }
+        }
+    }
+
     /// A Flutter GPU texture made zeroed reads back zeros at every level
     /// and face before anything has written it; one not made so is refused
     /// a read, holding nothing (#160).
