@@ -3975,6 +3975,7 @@ mod tests {
             mip_filter: 0,
             width_address_mode: 0,
             height_address_mode: 0,
+            max_anisotropy: 1,
         };
         let sampled = |nth, texture| TextureBinding {
             binding: binding(&textured, true, true, nth),
@@ -4313,6 +4314,7 @@ mod tests {
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, -1.0, 0.0],
         ];
+        let anisotropy = gpu::describe(ctx).unwrap().max_sampler_anisotropy;
         for (face, (direction, color)) in directions.iter().zip(faces).enumerate() {
             // `CubeInfo`: the direction, in a buffer of its own.
             let id = 20 + face as u64;
@@ -4343,12 +4345,29 @@ mod tests {
                 textures: vec![TextureBinding {
                     binding: binding(true, true),
                     texture: 2,
-                    sampler: Sampler {
-                        min_filter: 0,
-                        mag_filter: 0,
-                        mip_filter: 0,
-                        width_address_mode: 0,
-                        height_address_mode: 0,
+                    // Every other face through the nearest texel, the rest
+                    // linearly with all the anisotropy the device has
+                    // (#121): a face of one texel reads the same either
+                    // way, and a sampler the device refused would draw
+                    // nothing.
+                    sampler: if face % 2 == 0 {
+                        Sampler {
+                            min_filter: 0,
+                            mag_filter: 0,
+                            mip_filter: 0,
+                            width_address_mode: 0,
+                            height_address_mode: 0,
+                            max_anisotropy: 1,
+                        }
+                    } else {
+                        Sampler {
+                            min_filter: 1,
+                            mag_filter: 1,
+                            mip_filter: 1,
+                            width_address_mode: 0,
+                            height_address_mode: 0,
+                            max_anisotropy: anisotropy,
+                        }
                     },
                 }],
                 viewport: Viewport {
@@ -4608,6 +4627,7 @@ mod tests {
                             mip_filter: 0,
                             width_address_mode: 0,
                             height_address_mode: 0,
+                            max_anisotropy: 1,
                         },
                     });
                 } else {

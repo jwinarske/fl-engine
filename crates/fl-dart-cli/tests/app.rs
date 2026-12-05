@@ -787,7 +787,9 @@ fn flutter_gpu_s_context_answers_for_the_device() {
     assert_eq!(answer("offscreenMSAA"), "true");
     assert_eq!(answer("renderMipmap"), "true");
     assert_eq!(answer("manualMips"), "true");
-    assert_eq!(answer("anisotropy"), "1");
+    // The device's limit, 1 where it has no anisotropic filtering (#121).
+    let anisotropy: u32 = answer("anisotropy").parse().unwrap();
+    assert!((1..=64).contains(&anisotropy), "{anisotropy}");
     // Every Vulkan device makes and samples arrays, as the stock engine
     // answers (#121).
     assert_eq!(answer("textureArrays"), "true");
@@ -1196,6 +1198,9 @@ more color attachments than any device takes: Exception: A render pass has more 
 sampling what another command buffer draws: done
 submitted before it: done
 the one it waits for: done
+more anisotropy than any device has: done
+submitted: done
+anisotropy with a nearest filter: Exception: When SamplerOptions.maxAnisotropy is greater than 1, minFilter, m...
 loading four samples nothing drew: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...
 bytes from no texel: Exception: Failed to append copyBufferToTexture: a buffer offset that is not...
 a texture onto itself: Exception: Failed to append copyTextureToTexture: a texture copied to itself...

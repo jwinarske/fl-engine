@@ -191,6 +191,7 @@ const ZERO_SAMPLER: Sampler = Sampler {
     mip_filter: 0,
     width_address_mode: 0,
     height_address_mode: 0,
+    max_anisotropy: 1,
 };
 
 /// How a texture is sampled. Every index is one of its enum's.
@@ -201,6 +202,9 @@ pub struct Sampler {
     pub mip_filter: u32,
     pub width_address_mode: u32,
     pub height_address_mode: u32,
+    /// The most anisotropy it filters with, 1 for none: no more than the
+    /// device has, and more than 1 only with every filter linear.
+    pub max_anisotropy: u32,
 }
 
 /// A vertex buffer of a draw: the bytes of `buffer` from `offset`.
@@ -409,18 +413,29 @@ fn sampler(
     height_address_mode: c_int,
     max_anisotropy: c_int,
 ) -> Option<Sampler> {
-    // Anisotropy past what the device has is held to it, as the engine
-    // holds it, and the device here has none: only below one is refused.
-    if max_anisotropy < 1 {
-        return None;
-    }
-    Some(Sampler {
+    // Below one is none to ask for. Past what the device has it is held
+    // to that where it is bound, as the engine holds it.
+    let max_anisotropy = u32::try_from(max_anisotropy).ok().filter(|n| *n >= 1)?;
+    let sampler = Sampler {
         min_filter: one_of(min_filter, counts::MIN_MAG_FILTER)?,
         mag_filter: one_of(mag_filter, counts::MIN_MAG_FILTER)?,
         mip_filter: one_of(mip_filter, counts::MIP_FILTER)?,
         width_address_mode: one_of(width_address_mode, counts::SAMPLER_ADDRESS_MODE)?,
         height_address_mode: one_of(height_address_mode, counts::SAMPLER_ADDRESS_MODE)?,
-    })
+        max_anisotropy,
+    };
+    // Anisotropic filtering is of linear filters, every one of them:
+    // `SamplerOptions` says so before it gets here.
+    let linear = [sampler.min_filter, sampler.mag_filter, sampler.mip_filter] == [LINEAR; 3];
+    (max_anisotropy == 1 || linear).then_some(sampler)
+}
+
+/// The anisotropy a sampler asking for `asked` filters with on `device`: no
+/// more than the device has, as the engine holds it, where a draw asking
+/// for more would be refused on the raster thread; and 1, which is none,
+/// on a device with none (#121).
+fn held_anisotropy(device: &GpuDevice, asked: u32) -> u32 {
+    asked.min(device.max_sampler_anisotropy.max(1))
 }
 
 /// A texture bound to `shader`'s `index`th, if the shader has one there
@@ -450,7 +465,7 @@ pub(super) unsafe fn texture(
         )
     };
     let sampled = stage.textures.get(usize::try_from(index).ok()?)?;
-    let sampler = sampler(
+    let mut sampler = sampler(
         min_filter,
         mag_filter,
         mip_filter,
@@ -458,6 +473,7 @@ pub(super) unsafe fn texture(
         height_address_mode,
         max_anisotropy,
     )?;
+    sampler.max_anisotropy = held_anisotropy(device, sampler.max_anisotropy);
     samples(device, &texture, sampler, sampled.view).then_some((
         (stage.stage == Kind::Fragment, sampled.binding),
         BoundTexture { texture, sampler },
@@ -3568,6 +3584,21 @@ mod tests {
         assert_eq!(sampler(0, 0, 0, 3, 0, 1), None);
         assert_eq!(sampler(0, 0, 0, 0, -1, 1), None);
         assert_eq!(sampler(0, 0, 0, 0, 0, 0), None, "no anisotropy below one");
+        // Anisotropy is carried, with every filter linear, and held to
+        // what the device has (#121).
+        assert_eq!(sampler(1, 1, 1, 0, 0, 16).unwrap().max_anisotropy, 16);
+        assert_eq!(sampler(1, 1, 1, 0, 0, 1).unwrap().max_anisotropy, 1);
+        assert_eq!(sampler(0, 1, 1, 0, 0, 2), None, "a nearest filter");
+        assert_eq!(sampler(1, 1, 0, 0, 0, 2), None, "a nearest mip filter");
+        assert_eq!(sampler(1, 1, 1, 0, 0, -1), None);
+        let mut limited = device.clone();
+        assert_eq!(held_anisotropy(&limited, 16), 1, "a device with none");
+        limited.max_sampler_anisotropy = 0;
+        assert_eq!(held_anisotropy(&limited, 16), 1);
+        limited.max_sampler_anisotropy = 8;
+        assert_eq!(held_anisotropy(&limited, 16), 8);
+        assert_eq!(held_anisotropy(&limited, 4), 4);
+        assert_eq!(held_anisotropy(&limited, 1), 1);
     }
 
     /// A pass's blending is an entry for each of its color attachments,

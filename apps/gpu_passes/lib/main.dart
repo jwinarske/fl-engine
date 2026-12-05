@@ -161,6 +161,30 @@ Future<void> main() async {
   print('sampling what another command buffer draws: ${said(() => reading.draw(6))}');
   print('submitted before it: ${said(() => readingCommands.submit())}');
   print('the one it waits for: ${said(() => drawing.submit())}');
+  // A sampler asking for more anisotropy than any device has is held to
+  // what this one has, and draws; with a nearest filter it is none the
+  // library lets be bound.
+  final gpu.CommandBuffer filtering = context.createCommandBuffer();
+  final gpu.RenderPass filtered = filtering.createRenderPass(
+    gpu.RenderTarget.singleColor(gpu.ColorAttachment(texture: context.createTexture(private, 16, 16))),
+  );
+  filtered.bindPipeline(sampling);
+  filtered.bindVertexBuffer(whole(all));
+  filtered.bindUniform(frame, whole(info));
+  filtered.bindUniform(textured.getUniformSlot('FragInfo'), whole(frag));
+  final gpu.SamplerOptions most = gpu.SamplerOptions(
+    minFilter: gpu.MinMagFilter.linear,
+    magFilter: gpu.MinMagFilter.linear,
+    mipFilter: gpu.MipFilter.linear,
+    maxAnisotropy: 1000,
+  );
+  filtered.bindTexture(textured.getUniformSlot('base_color'), shadow, sampler: most);
+  filtered.bindTexture(textured.getUniformSlot('detail'), shadow, sampler: most);
+  print('more anisotropy than any device has: ${said(() => filtered.draw(6))}');
+  print('submitted: ${said(() => filtering.submit())}');
+  print(
+    'anisotropy with a nearest filter: ${said(() => filtered.bindTexture(textured.getUniformSlot('detail'), shadow, sampler: gpu.SamplerOptions(maxAnisotropy: 2)))}',
+  );
   // A multisampled texture is not made holding zeros: loading one nothing
   // has drawn is refused at the submit, as before.
   if (context.doesSupportOffscreenMSAA) {
