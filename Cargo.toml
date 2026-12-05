@@ -108,9 +108,12 @@ naga = { version = "23", default-features = false }
 # `DepthStencilAttachment` and `ImageFilter::Runtime`, which fl-engine builds,
 # and makes the gpu module's texture and sampler descriptors non-exhaustive,
 # which fl-engine builds from a starting value with every field set.
-emblema = { version = "0.7.0", default-features = false }
-emblema-hal = { version = "0.7.0" }
-emblema-present-drm = { version = "0.7.0" }
+# Until 0.7.1 is published: emblema main, for the size of the device's own
+# memory (emblema #386, `GpuSupport::device_local_memory`), which Flutter
+# GPU's buffer budget is a share of (#159).
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "2cd90c0", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "2cd90c0" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "2cd90c0" }
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }

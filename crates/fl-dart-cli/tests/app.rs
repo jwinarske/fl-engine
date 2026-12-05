@@ -859,13 +859,18 @@ fn flutter_gpu_s_context_answers_for_the_device() {
 fn flutter_gpu_makes_writes_and_refuses_buffers() {
     let app = build_app("gpu_buffers");
     let png = common::out_dir().join("apps/gpu_buffers.png");
-    let o = common::fl_dart(&[
-        "run-app".as_ref(),
-        app.as_os_str(),
-        "64x64".as_ref(),
-        "--png".as_ref(),
-        png.as_os_str(),
-    ]);
+    // A budget of 64 MiB, whatever the device has, for the app to reach.
+    let o = common::fl_dart_cmd()
+        .env("FL_GPU_BUFFER_MIB", "64")
+        .args([
+            "run-app".as_ref(),
+            app.as_os_str(),
+            "64x64".as_ref(),
+            "--png".as_ref(),
+            png.as_os_str(),
+        ])
+        .output()
+        .unwrap();
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
     let (log, _frames) = out.split_once("frame 1:").unwrap_or((&out, ""));
@@ -905,14 +910,19 @@ another isolate: Exception: Flutter GPU is used from the root isolate, and this 
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn flutter_gpu_s_buffers_go_with_the_app() {
     let app = build_app("gpu_buffers");
-    let o = common::fl_dart(&[
-        "app-cycle".as_ref(),
-        app.as_os_str(),
-        "3".as_ref(),
-        "64x64".as_ref(),
-        "--png".as_ref(),
-        "/dev/null".as_ref(),
-    ]);
+    // A budget of 64 MiB, whatever the device has, for each run to reach.
+    let o = common::fl_dart_cmd()
+        .env("FL_GPU_BUFFER_MIB", "64")
+        .args([
+            "app-cycle".as_ref(),
+            app.as_os_str(),
+            "3".as_ref(),
+            "64x64".as_ref(),
+            "--png".as_ref(),
+            "/dev/null".as_ref(),
+        ])
+        .output()
+        .unwrap();
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
     let line = out
