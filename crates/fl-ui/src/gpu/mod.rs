@@ -704,6 +704,21 @@ pub(crate) fn send(command: Command) -> bool {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// What a draw binds to a uniform block nothing is bound to: zeros the
+/// raster thread keeps, of [`ZERO_UNIFORM_BYTES`]. The stock engine draws
+/// with such a block left unbound, and flutter_scene's shaders have blocks
+/// it binds only sometimes; leaving a Vulkan descriptor unwritten is
+/// undefined, so zeros are bound instead. None of the ids `new_id` gives.
+pub const ZERO_UNIFORMS: u64 = u64::MAX;
+/// As [`ZERO_UNIFORMS`], for a `sampler2D`: a 1x1 texture of zeros.
+pub const ZERO_TEXTURE: u64 = u64::MAX - 1;
+/// As [`ZERO_UNIFORMS`], for a `samplerCube`: a 1x1 cube of zeros.
+pub const ZERO_CUBE: u64 = u64::MAX - 2;
+/// How many bytes of zeros [`ZERO_UNIFORMS`] is: the least
+/// `maxUniformBufferRange` Vulkan allows a device, so every device binds
+/// all of it. A larger block left unbound is refused, as it was.
+pub const ZERO_UNIFORM_BYTES: u32 = 16 << 10;
+
 /// Where the ids of buffers and textures a unit test makes by hand begin,
 /// out of the way of [`new_id`]'s: tests run together, and what one says
 /// of an id another must not hear.

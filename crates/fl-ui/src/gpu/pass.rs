@@ -183,6 +183,16 @@ impl Default for DrawState {
     }
 }
 
+/// How a texture nothing is bound to is sampled: nearest, clamped to its
+/// edge, every index the first of its enum.
+const ZERO_SAMPLER: Sampler = Sampler {
+    min_filter: 0,
+    mag_filter: 0,
+    mip_filter: 0,
+    width_address_mode: 0,
+    height_address_mode: 0,
+};
+
 /// How a texture is sampled. Every index is one of its enum's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sampler {
@@ -376,29 +386,18 @@ pub(super) unsafe fn uniform(
     ))
 }
 
-/// How much of `length` bytes bound to `block` a draw is given, or `None`
-/// if they are too few.
+/// How much of `length` bytes bound to `block` is kept for a draw, or
+/// `None` if they are too few.
 ///
 /// The shader reads the block's members, wherever its compiler put the
 /// last: a range that ends before one does would have it read past what
-/// was bound. What is bound past the block is not read at all, so it is
-/// not given either, and a device's limit on a range's length, `longest`,
-/// is then one on a block's.
+/// was bound. The device binds no more than `longest`, so that is kept at
+/// most. What is past the block is trimmed at the draw, to the larger of
+/// the two shaders' blocks where both read it (`Binding::bytes`), and a
+/// draw needs what either reads (`Binding::reads`).
 fn block_range(block: &super::bundle::Block, length: u64, longest: u32) -> Option<u64> {
-    let used = block
-        .members
-        .iter()
-        .filter_map(|m| m.offset.checked_add(m.bytes))
-        .max()
-        .unwrap_or(block.bytes);
-    // Its members must be bound, all of them, and the device must bind
-    // that much. Past them a block is padding: as much of it as was bound
-    // and the device binds.
-    (u64::from(used) <= length.min(u64::from(longest))).then(|| {
-        length
-            .min(u64::from(used.max(block.bytes)))
-            .min(u64::from(longest))
-    })
+    let kept = length.min(u64::from(longest));
+    (u64::from(block.reads()) <= kept).then_some(kept)
 }
 
 /// The sampler five indices and an anisotropy make, if each is one.
@@ -1185,7 +1184,19 @@ impl Recording {
                 let Some(bound) = own.or_else(|| {
                     slots.find_map(|slot| self.bound(None, |set| last(&set.textures, slot)))
                 }) else {
-                    return false;
+                    // Nothing bound: zeros of the kind the shader samples,
+                    // which the raster thread keeps (#158).
+                    let zeros = match binding.view {
+                        SamplerView::Texture2D => super::ZERO_TEXTURE,
+                        SamplerView::Cube => super::ZERO_CUBE,
+                        SamplerView::Other => return false,
+                    };
+                    textures.push(TextureBinding {
+                        binding: binding.binding,
+                        texture: zeros,
+                        sampler: ZERO_SAMPLER,
+                    });
+                    continue;
                 };
                 // Checked when it was bound, but for what only a draw
                 // knows: a pass does not sample what it draws into, nor a
@@ -1220,16 +1231,34 @@ impl Recording {
                 let Some(bound) = own.or_else(|| {
                     slots.find_map(|slot| self.bound(None, |set| last(&set.uniforms, slot)))
                 }) else {
-                    return false;
+                    // Nothing bound: the block reads zeros (#158).
+                    if binding.bytes == 0 || binding.bytes > super::ZERO_UNIFORM_BYTES {
+                        return false;
+                    }
+                    uniforms.push(UniformBinding {
+                        binding: binding.binding,
+                        buffer: super::ZERO_UNIFORMS,
+                        offset: 0,
+                        length: u64::from(binding.bytes),
+                    });
+                    continue;
                 };
                 if super::has_failed(bound.buffer.id) {
+                    return false;
+                }
+                // What either shader reads must be bound: a block both
+                // read was checked at the bind against the one it was
+                // bound through. Past the block, nothing is given.
+                // An empty block, which only a bundle that says so has, is
+                // no range a device may be given.
+                if bound.length < u64::from(binding.reads) || binding.bytes == 0 {
                     return false;
                 }
                 uniforms.push(UniformBinding {
                     binding: binding.binding,
                     buffer: bound.buffer.id,
                     offset: bound.offset,
-                    length: bound.length,
+                    length: bound.length.min(u64::from(binding.bytes)),
                 });
                 kept.push((bound.buffer.id, bound.buffer));
             }
@@ -2246,9 +2275,10 @@ mod tests {
         pass
     }
 
-    /// A block is bound with at least what its members take, and given no
-    /// more than the block: a shader reads neither past what is bound nor
-    /// past its block.
+    /// A block is bound with at least what its members take, and kept as
+    /// bound up to the device's longest range; the draw gives no more of it
+    /// than the block (`a_shared_block_is_bound_with_what_either_reads`). A
+    /// shader reads neither past what is bound nor past its block.
     #[test]
     fn a_block_is_given_what_it_reads() {
         use crate::gpu::bundle::{Block, Member};
@@ -2271,8 +2301,8 @@ mod tests {
         assert_eq!(block_range(&block, 128, u32::MAX), Some(128));
         assert_eq!(
             block_range(&block, 1 << 20, u32::MAX),
-            Some(128),
-            "no more than the block"
+            Some(1 << 20),
+            "kept whole, and trimmed to the block at the draw"
         );
         // A member said to end past the block, or past any number: the
         // block is what its members take, and never less.
@@ -2513,13 +2543,6 @@ mod tests {
         refused("four wide indices of three", &indices(0, 12, true), 4, true);
         refused("indices from an odd byte", &indices(1, 6, false), 3, true);
         refused(
-            "no vertex block",
-            &|p| drop(p.uniforms.remove(&(false, 0))),
-            3,
-            false,
-        );
-        refused("no texture", &|p| p.textures.clear(), 3, false);
-        refused(
             "a texture the pass draws into",
             &|p| {
                 p.textures.insert(
@@ -2639,6 +2662,124 @@ mod tests {
         );
     }
 
+    /// A uniform block or a texture nothing is bound to reads zeros the
+    /// raster thread keeps, as the stock engine draws with it unbound:
+    /// a block of its own size, a 1x1 texture of the kind the shader
+    /// samples. What is neither a 2D texture nor a cube, and a block larger
+    /// than the zeros, is still refused (#158).
+    #[test]
+    fn what_is_left_unbound_reads_zeros() {
+        use crate::gpu::bundle::View as Sampled;
+        use crate::gpu::pipeline::tests::{fragment, vertex};
+        use crate::gpu::{ZERO_CUBE, ZERO_TEXTURE, ZERO_UNIFORMS, ZERO_UNIFORM_BYTES};
+
+        let mut pass = ready();
+        pass.uniforms.clear();
+        pass.textures.clear();
+        assert!(pass.draw(&device(), 3, 1, false));
+        let draw = &pass.draws[0];
+        let mut uniforms: Vec<_> = draw
+            .uniforms
+            .iter()
+            .map(|u| (u.binding, u.buffer, u.offset, u.length))
+            .collect();
+        uniforms.sort_unstable();
+        assert_eq!(
+            uniforms,
+            [(0, ZERO_UNIFORMS, 0, 64), (64, ZERO_UNIFORMS, 0, 16)],
+            "each block its own size"
+        );
+        assert_eq!(draw.textures.len(), 1);
+        assert_eq!(
+            (draw.textures[0].binding, draw.textures[0].texture),
+            (65, ZERO_TEXTURE)
+        );
+
+        let with = |view: Sampled, bytes: u32| {
+            let mut shader = fragment();
+            shader.textures[0].view = view;
+            shader.blocks[0].bytes = bytes;
+            let spec = crate::gpu::pipeline::tests::describe_for_test(vertex(), shader);
+            let mut pass = ready();
+            pass.pipeline = Some(Pipeline::of_spec(spec));
+            pass.uniforms.remove(&(true, 64));
+            pass.textures.clear();
+            let drawn = pass.draw(&device(), 3, 1, false);
+            (drawn, pass)
+        };
+        let (drawn, pass) = with(Sampled::Cube, 16);
+        assert!(drawn);
+        assert_eq!(pass.draws[0].textures[0].texture, ZERO_CUBE);
+        assert!(!with(Sampled::Other, 16).0, "a kind with no zeros");
+        assert!(with(Sampled::Texture2D, ZERO_UNIFORM_BYTES).0);
+        assert!(
+            !with(Sampled::Texture2D, ZERO_UNIFORM_BYTES + 16).0,
+            "a block larger than the zeros"
+        );
+    }
+
+    /// A block both shaders read is drawn with what either reads bound, and
+    /// is given no more than the larger of the two blocks: bound through
+    /// either shader, padded or not (#158).
+    #[test]
+    fn a_shared_block_is_bound_with_what_either_reads() {
+        use crate::gpu::bundle::Member;
+        use crate::gpu::pipeline::tests::{describe_for_test, fragment, vertex};
+
+        // As impellerc lays `FrameInfo` out in the vertex shader, 80 bytes
+        // of members in a block of 128; the fragment's block at the same
+        // binding, 16.
+        let mut big = vertex();
+        big.blocks[0].bytes = 128;
+        big.blocks[0].members = vec![
+            Member {
+                name: "mvp".to_owned(),
+                offset: 0,
+                bytes: 64,
+            },
+            Member {
+                name: "color".to_owned(),
+                offset: 64,
+                bytes: 16,
+            },
+        ];
+        let mut small = fragment();
+        small.blocks[0].binding = 0;
+        let spec = describe_for_test(big, small);
+        let shared = spec.bindings.iter().find(|b| b.binding == 0).unwrap();
+        assert_eq!((shared.reads, shared.bytes), (80, 128));
+        let drawn = |fragment_slot: bool, length| {
+            let mut pass = ready();
+            pass.pipeline = Some(Pipeline::of_spec(spec.clone()));
+            pass.uniforms.clear();
+            pass.uniforms.insert(
+                (fragment_slot, 0),
+                BoundUniform {
+                    buffer: Buffer::of_size(40, 1 << 20),
+                    offset: 0,
+                    length,
+                },
+            );
+            pass.draw(&device(), 3, 1, false).then(|| {
+                pass.draws[0]
+                    .uniforms
+                    .iter()
+                    .find(|u| u.binding == 0)
+                    .unwrap()
+                    .length
+            })
+        };
+        // The members, and not the padding, must be bound.
+        assert_eq!(drawn(false, 80), Some(80));
+        assert_eq!(drawn(false, 79), None);
+        // Through the smaller shader's slot: what the larger reads.
+        assert_eq!(drawn(true, 16), None, "the fragment's 16 of 80 read");
+        assert_eq!(drawn(true, 80), Some(80));
+        // More than either block is given as the larger block.
+        assert_eq!(drawn(true, 1 << 20), Some(128));
+        assert_eq!(drawn(false, 1 << 20), Some(128));
+    }
+
     /// A binding set gives a pass what the pass itself has not bound, the
     /// later set over the earlier, and the pass's own binding over both.
     #[test]
@@ -2656,7 +2797,8 @@ mod tests {
         };
         let mut pass = ready();
         pass.uniforms.remove(&(false, 0));
-        assert!(!pass.draw(&device(), 3, 1, false));
+        // Nothing bound reads zeros (#158).
+        assert!(pass.draw(&device(), 3, 1, false));
         pass.sets[0] = Some(set(20));
         assert!(pass.draw(&device(), 3, 1, false));
         pass.sets[2] = Some(set(22));
@@ -2672,7 +2814,7 @@ mod tests {
         };
         assert_eq!(
             pass.draws.iter().map(vertex_block).collect::<Vec<_>>(),
-            [T + 20, T + 22, T + 30]
+            [crate::gpu::ZERO_UNIFORMS, T + 20, T + 22, T + 30]
         );
     }
 

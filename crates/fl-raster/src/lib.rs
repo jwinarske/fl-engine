@@ -4391,6 +4391,186 @@ mod tests {
         }
     }
 
+    /// A uniform block or a texture a Flutter GPU draw leaves unbound reads
+    /// zeros (#158): a quad over a red target, its fragment block and its
+    /// textures left unbound, draws transparent black where the shader
+    /// multiplies what it samples, through a `sampler2D` and through a
+    /// `samplerCube`.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_flutter_gpu_draw_reads_zeros_where_nothing_is_bound() {
+        use fl_ui::gpu::{
+            ColorTarget, Command, Draw, DrawState, Pass, PipelineSpec, Step, TextureBinding,
+            TextureKind, TextureSpec, TextureStorage, UniformBinding, VertexBinding, Viewport,
+            ZERO_CUBE, ZERO_TEXTURE, ZERO_UNIFORMS,
+        };
+        const SIDE: u32 = 4;
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+
+        let bundle = fl_ui::gpu::bundle::parse(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fl-ui/tests/gpu_shaders/fixture.shaderbundle"
+        )))
+        .unwrap();
+        let stage = |name: &str| {
+            let (_, stage) = bundle.iter().find(|(n, _)| n == name).unwrap();
+            Arc::new(stage.clone())
+        };
+        gpu.apply(
+            ctx,
+            Command::CreateTexture {
+                id: 1,
+                spec: TextureSpec {
+                    storage: TextureStorage::DevicePrivate,
+                    // r8g8b8a8UNormInt
+                    format: 4,
+                    width: SIDE,
+                    height: SIDE,
+                    samples: 1,
+                    kind: TextureKind::Texture2D,
+                    render_target: true,
+                    shader_read: true,
+                    mip_levels: 1,
+                },
+            },
+        );
+        let floats =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let buffer = |gpu: &mut gpu::Resources, ctx: &mut Context, id: u64, bytes: Vec<u8>| {
+            gpu.apply(
+                ctx,
+                Command::CreateBuffer {
+                    id,
+                    size: bytes.len() as u64,
+                    host_visible: true,
+                    bytes: Some(bytes),
+                },
+            );
+        };
+        // All of clip space, white: position, texture coordinates, color.
+        let quad: Vec<f32> = [
+            (-1.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 1.0),
+            (-1.0, -1.0),
+            (1.0, 1.0),
+            (-1.0, 1.0),
+        ]
+        .iter()
+        .flat_map(|&(x, y): &(f32, f32)| [x, y, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+        .collect();
+        buffer(gpu, ctx, 10, floats(&quad));
+        // `FrameInfo`: the identity, and white at byte 64.
+        let mut frame_info = vec![0.0f32; 32];
+        for diagonal in [0, 5, 10, 15] {
+            frame_info[diagonal] = 1.0;
+        }
+        frame_info[16..20].copy_from_slice(&[1.0; 4]);
+        buffer(gpu, ctx, 11, floats(&frame_info));
+
+        for (id, fragment) in [(30, "TexturedFragment"), (31, "CubeFragment")] {
+            let spec =
+                Arc::new(PipelineSpec::of(stage("TexturedVertex"), stage(fragment)).unwrap());
+            gpu.apply(
+                ctx,
+                Command::CreatePipeline {
+                    id,
+                    spec: Arc::clone(&spec),
+                },
+            );
+            let frame = spec
+                .bindings
+                .iter()
+                .find(|b| !b.texture && b.vertex)
+                .unwrap();
+            // The vertex block bound; the fragment's, and its textures, are
+            // what the UI thread gives for nothing bound.
+            let mut uniforms = vec![UniformBinding {
+                binding: frame.binding,
+                buffer: 11,
+                offset: 0,
+                length: 128,
+            }];
+            let mut textures = Vec::new();
+            for b in spec.bindings.iter().filter(|b| b.fragment) {
+                if b.texture {
+                    textures.push(TextureBinding {
+                        binding: b.binding,
+                        texture: if fragment == "CubeFragment" {
+                            ZERO_CUBE
+                        } else {
+                            ZERO_TEXTURE
+                        },
+                        sampler: fl_ui::gpu::Sampler {
+                            min_filter: 0,
+                            mag_filter: 0,
+                            mip_filter: 0,
+                            width_address_mode: 0,
+                            height_address_mode: 0,
+                        },
+                    });
+                } else {
+                    uniforms.push(UniformBinding {
+                        binding: b.binding,
+                        buffer: ZERO_UNIFORMS,
+                        offset: 0,
+                        length: u64::from(b.bytes),
+                    });
+                }
+            }
+            let draw = Draw {
+                pipeline: id,
+                state: Arc::new(DrawState::default()),
+                vertex_buffers: vec![VertexBinding {
+                    slot: 0,
+                    buffer: 10,
+                    offset: 0,
+                }],
+                indices: None,
+                uniforms,
+                textures,
+                viewport: Viewport {
+                    x: 0.0,
+                    y: SIDE as f32,
+                    width: SIDE as f32,
+                    height: -(SIDE as f32),
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                scissor: None,
+                stencil_reference: 0,
+                count: 6,
+                instances: 1,
+            };
+            gpu.apply(
+                ctx,
+                Command::Submit {
+                    steps: vec![Step::Pass(Pass {
+                        colors: vec![ColorTarget {
+                            texture: 1,
+                            resolve: None,
+                            level: 0,
+                            slice: 0,
+                            // Clear to red, and store.
+                            load: 2,
+                            store: 1,
+                            clear: [1.0, 0.0, 0.0, 1.0],
+                        }],
+                        depth_stencil: None,
+                        draws: vec![draw],
+                    })],
+                    done: None,
+                    presents: Vec::new(),
+                },
+            );
+            let pixels = gpu.read_texture(ctx, 1, 0, 0).unwrap();
+            assert_eq!(pixel(&pixels, SIDE, 1, 1), [0, 0, 0, 0], "{fragment}");
+        }
+        // The zeros are none of the application's.
+        assert_eq!(gpu.textures(), 1);
+    }
+
     /// A Flutter GPU buffer read once an instance: a quad over the left
     /// half of clip space drawn twice, each instance with its own offset and
     /// color from the second buffer, so the right half is the second's.

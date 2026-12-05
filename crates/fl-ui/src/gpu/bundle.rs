@@ -139,6 +139,19 @@ pub struct Block {
     pub members: Vec<Member>,
 }
 
+impl Block {
+    /// The bytes a shader reads of it: as far as its last member ends, or
+    /// all of it where its members are not known. A range bound to it must
+    /// hold that much.
+    pub fn reads(&self) -> u32 {
+        self.members
+            .iter()
+            .filter_map(|m| m.offset.checked_add(m.bytes))
+            .max()
+            .unwrap_or(self.bytes)
+    }
+}
+
 /// A sampled texture (`ShaderUniformTexture`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sampled {

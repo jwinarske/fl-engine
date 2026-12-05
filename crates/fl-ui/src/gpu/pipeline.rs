@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
-use super::bundle::{Input, Shader as Stage, Stage as Kind};
+use super::bundle::{Input, Shader as Stage, Stage as Kind, View};
 use super::shader::{Handle, Shared};
 use super::Command;
 
@@ -45,6 +45,15 @@ pub struct Binding {
     pub texture: bool,
     pub vertex: bool,
     pub fragment: bool,
+    /// A uniform block's size with its padding, or as far as its members
+    /// go where that is further, the larger where both shaders read it: as
+    /// much of what is bound as a draw is given. 0 for a texture.
+    pub bytes: u32,
+    /// What of a uniform block a shader reads, the more where both do: as
+    /// much as must be bound to draw. 0 for a texture.
+    pub reads: u32,
+    /// What a texture is sampled as; [`View::Other`] for a block.
+    pub view: View,
 }
 
 /// A pipeline as the device is to make it, every part of it checked.
@@ -434,16 +443,24 @@ fn custom_layout(
 fn bindings(vertex: &Stage, fragment: &Stage) -> Result<Vec<Binding>, String> {
     let mut all: Vec<Binding> = Vec::new();
     for (stage, is_fragment) in [(vertex, false), (fragment, true)] {
-        let blocks = stage
-            .blocks
-            .iter()
-            .map(|b| (&b.name, b.set, b.binding, false));
+        let blocks = stage.blocks.iter().map(|b| {
+            let reads = b.reads();
+            (
+                &b.name,
+                b.set,
+                b.binding,
+                false,
+                b.bytes.max(reads),
+                reads,
+                View::Other,
+            )
+        });
         let textures = stage
             .textures
             .iter()
-            .map(|t| (&t.name, t.set, t.binding, true));
+            .map(|t| (&t.name, t.set, t.binding, true, 0, 0, t.view));
         let mut own: Vec<u32> = Vec::new();
-        for (name, set, binding, texture) in blocks.chain(textures) {
+        for (name, set, binding, texture, bytes, reads, view) in blocks.chain(textures) {
             if set != 0 {
                 return Err(format!(
                     "Uniform '{name}' is in descriptor set {set}; a pipeline here has set 0 \
@@ -458,7 +475,19 @@ fn bindings(vertex: &Stage, fragment: &Stage) -> Result<Vec<Binding>, String> {
             own.push(binding);
             match all.iter_mut().find(|b| b.binding == binding) {
                 // Both shaders read it: one thing, if they agree what it is.
-                Some(shared) if shared.texture == texture => shared.fragment = true,
+                // A texture both read must be sampled alike: one view of
+                // it is bound for both.
+                Some(shared) if shared.texture && texture && shared.view != view => {
+                    return Err(format!(
+                        "Binding {binding} is sampled as one kind of texture by one shader and \
+                         as another by the other ('{name}')."
+                    ));
+                }
+                Some(shared) if shared.texture == texture => {
+                    shared.fragment = true;
+                    shared.bytes = shared.bytes.max(bytes);
+                    shared.reads = shared.reads.max(reads);
+                }
                 Some(_) => {
                     return Err(format!(
                         "Binding {binding} is a uniform block to one shader and a texture to \
@@ -470,6 +499,9 @@ fn bindings(vertex: &Stage, fragment: &Stage) -> Result<Vec<Binding>, String> {
                     texture,
                     vertex: !is_fragment,
                     fragment: is_fragment,
+                    bytes,
+                    reads,
+                    view,
                 }),
             }
         }
@@ -680,6 +712,11 @@ pub(super) mod tests {
         }
     }
 
+    /// The pipeline of `vertex` and `fragment` with the shaders' own layout.
+    pub(crate) fn describe_for_test(vertex: Stage, fragment: Stage) -> PipelineSpec {
+        describe(Arc::new(vertex), Arc::new(fragment), None).expect("a pipeline")
+    }
+
     pub(crate) fn spec() -> PipelineSpec {
         describe(Arc::new(vertex()), Arc::new(fragment()), None).expect("a pipeline")
     }
@@ -731,18 +768,22 @@ pub(super) mod tests {
                 },
             ]
         );
-        let binding = |binding, texture, fragment: bool| Binding {
+        let binding = |binding, texture, fragment: bool, bytes, view| Binding {
             binding,
             texture,
             vertex: !fragment,
             fragment,
+            bytes,
+            // The fixtures' blocks say nothing of their members.
+            reads: bytes,
+            view,
         };
         assert_eq!(
             spec.bindings,
             [
-                binding(0, false, false),
-                binding(64, false, true),
-                binding(65, true, true)
+                binding(0, false, false, 64, View::Other),
+                binding(64, false, true, 16, View::Other),
+                binding(65, true, true, 0, View::Texture2D)
             ]
         );
         // A shader with no inputs has no buffer.
@@ -881,6 +922,13 @@ pub(super) mod tests {
         clash.textures[0].binding = 0;
         refused(vertex(), clash, "Binding 0 is a uniform block to one");
 
+        // A texture both read must be sampled as the same kind by both.
+        let mut seen = vertex();
+        seen.textures = fragment().textures;
+        let mut cube = fragment();
+        cube.textures[0].view = View::Cube;
+        refused(seen, cube, "Binding 65 is sampled as one kind of texture");
+
         // A block both shaders read is one binding.
         let mut shared = fragment();
         shared.blocks[0].binding = 0;
@@ -891,7 +939,11 @@ pub(super) mod tests {
                 binding: 0,
                 texture: false,
                 vertex: true,
-                fragment: true
+                fragment: true,
+                // The larger of the two shaders' blocks.
+                bytes: 64,
+                reads: 64,
+                view: View::Other,
             }
         );
         assert_eq!(spec.bindings.len(), 2);
