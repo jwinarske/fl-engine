@@ -1110,11 +1110,12 @@ after, a shader not asked for before: true
 /// kind, a 2D texture for a `samplerCube` or a cube for a `sampler2D`. A
 /// cube is sampled through a `samplerCube`, as the stock engine answers. A
 /// pass may sample what another command buffer draws before that one is
-/// submitted, and its own is then refused until it has been. Copies are made
-/// in their place among the passes, as the stock engine answers them; a copy
-/// from a buffer offset that is no texel's, or of a texture onto itself, is
-/// refused when it is made, and one that reads a texture nothing has written
-/// is refused at the submit. What the passes drew and the copies moved is
+/// submitted, and reads that texture's zeros if its own goes first (#160);
+/// loading a multisampled texture nothing drew, which is not made holding
+/// zeros, is refused at the submit. Copies are made in their place among the
+/// passes, as the stock engine answers them; a copy from a buffer offset
+/// that is no texel's, or of a texture onto itself, is refused when it is
+/// made, and one that reads a texture nothing has written reads its zeros. What the passes drew and the copies moved is
 /// read back in fl-raster's own tests, which have the device.
 ///
 /// Then textures as `dart:ui` images and the surfaces that hand them out
@@ -1191,14 +1192,13 @@ with depth: done
 four samples: done
 more color attachments than any device takes: Exception: A render pass has more color attachments than this device takes: ...
 sampling what another command buffer draws: done
-submitted before it: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...
+submitted before it: done
 the one it waits for: done
-and then it: done
+loading four samples nothing drew: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...
 bytes from no texel: Exception: Failed to append copyBufferToTexture: a buffer offset that is not...
 a texture onto itself: Exception: Failed to append copyTextureToTexture: a texture copied to itself...
 from a texture nothing wrote: done
-submitted so: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...
-once it is written: done
+submitted so: done
 a copy after the submit: Exception: The CommandBuffer has already been submitted.
 submit: done
 finished: true

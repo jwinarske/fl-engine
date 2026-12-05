@@ -34,6 +34,9 @@ pub struct FormatUses {
     /// A sampler can filter it linearly, and not only take the nearest
     /// texel.
     pub linear: bool,
+    /// A texture of it can be made holding zeros: the device copies into
+    /// it, and it is not compressed (#160).
+    pub zeroable: bool,
 }
 
 /// A device, as `flutter_gpu`'s context describes one. Taken on the raster

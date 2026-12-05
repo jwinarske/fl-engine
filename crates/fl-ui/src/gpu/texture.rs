@@ -49,6 +49,10 @@ pub struct TextureSpec {
     pub render_target: bool,
     pub shader_read: bool,
     pub mip_levels: u32,
+    /// Made holding zeros at every level and slice, so it may be sampled,
+    /// loaded and copied from before anything has written it, as the stock
+    /// engine lets it be (#160). Whether it is, is `zeroable`'s.
+    pub zeroed: bool,
 }
 
 impl TextureSpec {
@@ -202,6 +206,7 @@ pub(super) fn describe(device: &GpuDevice, asked: &Asked) -> Option<(TextureSpec
             render_target: asked.render_target,
             shader_read: asked.shader_read,
             mip_levels,
+            zeroed: false,
         },
         layout,
     ))
@@ -252,6 +257,18 @@ impl Texture {
         self.bit(level, slice).is_some_and(|(word, bit)| {
             self.written[word].load(std::sync::atomic::Ordering::Relaxed) & bit != 0
         })
+    }
+
+    /// Where it was made holding zeros, every level and slice holds
+    /// something from the start.
+    pub(super) fn holds_zeros(&self) {
+        if self.spec.zeroed {
+            for level in 0..self.spec.mip_levels {
+                for slice in 0..self.spec.slices() {
+                    self.now_holds(level, slice);
+                }
+            }
+        }
     }
 
     /// `level`, `slice` holds something from now.
@@ -391,10 +408,27 @@ fn image_info(spec: &TextureSpec) -> [i32; 11] {
     ]
 }
 
+/// Whether a texture of `spec` is made holding zeros (#160): every one the
+/// device can clear, which emblema does for a texture of one sample, kept
+/// past a pass, in a format it can copy into and that is not compressed.
+/// The rest hold nothing until they are written or drawn, as before.
+pub(super) fn zeroable(device: &GpuDevice, spec: &TextureSpec) -> bool {
+    spec.samples == 1
+        && spec.storage != Storage::DeviceTransient
+        && device
+            .formats
+            .get(spec.format as usize)
+            .is_some_and(|uses| uses.zeroable)
+}
+
 /// A texture of `spec` with no `Texture` of an application's yet: a
 /// surface's. `None` past what Flutter GPU's textures may hold, or with
 /// no one to make it.
 pub(super) fn make(device: &GpuDevice, spec: TextureSpec, layout: Layout) -> Option<Arc<Texture>> {
+    let spec = TextureSpec {
+        zeroed: zeroable(device, &spec),
+        ..spec
+    };
     let held = spec.held(layout);
     if !super::hold_texture(held, device.texture_budget) {
         eprintln!(
@@ -412,6 +446,7 @@ pub(super) fn make(device: &GpuDevice, spec: TextureSpec, layout: Layout) -> Opt
         written: Default::default(),
         touched: std::sync::atomic::AtomicBool::new(false),
     });
+    texture.holds_zeros();
     // Dropped where it is not sent, which gives the budget back. A unit
     // test has no one to send to, and what it tests is what is kept.
     let sent = super::send(Command::CreateTexture {
@@ -510,6 +545,10 @@ pub extern "C" fn InternalFlutterGpu_Texture_Initialize(
         let Some((spec, layout)) = describe(&device, &asked) else {
             return false;
         };
+        let spec = TextureSpec {
+            zeroed: zeroable(&device, &spec),
+            ..spec
+        };
         let held = spec.held(layout);
         if !super::hold_texture(held, device.texture_budget) {
             eprintln!(
@@ -527,6 +566,7 @@ pub extern "C" fn InternalFlutterGpu_Texture_Initialize(
             written: Default::default(),
             touched: std::sync::atomic::AtomicBool::new(false),
         });
+        texture.holds_zeros();
         let id = texture.id;
         let external = usize::try_from(held).unwrap_or(usize::MAX);
         // SAFETY: a Handle-parameter native. A peer not attached is
@@ -691,16 +731,19 @@ pub(super) mod tests {
             sampled: true,
             render_target: true,
             linear: true,
+            zeroable: false,
         };
         formats[D32S8 as usize] = FormatUses {
             sampled: false,
             render_target: true,
             linear: false,
+            zeroable: false,
         };
         formats[BC1 as usize] = FormatUses {
             sampled: true,
             render_target: false,
             linear: true,
+            zeroable: false,
         };
         GpuDevice {
             formats,
@@ -743,6 +786,69 @@ pub(super) mod tests {
         let mut a = asked();
         change(&mut a);
         describe(&device(), &a).is_some()
+    }
+
+    /// A texture the device can clear is made holding zeros, and holds
+    /// something at every level and slice from the start; one of more than
+    /// one sample, a transient one, and one in a format the device cannot
+    /// clear hold nothing until written, as before (#160).
+    #[test]
+    fn a_texture_the_device_can_clear_is_made_holding_zeros() {
+        let mut device = device();
+        device.formats[RGBA as usize].zeroable = true;
+        let spec = |storage, samples, format: i64, kind| TextureSpec {
+            storage,
+            format: format as u32,
+            width: 8,
+            height: 8,
+            samples,
+            kind,
+            render_target: true,
+            shader_read: true,
+            mip_levels: 2,
+            zeroed: false,
+        };
+        let plain = spec(Storage::DevicePrivate, 1, RGBA, Kind::Texture2D);
+        assert!(zeroable(&device, &plain));
+        assert!(zeroable(
+            &device,
+            &spec(Storage::HostVisible, 1, RGBA, Kind::Cube)
+        ));
+        assert!(!zeroable(
+            &device,
+            &spec(Storage::DeviceTransient, 1, RGBA, Kind::Texture2D)
+        ));
+        assert!(!zeroable(
+            &device,
+            &spec(Storage::DevicePrivate, 4, RGBA, Kind::Texture2DMultisample)
+        ));
+        assert!(
+            !zeroable(
+                &device,
+                &spec(Storage::DevicePrivate, 1, BC1, Kind::Texture2D)
+            ),
+            "a format the device does not clear"
+        );
+
+        let cube = Texture::of_spec(
+            70,
+            TextureSpec {
+                zeroed: true,
+                ..spec(Storage::DevicePrivate, 1, RGBA, Kind::Cube)
+            },
+        );
+        assert!(!cube.holds_something());
+        cube.holds_zeros();
+        assert!(cube.holds_something());
+        for level in 0..2 {
+            for slice in 0..6 {
+                assert!(cube.holds(level, slice), "level {level} slice {slice}");
+            }
+        }
+        // Not zeroed: nothing until it is written.
+        let unzeroed = Texture::of_spec(71, plain);
+        unzeroed.holds_zeros();
+        assert!(!unzeroed.holds_something() && !unzeroed.holds(0, 0));
     }
 
     #[test]

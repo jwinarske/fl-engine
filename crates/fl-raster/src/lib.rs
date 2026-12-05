@@ -3640,6 +3640,7 @@ mod tests {
             render_target: false,
             shader_read: true,
             mip_levels: 2,
+            zeroed: false,
         };
         gpu.apply(ctx, Command::CreateTexture { id: 3, spec });
         let level0: Vec<u8> = (0..32).collect();
@@ -3841,6 +3842,7 @@ mod tests {
             render_target: true,
             shader_read: true,
             mip_levels: 1,
+            zeroed: false,
         };
         gpu.apply(ctx, Command::CreateTexture { id: 1, spec });
         gpu.apply(ctx, Command::CreateTexture { id: 2, spec });
@@ -4231,6 +4233,7 @@ mod tests {
             render_target: true,
             shader_read: true,
             mip_levels: 1,
+            zeroed: false,
         };
         gpu.apply(
             ctx,
@@ -4391,6 +4394,52 @@ mod tests {
         }
     }
 
+    /// A Flutter GPU texture made zeroed reads back zeros at every level
+    /// and face before anything has written it; one not made so is refused
+    /// a read, holding nothing (#160).
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_flutter_gpu_texture_made_zeroed_holds_zeros() {
+        use fl_ui::gpu::{Command, TextureKind, TextureSpec, TextureStorage};
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        let spec = TextureSpec {
+            storage: TextureStorage::DevicePrivate,
+            // r8g8b8a8UNormInt
+            format: 4,
+            width: 4,
+            height: 4,
+            samples: 1,
+            kind: TextureKind::Cube,
+            render_target: false,
+            shader_read: true,
+            mip_levels: 2,
+            zeroed: true,
+        };
+        gpu.apply(ctx, Command::CreateTexture { id: 1, spec });
+        for level in 0..2 {
+            for slice in 0..6 {
+                let pixels = gpu.read_texture(ctx, 1, level, slice).unwrap();
+                assert!(
+                    !pixels.is_empty() && pixels.iter().all(|b| *b == 0),
+                    "level {level} slice {slice}"
+                );
+            }
+        }
+        let unzeroed = TextureSpec {
+            zeroed: false,
+            ..spec
+        };
+        gpu.apply(
+            ctx,
+            Command::CreateTexture {
+                id: 2,
+                spec: unzeroed,
+            },
+        );
+        assert!(gpu.read_texture(ctx, 2, 0, 0).is_none(), "holds nothing");
+    }
+
     /// A uniform block or a texture a Flutter GPU draw leaves unbound reads
     /// zeros (#158): a quad over a red target, its fragment block and its
     /// textures left unbound, draws transparent black where the shader
@@ -4432,6 +4481,7 @@ mod tests {
                     render_target: true,
                     shader_read: true,
                     mip_levels: 1,
+                    zeroed: false,
                 },
             },
         );
@@ -4628,6 +4678,7 @@ mod tests {
             render_target: true,
             shader_read: true,
             mip_levels: 1,
+            zeroed: false,
         };
         gpu.apply(
             ctx,
@@ -4789,6 +4840,7 @@ mod tests {
             render_target: true,
             shader_read: true,
             mip_levels: 1,
+            zeroed: false,
         };
         gpu.apply(ctx, Command::CreateTexture { id: 1, spec: color });
         // Impeller's default depth and stencil format, as the device has it:
@@ -4949,6 +5001,7 @@ mod tests {
             render_target: false,
             shader_read: true,
             mip_levels: 1,
+            zeroed: false,
         };
         for id in [1, 2] {
             gpu.apply(ctx, Command::CreateTexture { id, spec });
@@ -5105,6 +5158,7 @@ mod tests {
             render_target: true,
             shader_read: true,
             mip_levels: 1,
+            zeroed: false,
         };
         let image = Arc::new(ImageData::of_texture(
             TextureRef::for_test(ID, spec).unwrap(),

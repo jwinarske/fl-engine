@@ -2240,6 +2240,7 @@ mod tests {
             render_target: true,
             shader_read: format == RGBA,
             mip_levels: 1,
+            zeroed: false,
         }
     }
 
