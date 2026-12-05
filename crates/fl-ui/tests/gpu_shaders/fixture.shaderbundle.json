@@ -2,5 +2,6 @@
   "TexturedVertex": {"type": "vertex", "file": "textured.vert"},
   "TexturedFragment": {"type": "fragment", "file": "textured.frag"},
   "UnlitFragment": {"type": "fragment", "file": "unlit.frag"},
-  "CubeFragment": {"type": "fragment", "file": "cube.frag"}
+  "CubeFragment": {"type": "fragment", "file": "cube.frag"},
+  "InstancedVertex": {"type": "vertex", "file": "instanced.vert"}
 }

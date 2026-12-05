@@ -709,6 +709,7 @@ impl Offscreen {
             let filter = ids[1].map(|program| ImageFilter::Runtime {
                 program,
                 uniforms: floats.clone(),
+                sampling: Sampling::Nearest,
             });
             let extent = Extent2D::new(4, 4);
             let square = Rect::new(0.0, 0.0, 4.0, 4.0);
@@ -2861,9 +2862,12 @@ fn image_filter_of(
                     d.program.asset
                 ))
             })?;
+            // Nearest, as emblema 0.6 sampled a filter's input; the filter
+            // quality Flutter asks for is #120's.
             Ok(ImageFilter::Runtime {
                 program,
                 uniforms: d.uniforms.clone(),
+                sampling: Sampling::Nearest,
             })
         }
     }
@@ -4385,6 +4389,182 @@ mod tests {
                 "direction {direction:?} reads face {face}"
             );
         }
+    }
+
+    /// A Flutter GPU buffer read once an instance: a quad over the left
+    /// half of clip space drawn twice, each instance with its own offset and
+    /// color from the second buffer, so the right half is the second's.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_flutter_gpu_buffer_is_read_once_an_instance() {
+        use fl_ui::gpu::{
+            Attribute, ColorTarget, Command, Draw, DrawState, Pass, PipelineSpec, Scalar, Step,
+            TextureKind, TextureSpec, TextureStorage, UniformBinding, VertexBinding, Viewport,
+        };
+        const SIDE: u32 = 16;
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+
+        let bundle = fl_ui::gpu::bundle::parse(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fl-ui/tests/gpu_shaders/fixture.shaderbundle"
+        )))
+        .unwrap();
+        let stage = |name: &str| {
+            let (_, stage) = bundle.iter().find(|(n, _)| n == name).unwrap();
+            Arc::new(stage.clone())
+        };
+        // Its own layout puts every input in one buffer; this one reads the
+        // position once a vertex and the offset and color once an instance.
+        let float = |location, buffer, components, offset| Attribute {
+            location,
+            buffer,
+            scalar: Scalar::Float,
+            components,
+            offset,
+        };
+        let spec = Arc::new(PipelineSpec {
+            strides: vec![8, 24],
+            instanced: vec![false, true],
+            attributes: vec![float(0, 0, 2, 0), float(1, 1, 2, 0), float(2, 1, 4, 8)],
+            ..PipelineSpec::of(stage("InstancedVertex"), stage("UnlitFragment")).unwrap()
+        });
+        let frame_binding = spec.bindings.iter().find(|b| !b.texture).unwrap().binding;
+        gpu.apply(
+            ctx,
+            Command::CreatePipeline {
+                id: 40,
+                spec: Arc::clone(&spec),
+            },
+        );
+        let target_spec = TextureSpec {
+            storage: TextureStorage::DevicePrivate,
+            // r8g8b8a8UNormInt
+            format: 4,
+            width: SIDE,
+            height: SIDE,
+            samples: 1,
+            kind: TextureKind::Texture2D,
+            render_target: true,
+            shader_read: true,
+            mip_levels: 1,
+        };
+        gpu.apply(
+            ctx,
+            Command::CreateTexture {
+                id: 1,
+                spec: target_spec,
+            },
+        );
+
+        let floats =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let buffer = |gpu: &mut gpu::Resources, ctx: &mut Context, id: u64, bytes: Vec<u8>| {
+            gpu.apply(
+                ctx,
+                Command::CreateBuffer {
+                    id,
+                    size: bytes.len() as u64,
+                    host_visible: true,
+                    bytes: Some(bytes),
+                },
+            );
+        };
+        // The left half, x from -1 to 0.
+        buffer(
+            gpu,
+            ctx,
+            10,
+            floats(&[
+                -1.0, -1.0, 0.0, -1.0, 0.0, 1.0, -1.0, -1.0, 0.0, 1.0, -1.0, 1.0,
+            ]),
+        );
+        // Each instance: an offset, and a color.
+        buffer(
+            gpu,
+            ctx,
+            11,
+            floats(&[
+                0.0, 0.0, 1.0, 0.0, 0.0, 1.0, //
+                1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+            ]),
+        );
+        // `FrameInfo`: the identity, and white at byte 64.
+        let mut frame_info = vec![0.0f32; 32];
+        for diagonal in [0, 5, 10, 15] {
+            frame_info[diagonal] = 1.0;
+        }
+        frame_info[16..20].copy_from_slice(&[1.0; 4]);
+        buffer(gpu, ctx, 12, floats(&frame_info));
+
+        let draw = Draw {
+            pipeline: 40,
+            state: Arc::new(DrawState::default()),
+            vertex_buffers: vec![
+                VertexBinding {
+                    slot: 0,
+                    buffer: 10,
+                    offset: 0,
+                },
+                VertexBinding {
+                    slot: 1,
+                    buffer: 11,
+                    offset: 0,
+                },
+            ],
+            indices: None,
+            uniforms: vec![UniformBinding {
+                binding: frame_binding,
+                buffer: 12,
+                offset: 0,
+                length: 128,
+            }],
+            textures: Vec::new(),
+            viewport: Viewport {
+                x: 0.0,
+                y: SIDE as f32,
+                width: SIDE as f32,
+                height: -(SIDE as f32),
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: None,
+            stencil_reference: 0,
+            count: 6,
+            instances: 2,
+        };
+        gpu.apply(
+            ctx,
+            Command::Submit {
+                steps: vec![Step::Pass(Pass {
+                    colors: vec![ColorTarget {
+                        texture: 1,
+                        resolve: None,
+                        level: 0,
+                        slice: 0,
+                        // Clear to black, and store.
+                        load: 2,
+                        store: 1,
+                        clear: [0.0, 0.0, 0.0, 1.0],
+                    }],
+                    depth_stencil: None,
+                    draws: vec![draw],
+                })],
+                done: None,
+                presents: Vec::new(),
+            },
+        );
+        let pixels = gpu.read_texture(ctx, 1, 0, 0).unwrap();
+        assert_eq!(
+            pixel(&pixels, SIDE, 4, 8),
+            [255, 0, 0, 255],
+            "the first instance"
+        );
+        assert_eq!(
+            pixel(&pixels, SIDE, 12, 8),
+            [0, 0, 255, 255],
+            "the second, offset"
+        );
     }
 
     /// Flutter GPU's copies move what they name, in their place among a

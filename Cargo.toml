@@ -103,9 +103,14 @@ naga = { version = "23", default-features = false }
 # GPU draws through as Impeller does. 0.6.2 says what the device takes of a
 # pass and a draw, which Flutter GPU refuses at its own calls, and keeps
 # fewer pipelines for what an application varies.
-emblema = { version = "0.6.4", default-features = false }
-emblema-hal = "0.6.4"
-emblema-present-drm = "0.6.4"
+# 0.7.0 for a vertex buffer read once an instance (emblema #342), which
+# Flutter GPU's `VertexStepMode.instance` needs. 0.7.0 breaks literals of `VertexBufferLayout`,
+# `DepthStencilAttachment` and `ImageFilter::Runtime`, which fl-engine builds,
+# and makes the gpu module's texture and sampler descriptors non-exhaustive,
+# which fl-engine builds from a starting value with every field set.
+emblema = { version = "0.7.0", default-features = false }
+emblema-hal = { version = "0.7.0" }
+emblema-present-drm = { version = "0.7.0" }
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }

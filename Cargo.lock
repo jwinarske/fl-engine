@@ -345,9 +345,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "emblema"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5c3388a94cacd78033457e102494346c804987c1306d6cf47bc02926491adef"
+checksum = "ed8ab1a29b56d8f927ed8a24ac98379b7bba5fda77d649a8504553e6896d1169"
 dependencies = [
  "emblema-core",
  "emblema-hal",
@@ -359,9 +359,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-core"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0443bf50aa06df7f6d463f5024572f427840874a89b2174913d514fb3d6131f5"
+checksum = "ee8ddb626eae55e026e08ed117e64ab2c7cf3e8bbf0e31d5f464dcbe6234b438"
 dependencies = [
  "emblema-geometry",
  "emblema-hal",
@@ -373,9 +373,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-geometry"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3be705224201a3596f74a21b6b09aa7dec1f1a552edf0493b4ed40d7fb92f82"
+checksum = "9b6abe7ae001107260aa95c20e9c54a1b9266b92054b68e33133c7b385598b16"
 dependencies = [
  "earcutr",
  "glam",
@@ -384,18 +384,18 @@ dependencies = [
 
 [[package]]
 name = "emblema-hal"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "580474ddbb490006765f0322b40ba5f4982bad5e5e1b05f8277de00963072d9d"
+checksum = "fde13b2370036b1a9c4901bec43b3c042effbcc30f61aecf50aeff37560699fa"
 dependencies = [
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "emblema-hal-vulkan"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38665c649c63554ad241d0c77b069f68adf93e8f84b41c68286457ee1093efc6"
+checksum = "485228ce323d01ee4f9257e9668388c5f7c2200074356a1881740b1bf49179e7"
 dependencies = [
  "ash",
  "emblema-hal",
@@ -405,9 +405,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-present"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f5de4759556bc28ce3ac4fcab8fdbf28f107dc34c05e9d006bff018bf93a95f"
+checksum = "d2e7758bebd27c03f90e6575409b9b266f53c9ca292b7d6bd1c77ce3a0dcd649"
 dependencies = [
  "emblema-hal",
  "log",
@@ -415,9 +415,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-present-drm"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "547e03633f4d2b8b1ce846a3a6fa418014467d07c4ddd04e07ddc2a5d98cf0a5"
+checksum = "836931ce54987d481f85026375639eba398c02c9798235115cc138c8447b6da2"
 dependencies = [
  "drm",
  "drmkit-gbm",
@@ -430,9 +430,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-renderer"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1318d715cc194093de43bdfebb7a807625025484d75e5a65a89d50cda3e3345a"
+checksum = "ea18a8c13defdd17d7c00528da8b328b62b92b46ae1399672294f95363d17847"
 dependencies = [
  "emblema-geometry",
  "emblema-hal",
@@ -441,18 +441,18 @@ dependencies = [
 
 [[package]]
 name = "emblema-shaders"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c5834d77ed8f13361c068c37eb4a2a6e50d2eb03d5e3837a0e7c32dfe29f632"
+checksum = "7294778f94c197c13c5c8dd14c481addfb539c29088a3c7fff3b9b6caae92988"
 dependencies = [
  "naga",
 ]
 
 [[package]]
 name = "emblema-text"
-version = "0.6.4"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36ab371946d5dbe58097dbed701fabeb3454bd52944ffd721d44aa5d45196cdf"
+checksum = "470946afdca43578e399d8a3e60498bc1f56da54715fc7a1fd240225c420f12f"
 
 [[package]]
 name = "equivalent"

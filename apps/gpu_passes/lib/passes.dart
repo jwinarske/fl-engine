@@ -207,6 +207,46 @@ Future<List<String>> record(ByteData bundle) async {
   lines.add('a cube: ${said(() => around.bindTexture(environment, cube))}');
   lines.add('draw with a cube: ${said(() => around.draw(6))}');
 
+  // A buffer read once an instance: one quad drawn twice, each instance
+  // with its own offset and color.
+  final gpu.Shader instancedVertex = library['InstancedVertex']!;
+  final gpu.RenderPipeline instanced = context.createRenderPipeline(
+    instancedVertex,
+    unlit,
+    vertexLayout: gpu.VertexLayout(
+      buffers: <gpu.VertexBuffer>[
+        gpu.VertexBuffer(
+          strideInBytes: 8,
+          attributes: <gpu.VertexAttribute>[
+            gpu.VertexAttribute(name: 'position', format: gpu.VertexFormat.float32x2),
+          ],
+        ),
+        gpu.VertexBuffer(
+          strideInBytes: 24,
+          stepMode: gpu.VertexStepMode.instance,
+          attributes: <gpu.VertexAttribute>[
+            gpu.VertexAttribute(name: 'offset', format: gpu.VertexFormat.float32x2),
+            const gpu.VertexAttribute(name: 'color', format: gpu.VertexFormat.float32x4, offsetInBytes: 8),
+          ],
+        ),
+      ],
+    ),
+  );
+  final gpu.DeviceBuffer half = context.createDeviceBufferWithCopy(
+    floats(<double>[-1, -1, 0, -1, 0, 1, -1, -1, 0, 1, -1, 1]),
+  );
+  final gpu.DeviceBuffer each = context.createDeviceBufferWithCopy(
+    floats(<double>[0, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1]),
+  );
+  final gpu.RenderPass twice = commands.createRenderPass(
+    gpu.RenderTarget.singleColor(gpu.ColorAttachment(texture: second)),
+  );
+  twice.bindPipeline(instanced);
+  twice.bindVertexBuffer(whole(half));
+  twice.bindVertexBuffer(whole(each), slot: 1);
+  twice.bindUniform(instancedVertex.getUniformSlot('FrameInfo'), whole(white));
+  lines.add('drawn twice: ${said(() => twice.draw(6, instanceCount: 2))}');
+
   // Copies, in their place among the passes: bytes into a texture, part
   // of what the first pass drew into that texture, and the texture into a
   // buffer.

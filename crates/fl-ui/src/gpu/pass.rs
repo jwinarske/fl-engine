@@ -1065,16 +1065,24 @@ impl Recording {
 
         let mut kept: Vec<(u64, Arc<dyn Any + Send + Sync>)> = Vec::new();
         let mut vertex_buffers = Vec::with_capacity(spec.strides.len());
-        for (slot, stride) in spec.strides.iter().enumerate() {
+        // A step for each slot, or the slots past the shorter go unchecked.
+        if spec.strides.len() != spec.instanced.len() {
+            return false;
+        }
+        for (slot, (stride, instanced)) in spec.strides.iter().zip(&spec.instanced).enumerate() {
             let Some(view) = &self.vertex[slot] else {
                 return false;
             };
             let Some((offset, length)) = view.range() else {
                 return false;
             };
-            // Without indices the draw reads `count` vertices from the
-            // first; with them, which it reads is in the index data.
-            let needed = if indexed {
+            // A buffer read once an instance holds `instances` elements,
+            // indices or not. One read once a vertex: without indices the
+            // draw reads `count` vertices from the first; with them, which
+            // it reads is in the index data (#132).
+            let needed = if *instanced {
+                u64::from(instances) * u64::from(*stride)
+            } else if indexed {
                 0
             } else {
                 u64::from(count) * u64::from(*stride)
@@ -2174,6 +2182,57 @@ mod tests {
         };
         assert_eq!(block_range(&bare, 127, u32::MAX), None);
         assert_eq!(block_range(&bare, 128, u32::MAX), Some(128));
+    }
+
+    /// A buffer read once an instance bounds a draw by its instances, not
+    /// its vertices, indexed or not: the test pipeline's slot holds three
+    /// elements of twenty bytes.
+    #[test]
+    fn a_buffer_read_once_an_instance_bounds_the_instances() {
+        let instanced = || {
+            let mut pass = ready();
+            pass.pipeline = Some(Pipeline::of_spec(crate::gpu::PipelineSpec {
+                instanced: vec![true],
+                ..spec()
+            }));
+            pass
+        };
+        let mut pass = instanced();
+        assert!(
+            pass.draw(&device(), 600, 3, false),
+            "vertices past its three"
+        );
+        assert_eq!((pass.draws[0].count, pass.draws[0].instances), (600, 3));
+        assert!(!pass.draw(&device(), 3, 4, false), "a fourth instance");
+
+        let mut pass = instanced();
+        pass.index = Some((
+            View {
+                buffer: Buffer::of_size(12, 64),
+                offset: 0,
+                length: 64,
+            },
+            false,
+        ));
+        assert!(pass.draw(&device(), 6, 3, true));
+        assert!(
+            !pass.draw(&device(), 6, 4, true),
+            "indexed, a fourth instance"
+        );
+
+        // A spec without a step for each slot is refused, not drawn with
+        // its extra slots unchecked.
+        let mut pass = ready();
+        pass.pipeline = Some(Pipeline::of_spec(crate::gpu::PipelineSpec {
+            instanced: Vec::new(),
+            ..spec()
+        }));
+        assert!(!pass.draw(&device(), 3, 1, false));
+
+        // Read once a vertex, the same buffer bounds the vertices.
+        let mut pass = ready();
+        assert!(pass.draw(&device(), 3, 100, false));
+        assert!(!pass.draw(&device(), 4, 1, false));
     }
 
     /// A draw is everything the pass had when it was made: the pipeline's
