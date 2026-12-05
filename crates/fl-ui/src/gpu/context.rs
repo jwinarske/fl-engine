@@ -18,7 +18,7 @@ pub const COMPRESSION_FAMILIES: usize = 4;
 
 // `PixelFormat`'s indices that are named here.
 const R8G8B8A8_UNORM: usize = 4;
-const S8_UINT: usize = 11;
+pub(super) const S8_UINT: usize = 11;
 const D24_UNORM_S8_UINT: usize = 12;
 const D32_FLOAT_S8_UINT: usize = 13;
 const FIRST_COMPRESSED: usize = 14;

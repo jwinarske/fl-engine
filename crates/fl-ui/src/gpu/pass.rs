@@ -465,8 +465,11 @@ pub(super) unsafe fn texture(
 }
 
 /// Whether `texture` is one a shader reads through `sampler`, as `view`:
-/// a 2D texture as a `sampler2D`, a cube as a `samplerCube`. A cube read
-/// as a 2D image, or the reverse, is a view the device may not make.
+/// a 2D texture as a `sampler2D`, a cube as a `samplerCube`, each of floats,
+/// and a stencil texture (`s8UInt`, read as unsigned integers) as a
+/// `usampler2D`. A cube read as a 2D image, or the reverse, is a view the
+/// device may not make; integers read as floats, or the reverse, are
+/// undefined (#161).
 fn samples(device: &GpuDevice, texture: &Texture, sampler: Sampler, view: SamplerView) -> bool {
     use super::texture::Kind as TextureKind;
     let spec = &texture.spec;
@@ -475,10 +478,13 @@ fn samples(device: &GpuDevice, texture: &Texture, sampler: Sampler, view: Sample
         .formats
         .get(spec.format as usize)
         .is_some_and(|uses| uses.linear);
-    let kind = matches!(
-        (spec.kind, view),
-        (TextureKind::Texture2D, SamplerView::Texture2D) | (TextureKind::Cube, SamplerView::Cube)
-    );
+    let stencil = spec.format as usize == super::context::S8_UINT;
+    let kind = match (spec.kind, view) {
+        (TextureKind::Texture2D, SamplerView::Texture2D)
+        | (TextureKind::Cube, SamplerView::Cube) => !stencil,
+        (TextureKind::Texture2D, SamplerView::Stencil2D) => stencil,
+        _ => false,
+    };
     spec.shader_read
         && spec.samples == 1
         && kind
@@ -1189,7 +1195,10 @@ impl Recording {
                     let zeros = match binding.view {
                         SamplerView::Texture2D => super::ZERO_TEXTURE,
                         SamplerView::Cube => super::ZERO_CUBE,
-                        SamplerView::Other => return false,
+                        // No zeros of integers, which only a stencil
+                        // texture is read as: refused (#161), where they
+                        // were given float zeros, read as nothing defined.
+                        SamplerView::Stencil2D | SamplerView::Other => return false,
                     };
                     textures.push(TextureBinding {
                         binding: binding.binding,
@@ -2712,6 +2721,7 @@ mod tests {
         assert!(drawn);
         assert_eq!(pass.draws[0].textures[0].texture, ZERO_CUBE);
         assert!(!with(Sampled::Other, 16).0, "a kind with no zeros");
+        assert!(!with(Sampled::Stencil2D, 16).0, "no zeros of integers");
         assert!(with(Sampled::Texture2D, ZERO_UNIFORM_BYTES).0);
         assert!(
             !with(Sampled::Texture2D, ZERO_UNIFORM_BYTES + 16).0,
@@ -3479,6 +3489,44 @@ mod tests {
         assert!(
             !samples(&device, &color(1), nearest, SamplerView::Other),
             "an array"
+        );
+        // A stencil texture reads as unsigned integers: through a
+        // usampler2D, and nothing else through one (#161).
+        let stencil = Texture::of_spec(
+            5,
+            TextureSpec {
+                format: super::super::context::S8_UINT as u32,
+                shader_read: true,
+                ..texture_spec(RGBA)
+            },
+        );
+        let integers = SamplerView::Stencil2D;
+        assert!(samples(&device, &stencil, nearest, integers));
+        assert!(
+            !samples(&device, &stencil, nearest, flat),
+            "integers read as floats"
+        );
+        assert!(
+            !samples(&device, &color(1), nearest, integers),
+            "floats read as integers"
+        );
+        assert!(
+            !samples(&device, &stencil, linear, integers),
+            "integers are not filtered"
+        );
+        // A depth and stencil texture is sampled through its depth: floats.
+        let depth_read = Texture::of_spec(
+            6,
+            TextureSpec {
+                format: D32S8,
+                shader_read: true,
+                ..texture_spec(RGBA)
+            },
+        );
+        assert!(samples(&device, &depth_read, nearest, flat));
+        assert!(
+            !samples(&device, &depth_read, nearest, integers),
+            "its stencil is no view here"
         );
         let unfiltered = Texture::of_spec(
             3,
