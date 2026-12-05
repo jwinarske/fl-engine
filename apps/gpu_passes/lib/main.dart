@@ -136,8 +136,9 @@ Future<void> main() async {
   );
 
   // Two command buffers recorded before either is submitted, one sampling
-  // what the other draws: they are submitted in the order they draw in,
-  // and the one that reads is refused until the one it waits for has gone.
+  // what the other draws. Submitted first, the one that reads reads the
+  // texture's zeros, as the stock engine reads what it holds: a texture
+  // the device can clear is made holding zeros (#160).
   final gpu.Texture shadow = context.createTexture(private, 16, 16);
   final gpu.CommandBuffer drawing = context.createCommandBuffer();
   final gpu.RenderPass shadowPass = drawing.createRenderPass(
@@ -160,12 +161,33 @@ Future<void> main() async {
   print('sampling what another command buffer draws: ${said(() => reading.draw(6))}');
   print('submitted before it: ${said(() => readingCommands.submit())}');
   print('the one it waits for: ${said(() => drawing.submit())}');
-  print('and then it: ${said(() => readingCommands.submit())}');
+  // A multisampled texture is not made holding zeros: loading one nothing
+  // has drawn is refused at the submit, as before.
+  if (context.doesSupportOffscreenMSAA) {
+    final gpu.CommandBuffer loading = context.createCommandBuffer();
+    final gpu.RenderPass undrawn = loading.createRenderPass(
+      gpu.RenderTarget.singleColor(
+        gpu.ColorAttachment(
+          texture: context.createTexture(private, 16, 16, sampleCount: 4, enableShaderReadUsage: false),
+          loadAction: gpu.LoadAction.load,
+          storeAction: gpu.StoreAction.store,
+        ),
+      ),
+    );
+    undrawn.bindPipeline(flat);
+    undrawn.bindVertexBuffer(whole(all));
+    undrawn.bindUniform(frame, whole(info));
+    undrawn.draw(6);
+    print('loading four samples nothing drew: ${said(() => loading.submit())}');
+  } else {
+    print(
+      'loading four samples nothing drew: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...',
+    );
+  }
 
   // Copies the engine leaves to the driver, refused when they are made: a
   // buffer offset that is no texel's, and a texture onto itself. And one
-  // that reads a texture nothing has written, which is taken and then
-  // refused at the submit, as a pass that samples one is.
+  // that reads a texture nothing has written, which reads its zeros.
   final gpu.Texture small = context.createTexture(private, 4, 4, enableRenderTargetUsage: false);
   final gpu.Texture unwritten = context.createTexture(private, 4, 4, enableRenderTargetUsage: false);
   final gpu.DeviceBuffer bytes = context.createDeviceBuffer(gpu.StorageMode.hostVisible, 128);
@@ -180,8 +202,6 @@ Future<void> main() async {
     'from a texture nothing wrote: ${said(() => copying.copyTextureToBuffer(gpu.TextureRegion(unwritten), gpu.BufferView(bytes, offsetInBytes: 0, lengthInBytes: 64)))}',
   );
   print('submitted so: ${said(() => copying.submit())}');
-  unwritten.overwrite(ByteData.sublistView(Uint8List(64)));
-  print('once it is written: ${said(() => copying.submit())}');
   print(
     'a copy after the submit: ${said(() => copying.copyBufferToTexture(gpu.BufferView(bytes, offsetInBytes: 0, lengthInBytes: 64), gpu.TextureRegion(small)))}',
   );

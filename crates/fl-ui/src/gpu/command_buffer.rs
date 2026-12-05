@@ -587,6 +587,7 @@ mod tests {
                 render_target: false,
                 shader_read: true,
                 mip_levels: 1,
+                zeroed: false,
             },
         )
     }
