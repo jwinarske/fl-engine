@@ -139,8 +139,8 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         offscreen_msaa: caps.sample_counts.supports(4),
         // A texture of layers, sampled as a `sampler2DArray` (#121).
         texture_arrays: caps.gpu.texture_arrays,
-        // No sampler here asks for any.
-        max_sampler_anisotropy: 1,
+        // 0 where the device has no such feature: 1, which is none.
+        max_sampler_anisotropy: caps.gpu.max_sampler_anisotropy.max(1),
         buffer_budget: requested_budget()
             .unwrap_or_else(|| buffer_budget(caps.gpu.device_local_memory)),
         texture_budget: TEXTURE_BUDGET,
@@ -1145,6 +1145,7 @@ fn sampler(sampler: &fl_ui::gpu::Sampler) -> Option<device::SamplerDescriptor> {
     desc.mip_filter = device::MipFilter::from_index(sampler.mip_filter)?;
     desc.width_address_mode = device::SamplerAddressMode::from_index(sampler.width_address_mode)?;
     desc.height_address_mode = device::SamplerAddressMode::from_index(sampler.height_address_mode)?;
+    desc.max_anisotropy = sampler.max_anisotropy;
     Some(desc)
 }
 
@@ -1320,6 +1321,7 @@ mod tests {
                 mip_filter: 0,
                 width_address_mode: 0,
                 height_address_mode: 0,
+                max_anisotropy: 1,
             }),
             Some(device::SamplerDescriptor::default())
         );
