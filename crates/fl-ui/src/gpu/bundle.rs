@@ -164,19 +164,26 @@ pub struct Sampled {
 }
 
 /// What a shader samples a texture as: the image type of the variable at
-/// its set and binding.
+/// its set and binding (#161).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
-    /// A `sampler2D`.
+    /// A `sampler2D`: floats, which every format but `s8UInt` reads as (a
+    /// depth and stencil texture is sampled through its depth).
     Texture2D,
-    /// A `samplerCube`.
+    /// A `samplerCube`, of floats.
     Cube,
+    /// A `usampler2D`: unsigned integers, which only an `s8UInt` texture's
+    /// stencil reads as.
+    Stencil2D,
     /// Anything else, or no such variable: an array, a 3D or a multisampled
-    /// image, which no texture here is bound to.
+    /// image, a signed integer one, and a shadow sampler, which compares and
+    /// which no Flutter GPU sampler does. No texture here is bound to it.
     Other,
 }
 
 // SPIR-V opcodes, decorations and dimensions `views` reads.
+const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_FLOAT: u32 = 22;
 const OP_TYPE_IMAGE: u32 = 25;
 const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
 const OP_TYPE_POINTER: u32 = 32;
@@ -193,9 +200,10 @@ const DIM_CUBE: u32 = 3;
 ///
 /// impellerc declares each texture as one variable of a combined image and
 /// sampler, or of an image alone; either way its image type says the
-/// dimension, and whether it is an array or multisampled.
+/// dimension, whether it is an array or multisampled, what it reads as and
+/// whether it compares (a shadow sampler).
 fn views(spirv: &[u8]) -> Option<std::collections::HashMap<(u32, u32), View>> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     let words: Vec<u32> = spirv
         .chunks_exact(4)
         .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
@@ -204,6 +212,10 @@ fn views(spirv: &[u8]) -> Option<std::collections::HashMap<(u32, u32), View>> {
     // pointer's, through what it points at. A variable's, through its type,
     // is kept with it.
     let mut views: HashMap<u32, View> = HashMap::new();
+    // What an image's texels read as: 32-bit floats, or 32-bit unsigned
+    // integers, the only ones a texture here is read as.
+    let mut floats: HashSet<u32> = HashSet::new();
+    let mut unsigned: HashSet<u32> = HashSet::new();
     let mut sets: HashMap<u32, u32> = HashMap::new();
     let mut bindings: HashMap<u32, u32> = HashMap::new();
     let mut variables: Vec<(u32, View)> = Vec::new();
@@ -216,11 +228,23 @@ fn views(spirv: &[u8]) -> Option<std::collections::HashMap<(u32, u32), View>> {
         }
         let args = words.get(at + 1..at.checked_add(count)?)?;
         match (op, args) {
-            // Result, sampled type, dim, depth, arrayed, multisampled.
-            (OP_TYPE_IMAGE, [id, _, dim, _, arrayed, ms, ..]) => {
-                let view = match (*dim, *arrayed, *ms) {
-                    (DIM_2D, 0, 0) => View::Texture2D,
-                    (DIM_CUBE, 0, 0) => View::Cube,
+            // Result, width.
+            (OP_TYPE_FLOAT, [id, 32, ..]) => {
+                floats.insert(*id);
+            }
+            // Result, width, signedness.
+            (OP_TYPE_INT, [id, 32, 0]) => {
+                unsigned.insert(*id);
+            }
+            // Result, sampled type, dim, depth (1 compares), arrayed,
+            // multisampled, sampled (2 is a storage image, never one).
+            (OP_TYPE_IMAGE, [id, texel, dim, depth, arrayed, ms, sampled, ..]) => {
+                let float = floats.contains(texel) && *sampled != 2;
+                let unsigned = unsigned.contains(texel) && *sampled != 2;
+                let view = match (*dim, *arrayed, *ms, *depth == 1) {
+                    (DIM_2D, 0, 0, false) if float => View::Texture2D,
+                    (DIM_CUBE, 0, 0, false) if float => View::Cube,
+                    (DIM_2D, 0, 0, false) if unsigned => View::Stencil2D,
                     _ => View::Other,
                 };
                 views.insert(*id, view);
@@ -863,17 +887,106 @@ mod tests {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
+    /// What a 2D image reads as, and whether it compares, is part of its
+    /// view: floats are a `sampler2D`, unsigned integers a `usampler2D`,
+    /// and signed integers and a shadow sampler nothing a texture here is
+    /// bound to (#161).
+    #[test]
+    fn a_view_is_what_the_image_reads_as() {
+        // float 8, int 9 of `signed`, image 1 of `texel` and `depth`.
+        let of = |texel: u32, signed: u32, depth: u32| {
+            views(&module(&[
+                &[OP_DECORATE, 4, DECORATION_DESCRIPTOR_SET, 0],
+                &[OP_DECORATE, 4, DECORATION_BINDING, 7],
+                &[OP_TYPE_FLOAT, 8, 32],
+                &[OP_TYPE_INT, 9, 32, signed],
+                &[OP_TYPE_IMAGE, 1, texel, DIM_2D, depth, 0, 0, 1, 0],
+                &[OP_TYPE_SAMPLED_IMAGE, 2, 1],
+                &[OP_TYPE_POINTER, 3, 0, 2],
+                &[OP_VARIABLE, 3, 4, 0],
+            ]))
+            .unwrap()
+            .get(&(0, 7))
+            .copied()
+        };
+        assert_eq!(of(8, 0, 0), Some(View::Texture2D), "sampler2D");
+        assert_eq!(of(8, 0, 2), Some(View::Texture2D), "depth not said");
+        assert_eq!(of(9, 0, 0), Some(View::Stencil2D), "usampler2D");
+        assert_eq!(of(9, 1, 0), Some(View::Other), "isampler2D");
+        assert_eq!(of(8, 0, 1), Some(View::Other), "sampler2DShadow");
+        assert_eq!(of(9, 0, 1), Some(View::Other), "a shadow of integers");
+        assert_eq!(of(7, 0, 0), Some(View::Other), "a type it does not know");
+    }
+
+    /// Only 32-bit texels are read as a texture here; a cube compares or
+    /// reads integers as nothing a texture here is; and a storage image is
+    /// none to sample.
+    #[test]
+    fn a_view_is_of_32_bit_texels_and_sampled_images() {
+        // Types 8 and 9 as given, image 1 of `texel`, `dim`, `depth` and
+        // `sampled`.
+        let of = |types: [&[u32]; 2], texel: u32, dim: u32, depth: u32, sampled: u32| {
+            views(&module(&[
+                &[OP_DECORATE, 4, DECORATION_DESCRIPTOR_SET, 0],
+                &[OP_DECORATE, 4, DECORATION_BINDING, 7],
+                types[0],
+                types[1],
+                &[OP_TYPE_IMAGE, 1, texel, dim, depth, 0, 0, sampled, 0],
+                &[OP_TYPE_SAMPLED_IMAGE, 2, 1],
+                &[OP_TYPE_POINTER, 3, 0, 2],
+                &[OP_VARIABLE, 3, 4, 0],
+            ]))
+            .unwrap()
+            .get(&(0, 7))
+            .copied()
+        };
+        let thirty_two: [&[u32]; 2] = [&[OP_TYPE_FLOAT, 8, 32], &[OP_TYPE_INT, 9, 32, 0]];
+        let sixty_four: [&[u32]; 2] = [&[OP_TYPE_FLOAT, 8, 64], &[OP_TYPE_INT, 9, 64, 0]];
+        assert_eq!(of(thirty_two, 8, DIM_2D, 0, 1), Some(View::Texture2D));
+        assert_eq!(
+            of(sixty_four, 8, DIM_2D, 0, 1),
+            Some(View::Other),
+            "64-bit floats"
+        );
+        assert_eq!(
+            of(sixty_four, 9, DIM_2D, 0, 1),
+            Some(View::Other),
+            "64-bit integers"
+        );
+        assert_eq!(
+            of(thirty_two, 8, DIM_CUBE, 1, 1),
+            Some(View::Other),
+            "a shadow cube"
+        );
+        assert_eq!(
+            of(thirty_two, 9, DIM_CUBE, 0, 1),
+            Some(View::Other),
+            "a cube of integers"
+        );
+        assert_eq!(
+            of(thirty_two, 8, DIM_2D, 0, 2),
+            Some(View::Other),
+            "a storage image"
+        );
+        assert_eq!(
+            of(thirty_two, 9, DIM_2D, 0, 2),
+            Some(View::Other),
+            "a storage image"
+        );
+    }
+
     /// An image's view is its dimension, unless it is an array or
     /// multisampled; found through a sampled image and a pointer to the
     /// variable, at the set and binding it is decorated with.
     #[test]
     fn a_view_is_the_variable_s_image_type() {
-        // image (dim, arrayed, ms) 1, sampled image 2, pointer 3, variable 4
-        // at set 0 binding 7.
+        // float 9, image (dim, arrayed, ms) 1, sampled image 2, pointer 3,
+        // variable 4 at set 0 binding 7.
         let of = |dim: u32, arrayed: u32, ms: u32| {
             views(&module(&[
                 &[OP_DECORATE, 4, DECORATION_DESCRIPTOR_SET, 0],
                 &[OP_DECORATE, 4, DECORATION_BINDING, 7],
+                &[OP_TYPE_FLOAT, 9, 32],
                 &[OP_TYPE_IMAGE, 1, 9, dim, 0, arrayed, ms, 1, 0],
                 &[OP_TYPE_SAMPLED_IMAGE, 2, 1],
                 &[OP_TYPE_POINTER, 3, 0, 2],
