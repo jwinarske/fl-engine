@@ -1170,7 +1170,7 @@ sixteen-bit floats: 0.0 1.0 0.5 1.0, drawn 0 255 128 255
         "\
 an input left out: Exception: Vertex shader input 'color' has no VertexAttribute in the VertexL...
 no vertex buffer: Exception: Failed to append draw
-no uniform: Exception: Failed to append draw
+no uniform: done
 seven vertices of six: Exception: Failed to append draw
 a uniform off the alignment: Exception: Failed to bind uniform
 a texture the pass draws into: Exception: Failed to append draw

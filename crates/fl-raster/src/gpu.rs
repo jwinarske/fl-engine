@@ -14,7 +14,8 @@ use emblema::vulkan::VulkanContext;
 use emblema::Context;
 use fl_ui::gpu::{
     Command, FormatUses, GpuCopy, GpuDevice, PipelineSpec, Region, Scalar, Step, TextureKind,
-    TextureSpec, TextureStorage, COMPRESSION_FAMILIES, PIXEL_FORMATS,
+    TextureSpec, TextureStorage, COMPRESSION_FAMILIES, PIXEL_FORMATS, ZERO_CUBE, ZERO_TEXTURE,
+    ZERO_UNIFORMS, ZERO_UNIFORM_BYTES,
 };
 
 /// The name of the entry point in a module `impellerc` makes, whatever the
@@ -143,11 +144,81 @@ struct Unfinished {
     fills: Vec<u64>,
 }
 
+/// What a draw is given for a uniform block or a texture nothing is bound
+/// to (#158): zeros, made once for the device and none of the
+/// application's.
+struct Zeros {
+    uniforms: Buffer,
+    texture: Texture,
+    cube: Texture,
+}
+
+impl Zeros {
+    fn make(vulkan: &mut VulkanContext) -> Result<Self, String> {
+        let mut uniforms = vulkan
+            .gpu_create_buffer(StorageMode::HostVisible, u64::from(ZERO_UNIFORM_BYTES))
+            .map_err(|e| format!("zeros for unbound uniforms: {e}"))?;
+        let bytes = vec![0u8; ZERO_UNIFORM_BYTES as usize];
+        if let Err(e) = vulkan.gpu_write_buffer(&mut uniforms, 0, &bytes) {
+            vulkan.gpu_destroy_buffer(uniforms);
+            return Err(format!("zeros for unbound uniforms: {e}"));
+        }
+        let texture = match Self::texture(vulkan, TextureType::Texture2D, 1) {
+            Ok(texture) => texture,
+            Err(e) => {
+                vulkan.gpu_destroy_buffer(uniforms);
+                return Err(e);
+            }
+        };
+        let cube = match Self::texture(vulkan, TextureType::Cube, 6) {
+            Ok(cube) => cube,
+            Err(e) => {
+                vulkan.gpu_destroy_buffer(uniforms);
+                vulkan.gpu_destroy_texture(texture);
+                return Err(e);
+            }
+        };
+        Ok(Self {
+            uniforms,
+            texture,
+            cube,
+        })
+    }
+
+    /// A 1x1 texture of zeros, each of its `slices` written.
+    fn texture(
+        vulkan: &mut VulkanContext,
+        ty: TextureType,
+        slices: u32,
+    ) -> Result<Texture, String> {
+        let mut desc = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 1, 1);
+        desc.ty = ty;
+        let texture = vulkan
+            .gpu_create_texture(&desc)
+            .map_err(|e| format!("zeros for an unbound texture: {e}"))?;
+        for slice in 0..slices {
+            if let Err(e) = vulkan.gpu_write_texture(&texture, 0, slice, &[0; 4]) {
+                vulkan.gpu_destroy_texture(texture);
+                return Err(format!("zeros for an unbound texture: {e}"));
+            }
+        }
+        Ok(texture)
+    }
+
+    fn destroy(self, vulkan: &mut VulkanContext) {
+        vulkan.gpu_destroy_buffer(self.uniforms);
+        vulkan.gpu_destroy_texture(self.texture);
+        vulkan.gpu_destroy_texture(self.cube);
+    }
+}
+
 /// What Flutter GPU has made on the device, by the ids the UI thread gave.
 #[derive(Default)]
 pub(crate) struct Resources {
     buffers: HashMap<u64, Buffer>,
     textures: HashMap<u64, Texture>,
+    /// For what a draw leaves unbound, once a submission has needed it.
+    zeros: Option<Zeros>,
     pipelines: HashMap<u64, Made>,
     /// Submissions the device has not been seen to finish, oldest first.
     unfinished: VecDeque<Unfinished>,
@@ -393,6 +464,9 @@ impl Resources {
             }
         }
         if !steps.is_empty() {
+            if self.zeros.is_none() && binds_zeros(steps) {
+                self.zeros = Some(Zeros::make(vulkan)?);
+            }
             let mut encoder = vulkan
                 .gpu_begin()
                 .map_err(|e| format!("a submission: {e}"))?;
@@ -461,6 +535,18 @@ impl Resources {
             self.buffers
                 .get(&id)
                 .ok_or("a draw: a buffer the device did not make")
+        };
+        // A draw's own bindings, and only those, may be the zeros kept for
+        // what it leaves unbound: never an attachment or a vertex buffer.
+        let zeros = self.zeros.as_ref();
+        let sampled = |id: u64| match (id, zeros) {
+            (ZERO_TEXTURE, Some(zeros)) => Ok(&zeros.texture),
+            (ZERO_CUBE, Some(zeros)) => Ok(&zeros.cube),
+            _ => texture(id),
+        };
+        let uniform = |id: u64| match (id, zeros) {
+            (ZERO_UNIFORMS, Some(zeros)) => Ok(&zeros.uniforms),
+            _ => buffer(id),
         };
         let load =
             |index| device::LoadAction::from_index(index).ok_or_else(|| none("a load action"));
@@ -551,7 +637,7 @@ impl Resources {
                 for bound in &draw.uniforms {
                     uniforms.push(device::UniformBinding {
                         binding: bound.binding,
-                        buffer: buffer(bound.buffer)?,
+                        buffer: uniform(bound.buffer)?,
                         offset: bound.offset,
                         length: bound.length,
                     });
@@ -560,7 +646,7 @@ impl Resources {
                 for bound in &draw.textures {
                     textures.push(device::TextureBinding {
                         binding: bound.binding,
-                        texture: texture(bound.texture)?,
+                        texture: sampled(bound.texture)?,
                         sampler: sampler(&bound.sampler).ok_or_else(|| none("a sampler"))?,
                     });
                 }
@@ -904,7 +990,24 @@ impl Resources {
         for (_, texture) in self.textures.drain() {
             vulkan.gpu_destroy_texture(texture);
         }
+        if let Some(zeros) = self.zeros.take() {
+            zeros.destroy(vulkan);
+        }
     }
+}
+
+/// Whether a draw of `steps` is given zeros for something left unbound.
+fn binds_zeros(steps: &[Step]) -> bool {
+    steps.iter().any(|step| match step {
+        Step::Pass(pass) => pass.draws.iter().any(|draw| {
+            draw.uniforms.iter().any(|u| u.buffer == ZERO_UNIFORMS)
+                || draw
+                    .textures
+                    .iter()
+                    .any(|t| t.texture == ZERO_TEXTURE || t.texture == ZERO_CUBE)
+        }),
+        Step::Copy(_) => false,
+    })
 }
 
 /// A program goes before the shaders it is made of.

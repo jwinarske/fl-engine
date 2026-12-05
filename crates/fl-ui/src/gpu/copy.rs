@@ -462,8 +462,9 @@ mod tests {
         );
         assert!(buffer_to_texture(&buffer, 0, 256, &cube, (0, 0, 8, 8), 0, 5).is_ok());
         assert!(buffer_to_texture(&buffer, 0, 256, &cube, (0, 0, 8, 8), 0, 6).is_err());
-        // What the device could not make is not copied.
-        let lost = texture(10, RGBA, 8, 8, 1);
+        // What the device could not make is not copied. An id no other
+        // test uses: what it says of the id, every test running hears.
+        let lost = texture(990, RGBA, 8, 8, 1);
         crate::gpu::new_failed_for_test(lost.id);
         assert!(texture_to_buffer(&lost, (0, 0, 8, 8), &buffer, 0).is_err());
 
