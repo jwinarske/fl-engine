@@ -1087,7 +1087,9 @@ after, a shader not asked for before: true
 /// layouts that are none are refused in the engine's words, a shader is
 /// clean once a pipeline is made of it, uniforms, textures, indices and a
 /// binding set are bound and drawn with, a buffer read once an instance is
-/// drawn twice, and a command buffer is submitted once.
+/// drawn twice, a depth attachment is taken at its texture's second level
+/// and refused at a level it has not, and a command buffer is submitted
+/// once.
 ///
 /// Then what the stock engine is not asked. Its test runner does not survive
 /// a completion callback, so that the callback is told the device finished

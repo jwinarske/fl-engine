@@ -88,6 +88,9 @@ pub struct ColorTarget {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DepthTarget {
     pub texture: u64,
+    /// The texture's mip level and slice the pass draws into.
+    pub level: u32,
+    pub slice: u32,
     pub depth_load: u32,
     pub depth_store: u32,
     /// From zero to one.
@@ -540,10 +543,14 @@ pub(super) struct Commands {
     /// How many of its passes have begun and copies been made: the next
     /// one's place in it.
     passes: AtomicUsize,
-    /// What its passes that have begun draw into and its copies write,
-    /// each with the place of the first that does: to a pass or a copy
-    /// after that one, it holds something.
-    drawn: Mutex<HashMap<u64, usize>>,
+    /// What its passes that have begun store and its copies write, by
+    /// texture, level and slice, each with the place of the first that
+    /// does: to a pass or a copy after that one, it holds something.
+    drawn: Mutex<HashMap<Subresource, usize>>,
+    /// Each texture its passes draw into, however they store, and its
+    /// copies write, with the place of the first: to a later pass it
+    /// holds something to sample.
+    touched: Mutex<HashMap<u64, usize>>,
     /// The draws recorded and not submitted, in every command buffer, and
     /// the most there may be. The process's own, but for a test's.
     unsubmitted: &'static AtomicUsize,
@@ -564,6 +571,7 @@ impl Commands {
             draws: AtomicUsize::new(draws),
             passes: AtomicUsize::new(0),
             drawn: Mutex::new(HashMap::new()),
+            touched: Mutex::new(HashMap::new()),
             unsubmitted,
             most_unsubmitted,
         })
@@ -579,21 +587,36 @@ impl Commands {
         self.passes.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Whether a pass or a copy before `place` writes the texture `id`.
-    pub(super) fn written_before(&self, id: u64, place: usize) -> bool {
+    /// Whether a pass or a copy before `place` writes `what`.
+    pub(super) fn written_before(&self, what: Subresource, place: usize) -> bool {
         self.drawn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&what)
+            .is_some_and(|by| *by < place)
+    }
+
+    /// Whether a pass before `place` draws into the texture `id`, or a
+    /// copy writes it: what sampling it needs.
+    fn touched_before(&self, id: u64, place: usize) -> bool {
+        self.touched
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .is_some_and(|by| *by < place)
     }
 
-    /// The pass or copy at `place` writes the texture `id`.
-    pub(super) fn writes(&self, id: u64, place: usize) {
+    /// The copy at `place` writes `what`.
+    pub(super) fn writes(&self, what: Subresource, place: usize) {
         self.drawn
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(id)
+            .entry(what)
+            .or_insert(place);
+        self.touched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(what.0)
             .or_insert(place);
     }
 
@@ -634,7 +657,7 @@ pub(super) struct Recording {
     place: usize,
     /// Textures it loads or samples that were not seen to hold anything
     /// when it did: each must by the time it is submitted.
-    unshown: Vec<Arc<Texture>>,
+    unshown: Vec<Unshown>,
     state: Arc<DrawState>,
     pipeline: Option<Arc<Pipeline>>,
     vertex: [Option<View>; VERTEX_BUFFER_SLOTS],
@@ -797,6 +820,7 @@ impl Recording {
     #[allow(clippy::too_many_arguments)]
     fn set_depth_stencil(
         &mut self,
+        device: &GpuDevice,
         depth_load: i64,
         depth_store: i64,
         depth_clear: f32,
@@ -825,13 +849,14 @@ impl Recording {
                     .to_owned(),
             );
         }
-        if (level, slice) != (0, 0) {
+        let (Some(level), Some(slice)) = (
+            u32::try_from(level).ok().filter(|l| *l < spec.mip_levels),
+            u32::try_from(slice).ok().filter(|s| *s < spec.slices()),
+        ) else {
             return Err(
-                "DepthStencilAttachment mipLevel and slice must be 0: a pass here draws into a \
-                 depth texture's base."
-                    .to_owned(),
+                "DepthStencilAttachment mipLevel or slice is not one its texture has.".to_owned(),
             );
-        }
+        };
         let action = |index: i64, count: u32| u32::try_from(index).ok().filter(|i| *i < count);
         let (Some(depth_load), Some(stencil_load), Some(depth_store), Some(stencil_store)) = (
             action(depth_load, counts::LOAD_ACTION),
@@ -842,10 +867,18 @@ impl Recording {
             return Err("DepthStencilAttachment load or store action is not one.".to_owned());
         };
         let transient = spec.storage == Storage::DeviceTransient;
-        if transient && (depth_load == LOAD || stencil_load == LOAD) {
+        let loads = depth_load == LOAD || stencil_load == LOAD;
+        if transient && loads {
             return Err(
                 "DepthStencilAttachment load actions must not be load when the texture has a \
                  storage mode of deviceTransient"
+                    .to_owned(),
+            );
+        }
+        if loads && (level, slice) != (0, 0) && !device.subresource_load {
+            return Err(
+                "DepthStencilAttachment load actions must not be load for a mipLevel or slice \
+                 other than 0 on this device, whose driver loads the texture's base instead."
                     .to_owned(),
             );
         }
@@ -867,6 +900,8 @@ impl Recording {
         self.keep(texture.id, texture);
         self.depth = Some(DepthTarget {
             texture: texture.id,
+            level,
+            slice,
             depth_load,
             depth_store,
             depth_clear: depth_clear.clamp(0.0, 1.0),
@@ -898,7 +933,7 @@ impl Recording {
         };
         let mut shape: Option<((u32, u32), u32)> = None;
         let colors = self.colors.iter().map(|c| (c.texture, c.level));
-        let depth = self.depth.iter().map(|d| (d.texture, 0));
+        let depth = self.depth.iter().map(|d| (d.texture, d.level));
         for (id, level) in colors.chain(depth) {
             let Some(texture) = texture(id) else {
                 return Err("Failed to begin RenderPass".to_owned());
@@ -930,29 +965,42 @@ impl Recording {
             .colors
             .iter()
             .filter(|c| c.load == LOAD)
-            .map(|c| c.texture)
+            .map(|c| (c.texture, c.level, c.slice))
             .chain(
                 self.depth
                     .iter()
                     .filter(|d| d.depth_load == LOAD || d.stencil_load == LOAD)
-                    .map(|d| d.texture),
+                    .map(|d| (d.texture, d.level, d.slice)),
             );
         let mut unshown = Vec::new();
-        for id in loaded {
-            let holds =
-                drawn.contains_key(&id) || texture(id).is_some_and(Texture::holds_something);
+        for (id, level, slice) in loaded {
+            let holds = drawn.contains_key(&(id, level, slice))
+                || texture(id).is_some_and(|t| t.holds(level, slice));
             if !holds {
-                unshown.extend(self.kept.get(&id).and_then(as_texture));
+                unshown.extend(
+                    self.kept
+                        .get(&id)
+                        .and_then(as_texture)
+                        .map(|texture| Unshown {
+                            texture,
+                            at: Some((level, slice)),
+                        }),
+                );
             }
         }
-        // From here each holds what this pass leaves in it, to a later pass
-        // of the same command buffer. To everything else it does when the
+        // From here what it stores holds something, to a later pass of
+        // the same command buffer. To everything else it does when the
         // command buffer is submitted ([`now_drawn`]), and not before: one
         // that is never submitted draws nothing.
-        for id in attachments(&self.colors, self.depth.as_ref()) {
-            drawn.entry(id).or_insert(place);
+        for what in stored(&self.colors, self.depth.as_ref()) {
+            drawn.entry(what).or_insert(place);
         }
         drop(drawn);
+        let mut touched = commands.touched.lock().unwrap_or_else(|e| e.into_inner());
+        for id in attachments(&self.colors, self.depth.as_ref()) {
+            touched.entry(id).or_insert(place);
+        }
+        drop(touched);
         self.unshown.extend(unshown);
         // An entry for each color attachment, from here on: the device is
         // sent every one, and fills in none of its own.
@@ -1122,7 +1170,7 @@ impl Recording {
         };
 
         let (mut uniforms, mut textures) = (Vec::new(), Vec::new());
-        let mut unshown: Vec<Arc<Texture>> = Vec::new();
+        let mut unshown: Vec<Unshown> = Vec::new();
         for binding in &spec.bindings {
             // A binding both shaders read is bound through either.
             let slots = [
@@ -1147,18 +1195,17 @@ impl Recording {
                 }
                 // It must hold something by the time this is drawn: it
                 // does, or an earlier pass of this command buffer draws
-                // into it, or it is asked of again at the submit.
+                // into it however it stores, or it is asked of again at the
+                // submit. Sampled, emblema asks no more of it than that.
                 let holds = bound.texture.holds_something()
                     || self.commands.as_ref().is_some_and(|commands| {
-                        commands
-                            .drawn
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&bound.texture.id)
-                            .is_some_and(|by| *by < self.place)
+                        commands.touched_before(bound.texture.id, self.place)
                     });
                 if !holds {
-                    unshown.push(Arc::clone(&bound.texture));
+                    unshown.push(Unshown {
+                        texture: Arc::clone(&bound.texture),
+                        at: None,
+                    });
                 }
                 textures.push(TextureBinding {
                     binding: binding.binding,
@@ -1261,9 +1308,13 @@ impl Recording {
             );
             return false;
         }
-        for texture in unshown {
-            if !self.unshown.iter().any(|t| t.id == texture.id) {
-                self.unshown.push(texture);
+        for one in unshown {
+            let known = self
+                .unshown
+                .iter()
+                .any(|u| u.texture.id == one.texture.id && u.at == one.at);
+            if !known {
+                self.unshown.push(one);
             }
         }
         self.kept
@@ -1315,7 +1366,10 @@ impl Recording {
     /// still: asked when its command buffer is submitted, by when whatever
     /// was to draw into it has been submitted or will not be in time.
     pub(super) fn unshown(&self) -> bool {
-        self.unshown.iter().any(|t| !t.holds_something())
+        self.unshown.iter().any(|u| match u.at {
+            Some((level, slice)) => !u.texture.holds(level, slice),
+            None => !u.texture.holds_something(),
+        })
     }
 
     /// Whether the pass was begun, and so is one to send.
@@ -1338,7 +1392,44 @@ fn as_texture(kept: &Arc<dyn Any + Send + Sync>) -> Option<Arc<Texture>> {
     Arc::clone(kept).downcast::<Texture>().ok()
 }
 
-/// What a pass draws into, resolve textures among them.
+/// A texture's level and slice: what is written, and what a load or a
+/// copy needs to have been.
+pub(super) type Subresource = (u64, u32, u32);
+
+/// A texture a pass loads or samples that was not seen to hold anything:
+/// at a level and slice for a load, at any for sampling.
+struct Unshown {
+    texture: Arc<Texture>,
+    at: Option<(u32, u32)>,
+}
+
+/// What a pass leaves something in, as emblema counts it: an attachment
+/// that is stored, at its level and slice; a resolve texture, at its base,
+/// where its attachment resolves; and the depth and stencil attachment, if
+/// either is stored. One stored as don't-care holds nothing after.
+fn stored<'a>(
+    colors: &'a [ColorTarget],
+    depth: Option<&'a DepthTarget>,
+) -> impl Iterator<Item = Subresource> + 'a {
+    colors
+        .iter()
+        .flat_map(|c| {
+            let stores = matches!(c.store, STORE | STORE_AND_MULTISAMPLE_RESOLVE);
+            let resolves = matches!(c.store, MULTISAMPLE_RESOLVE | STORE_AND_MULTISAMPLE_RESOLVE);
+            [
+                stores.then_some((c.texture, c.level, c.slice)),
+                c.resolve.filter(|_| resolves).map(|r| (r, 0, 0)),
+            ]
+        })
+        .flatten()
+        .chain(depth.and_then(|d| {
+            (d.depth_store == STORE || d.stencil_store == STORE)
+                .then_some((d.texture, d.level, d.slice))
+        }))
+}
+
+/// What a pass draws into, resolve textures among them, however it
+/// stores.
 fn attachments<'a>(
     colors: &'a [ColorTarget],
     depth: Option<&'a DepthTarget>,
@@ -1350,29 +1441,50 @@ fn attachments<'a>(
         .chain(depth.map(|d| d.texture))
 }
 
-/// What `steps` draw into and copy into, by id.
-pub(super) fn drawn_by(steps: &[Step]) -> std::collections::HashSet<u64> {
-    let mut drawn = std::collections::HashSet::new();
+/// What steps leave something in: each level and slice they store or copy
+/// into, and each texture they draw or copy into at all.
+#[derive(Debug, Default)]
+pub(super) struct Drawn {
+    stored: std::collections::HashSet<Subresource>,
+    touched: std::collections::HashSet<u64>,
+}
+
+/// What `steps` store into, draw into and copy into.
+pub(super) fn drawn_by(steps: &[Step]) -> Drawn {
+    let mut drawn = Drawn::default();
     for step in steps {
         match step {
             Step::Pass(pass) => {
-                drawn.extend(attachments(&pass.colors, pass.depth_stencil.as_ref()));
+                let depth = pass.depth_stencil.as_ref();
+                drawn.stored.extend(stored(&pass.colors, depth));
+                drawn.touched.extend(attachments(&pass.colors, depth));
             }
-            Step::Copy(copy) => drawn.extend(copy.writes()),
+            Step::Copy(copy) => {
+                drawn.stored.extend(copy.writes());
+                drawn.touched.extend(copy.writes().map(|w| w.0));
+            }
         }
     }
     drawn
 }
 
-/// Says each texture in `drawn` holds something from now: for passes that
-/// have been sent to be drawn. `kept` is what they name.
-pub(super) fn now_drawn(
-    drawn: &std::collections::HashSet<u64>,
-    kept: &[Arc<dyn Any + Send + Sync>],
-) {
+/// Says what `drawn` names holds something from now: for passes and
+/// copies that have been sent to be carried out. `kept` is what they name.
+pub(super) fn now_drawn(drawn: &Drawn, kept: &[Arc<dyn Any + Send + Sync>]) {
+    // `kept` names a texture once for each pass and copy: each once here.
+    let mut seen = std::collections::HashSet::new();
     for texture in kept.iter().filter_map(|k| k.downcast_ref::<Texture>()) {
-        if drawn.contains(&texture.id) {
-            texture.now_holds_something();
+        if !drawn.touched.contains(&texture.id) || !seen.insert(texture.id) {
+            continue;
+        }
+        texture.now_touched();
+        // At most its 16 levels of 6 slices, each looked up.
+        for level in 0..texture.spec.mip_levels {
+            for slice in 0..texture.spec.slices() {
+                if drawn.stored.contains(&(texture.id, level, slice)) {
+                    texture.now_holds(level, slice);
+                }
+            }
         }
     }
 }
@@ -1519,8 +1631,12 @@ pub extern "C" fn InternalFlutterGpu_RenderPass_SetDepthStencilAttachment(
                 "DepthStencilAttachment: not a texture.".to_owned()
             )));
         };
+        let Ok(device) = super::device() else {
+            return answer(None);
+        };
         answer(with(pass, |recording| {
             recording.set_depth_stencil(
+                &device,
                 i64::from(depth_load_action),
                 i64::from(depth_store_action),
                 depth_clear_value,
@@ -2722,6 +2838,226 @@ mod tests {
         assert_eq!(pass.draws.len(), 2);
     }
 
+    /// What a pass leaves something in, as emblema counts it: a color
+    /// attachment it stores, at its level and slice; a resolve texture at
+    /// its base where its attachment resolves, the multisampled one not
+    /// unless it is stored too; a depth and stencil attachment if either
+    /// is stored; nothing stored as don't-care.
+    #[test]
+    fn what_a_pass_stores_is_what_it_leaves() {
+        let target = |store, resolve| ColorTarget {
+            texture: 1,
+            resolve,
+            level: 2,
+            slice: 3,
+            load: 0,
+            store,
+            clear: [0.0; 4],
+        };
+        let depth = |depth_store, stencil_store| DepthTarget {
+            texture: 9,
+            level: 1,
+            slice: 0,
+            depth_load: 0,
+            depth_store,
+            depth_clear: 1.0,
+            stencil_load: 0,
+            stencil_store,
+            stencil_clear: 0,
+        };
+        let of = |colors: &[ColorTarget], d: Option<DepthTarget>| -> Vec<Subresource> {
+            stored(colors, d.as_ref()).collect()
+        };
+        assert_eq!(of(&[target(STORE, None)], None), [(1, 2, 3)]);
+        assert_eq!(of(&[target(DONT_CARE, None)], None), []);
+        assert_eq!(
+            of(&[target(MULTISAMPLE_RESOLVE, Some(5))], None),
+            [(5, 0, 0)]
+        );
+        assert_eq!(
+            of(&[target(STORE_AND_MULTISAMPLE_RESOLVE, Some(5))], None),
+            [(1, 2, 3), (5, 0, 0)]
+        );
+        assert_eq!(
+            of(&[], Some(depth(DONT_CARE, STORE))),
+            [(9, 1, 0)],
+            "stencil alone"
+        );
+        assert_eq!(of(&[], Some(depth(DONT_CARE, DONT_CARE))), []);
+
+        // Sent to be drawn: each stored level and slice holds something,
+        // and everything drawn into may be sampled, however it was stored.
+        let leveled = Texture::of_spec(
+            20,
+            TextureSpec {
+                mip_levels: 2,
+                ..texture_spec(RGBA)
+            },
+        );
+        let dropped = color(26);
+        let pass = |colors: Vec<ColorTarget>| {
+            Step::Pass(Pass {
+                colors,
+                depth_stencil: None,
+                draws: Vec::new(),
+            })
+        };
+        let drawn = drawn_by(&[
+            pass(vec![ColorTarget {
+                texture: leveled.id,
+                level: 1,
+                slice: 0,
+                ..target(STORE, None)
+            }]),
+            pass(vec![ColorTarget {
+                texture: dropped.id,
+                level: 0,
+                slice: 0,
+                ..target(DONT_CARE, None)
+            }]),
+        ]);
+        let kept: Vec<Arc<dyn Any + Send + Sync>> = vec![leveled.clone(), dropped.clone()];
+        now_drawn(&drawn, &kept);
+        assert!(
+            leveled.holds(1, 0) && !leveled.holds(0, 0),
+            "its level 1 alone"
+        );
+        assert!(leveled.holds_something());
+        assert!(!dropped.holds(0, 0), "stored as don't-care");
+        assert!(dropped.holds_something(), "but drawn into, so sampled");
+    }
+
+    /// What a pass leaves something in, to a later pass of its command
+    /// buffer: an attachment it stores, and not one stored as don't-care.
+    #[test]
+    fn a_pass_leaves_something_only_where_it_stores() {
+        let commands = Commands::with_room_for(4);
+        let target = color(8);
+        let pass_into = |store: u32| {
+            let mut pass = Recording::default();
+            pass.set_color(&device(), 0, 2, store as i64, [0.0; 4], &target, None, 0, 0)
+                .unwrap();
+            pass.begin(Arc::clone(&commands)).unwrap();
+            pass
+        };
+        // Loads, and stores nothing itself: what it finds is the earlier
+        // passes'.
+        let loads = || {
+            let mut pass = Recording::default();
+            pass.set_color(
+                &device(),
+                0,
+                LOAD as i64,
+                DONT_CARE as i64,
+                [0.0; 4],
+                &target,
+                None,
+                0,
+                0,
+            )
+            .unwrap();
+            pass.begin(Arc::clone(&commands)).unwrap();
+            pass
+        };
+        let _dropped = pass_into(DONT_CARE);
+        assert!(loads().unshown(), "stored as don't-care");
+        let _kept = pass_into(STORE);
+        assert!(!loads().unshown(), "stored");
+    }
+
+    /// A texture a pass of the same command buffer drew into before may be
+    /// sampled, however that pass stored: emblema asks no more of it.
+    #[test]
+    fn what_an_earlier_pass_drew_into_may_be_sampled() {
+        let commands = Commands::with_room_for(4);
+        let mut drawing = Recording::default();
+        drawing
+            .set_color(
+                &device(),
+                0,
+                2,
+                DONT_CARE as i64,
+                [0.0; 4],
+                &color(30),
+                None,
+                0,
+                0,
+            )
+            .unwrap();
+        drawing.begin(Arc::clone(&commands)).unwrap();
+        assert!(commands.touched_before(T + 30, drawing.place + 1));
+        assert!(!commands.written_before((T + 30, 0, 0), drawing.place + 1));
+    }
+
+    /// A depth and stencil attachment at a mip level or slice its texture
+    /// has: the pass is that level's size; one it has not is refused, and
+    /// a load there where the device loads the texture's base instead.
+    #[test]
+    fn a_depth_attachment_is_at_a_level_and_slice() {
+        let leveled = Texture::of_spec(
+            5,
+            TextureSpec {
+                mip_levels: 2,
+                ..texture_spec(D32S8)
+            },
+        );
+        // Level 0 written, and not level 1.
+        leveled.now_holds(0, 0);
+        let small = Texture::of_spec(
+            6,
+            TextureSpec {
+                width: 32,
+                height: 16,
+                ..texture_spec(RGBA)
+            },
+        );
+        let mut pass = Recording::default();
+        pass.set_color(&device(), 0, 2, 1, [0.0; 4], &small, None, 0, 0)
+            .unwrap();
+        pass.set_depth_stencil(&device(), 2, 0, 1.0, 2, 0, 0, &leveled, 1, 0)
+            .unwrap();
+        pass.begin(Commands::with_room_for(1)).unwrap();
+        assert_eq!(pass.shape, Some(((32, 16), 1)), "level 1 of 64 by 32");
+        assert_eq!(pass.depth.map(|d| (d.level, d.slice)), Some((1, 0)));
+
+        // A level it has not, and a slice.
+        let mut pass = Recording::default();
+        assert!(pass
+            .set_depth_stencil(&device(), 2, 0, 1.0, 2, 0, 0, &leveled, 2, 0)
+            .is_err());
+        assert!(pass
+            .set_depth_stencil(&device(), 2, 0, 1.0, 2, 0, 0, &leveled, 0, 1)
+            .is_err());
+
+        // Loaded at level 1: on a device that loads its base instead, no.
+        let firsts_only = GpuDevice {
+            subresource_load: false,
+            ..device()
+        };
+        let mut pass = Recording::default();
+        assert!(pass
+            .set_depth_stencil(&firsts_only, LOAD as i64, 0, 1.0, 2, 0, 0, &leveled, 1, 0)
+            .is_err());
+        // Taken, and asked of again at the submit: level 1 holds nothing
+        // though level 0 does.
+        pass.set_color(&device(), 0, 2, 1, [0.0; 4], &small, None, 0, 0)
+            .unwrap();
+        pass.set_depth_stencil(&device(), LOAD as i64, 0, 1.0, 2, 0, 0, &leveled, 1, 0)
+            .unwrap();
+        pass.begin(Commands::with_room_for(1)).unwrap();
+        assert!(pass.unshown(), "level 1 holds nothing yet");
+        leveled.now_holds(1, 0);
+        assert!(!pass.unshown(), "once it does");
+
+        // Level 1 beside a color attachment of level 0's size: two sizes.
+        let mut pass = Recording::default();
+        pass.set_color(&device(), 0, 2, 1, [0.0; 4], &color(7), None, 0, 0)
+            .unwrap();
+        pass.set_depth_stencil(&device(), 2, 0, 1.0, 2, 0, 0, &leveled, 1, 0)
+            .unwrap();
+        assert!(pass.begin(Commands::with_room_for(1)).is_err());
+    }
+
     /// Attachments that make a pass, and each way they do not.
     #[test]
     fn a_pass_is_its_attachments() {
@@ -2740,7 +3076,7 @@ mod tests {
             0,
         )
         .unwrap();
-        pass.set_depth_stencil(2, 0, 4.0, 2, 0, 0x1ff, &depth(2), 0, 0)
+        pass.set_depth_stencil(&device(), 2, 0, 4.0, 2, 0, 0x1ff, &depth(2), 0, 0)
             .unwrap();
         pass.begin(budget()).unwrap();
         assert_eq!(pass.shape, Some(((64, 32), 1)));
@@ -2831,16 +3167,16 @@ mod tests {
         pass.set_color(&device(), 0, LOAD as i64, 1, [0.0; 4], &held, None, 1, 0)
             .unwrap();
         refused_color("a color texture as depth", &|p| {
-            p.set_depth_stencil(2, 0, 1.0, 2, 0, 0, &color(3), 0, 0)
+            p.set_depth_stencil(&device(), 2, 0, 1.0, 2, 0, 0, &color(3), 0, 0)
         });
-        refused_color("a depth level", &|p| {
-            p.set_depth_stencil(2, 0, 1.0, 2, 0, 0, &depth(3), 1, 0)
+        refused_color("a depth level its texture has not", &|p| {
+            p.set_depth_stencil(&device(), 2, 0, 1.0, 2, 0, 0, &depth(3), 1, 0)
         });
         refused_color("a depth clear that is not a number", &|p| {
-            p.set_depth_stencil(2, 0, f32::NAN, 2, 0, 0, &depth(3), 0, 0)
+            p.set_depth_stencil(&device(), 2, 0, f32::NAN, 2, 0, 0, &depth(3), 0, 0)
         });
         refused_color("depth resolved", &|p| {
-            p.set_depth_stencil(2, 2, 1.0, 2, 0, 0, &depth(3), 0, 0)
+            p.set_depth_stencil(&device(), 2, 2, 1.0, 2, 0, 0, &depth(3), 0, 0)
         });
         refused_color("two sizes", &|p| {
             let small = Texture::of_spec(
@@ -2931,7 +3267,7 @@ mod tests {
                 ..texture_spec(D32S8)
             },
         );
-        pass.set_depth_stencil(2, 1, 1.0, 2, 1, 0, &transient_depth, 0, 0)
+        pass.set_depth_stencil(&device(), 2, 1, 1.0, 2, 1, 0, &transient_depth, 0, 0)
             .unwrap();
         let target = pass.depth.unwrap();
         assert_eq!(
@@ -2960,7 +3296,7 @@ mod tests {
         // One sample count for the whole pass.
         pass.set_color(&device(), 0, 2, 2, [0.0; 4], &msaa, Some(&color(2)), 0, 0)
             .unwrap();
-        pass.set_depth_stencil(2, 0, 1.0, 2, 0, 0, &depth(4), 0, 0)
+        pass.set_depth_stencil(&device(), 2, 0, 1.0, 2, 0, 0, &depth(4), 0, 0)
             .unwrap();
         assert!(pass.begin(Commands::with_room_for(1)).is_err());
     }

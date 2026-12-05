@@ -213,10 +213,15 @@ pub(super) struct Texture {
     pub(super) spec: TextureSpec,
     pub(super) layout: Layout,
     held: u64,
-    /// Whether anything was written to it, or a command buffer was
-    /// submitted with a pass that draws into it: until then it holds
-    /// nothing to load or to sample.
-    holds: std::sync::atomic::AtomicBool,
+    /// Each level and slice written to, or stored by a pass of a command
+    /// buffer that was submitted, a bit each at `level * 6 + slice`: until
+    /// then that one holds nothing to load or to copy from, as emblema
+    /// counts it.
+    written: [std::sync::atomic::AtomicU64; 2],
+    /// Whether anything was written to it, or a submitted pass drew into
+    /// it however it stored: what sampling it needs, which emblema allows
+    /// of a texture a pass has left in its shader-read layout.
+    touched: std::sync::atomic::AtomicBool,
 }
 
 impl Texture {
@@ -225,12 +230,53 @@ impl Texture {
         self.held
     }
 
-    pub(super) fn holds_something(&self) -> bool {
-        self.holds.load(std::sync::atomic::Ordering::Relaxed)
+    /// The word and bit of `level`, `slice`, if the texture has it: at
+    /// most 16 levels (a side of 32768) of at most 6 slices, 96 bits.
+    fn bit(&self, level: u32, slice: u32) -> Option<(usize, u64)> {
+        if level >= self.spec.mip_levels || slice >= self.spec.slices() {
+            return None;
+        }
+        let index = level.checked_mul(6)?.checked_add(slice)? as usize;
+        (index < 128).then(|| (index / 64, 1u64 << (index % 64)))
     }
 
+    /// Whether it holds anything to sample: something was written to it,
+    /// or a submitted pass drew into it.
+    pub(super) fn holds_something(&self) -> bool {
+        self.touched.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether `level`, `slice` holds something: what loading it as an
+    /// attachment, or copying from it, needs.
+    pub(super) fn holds(&self, level: u32, slice: u32) -> bool {
+        self.bit(level, slice).is_some_and(|(word, bit)| {
+            self.written[word].load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+        })
+    }
+
+    /// `level`, `slice` holds something from now.
+    pub(super) fn now_holds(&self, level: u32, slice: u32) {
+        if let Some((word, bit)) = self.bit(level, slice) {
+            self.written[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.now_touched();
+    }
+
+    /// A submitted pass drew into it, whatever it stored: from now it may
+    /// be sampled.
+    pub(super) fn now_touched(&self) {
+        self.touched
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Every level and slice holds something from now, as a test has it.
+    #[cfg(test)]
     pub(super) fn now_holds_something(&self) {
-        self.holds.store(true, std::sync::atomic::Ordering::Relaxed);
+        for level in 0..self.spec.mip_levels {
+            for slice in 0..self.spec.slices() {
+                self.now_holds(level, slice);
+            }
+        }
     }
 }
 
@@ -285,7 +331,8 @@ impl TextureRef {
             spec,
             layout,
             held: 0,
-            holds: std::sync::atomic::AtomicBool::new(false),
+            written: Default::default(),
+            touched: std::sync::atomic::AtomicBool::new(false),
         })))
     }
 }
@@ -362,7 +409,8 @@ pub(super) fn make(device: &GpuDevice, spec: TextureSpec, layout: Layout) -> Opt
         spec,
         layout,
         held,
-        holds: std::sync::atomic::AtomicBool::new(false),
+        written: Default::default(),
+        touched: std::sync::atomic::AtomicBool::new(false),
     });
     // Dropped where it is not sent, which gives the budget back. A unit
     // test has no one to send to, and what it tests is what is kept.
@@ -393,7 +441,8 @@ impl Texture {
             spec,
             layout,
             held: 0,
-            holds: std::sync::atomic::AtomicBool::new(false),
+            written: Default::default(),
+            touched: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -475,7 +524,8 @@ pub extern "C" fn InternalFlutterGpu_Texture_Initialize(
             spec,
             layout,
             held,
-            holds: std::sync::atomic::AtomicBool::new(false),
+            written: Default::default(),
+            touched: std::sync::atomic::AtomicBool::new(false),
         });
         let id = texture.id;
         let external = usize::try_from(held).unwrap_or(usize::MAX);
@@ -538,7 +588,7 @@ pub extern "C" fn InternalFlutterGpu_Texture_Overwrite(
         if sent {
             // SAFETY: `texture` is the VM's pointer for the receiver.
             if let Some(texture) = unsafe { of(texture) } {
-                texture.now_holds_something();
+                texture.now_holds(level, slice);
             }
         }
         sent

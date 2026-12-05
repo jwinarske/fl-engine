@@ -247,6 +247,34 @@ Future<List<String>> record(ByteData bundle) async {
   twice.bindUniform(instancedVertex.getUniformSlot('FrameInfo'), whole(white));
   lines.add('drawn twice: ${said(() => twice.draw(6, instanceCount: 2))}');
 
+  // Depth at a texture's second level, the size of the color beside it;
+  // and at a level the texture has not.
+  final gpu.Texture levels = context.createTexture(
+    gpu.StorageMode.devicePrivate,
+    32,
+    32,
+    format: context.defaultDepthStencilFormat,
+    enableShaderReadUsage: false,
+    mipLevelCount: 2,
+  );
+  String atLevel(int level) => said(() {
+    final gpu.RenderPass pass = commands.createRenderPass(
+      gpu.RenderTarget.singleColor(
+        gpu.ColorAttachment(texture: second),
+        depthStencilAttachment: gpu.DepthStencilAttachment(texture: levels, mipLevel: level, depthClearValue: 1),
+      ),
+    );
+    pass.bindPipeline(context.createRenderPipeline(vertex, unlit));
+    pass.bindVertexBuffer(whole(all));
+    pass.bindUniform(frame, whole(white));
+    pass.setDepthWriteEnable(true);
+    pass.setDepthCompareOperation(gpu.CompareFunction.less);
+    pass.draw(6);
+    return null;
+  });
+  lines.add('depth at level 1: ${atLevel(1)}');
+  lines.add('depth at level 2 of 2: ${atLevel(2)}');
+
   // Copies, in their place among the passes: bytes into a texture, part
   // of what the first pass drew into that texture, and the texture into a
   // buffer.
