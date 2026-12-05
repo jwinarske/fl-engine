@@ -33,7 +33,14 @@ pub enum Kind {
     Texture2DMultisample,
     /// Six square faces.
     Cube,
+    /// As many 2D layers of one size as it says, sampled as a
+    /// `sampler2DArray` (#121).
+    Texture2DArray(u32),
 }
+
+/// The most layers an array may have: the fewest Vulkan lets a device
+/// take (`maxImageArrayLayers`), so every device makes what is allowed.
+pub const MAX_ARRAY_LAYERS: u32 = 256;
 
 /// A texture as the application described it, every part of it checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +63,12 @@ pub struct TextureSpec {
 }
 
 impl TextureSpec {
-    /// How many slices a level has: a cube's six faces, or one.
+    /// How many slices a level has: a cube's six faces, an array's layers,
+    /// or one.
     pub fn slices(&self) -> u32 {
         match self.kind {
             Kind::Cube => 6,
+            Kind::Texture2DArray(layers) => layers,
             _ => 1,
         }
     }
@@ -131,6 +140,13 @@ pub(super) fn describe(device: &GpuDevice, asked: &Asked) -> Option<(TextureSpec
         0 => Kind::Texture2D,
         1 => Kind::Texture2DMultisample,
         2 => Kind::Cube,
+        // `texture2DArray`, of `layer_count` layers, where the device has
+        // arrays (#121).
+        4 if device.texture_arrays => Kind::Texture2DArray(
+            u32::try_from(asked.layer_count)
+                .ok()
+                .filter(|n| (1..=MAX_ARRAY_LAYERS).contains(n))?,
+        ),
         _ => return None,
     };
     let format = usize::try_from(asked.format).ok()?;
@@ -145,9 +161,8 @@ pub(super) fn describe(device: &GpuDevice, asked: &Asked) -> Option<(TextureSpec
     let mip_levels = u32::try_from(asked.mip_level_count)
         .ok()
         .filter(|n| (1..=full_mip_count(width, height)).contains(n))?;
-    // An array is a type this does not make yet, so every texture has one
-    // layer.
-    if asked.layer_count != 1 {
+    // Every other type has one layer.
+    if !matches!(kind, Kind::Texture2DArray(_)) && asked.layer_count != 1 {
         return None;
     }
     // Nothing here lets a shader write a texture.
@@ -219,10 +234,10 @@ pub(super) struct Texture {
     pub(super) layout: Layout,
     held: u64,
     /// Each level and slice written to, or stored by a pass of a command
-    /// buffer that was submitted, a bit each at `level * 6 + slice`: until
+    /// buffer that was submitted, a bit each at `level * slices + slice`: until
     /// then that one holds nothing to load or to copy from, as emblema
     /// counts it.
-    written: [std::sync::atomic::AtomicU64; 2],
+    written: Box<[std::sync::atomic::AtomicU64]>,
     /// Whether anything was written to it, or a submitted pass drew into
     /// it however it stored: what sampling it needs, which emblema allows
     /// of a texture a pass has left in its shader-read layout.
@@ -235,14 +250,16 @@ impl Texture {
         self.held
     }
 
-    /// The word and bit of `level`, `slice`, if the texture has it: at
-    /// most 16 levels (a side of 32768) of at most 6 slices, 96 bits.
+    /// The word and bit of `level`, `slice`, if the texture has it: one
+    /// bit each at `level * slices + slice`, as many words as its levels
+    /// and slices take ([`written_bits`]).
     fn bit(&self, level: u32, slice: u32) -> Option<(usize, u64)> {
-        if level >= self.spec.mip_levels || slice >= self.spec.slices() {
+        let slices = self.spec.slices();
+        if level >= self.spec.mip_levels || slice >= slices {
             return None;
         }
-        let index = level.checked_mul(6)?.checked_add(slice)? as usize;
-        (index < 128).then(|| (index / 64, 1u64 << (index % 64)))
+        let index = usize::try_from(level.checked_mul(slices)?.checked_add(slice)?).ok()?;
+        (index / 64 < self.written.len()).then(|| (index / 64, 1u64 << (index % 64)))
     }
 
     /// Whether it holds anything to sample: something was written to it,
@@ -263,11 +280,12 @@ impl Texture {
     /// something from the start.
     pub(super) fn holds_zeros(&self) {
         if self.spec.zeroed {
-            for level in 0..self.spec.mip_levels {
-                for slice in 0..self.spec.slices() {
-                    self.now_holds(level, slice);
-                }
+            // Every bit at once: past its levels and slices a bit is never
+            // asked of, as `bit` asks of none.
+            for word in self.written.iter() {
+                word.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
             }
+            self.now_touched();
         }
     }
 
@@ -348,7 +366,7 @@ impl TextureRef {
             spec,
             layout,
             held: 0,
-            written: Default::default(),
+            written: written_bits(&spec),
             touched: std::sync::atomic::AtomicBool::new(false),
         })))
     }
@@ -398,14 +416,28 @@ fn image_info(spec: &TextureSpec) -> [i32; 11] {
             Kind::Texture2D => 0,
             Kind::Texture2DMultisample => 1,
             Kind::Cube => 2,
+            Kind::Texture2DArray(_) => 4,
         },
         i32::from(spec.render_target),
         i32::from(spec.shader_read),
         // Nothing here lets a shader write a texture.
         0,
         int(spec.mip_levels),
-        1,
+        match spec.kind {
+            Kind::Texture2DArray(layers) => int(layers),
+            _ => 1,
+        },
     ]
+}
+
+/// A bit for each level and slice of a texture of `spec`, none set: at
+/// most 16 levels of as many layers as the device takes, a few KiB.
+pub(super) fn written_bits(spec: &TextureSpec) -> Box<[std::sync::atomic::AtomicU64]> {
+    let bits = u64::from(spec.mip_levels).saturating_mul(u64::from(spec.slices()));
+    let words = usize::try_from(bits.div_ceil(64)).unwrap_or(0);
+    (0..words)
+        .map(|_| std::sync::atomic::AtomicU64::new(0))
+        .collect()
 }
 
 /// Whether a texture of `spec` is made holding zeros (#160): every one the
@@ -443,7 +475,7 @@ pub(super) fn make(device: &GpuDevice, spec: TextureSpec, layout: Layout) -> Opt
         spec,
         layout,
         held,
-        written: Default::default(),
+        written: written_bits(&spec),
         touched: std::sync::atomic::AtomicBool::new(false),
     });
     texture.holds_zeros();
@@ -476,7 +508,7 @@ impl Texture {
             spec,
             layout,
             held: 0,
-            written: Default::default(),
+            written: written_bits(&spec),
             touched: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -563,7 +595,7 @@ pub extern "C" fn InternalFlutterGpu_Texture_Initialize(
             spec,
             layout,
             held,
-            written: Default::default(),
+            written: written_bits(&spec),
             touched: std::sync::atomic::AtomicBool::new(false),
         });
         texture.holds_zeros();
@@ -851,6 +883,50 @@ pub(super) mod tests {
         assert!(!unzeroed.holds_something() && !unzeroed.holds(0, 0));
     }
 
+    /// A `texture2DArray` is made of the layers asked, as many as every
+    /// device takes, where the device has arrays; each layer is a slice,
+    /// held and tracked as its own (#121).
+    #[test]
+    fn an_array_is_made_of_its_layers() {
+        let mut arrays = device();
+        arrays.texture_arrays = true;
+        let array = |layers: i64| {
+            let mut a = asked();
+            a.texture_type = 4;
+            a.layer_count = layers;
+            describe(&arrays, &a)
+        };
+        let (spec, layout) = array(12).unwrap();
+        assert_eq!(spec.kind, Kind::Texture2DArray(12));
+        assert_eq!(spec.slices(), 12);
+        assert_eq!(spec.held(layout), 12 * 64 * 32 * 4);
+        assert_eq!(image_info(&spec)[5], 4, "texture2DArray");
+        assert_eq!(image_info(&spec)[10], 12, "its layers");
+        assert!(array(1).is_some(), "one layer is an array too");
+        assert!(array(i64::from(MAX_ARRAY_LAYERS)).is_some());
+        assert!(array(i64::from(MAX_ARRAY_LAYERS) + 1).is_none());
+        assert!(array(0).is_none());
+        let mut a = asked();
+        a.texture_type = 4;
+        a.layer_count = 2;
+        assert!(describe(&device(), &a).is_none(), "a device without arrays");
+
+        // Every layer of every level is tracked, past the six a cube has.
+        let texture = Texture::of_spec(
+            80,
+            TextureSpec {
+                mip_levels: 2,
+                ..spec
+            },
+        );
+        assert!(!texture.holds(1, 11));
+        texture.now_holds(1, 11);
+        assert!(texture.holds(1, 11));
+        assert!(!texture.holds(0, 11) && !texture.holds(1, 10));
+        assert!(!texture.holds(1, 12), "no such layer");
+        assert!(!texture.holds(2, 0), "no such level");
+    }
+
     #[test]
     fn a_texture_is_made_as_it_is_described() {
         let (spec, layout) = describe(&device(), &asked()).unwrap();
@@ -894,7 +970,10 @@ pub(super) mod tests {
             !made(|a| a.texture_type = 3),
             "an OpenGL ES external texture"
         );
-        assert!(!made(|a| a.texture_type = 4), "an array");
+        assert!(
+            !made(|a| a.texture_type = 4),
+            "an array, on a device without them"
+        );
         assert!(!made(|a| a.layer_count = 2));
         assert!(!made(|a| a.layer_count = 0));
         assert!(!made(|a| a.mip_level_count = 0));

@@ -788,7 +788,9 @@ fn flutter_gpu_s_context_answers_for_the_device() {
     assert_eq!(answer("renderMipmap"), "true");
     assert_eq!(answer("manualMips"), "true");
     assert_eq!(answer("anisotropy"), "1");
-    assert_eq!(answer("textureArrays"), "false");
+    // Every Vulkan device makes and samples arrays, as the stock engine
+    // answers (#121).
+    assert_eq!(answer("textureArrays"), "true");
     // Every device samples and draws into eight-bit RGBA; none draws color
     // into a depth format, or anything into a compressed one; and `unknown`
     // is no format.

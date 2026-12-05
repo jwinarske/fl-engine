@@ -483,6 +483,7 @@ fn samples(device: &GpuDevice, texture: &Texture, sampler: Sampler, view: Sample
         (TextureKind::Texture2D, SamplerView::Texture2D)
         | (TextureKind::Cube, SamplerView::Cube) => !stencil,
         (TextureKind::Texture2D, SamplerView::Stencil2D) => stencil,
+        (TextureKind::Texture2DArray(_), SamplerView::Texture2DArray) => !stencil,
         _ => false,
     };
     spec.shader_read
@@ -1198,7 +1199,11 @@ impl Recording {
                         // No zeros of integers, which only a stencil
                         // texture is read as: refused (#161), where they
                         // were given float zeros, read as nothing defined.
-                        SamplerView::Stencil2D | SamplerView::Other => return false,
+                        // Nor of an array, which a sampler2DArray must be
+                        // given: refused as it was (#121).
+                        SamplerView::Stencil2D
+                        | SamplerView::Texture2DArray
+                        | SamplerView::Other => return false,
                     };
                     textures.push(TextureBinding {
                         binding: binding.binding,
@@ -1510,19 +1515,20 @@ pub(super) fn drawn_by(steps: &[Step]) -> Drawn {
 /// copies that have been sent to be carried out. `kept` is what they name.
 pub(super) fn now_drawn(drawn: &Drawn, kept: &[Arc<dyn Any + Send + Sync>]) {
     // `kept` names a texture once for each pass and copy: each once here.
-    let mut seen = std::collections::HashSet::new();
-    for texture in kept.iter().filter_map(|k| k.downcast_ref::<Texture>()) {
-        if !drawn.touched.contains(&texture.id) || !seen.insert(texture.id) {
-            continue;
-        }
+    let textures: HashMap<u64, &Texture> = kept
+        .iter()
+        .filter_map(|k| k.downcast_ref::<Texture>())
+        .filter(|texture| drawn.touched.contains(&texture.id))
+        .map(|texture| (texture.id, texture))
+        .collect();
+    for texture in textures.values() {
         texture.now_touched();
-        // At most its 16 levels of 6 slices, each looked up.
-        for level in 0..texture.spec.mip_levels {
-            for slice in 0..texture.spec.slices() {
-                if drawn.stored.contains(&(texture.id, level, slice)) {
-                    texture.now_holds(level, slice);
-                }
-            }
+    }
+    // What was stored, each once: not every level and slice a texture has,
+    // which an array has thousands of.
+    for &(id, level, slice) in &drawn.stored {
+        if let Some(texture) = textures.get(&id) {
+            texture.now_holds(level, slice);
         }
     }
 }
@@ -2722,6 +2728,7 @@ mod tests {
         assert_eq!(pass.draws[0].textures[0].texture, ZERO_CUBE);
         assert!(!with(Sampled::Other, 16).0, "a kind with no zeros");
         assert!(!with(Sampled::Stencil2D, 16).0, "no zeros of integers");
+        assert!(!with(Sampled::Texture2DArray, 16).0, "no zeros of an array");
         assert!(with(Sampled::Texture2D, ZERO_UNIFORM_BYTES).0);
         assert!(
             !with(Sampled::Texture2D, ZERO_UNIFORM_BYTES + 16).0,
@@ -3527,6 +3534,26 @@ mod tests {
         assert!(
             !samples(&device, &depth_read, nearest, integers),
             "its stencil is no view here"
+        );
+        // An array through a sampler2DArray, and only so (#121).
+        let array = Texture::of_spec(
+            7,
+            TextureSpec {
+                kind: TextureKind::Texture2DArray(3),
+                shader_read: true,
+                ..texture_spec(RGBA)
+            },
+        );
+        let layers = SamplerView::Texture2DArray;
+        assert!(samples(&device, &array, linear, layers));
+        assert!(!samples(&device, &array, nearest, flat), "an array as 2D");
+        assert!(
+            !samples(&device, &color(1), nearest, layers),
+            "a 2D texture as an array"
+        );
+        assert!(
+            !samples(&device, &cube, nearest, layers),
+            "a cube as an array"
         );
         let unfiltered = Texture::of_spec(
             3,

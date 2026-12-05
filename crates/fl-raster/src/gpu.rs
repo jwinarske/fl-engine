@@ -137,9 +137,8 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         compression,
         minimum_uniform_byte_alignment: caps.gpu.min_uniform_buffer_offset_alignment,
         offscreen_msaa: caps.sample_counts.supports(4),
-        // A texture has layers and a pass draws into one, but nothing binds
-        // one to a shader as an array yet.
-        texture_arrays: false,
+        // A texture of layers, sampled as a `sampler2DArray` (#121).
+        texture_arrays: caps.gpu.texture_arrays,
         // No sampler here asks for any.
         max_sampler_anisotropy: 1,
         buffer_budget: requested_budget()
@@ -852,12 +851,17 @@ impl Resources {
             TextureKind::Texture2D => TextureType::Texture2D,
             TextureKind::Texture2DMultisample => TextureType::Texture2DMultisample,
             TextureKind::Cube => TextureType::Cube,
+            TextureKind::Texture2DArray(_) => TextureType::Texture2DArray,
         };
         desc.render_target = spec.render_target;
         desc.shader_read = spec.shader_read;
         desc.shader_write = false;
         desc.mip_levels = spec.mip_levels;
-        desc.layers = 1;
+        // A cube's faces are its type's; an array's layers are counted.
+        desc.layers = match spec.kind {
+            TextureKind::Texture2DArray(layers) => layers,
+            _ => 1,
+        };
         desc.zeroed = spec.zeroed;
         let texture = vulkan
             .gpu_create_texture(&desc)

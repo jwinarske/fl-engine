@@ -345,8 +345,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "emblema"
-version = "0.7.0"
-source = "git+https://github.com/jwinarske/emblema?rev=c001511#c001511ed9b6a1b7648d4e768db2b55994865af2"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e2b0512ff408db964ed925132121bd45cd9d4ce47eed549537507cb89b70ae49"
 dependencies = [
  "emblema-core",
  "emblema-hal",
@@ -358,8 +359,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-core"
-version = "0.7.0"
-source = "git+https://github.com/jwinarske/emblema?rev=c001511#c001511ed9b6a1b7648d4e768db2b55994865af2"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "940e46753250cc38344e3183a542fc8d561b126a8d269eaa7b71f738e0add75e"
 dependencies = [
  "emblema-geometry",
  "emblema-hal",
@@ -371,8 +373,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-geometry"
-version = "0.7.0"
-source = "git+https://github.com/jwinarske/emblema?rev=c001511#c001511ed9b6a1b7648d4e768db2b55994865af2"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50f832e378bfaab2cb074a0f9b66f76d84bdb72f446757ec575b0940dfb28571"
 dependencies = [
  "earcutr",
  "glam",
@@ -381,16 +384,18 @@ dependencies = [
 
 [[package]]
 name = "emblema-hal"
-version = "0.7.0"
-source = "git+https://github.com/jwinarske/emblema?rev=c001511#c001511ed9b6a1b7648d4e768db2b55994865af2"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6daa0c65a7337a30bf31bc2fa4dd81b01a01b025a4a9839c9aab3c439cbbb737"
 dependencies = [
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "emblema-hal-vulkan"
-version = "0.7.0"
-source = "git+https://github.com/jwinarske/emblema?rev=c001511#c001511ed9b6a1b7648d4e768db2b55994865af2"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70fab8012955d8b30a8a390e5708bf391e9f03c8e5cc8c9abe989f33b3bb8df4"
 dependencies = [
  "ash",
  "emblema-hal",
@@ -400,8 +405,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-present"
-version = "0.7.0"
-source = "git+https://github.com/jwinarske/emblema?rev=c001511#c001511ed9b6a1b7648d4e768db2b55994865af2"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a4fea3c83c59dd3370e0e0f69612eacd291464876c6b108a1e6521dd19b1f83"
 dependencies = [
  "emblema-hal",
  "log",
@@ -409,8 +415,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-present-drm"
-version = "0.7.0"
-source = "git+https://github.com/jwinarske/emblema?rev=c001511#c001511ed9b6a1b7648d4e768db2b55994865af2"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b03f830eb92a3c2dc9efefd17e3c3dc44492bac0afc70a4834ed0b846907bcb"
 dependencies = [
  "drm",
  "drmkit-gbm",
@@ -423,8 +430,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-renderer"
-version = "0.7.0"
-source = "git+https://github.com/jwinarske/emblema?rev=c001511#c001511ed9b6a1b7648d4e768db2b55994865af2"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b29a3f9fb5bf7b4864db55192ce89db5bdf0ecac90f46d751a44fd164c8e0d47"
 dependencies = [
  "emblema-geometry",
  "emblema-hal",
@@ -433,16 +441,18 @@ dependencies = [
 
 [[package]]
 name = "emblema-shaders"
-version = "0.7.0"
-source = "git+https://github.com/jwinarske/emblema?rev=c001511#c001511ed9b6a1b7648d4e768db2b55994865af2"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1525748cc0db65946fcfe3275a6a56dfe889637b68521a26677ce5bc37b60f5a"
 dependencies = [
  "naga",
 ]
 
 [[package]]
 name = "emblema-text"
-version = "0.7.0"
-source = "git+https://github.com/jwinarske/emblema?rev=c001511#c001511ed9b6a1b7648d4e768db2b55994865af2"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "678a83cc281730137bf3cfcb9b088cd2091c11c2586c25afab1cf07e7122d99a"
 
 [[package]]
 name = "equivalent"
