@@ -287,7 +287,7 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize, filter: bool) -> Result<S
 
     // What each id is, as far as this pass cares.
     let mut sampled_image_of: HashMap<u32, u32> = HashMap::new(); // sampled-image type -> image type
-    let mut image_types: HashMap<u32, (u32, u32, u32, u32, u32)> = HashMap::new(); // id -> (sampled type, dim, depth, arrayed, ms)
+    let mut image_types: HashMap<u32, (u32, u32, u32, u32, u32, u32)> = HashMap::new(); // id -> (sampled type, dim, depth, arrayed, ms, sampled)
     let mut pointers: HashMap<u32, (u32, u32)> = HashMap::new(); // pointer type -> (storage, pointee)
     let mut bindings: HashMap<u32, (Option<u32>, Option<u32>)> = HashMap::new(); // id -> (set, binding)
     let mut blocks: Vec<u32> = Vec::new(); // struct types decorated Block
@@ -320,7 +320,7 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize, filter: bool) -> Result<S
             }
             OP_TYPE_SAMPLER => sampler_type = Some(a[0]),
             OP_TYPE_IMAGE => {
-                image_types.insert(a[0], (a[1], a[2], a[3], a[4], a[5]));
+                image_types.insert(a[0], (a[1], a[2], a[3], a[4], a[5], a[6]));
             }
             OP_TYPE_SAMPLED_IMAGE => {
                 sampled_image_of.insert(a[0], a[1]);
@@ -356,11 +356,17 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize, filter: bool) -> Result<S
             continue;
         };
         if let Some(&image_type) = sampled_image_of.get(&pointee) {
-            let &(_, dim, depth, arrayed, ms) = image_types
+            let &(texel, dim, depth, arrayed, ms, sampled) = image_types
                 .get(&image_type)
                 .ok_or("its SPIR-V samples an image of no declared type")?;
-            if (dim, depth, arrayed, ms) != (DIM_2D, 0, 0, 0) {
+            // Sampled 2 is a storage image, which nothing samples.
+            if (dim, depth, arrayed, ms) != (DIM_2D, 0, 0, 0) || sampled == 2 {
                 return Err("it samples an image that is not a plain 2D one".to_owned());
+            }
+            // What it is given is an image of floats: an integer sampler
+            // would read it as nothing defined (#161).
+            if Some(texel) != float32 {
+                return Err("it samples an image that is not of floats".to_owned());
             }
             let binding = match bindings.get(&var) {
                 Some(&(Some(0), Some(b))) => b,
@@ -892,6 +898,56 @@ pub(crate) fn split(spirv: &[u8], block_floats: usize, filter: bool) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module of `insts`, each an opcode and its operands, behind a
+    /// header whose bound is past every id here.
+    fn module(insts: &[&[u32]]) -> Vec<u8> {
+        let mut words = vec![MAGIC, 0x0001_0000, 0, 100, 0];
+        for inst in insts {
+            let (op, args) = inst.split_first().unwrap();
+            words.push(((args.len() as u32 + 1) << 16) | op);
+            words.extend_from_slice(args);
+        }
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// An image an effect samples is given an image of floats, so a
+    /// sampler that reads integers is refused, and one of floats is not
+    /// for that (#161).
+    #[test]
+    fn an_effect_s_image_is_read_as_floats() {
+        // float 8, uint 9, image 1 of `texel`, sampled image 2, pointer 3,
+        // variable 4 at set 0 binding 0, then a function.
+        let of = |texel: u32| {
+            split(
+                &module(&[
+                    &[u32::from(OP_DECORATE), 4, DECORATION_DESCRIPTOR_SET, 0],
+                    &[u32::from(OP_DECORATE), 4, DECORATION_BINDING, 0],
+                    &[u32::from(OP_TYPE_FLOAT), 8, 32],
+                    &[u32::from(OP_TYPE_INT), 9, 32, 0],
+                    &[u32::from(OP_TYPE_IMAGE), 1, texel, DIM_2D, 0, 0, 0, 1, 0],
+                    &[u32::from(OP_TYPE_SAMPLED_IMAGE), 2, 1],
+                    &[u32::from(OP_TYPE_POINTER), 3, STORAGE_UNIFORM_CONSTANT, 2],
+                    &[u32::from(OP_VARIABLE), 3, 4, STORAGE_UNIFORM_CONSTANT],
+                    &[u32::from(OP_FUNCTION), 8, 10, 0, 11],
+                ]),
+                0,
+                false,
+            )
+            .err()
+        };
+        assert_eq!(
+            of(9).as_deref(),
+            Some("it samples an image that is not of floats"),
+            "a usampler2D"
+        );
+        // Of floats, it is past that, to what this module lacks next.
+        assert_eq!(
+            of(8).as_deref(),
+            Some("its SPIR-V samples an image but declares no vec4"),
+            "a sampler2D"
+        );
+    }
 
     /// Every opcode this module names has its fewest operands: one added
     /// later without them would have its operands read unchecked.
