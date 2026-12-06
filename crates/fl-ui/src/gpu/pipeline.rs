@@ -724,7 +724,7 @@ pub(super) mod tests {
                 members: Vec::new(),
             }],
             textures: Vec::new(),
-            writes: 0,
+            writes: [0; crate::gpu::bundle::LOCATIONS],
             spirv: vec![1, 2, 3, 4],
         }
     }
@@ -749,7 +749,7 @@ pub(super) mod tests {
                 view: View::Texture2D,
             }],
             // Every attachment a pass may have.
-            writes: u32::MAX,
+            writes: [crate::gpu::bundle::ALL_COMPONENTS; crate::gpu::bundle::LOCATIONS],
             spirv: vec![5, 6, 7, 8],
         }
     }

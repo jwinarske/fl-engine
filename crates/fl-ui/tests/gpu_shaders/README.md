@@ -1,15 +1,17 @@
 # A shader bundle fixture
 
-`fixture.shaderbundle` is impellerc's bundle of six of the shaders here, as
+`fixture.shaderbundle` is impellerc's bundle of seven of the shaders here, as
 `fixture.shaderbundle.json` lists them: what `gpu::bundle`'s tests read.
 `CubeFragment` (`cube.frag`) samples a `samplerCube`, `InstancedVertex`
-(`instanced.vert`) reads an offset and a color once an instance, and
-`TwoFragment` (`two.frag`) writes two color attachments.
+(`instanced.vert`) reads an offset and a color once an instance,
+`TwoFragment` (`two.frag`) writes two color attachments, and
+`OpaqueFragment` (`opaque.frag`) writes three components of one.
 `reloaded.shaderbundle` is the same bundle after an edit, as
 `reloaded.shaderbundle.json` lists it: `TexturedFragment` is
 `textured_reloaded.frag`, with another block and one texture fewer,
 `UnlitFragment` is gone and `ExtraFragment` is new; it was made before
-`CubeFragment`, `InstancedVertex` and `TwoFragment`, which it does not have.
+`CubeFragment`, `InstancedVertex`, `TwoFragment` and `OpaqueFragment`, which
+it does not have.
 `apps/gpu_shaders/assets` has a copy of each, which that app loads, the
 second into the library made of the first, and `apps/gpu_passes/assets` a
 copy of the first.

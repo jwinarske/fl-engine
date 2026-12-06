@@ -171,6 +171,24 @@ Future<void> main() async {
   half.bindVertexBuffer(whole(all));
   half.bindUniform(frame, whole(info));
   print('one output for two attachments: ${said(() => half.draw(6))}');
+  // An output of three components writes no alpha: into a format that has
+  // one the alpha would hold what the device likes, so the draw is refused,
+  // where the stock engine draws it. Into a format of red alone it is
+  // drawn, the green and blue dropped.
+  String opaque(gpu.PixelFormat format) {
+    final gpu.RenderPass pass = context.createCommandBuffer().createRenderPass(
+      gpu.RenderTarget.singleColor(
+        gpu.ColorAttachment(texture: context.createTexture(private, 16, 16, format: format)),
+      ),
+    );
+    pass.bindPipeline(context.createRenderPipeline(vertex, library['OpaqueFragment']!));
+    pass.bindVertexBuffer(whole(all));
+    pass.bindUniform(frame, whole(info));
+    return said(() => pass.draw(6));
+  }
+
+  print('three components for four channels: ${opaque(gpu.PixelFormat.r8g8b8a8UNormInt)}');
+  print('three components for one channel: ${opaque(gpu.PixelFormat.r8UNormInt)}');
 
   // Two command buffers recorded before either is submitted, one sampling
   // what the other draws. Submitted first, the one that reads reads the
