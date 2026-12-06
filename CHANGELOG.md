@@ -159,6 +159,7 @@ Not published, no versions yet.
 
 ### Fixed
 
+* `dart-prebuilt.yml` builds the nine VM archives once for a set of inputs, where it built them again on every push to a pull request that moved the pin, and once more on the dispatch that published them: six builds, each over an hour of runner time, for the move to Dart 3.14.0. A first job hashes what a VM is built from, the pin, `tools/dart-prebuilt/` and the workflow file, and looks for a marker artifact of that name, which a run leaves once all nine have built; where it finds one the build is skipped. A dispatch with `publish` then publishes that run's archives, so the release holds the bytes that were built on the pull request, not a second build of the same inputs. Only a run of this repository's own branches counts, since a fork's pull request can upload an artifact of any name, and only one of this workflow's that still has all nine archives. A push to a pull request cancels the build its last push started. `rebuild` on a dispatch builds regardless, for what a build takes from outside the repository, which the hash does not cover. What is published and how it is checked are as before (#122)
 * AOT runtime needs `--precompilation`, otherwise the first native call crashes
 * `Dart_SetVMFlags` must be called once, even with no flags, before `Dart_Initialize`
 * Snapshot open closed its own library on return, VM read zeros

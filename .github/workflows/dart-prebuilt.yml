@@ -5,6 +5,20 @@
 # Runs when the pin or the pipeline changes. Publishing a release is a manual
 # dispatch with `publish: true`, so a pin bump is built and reviewed before
 # anything downstream can fetch it.
+#
+# Built once for each set of inputs (#122). What a VM is built from is the
+# pin, the pipeline's scripts and this file; a run that built all nine from
+# them leaves a marker artifact named for their hash, and a later run with
+# the same hash builds nothing. A pull request's path filter matches every
+# push once the pull request touches the pin, whatever the push changed, so
+# without this each push built the nine again, over an hour of runner time
+# each. A dispatch that publishes takes that run's archives too: what is
+# published is then the bytes built on the pull request, not a second build
+# of the same inputs.
+#
+# The hash covers what this repository gives a build. What it takes from
+# elsewhere, depot_tools at its head, the runner's image and what gclient's
+# hooks fetch, it does not: `rebuild` on a dispatch builds regardless.
 name: dart-prebuilt
 
 on:
@@ -23,12 +37,80 @@ on:
         description: "Also replace the artifacts the release already has"
         type: boolean
         default: false
+      rebuild:
+        description: "Build again though a run already built these inputs"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+# A push to a pull request while its last one still builds takes its place:
+# the marker is only there once a run has finished.
+concurrency:
+  group: dart-prebuilt-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Whether these inputs were built before, and by which run.
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      run: ${{ steps.built.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inputs
+        id: key
+        run: echo "key=${{ hashFiles('third_party/dart-prebuilt/*/VERSION', 'tools/dart-prebuilt/**', '.github/workflows/dart-prebuilt.yml') }}" >> "$GITHUB_OUTPUT"
+      # The newest run that left the marker for this hash, if it has not
+      # expired. Only a run of this repository's own branches counts: a
+      # fork's pull request can upload an artifact of any name, and what it
+      # built is never taken for ours. (That holds while no workflow here
+      # runs a fork's code as the repository's own, as `pull_request_target`
+      # would.) The run must be this workflow's, and still have all nine
+      # archives: one deleted since would otherwise be published short.
+      - name: Built before
+        id: built
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MARKER: dart-prebuilt-inputs-${{ steps.key.outputs.key }}
+          REBUILD: ${{ inputs.rebuild }}
+          # As many as the build's matrix has.
+          ARCHIVES: 9
+        run: |
+          run=""
+          if [ "$REBUILD" != "true" ]; then
+            run="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$MARKER&per_page=100" \
+              --jq '[.artifacts[]
+                     | select(.expired | not)
+                     | select(.workflow_run.head_repository_id == .workflow_run.repository_id)]
+                    | sort_by(.created_at) | last | .workflow_run.id // empty')"
+          fi
+          if [ -n "$run" ]; then
+            path="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq .path)"
+            archives="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" \
+              --jq '[.artifacts[]
+                     | select(.expired | not)
+                     | select(.name | startswith("fl-dart-prebuilt-"))] | length')"
+            if [ "$path" != ".github/workflows/dart-prebuilt.yml" ] || [ "$archives" != "$ARCHIVES" ]; then
+              echo "run $run is not one to take: workflow $path, $archives of $ARCHIVES archives" | tee -a "$GITHUB_STEP_SUMMARY"
+              run=""
+            fi
+          fi
+          if [ -n "$run" ]; then
+            echo "built by run $run: https://github.com/$GITHUB_REPOSITORY/actions/runs/$run" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "not built yet: building" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: plan
+    if: needs.plan.outputs.run == ''
     name: ${{ matrix.target }} ${{ matrix.mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -80,18 +162,49 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # All nine built: the marker a later run with the same inputs finds.
+  built:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "${{ github.run_id }}" > built-by-run
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dart-prebuilt-inputs-${{ needs.plan.outputs.key }}
+          path: built-by-run
+          if-no-files-found: error
+
+  # From this run's archives, or from those of the run that built these
+  # inputs before.
   publish:
-    if: github.event_name == 'workflow_dispatch' && inputs.publish
-    needs: build
+    if: >-
+      !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish
+      && needs.plan.result == 'success'
+      && (needs.built.result == 'success'
+          || (needs.build.result == 'skipped' && needs.plan.outputs.run != ''))
+    needs: [plan, build, built]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - name: This run's archives
+        if: needs.plan.outputs.run == ''
+        uses: actions/download-artifact@v4
         with:
+          pattern: fl-dart-prebuilt-*
           path: dist
           merge-multiple: true
+      - name: The archives of the run that built these inputs
+        if: needs.plan.outputs.run != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fl-dart-prebuilt-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ needs.plan.outputs.run }}
+          github-token: ${{ github.token }}
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -99,7 +212,7 @@ jobs:
           version="$(basename "$(dirname third_party/dart-prebuilt/*/VERSION)")"
           cat dist/*.sha256 > dist/SHA256SUMS
           tag="dart-prebuilt-$version"
-          notes="Built by dart-prebuilt.yml from $(sed -n 's/^revision=//p' third_party/dart-prebuilt/*/VERSION) at $GITHUB_SHA. Check the SHA256SUMS into third_party/dart-prebuilt/$version/ to make these fetchable."
+          notes="Built by dart-prebuilt.yml run ${{ needs.plan.outputs.run || github.run_id }} from $(sed -n 's/^revision=//p' third_party/dart-prebuilt/*/VERSION), published at $GITHUB_SHA. Check the SHA256SUMS into third_party/dart-prebuilt/$version/ to make these fetchable."
           # A re-publish for the same pin adds what the release has not got
           # (a new mode) and leaves the rest: a rebuilt archive is not the
           # same bytes, and the checked-in SHA256SUMS, which a fetch holds

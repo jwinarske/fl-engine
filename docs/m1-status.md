@@ -142,9 +142,19 @@ holding the VM, dart:io's embedder support, ICU, zlib, BoringSSL and the shim.
 link order never comes up. The script refuses to run unless the checkout's
 HEAD and its recomputed snapshot hash both match `VERSION`.
 
+The archives are built once for each set of inputs: the pin, the pipeline's
+scripts and the workflow file. A run that built all nine leaves a marker
+artifact named for the hash of those, and a later run with the same hash
+builds nothing; a pull request that moves the pin otherwise built them again
+on every push to it, whatever the push changed. `rebuild: true` on a dispatch
+builds regardless, for what a build takes from outside the repository
+(depot_tools, the runner's image), which the hash does not cover.
+
 Tarballs are deterministic, with mtime 0 and sorted entries. A
 `workflow_dispatch` with `publish: true` attaches them and a `SHA256SUMS` to
-release `dart-prebuilt-<version>`. Checking that `SHA256SUMS` into
+release `dart-prebuilt-<version>`: the archives of the run that built these
+inputs, where there is one, so what is published is what was built on the
+pull request, and its own build's otherwise. Checking that `SHA256SUMS` into
 `third_party/dart-prebuilt/<version>/` is what makes `cargo xtask
 fetch-prebuilt` work. Until then, fetch-prebuilt refuses to download anything
 it cannot verify.
