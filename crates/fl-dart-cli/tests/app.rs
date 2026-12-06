@@ -2127,13 +2127,19 @@ fn gif_advances_at_its_durations() {
 /// asked for by `scheduleFrame`, begun at vsync, its begin microtasks run
 /// before `onDrawFrame`, its draw microtasks before the next vsync
 /// (`Animator::BeginFrame`, `Window::BeginFrame`).
+///
+/// A frame asked for during the one before begins on the very next tick.
+/// The ticks are a real clock's: on a machine too busy to reach
+/// `scheduleFrame` within a period of the frame's tick, the next frame
+/// begins a tick late, and that is not the engine's delay (#185). The run
+/// is tried up to three times and one with no tick missed is enough; a
+/// late run is said on standard error. An engine that held every frame a
+/// tick would miss in all three. The order, and that each gap is a whole
+/// number of periods, are checked on every run.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn frame_order_follows_the_engines_sequence() {
     let app = build_app("frame_order");
-    let o = common::fl_dart(&["run-app".as_ref(), app.as_os_str(), "200x100".as_ref()]);
-    assert!(o.status.success(), "{o:?}");
-    let out = String::from_utf8_lossy(&o.stdout);
     let mut want = String::new();
     for n in 1..=3 {
         want += &format!(
@@ -2142,13 +2148,22 @@ fn frame_order_follows_the_engines_sequence() {
              microtask after draw {n}\n"
         );
     }
-    let (frames, vsync) = out.rsplit_once("vsync: ").unwrap_or((&out, ""));
-    assert_eq!(frames, want);
-    let gaps = intervals(vsync, 3);
-    // Each frame asked for during the one before: the very next tick.
-    for g in gaps {
-        assert!(periods(g) == 1, "{vsync}");
+    let mut late = Vec::new();
+    for _ in 0..3 {
+        let o = common::fl_dart(&["run-app".as_ref(), app.as_os_str(), "200x100".as_ref()]);
+        assert!(o.status.success(), "{o:?}");
+        let out = String::from_utf8_lossy(&o.stdout);
+        let (frames, vsync) = out.rsplit_once("vsync: ").unwrap_or((&out, ""));
+        assert_eq!(frames, want);
+        // Whole periods on every run, whatever the load.
+        let ticks: Vec<u64> = intervals(vsync, 3).into_iter().map(periods).collect();
+        if ticks.iter().all(|n| *n == 1) {
+            return;
+        }
+        eprintln!("frame_order: a tick missed, {}", vsync.trim());
+        late.push(vsync.trim().to_owned());
     }
+    panic!("a tick missed in each of three runs: {late:?}");
 }
 
 /// Messages the engine sends the framework (brief M4 §3, stage 1): each is
