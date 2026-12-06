@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
-use super::buffer::Buffer;
+use super::buffer::{Buffer, Largest};
 use super::bundle::Stage as Kind;
 use super::bundle::View as SamplerView;
 use super::pipeline::{Pipeline, VERTEX_BUFFER_SLOTS};
@@ -764,6 +764,10 @@ pub(super) struct Recording {
     /// Textures it loads or samples that were not seen to hold anything
     /// when it did: each must by the time it is submitted.
     unshown: Vec<Unshown>,
+    /// What its indexed draws read of their index buffers, on a device
+    /// that does not bound a draw's vertex reads: asked of when the
+    /// command buffer is submitted ([`Self::reads_past_its_vertices`]).
+    indexed: HashMap<IndexedRead, u64>,
     state: Arc<DrawState>,
     /// The kind of pass it is to a pipeline, once begun ([`class`]).
     class: Vec<u8>,
@@ -1231,6 +1235,8 @@ impl Recording {
 
         let mut kept: Vec<(u64, Arc<dyn Any + Send + Sync>)> = Vec::new();
         let mut vertex_buffers = Vec::with_capacity(spec.strides.len());
+        // The fewest vertices any buffer read once a vertex holds.
+        let mut vertices: Option<u64> = None;
         // A step for each slot, or the slots past the shorter go unchecked.
         if spec.strides.len() != spec.instanced.len() {
             return false;
@@ -1256,6 +1262,11 @@ impl Recording {
             if needed > length || super::has_failed(view.buffer.id) {
                 return false;
             }
+            if !*instanced {
+                if let Some(held) = length.checked_div(u64::from(*stride)) {
+                    vertices = Some(vertices.map_or(held, |fewest| fewest.min(held)));
+                }
+            }
             vertex_buffers.push(VertexBinding {
                 slot: slot as u32,
                 buffer: view.buffer.id,
@@ -1263,6 +1274,7 @@ impl Recording {
             });
             kept.push((view.buffer.id, view.buffer.clone()));
         }
+        let mut read: Option<(IndexedRead, u64)> = None;
         let indices = if indexed {
             let Some((view, wide)) = &self.index else {
                 return false;
@@ -1276,6 +1288,21 @@ impl Recording {
                 || super::has_failed(view.buffer.id)
             {
                 return false;
+            }
+            // Which vertices it reads is in the index data, and that may
+            // be written again before the command buffer is submitted: the
+            // largest index is asked of then, on a device that does not
+            // bound the reads itself (#132).
+            if let (Some(vertices), true) = (vertices, view.buffer.keeps_indices()) {
+                read = Some((
+                    IndexedRead {
+                        buffer: Arc::clone(&view.buffer),
+                        offset,
+                        length: u64::from(count) * size,
+                        wide: *wide,
+                    },
+                    vertices,
+                ));
             }
             kept.push((view.buffer.id, view.buffer.clone()));
             Some(IndexBinding {
@@ -1503,6 +1530,14 @@ impl Recording {
                 self.unshown.push(one);
             }
         }
+        if let Some((read, vertices)) = read {
+            // Each read once, with the fewest vertices any draw of it has:
+            // a mesh drawn in every pass and frame is one read.
+            self.indexed
+                .entry(read)
+                .and_modify(|fewest| *fewest = (*fewest).min(vertices))
+                .or_insert(vertices);
+        }
         self.kept
             .entry(pipeline.id)
             .or_insert_with(|| pipeline.clone() as Arc<dyn Any + Send + Sync>);
@@ -1540,6 +1575,7 @@ impl Recording {
             commands.give_back(pass.draws.len());
         }
         self.unshown.clear();
+        self.indexed.clear();
         self.pipeline = None;
         self.vertex = Default::default();
         self.index = None;
@@ -1557,6 +1593,53 @@ impl Recording {
             Some((level, slice)) => !u.texture.holds(level, slice),
             None => !u.texture.holds_something(),
         })
+    }
+
+    /// Whether one of the pass's indexed draws may read a vertex its
+    /// vertex buffers have not got: its largest index is past them, or is
+    /// not known, where some of its index data was never written or is the
+    /// device's to write, as it is in a buffer from an offset in `filled`
+    /// on, which a copy earlier in the command buffer fills.
+    ///
+    /// Asked when the command buffer is submitted, and not when the draw is
+    /// made: the pass draws with what the buffer holds at the submit, and
+    /// an application may write its indices after it records the draw.
+    /// Always false on a device that bounds the reads itself.
+    pub(super) fn reads_past_its_vertices(&self, filled: &[(u64, u64)]) -> bool {
+        self.indexed.iter().any(|(read, vertices)| {
+            let end = read.offset + read.length;
+            let device_s = filled
+                .iter()
+                .any(|(buffer, from)| *buffer == read.buffer.id && *from < end);
+            let largest = read
+                .buffer
+                .largest_index(read.offset, read.length, read.wide);
+            // A buffer the device refused, or a write to it: it does not
+            // hold what is known of it.
+            device_s
+                || super::has_failed(read.buffer.id)
+                || match largest {
+                    Largest::Bounded => false,
+                    Largest::Known(largest) => u64::from(largest) >= *vertices,
+                    Largest::Unknown => true,
+                }
+        })
+    }
+
+    /// A pass for a test, with one indexed draw's read and nothing else.
+    #[cfg(test)]
+    pub(super) fn reading(buffer: &Arc<Buffer>, offset: u64, length: u64, vertices: u64) -> Self {
+        let mut pass = Recording::default();
+        pass.indexed.insert(
+            IndexedRead {
+                buffer: Arc::clone(buffer),
+                offset,
+                length,
+                wide: false,
+            },
+            vertices,
+        );
+        pass
     }
 
     /// Whether the pass was begun, and so is one to send.
@@ -1582,6 +1665,35 @@ fn as_texture(kept: &Arc<dyn Any + Send + Sync>) -> Option<Arc<Texture>> {
 /// A texture's level and slice: what is written, and what a load or a
 /// copy needs to have been.
 pub(super) type Subresource = (u64, u32, u32);
+
+/// The index data an indexed draw reads. Kept with how many vertices the
+/// smallest of its vertex buffers holds: no index may be that or more.
+struct IndexedRead {
+    buffer: Arc<Buffer>,
+    offset: u64,
+    length: u64,
+    wide: bool,
+}
+
+impl IndexedRead {
+    fn key(&self) -> (u64, u64, u64, bool) {
+        (self.buffer.id, self.offset, self.length, self.wide)
+    }
+}
+
+impl PartialEq for IndexedRead {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for IndexedRead {}
+
+impl std::hash::Hash for IndexedRead {
+    fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
+        self.key().hash(hasher);
+    }
+}
 
 /// A texture a pass loads or samples that was not seen to hold anything:
 /// at a level and slice for a load, at any for sampling.
@@ -3727,6 +3839,102 @@ mod tests {
         assert_eq!(held_anisotropy(&limited, 16), 8);
         assert_eq!(held_anisotropy(&limited, 4), 4);
         assert_eq!(held_anisotropy(&limited, 1), 1);
+    }
+
+    /// On a device that does not bound an indexed draw's vertex reads, the
+    /// largest index the draw reads must be a vertex its buffers hold, as
+    /// the index buffer is when the command buffer is submitted (#132).
+    #[test]
+    fn an_indexed_draw_reads_no_vertex_its_buffers_have_not() {
+        let shorts =
+            |indices: &[u16]| -> Vec<u8> { indices.iter().flat_map(|i| i.to_le_bytes()).collect() };
+        // The test pipeline's vertices are twenty bytes, and `ready` binds
+        // sixty: three of them.
+        let mut pass = ready();
+        let indices = Buffer::of_indices(12, 64, 4, &shorts(&[0, 1, 2, 2, 1, 0]));
+        let bind = |pass: &mut Recording, offset, length, wide| {
+            pass.index = Some((
+                View {
+                    buffer: Arc::clone(&indices),
+                    offset,
+                    length,
+                },
+                wide,
+            ));
+        };
+        bind(&mut pass, 4, 12, false);
+        assert!(pass.draw(&device(), 6, 1, true));
+        assert!(pass.draw(&device(), 6, 1, true));
+        assert_eq!(pass.indexed.len(), 1, "the same read, kept once");
+        // And with the fewest vertices any draw of it has.
+        let smaller = pass.vertex[0]
+            .clone()
+            .map(|view| View { length: 40, ..view });
+        let whole = std::mem::replace(&mut pass.vertex[0], smaller);
+        assert!(pass.draw(&device(), 6, 1, true));
+        assert_eq!(pass.indexed.len(), 1);
+        assert!(pass.reads_past_its_vertices(&[]), "index 2 of two vertices");
+        pass.indexed.clear();
+        pass.vertex[0] = whole;
+        assert!(pass.draw(&device(), 6, 1, true));
+        assert!(!pass.reads_past_its_vertices(&[]));
+        // Written again before the submit, with an index of a fourth
+        // vertex: the draw recorded before it reads that.
+        indices.overwrite(8, &shorts(&[3]));
+        assert!(pass.reads_past_its_vertices(&[]));
+        indices.overwrite(8, &shorts(&[2]));
+        assert!(!pass.reads_past_its_vertices(&[]));
+        // The restart value is an index, and far past them.
+        indices.overwrite(4, &shorts(&[0xffff]));
+        assert!(pass.reads_past_its_vertices(&[]));
+        indices.overwrite(4, &shorts(&[0]));
+
+        // What a copy earlier in the command buffer fills is the device's:
+        // from an offset before the read's end, in that buffer.
+        assert!(pass.reads_past_its_vertices(&[(indices.id, 0)]));
+        assert!(pass.reads_past_its_vertices(&[(indices.id, 15)]));
+        assert!(!pass.reads_past_its_vertices(&[(indices.id, 16)]));
+        assert!(!pass.reads_past_its_vertices(&[(indices.id + 1, 0)]));
+
+        // Index data nothing has written holds no index that is known: the
+        // draw is recorded, as its data may be written before the submit.
+        let mut early = ready();
+        early.index = pass.index.clone();
+        bind(&mut early, 16, 12, false);
+        assert!(early.draw(&device(), 6, 1, true));
+        assert!(early.reads_past_its_vertices(&[]));
+        indices.overwrite(16, &shorts(&[2; 6]));
+        assert!(!early.reads_past_its_vertices(&[]));
+        // The same bytes as 32-bit indices are far larger ones.
+        let mut wide = ready();
+        bind(&mut wide, 16, 12, true);
+        assert!(wide.draw(&device(), 3, 1, true));
+        assert!(wide.reads_past_its_vertices(&[]));
+        indices.overwrite(16, &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(!wide.reads_past_its_vertices(&[]));
+
+        // Closed, the pass asks nothing more.
+        let (_, _kept) = pass.close();
+        assert!(pass.indexed.is_empty());
+
+        // On a device that bounds the reads, nothing is kept or asked.
+        let mut bounded = ready();
+        bounded.index = Some((
+            View {
+                buffer: Buffer::of_size(13, 64),
+                offset: 0,
+                length: 12,
+            },
+            false,
+        ));
+        assert!(bounded.draw(&device(), 6, 1, true));
+        assert!(bounded.indexed.is_empty());
+        assert!(!bounded.reads_past_its_vertices(&[]));
+        // And a draw that is not indexed reads none.
+        let mut plain = ready();
+        bind(&mut plain, 4, 12, false);
+        assert!(plain.draw(&device(), 3, 1, false));
+        assert!(plain.indexed.is_empty());
     }
 
     /// A pipeline is drawn with as many states and kinds of pass as the

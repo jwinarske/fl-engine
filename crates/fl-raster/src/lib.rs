@@ -3587,20 +3587,6 @@ mod tests {
                 bytes: vec![1],
             },
         );
-        // One the device refuses, which the UI thread would have: past its
-        // end. Said of the buffer, which holds what it held.
-        gpu.apply(
-            ctx,
-            Command::WriteBuffer {
-                id: 7,
-                offset: 7,
-                bytes: vec![5, 5],
-            },
-        );
-        assert_eq!(
-            gpu.read_buffer(ctx, 7).as_deref(),
-            Some(&[1, 2, 9, 9, 9, 9, 9, 9][..])
-        );
         // A private one, which nothing here writes: the application makes
         // one holding bytes only as a host-visible one.
         gpu.apply(
@@ -3613,10 +3599,26 @@ mod tests {
             },
         );
         assert_eq!(gpu.buffers(), 2);
-        gpu.apply(ctx, Command::DestroyBuffer { id: 7 });
+        // One the device refuses, which the UI thread would have: past its
+        // end. Said of the buffer, which goes: it holds what it held, and
+        // the draws after the write were checked against what it was to
+        // hold (#132).
+        gpu.apply(
+            ctx,
+            Command::WriteBuffer {
+                id: 7,
+                offset: 7,
+                bytes: vec![5, 5],
+            },
+        );
+        assert!(gpu.read_buffer(ctx, 7).is_none());
+        assert_eq!(gpu.buffers(), 1);
+        // Destroyed after that, there is nothing left of it to destroy.
         gpu.apply(ctx, Command::DestroyBuffer { id: 7 });
         assert_eq!(gpu.buffers(), 1);
-        assert!(gpu.read_buffer(ctx, 7).is_none());
+        gpu.apply(ctx, Command::DestroyBuffer { id: 9 });
+        gpu.apply(ctx, Command::DestroyBuffer { id: 9 });
+        assert_eq!(gpu.buffers(), 0);
         // The rest goes with the target.
     }
 

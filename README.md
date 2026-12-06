@@ -169,6 +169,13 @@ MiB instead, for a board that must keep Flutter GPU to less:
 
     FL_GPU_BUFFER_MIB=128 fl-dart run-app out/scene.so --kms
 
+On a device without `VK_EXT_pipeline_robustness`, which does not bound what an
+indexed draw reads of its vertex buffers, each indexed draw's largest index is
+checked when its command buffer is submitted, and the submit is refused with a
+Dart error if it is past a vertex buffer, or if the index data was never
+written or is filled by a copy from a texture. `FL_GPU_CHECK_INDICES=1` asks for
+the same check on a device that bounds the reads itself.
+
 Notes:
 
 * A snapshot from another SDK is refused, with both versions named
