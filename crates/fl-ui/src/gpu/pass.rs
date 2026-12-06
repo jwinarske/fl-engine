@@ -404,6 +404,90 @@ fn block_range(block: &super::bundle::Block, length: u64, longest: u32) -> Optio
     (u64::from(block.reads()) <= kept).then_some(kept)
 }
 
+/// The kind of pass a pipeline is built for, as bytes: the format and
+/// sample count of each color attachment and of the one it resolves to,
+/// and of the depth and stencil attachment. `None` if `texture` has not
+/// got one of them.
+///
+/// What the device tells its pipelines apart by, or finer: two passes it
+/// builds one pipeline for may be two here, and never the other way.
+fn class<'a>(
+    colors: &[ColorTarget],
+    depth: Option<&DepthTarget>,
+    texture: impl Fn(u64) -> Option<&'a Texture>,
+) -> Option<Vec<u8>> {
+    let mut class = Vec::with_capacity(1 + 3 * 4 * colors.len() + 9);
+    let of = |class: &mut Vec<u8>, id: u64| {
+        let spec = &texture(id)?.spec;
+        class.extend(spec.format.to_le_bytes());
+        class.extend(spec.samples.to_le_bytes());
+        Some(())
+    };
+    // The length of what follows is the count of colors' alone.
+    class.extend((colors.len() as u32).to_le_bytes());
+    for color in colors {
+        of(&mut class, color.texture)?;
+        match color.resolve {
+            Some(resolve) => {
+                class.push(1);
+                of(&mut class, resolve)?;
+            }
+            None => class.push(0),
+        }
+    }
+    if let Some(depth) = depth {
+        class.push(1);
+        of(&mut class, depth.texture)?;
+    }
+    Some(class)
+}
+
+/// What a pipeline is drawn with, as bytes: a kind of pass ([`class`]) and
+/// the state of a draw that the device builds a pipeline for. Not the
+/// stencil masks, which it sets for each draw; and one blend, since a
+/// draw's attachments all blend alike.
+fn variant(class: &[u8], state: &DrawState) -> Vec<u8> {
+    let face = |face: &StencilFace| {
+        [
+            face.compare,
+            face.stencil_failure,
+            face.depth_failure,
+            face.depth_stencil_pass,
+        ]
+    };
+    let blend = state.blend.first().map(|blend| {
+        [
+            u32::from(blend.enabled),
+            blend.color_operation,
+            blend.source_color,
+            blend.destination_color,
+            blend.alpha_operation,
+            blend.source_alpha,
+            blend.destination_alpha,
+        ]
+    });
+    let words = [
+        state.primitive,
+        state.polygon_mode,
+        state.cull_mode,
+        state.winding,
+        u32::from(state.depth_write),
+        state.depth_compare,
+    ]
+    .into_iter()
+    .chain(face(&state.stencil_front))
+    .chain(face(&state.stencil_back))
+    .chain(blend.into_iter().flatten());
+    let mut variant = Vec::with_capacity(class.len() + 21);
+    variant.extend_from_slice(class);
+    // Every index is one of its enum's, each a few values.
+    variant.extend(words.map(|word| {
+        debug_assert!(word < 256, "an index of an enum");
+        word.min(255) as u8
+    }));
+    variant
+}
+
 /// The sampler five indices and an anisotropy make, if each is one.
 fn sampler(
     min_filter: c_int,
@@ -681,6 +765,11 @@ pub(super) struct Recording {
     /// when it did: each must by the time it is submitted.
     unshown: Vec<Unshown>,
     state: Arc<DrawState>,
+    /// The kind of pass it is to a pipeline, once begun ([`class`]).
+    class: Vec<u8>,
+    /// The pipeline and state of its last draw, which the pipeline has
+    /// counted: draws that follow one another mostly share both.
+    counted: Option<(u64, Arc<DrawState>)>,
     pipeline: Option<Arc<Pipeline>>,
     vertex: [Option<View>; VERTEX_BUFFER_SLOTS],
     index: Option<(View, bool)>,
@@ -980,6 +1069,9 @@ impl Recording {
         let Some(shape) = shape else {
             return Err("A render pass needs an attachment to draw into.".to_owned());
         };
+        let Some(class) = class(&self.colors, self.depth.as_ref(), texture) else {
+            return Err("Failed to begin RenderPass".to_owned());
+        };
         let place = commands.passes.fetch_add(1, Ordering::Relaxed);
         let mut drawn = commands.drawn.lock().unwrap_or_else(|e| e.into_inner());
         // Every attachment that is loaded, each asked of.
@@ -1030,6 +1122,7 @@ impl Recording {
         self.state().blend.resize(colors, Blend::default());
         self.place = place;
         self.shape = Some(shape);
+        self.class = class;
         self.commands = Some(commands);
         Ok(())
     }
@@ -1337,12 +1430,42 @@ impl Recording {
         let Some(commands) = &self.commands else {
             return false;
         };
+        // One more state or kind of pass for the pipeline, unless it is the
+        // last draw's: the device keeps a pipeline of its own for each, and
+        // would refuse the one too many when the command buffer is drawn
+        // (#145).
+        let known = self.counted.as_ref().is_some_and(|(id, state)| {
+            // The same state set again is a copy of it.
+            *id == pipeline.id && (Arc::ptr_eq(state, &self.state) || *state == self.state)
+        });
+        let fresh = if known {
+            None
+        } else {
+            let variant = variant(&self.class, &self.state);
+            let most = device.max_pipeline_states as usize;
+            match pipeline.count(&variant, most) {
+                Some(fresh) => fresh.then_some(variant),
+                None => {
+                    eprintln!(
+                        "fl-ui: Flutter GPU: a RenderPipeline has been drawn with {most} states \
+                         and kinds of render pass, the most it may be"
+                    );
+                    return false;
+                }
+            }
+        };
+        let uncount = || {
+            if let Some(variant) = &fresh {
+                pipeline.uncount(variant);
+            }
+        };
         let taken = commands
             .draws
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(1)
             });
         if taken.is_err() {
+            uncount();
             eprintln!(
                 "fl-ui: Flutter GPU: a command buffer holds {MAX_DRAWS} draws, the most it may; \
                  submit it"
@@ -1360,6 +1483,7 @@ impl Recording {
                     (held < most).then_some(held + 1)
                 });
         if room.is_err() {
+            uncount();
             commands.draws.fetch_add(1, Ordering::Relaxed);
             eprintln!(
                 "fl-ui: Flutter GPU: {most} draws are recorded and not submitted, the most \
@@ -1395,6 +1519,7 @@ impl Recording {
             count,
             instances,
         });
+        self.counted = Some((pipeline.id, Arc::clone(&self.state)));
         true
     }
 
@@ -3599,6 +3724,173 @@ mod tests {
         assert_eq!(held_anisotropy(&limited, 16), 8);
         assert_eq!(held_anisotropy(&limited, 4), 4);
         assert_eq!(held_anisotropy(&limited, 1), 1);
+    }
+
+    /// A pipeline is drawn with as many states and kinds of pass as the
+    /// device keeps pipelines for one program, and the draw that would
+    /// need one more is refused at the call (#145). A state it has been
+    /// drawn with is drawn with again, whatever the stencil masks, which
+    /// are no part of a pipeline.
+    #[test]
+    fn a_pipeline_is_drawn_with_as_many_states_as_the_device_keeps() {
+        let few = GpuDevice {
+            max_pipeline_states: 3,
+            ..device()
+        };
+        let mut pass = ready();
+        let pipeline = pass.pipeline.clone().unwrap();
+        let draw = |pass: &mut Recording| pass.draw(&few, 3, 1, false);
+        assert!(draw(&mut pass));
+        assert!(draw(&mut pass), "the same state");
+        pass.state().cull_mode = 1;
+        assert!(draw(&mut pass));
+        pass.state().depth_write = true;
+        assert!(draw(&mut pass));
+        // A fourth, by each thing the device builds a pipeline for.
+        let changes: [&dyn Fn(&mut DrawState); 8] = [
+            &|s| s.primitive = 1,
+            &|s| s.polygon_mode = 1,
+            &|s| s.cull_mode = 2,
+            &|s| s.winding = 1,
+            &|s| s.depth_compare = 0,
+            &|s| s.stencil_front.compare = 0,
+            &|s| s.stencil_back.depth_stencil_pass = 1,
+            &|s| s.blend[0].enabled = true,
+        ];
+        let third = Arc::clone(&pass.state);
+        for (index, change) in changes.iter().enumerate() {
+            pass.state = Arc::clone(&third);
+            change(pass.state());
+            let before = pass.draws.len();
+            assert!(!draw(&mut pass), "change {index}");
+            assert_eq!(pass.draws.len(), before, "nothing recorded");
+        }
+        // The three it has are still drawn with, masks and all.
+        pass.state = Arc::clone(&third);
+        pass.state().stencil_front.write_mask = 0x0f;
+        pass.state().stencil_back.read_mask = 0xf0;
+        assert!(draw(&mut pass));
+        pass.state().depth_write = false;
+        assert!(draw(&mut pass), "the second state");
+        pass.stencil_reference = 7;
+        assert!(draw(&mut pass));
+
+        // The same state set again is known, and bound to another pipeline
+        // it is that pipeline's first.
+        pass.state().cull_mode = 1;
+        assert!(draw(&mut pass));
+        pass.pipeline = Some(Pipeline::of_spec(spec()));
+        assert!(draw(&mut pass));
+        pass.state().cull_mode = 2;
+        pass.state().depth_write = true;
+        assert!(draw(&mut pass));
+        assert!(draw(&mut pass));
+        pass.state().winding = 1;
+        assert!(draw(&mut pass), "its third");
+        pass.state().primitive = 1;
+        assert!(!draw(&mut pass), "and no fourth");
+        pass.pipeline = Some(Arc::clone(&pipeline));
+
+        // Another kind of pass is another pipeline: the same state into a
+        // pass with a depth attachment is a fourth.
+        let mut other = ready();
+        other.pipeline = Some(Arc::clone(&pipeline));
+        other.state().cull_mode = 1;
+        assert!(draw(&mut other), "the same kind of pass");
+        let mut deep = Recording::default();
+        deep.set_color(&few, 0, 2, 1, [0.0; 4], &color(1), None, 0, 0)
+            .unwrap();
+        deep.set_depth_stencil(&few, 2, 1, 1.0, 2, 1, 0, &depth(3), 0, 0)
+            .unwrap();
+        deep.begin(Commands::with_room_for(MAX_DRAWS)).unwrap();
+        deep.pipeline = Some(pipeline);
+        deep.vertex = other.vertex.clone();
+        deep.uniforms = other.uniforms.clone();
+        deep.textures = other.textures.clone();
+        assert!(!draw(&mut deep));
+        // And another pipeline counts its own.
+        deep.pipeline = Some(Pipeline::of_spec(spec()));
+        assert!(draw(&mut deep));
+    }
+
+    /// A draw refused for want of room in its command buffer leaves its
+    /// pipeline's count as it was.
+    #[test]
+    fn a_draw_that_is_refused_counts_no_state() {
+        let one = GpuDevice {
+            max_pipeline_states: 1,
+            ..device()
+        };
+        let mut full = ready();
+        full.commands = Some(Commands::with_room_for(0));
+        full.state().cull_mode = 1;
+        assert!(!full.draw(&one, 3, 1, false));
+        let mut pass = ready();
+        pass.pipeline = full.pipeline.clone();
+        assert!(pass.draw(&one, 3, 1, false), "the first it is drawn with");
+    }
+
+    /// The kind of pass is the formats and sample counts of what it draws
+    /// into, and which attachments there are: not which textures, nor how
+    /// they are loaded and stored.
+    #[test]
+    fn a_kind_of_pass_is_its_attachments_formats_and_samples() {
+        let textures = [
+            Texture::of_spec(1, texture_spec(RGBA)),
+            Texture::of_spec(2, texture_spec(RGBA)),
+            Texture::of_spec(3, texture_spec(D32S8)),
+            Texture::of_spec(
+                4,
+                TextureSpec {
+                    samples: 4,
+                    kind: TextureKind::Texture2DMultisample,
+                    ..texture_spec(RGBA)
+                },
+            ),
+        ];
+        let texture = |id: u64| {
+            textures
+                .iter()
+                .find(|t| t.id == crate::gpu::TEST_IDS + id)
+                .map(|t| &**t)
+        };
+        let target = |texture: u64, resolve: Option<u64>, load: u32| ColorTarget {
+            texture,
+            resolve,
+            level: 0,
+            slice: 0,
+            load,
+            store: 1,
+            clear: [0.0; 4],
+        };
+        let deep = DepthTarget {
+            texture: 3,
+            level: 0,
+            slice: 0,
+            depth_load: 2,
+            depth_store: 1,
+            depth_clear: 1.0,
+            stencil_load: 2,
+            stencil_store: 1,
+            stencil_clear: 0,
+        };
+        let of = |colors: &[ColorTarget], depth: Option<&DepthTarget>| {
+            class(colors, depth, texture).unwrap()
+        };
+        let plain = of(&[target(1, None, 2)], None);
+        assert_eq!(plain, of(&[target(2, None, 1)], None));
+        let kinds = [
+            plain,
+            of(&[target(1, None, 2)], Some(&deep)),
+            of(&[target(1, None, 2), target(2, None, 2)], None),
+            of(&[target(4, None, 2)], None),
+            of(&[target(4, Some(1), 2)], None),
+            of(&[], Some(&deep)),
+        ];
+        for (index, kind) in kinds.iter().enumerate() {
+            assert!(!kinds[..index].contains(kind), "kind {index}");
+        }
+        assert!(class(&[target(9, None, 2)], None, texture).is_none());
     }
 
     /// A pass's blending is an entry for each of its color attachments,

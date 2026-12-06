@@ -790,6 +790,7 @@ pub(super) mod tests {
             polygon_lines: true,
             subresource_load: true,
             max_color_attachments: 4,
+            max_pipeline_states: 1024,
             max_viewport: [4096, 4096],
             viewport_bounds: [-8192.0, 8191.0],
             max_uniform_range: 16384,

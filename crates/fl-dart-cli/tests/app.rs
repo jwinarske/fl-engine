@@ -1116,11 +1116,14 @@ after, a shader not asked for before: true
 /// pass may sample what another command buffer draws before that one is
 /// submitted, and reads that texture's zeros if its own goes first (#160);
 /// loading a multisampled texture nothing drew, which is not made holding
-/// zeros, is refused at the submit. Copies are made in their place among the
+/// zeros, is refused at the submit. One pipeline is drawn with 1,024
+/// states, as many as the device keeps pipelines for it, and the draw that
+/// needs one more is refused when it is made (#145). Copies are made in their place among the
 /// passes, as the stock engine answers them; a copy from a buffer offset
 /// that is no texel's, or of a texture onto itself, is refused when it is
-/// made, and one that reads a texture nothing has written reads its zeros. What the passes drew and the copies moved is
-/// read back in fl-raster's own tests, which have the device.
+/// made, and one that reads a texture nothing has written reads its zeros.
+/// What the passes drew and the copies moved is read back in fl-raster's
+/// own tests, which have the device.
 ///
 /// Then textures as `dart:ui` images and the surfaces that hand them out
 /// (lib/images.dart): what each call answers and what each image holds
@@ -1201,6 +1204,8 @@ the one it waits for: done
 more anisotropy than any device has: done
 submitted: done
 anisotropy with a nearest filter: Exception: When SamplerOptions.maxAnisotropy is greater than 1, minFilter, m...
+states one pipeline is drawn with: 1024, and then: Exception: Failed to append draw
+with one of them again: done
 loading four samples nothing drew: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...
 bytes from no texel: Exception: Failed to append copyBufferToTexture: a buffer offset that is not...
 a texture onto itself: Exception: Failed to append copyTextureToTexture: a texture copied to itself...

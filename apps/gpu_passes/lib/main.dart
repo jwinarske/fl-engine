@@ -185,6 +185,38 @@ Future<void> main() async {
   print(
     'anisotropy with a nearest filter: ${said(() => filtered.bindTexture(textured.getUniformSlot('detail'), shadow, sampler: gpu.SamplerOptions(maxAnisotropy: 2)))}',
   );
+  // A pipeline is drawn with as many states as the device keeps pipelines
+  // for it, and the draw that needs one more is refused when it is made.
+  // Nothing of it is submitted, so no device compiles a thousand pipelines.
+  final gpu.CommandBuffer varying = context.createCommandBuffer();
+  final gpu.RenderPass varied = varying.createRenderPass(
+    gpu.RenderTarget.singleColor(gpu.ColorAttachment(texture: context.createTexture(private, 16, 16))),
+  );
+  varied.bindPipeline(context.createRenderPipeline(vertex, unlit));
+  varied.bindVertexBuffer(whole(all));
+  varied.bindUniform(frame, whole(info));
+  varied.setColorBlendEnable(true);
+  gpu.ColorBlendEquation blend(int state) {
+    const List<gpu.BlendFactor> factors = gpu.BlendFactor.values;
+    return gpu.ColorBlendEquation(
+      sourceColorBlendFactor: factors[state % factors.length],
+      destinationColorBlendFactor: factors[state ~/ factors.length % factors.length],
+      sourceAlphaBlendFactor: factors[state ~/ (factors.length * factors.length) % factors.length],
+    );
+  }
+
+  int states = 0;
+  String answer = 'done';
+  while (answer == 'done' && states < 2000) {
+    varied.setColorBlendEquation(blend(states));
+    answer = said(() => varied.draw(6));
+    if (answer == 'done') {
+      states++;
+    }
+  }
+  print('states one pipeline is drawn with: $states, and then: $answer');
+  varied.setColorBlendEquation(blend(0));
+  print('with one of them again: ${said(() => varied.draw(6))}');
   // A multisampled texture is not made holding zeros: loading one nothing
   // has drawn is refused at the submit, as before.
   if (context.doesSupportOffscreenMSAA) {
