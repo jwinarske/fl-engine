@@ -550,6 +550,7 @@ impl Command {
     pub fn refused(&self) {
         match self {
             Self::Submit { done, .. } => {
+                finished();
                 if let Some(token) = done {
                     submitted(*token, false);
                 }
@@ -565,20 +566,27 @@ impl Command {
     /// The bytes it carries, which wait with it: for [`carried_out`], once
     /// it no longer does.
     pub fn bytes(&self) -> u64 {
+        // A command that makes something waits as itself, bytes or none:
+        // commands are held while the device is behind (#133), and one
+        // that counted as nothing could be sent without end. A destroy
+        // counts as nothing, since it is never to be refused or kept
+        // waiting; there is one for each thing made, and no more.
+        let itself = std::mem::size_of::<Self>() as u64;
         let bytes = match self {
-            Self::CreateBuffer { bytes, .. } => bytes.as_deref(),
+            Self::CreateBuffer { bytes, .. } => {
+                return itself + bytes.as_ref().map_or(0, |b| b.len() as u64);
+            }
+            Self::CreateTexture { .. } | Self::CreatePipeline { .. } => return itself,
             Self::WriteBuffer { bytes, .. } | Self::WriteTexture { bytes, .. } => Some(&bytes[..]),
             Self::DestroyBuffer { .. }
-            | Self::CreateTexture { .. }
             | Self::DestroyTexture { .. }
-            | Self::CreatePipeline { .. }
             | Self::DestroyPipeline { .. } => None,
             // Not bytes of the application's, but memory that waits all
             // the same, and the most of it there is: counted, so that an
             // application submitting faster than the device draws is held
             // to its pace as one writing faster is.
             Self::Submit { steps, .. } => {
-                return steps.iter().map(Step::size).sum::<usize>() as u64;
+                return itself + steps.iter().map(Step::size).sum::<usize>() as u64;
             }
         };
         bytes.map_or(0, |b| b.len() as u64)
@@ -677,11 +685,55 @@ pub fn queued_bytes() -> u64 {
     QUEUED.now()
 }
 
+/// The most submissions sent and not yet finished by the device. A frame
+/// is a few; an application that submits faster than the device draws is
+/// held here, on its own thread, and the raster thread is not (#133).
+const SUBMISSION_LIMIT: u64 = 64;
+
+/// The submissions sent and not yet finished.
+static UNFINISHED: Queued = Queued::new();
+
+/// Counts one more submission about to be sent, waiting as long as a
+/// write waits for the device to finish one where as many as may be are
+/// unfinished. False if none was in time: the device has stopped, or is
+/// far behind.
+pub(crate) fn submits() -> bool {
+    UNFINISHED.take(1, SUBMISSION_LIMIT, QUEUE_WAIT)
+}
+
+/// Says a submission is over: the device finished it, or it was not given
+/// to the device. From the thread that carries commands out, once for each
+/// `Submit` it takes; and from here for one that was not sent.
+pub fn finished() {
+    UNFINISHED.give(1);
+}
+
+/// The submissions sent and not yet finished, for a run to report.
+pub fn unfinished_submissions() -> u64 {
+    UNFINISHED.now()
+}
+
 /// Sends `command`. False if there is no sink, or it has no one behind it,
 /// or the bytes ahead of this command's were not carried out in time: an
 /// application that writes faster than the device takes is held to its
 /// pace, and one whose device has stopped is told so.
 pub(crate) fn send(command: Command) -> bool {
+    send_or_say(command) == Sent::Yes
+}
+
+/// What became of a command given to [`send_or_say`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sent {
+    Yes,
+    /// Not in time: what was sent before it still waits for the device,
+    /// and whoever carries commands out is there.
+    Behind,
+    /// There is no one to carry it out.
+    NoOne,
+}
+
+/// [`send`], saying why not.
+pub(crate) fn send_or_say(command: Command) -> Sent {
     let bytes = command.bytes();
     // Before the sink is looked at: a command with no bytes, a destroy
     // among them, from whatever thread, is not kept waiting behind this.
@@ -691,7 +743,7 @@ pub(crate) fn send(command: Command) -> bool {
              waiting for the device",
             QUEUED.now()
         );
-        return false;
+        return Sent::Behind;
     }
     let sent = match &*SINK.lock().unwrap_or_else(|e| e.into_inner()) {
         Some(sink) => sink(command),
@@ -699,8 +751,9 @@ pub(crate) fn send(command: Command) -> bool {
     };
     if !sent {
         QUEUED.give(bytes);
+        return Sent::NoOne;
     }
-    sent
+    Sent::Yes
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -926,7 +979,15 @@ mod tests {
             host_visible: true,
             bytes: None,
         };
-        assert_eq!((made.id(), made.bytes()), (Some(4), 0));
+        // Itself, which waits while it is held: never nothing.
+        let itself = std::mem::size_of::<Command>() as u64;
+        assert_eq!((made.id(), made.bytes()), (Some(4), itself));
+        let nothing = Command::Submit {
+            steps: Vec::new(),
+            done: None,
+            presents: Vec::new(),
+        };
+        assert_eq!(nothing.bytes(), itself);
         let gone = Command::DestroyTexture { id: 5 };
         assert_eq!(
             (gone.id(), gone.bytes(), gone.destroys()),

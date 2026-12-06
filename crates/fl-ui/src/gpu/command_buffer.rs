@@ -378,6 +378,15 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
                  reads, so the index data is checked.",
             );
         }
+        // Held here, and not on the raster thread, while the device has as
+        // many unfinished as may be: refused if it finishes none in time,
+        // and the command buffer is as it was.
+        if !super::submits() {
+            return string(
+                "Failed to submit CommandBuffer: the device has not finished the command \
+                 buffers submitted before it.",
+            );
+        }
         let Some((items, presents)) = peer::with::<CommandBuffer, _>(command_buffer, |commands| {
             commands.submitted = true;
             (
@@ -385,6 +394,7 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
                 std::mem::take(&mut commands.presents),
             )
         }) else {
+            super::finished();
             return string("Failed to submit CommandBuffer");
         };
         let mut steps = Vec::with_capacity(items.len());
@@ -424,11 +434,12 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
             token
         });
         let drawn = super::pass::drawn_by(&steps);
-        let sent = super::send(Command::Submit {
+        let how = super::send_or_say(Command::Submit {
             steps,
             done,
             presents,
         });
+        let sent = how == super::Sent::Yes;
         if sent {
             // Sent to be drawn: from here each texture the passes draw into
             // holds something, to any command buffer.
@@ -436,16 +447,22 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
         }
         drop(kept);
         if !sent {
+            // Not one the device will finish.
+            super::finished();
             // Never to be called: its handle is given back now.
             if let Some(waiting) = done.and_then(|token| waiting(|w| w.remove(&token))) {
                 waiting.callback.delete();
             }
-            // And whoever carries commands out is gone, so nothing sent
+            // Where whoever carries commands out is gone, nothing sent
             // before will be answered either: each callback still waiting
-            // is told so, and the application is owed nothing more.
-            let unanswered: Vec<u64> = waiting(|w| w.keys().copied().collect());
-            for token in unanswered {
-                submitted(token, false);
+            // is told so, and the application is owed nothing more. Where
+            // it is only behind, those are answered when the device has
+            // finished them.
+            if how == super::Sent::NoOne {
+                let unanswered: Vec<u64> = waiting(|w| w.keys().copied().collect());
+                for token in unanswered {
+                    submitted(token, false);
+                }
             }
             return string("Failed to submit CommandBuffer");
         }

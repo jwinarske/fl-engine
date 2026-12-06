@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use emblema::vulkan::gpu::{
     self as device, Buffer, PixelFormat, Program, Shader, ShaderStage, StorageMode, Submission,
@@ -23,11 +23,29 @@ use fl_ui::gpu::{
 const ENTRY_POINT: &str = "main";
 
 /// The most submissions the device may have been given and not finished
-/// before the next waits for the oldest. A frame's passes are a
-/// submission; an application that submits faster than the device draws is
-/// held to the device's pace here, and what its submissions hold on the
-/// device with it.
-const MAX_UNFINISHED: usize = 4;
+/// before the next is held back until the oldest is. A frame's passes are a
+/// few submissions; an application that submits faster than the device
+/// draws is held to the device's pace, and what its submissions hold on the
+/// device with it. Held back, and not waited for: the commands wait, and
+/// the raster thread goes on drawing frames (#133).
+pub(crate) const MAX_UNFINISHED: usize = 8;
+
+/// How long a submission may be unfinished before it is given up on: its
+/// callback is told false, and what waits behind it goes on. The device
+/// has stopped, or a shader of the application's does not end; the context
+/// lets go of what the submission holds if the device ever finishes it.
+/// As long as emblema waits to retire one, which this thread waited before
+/// it stopped waiting at all (#133).
+const GIVEN_UP_AFTER: Duration = Duration::from_secs(10);
+
+/// How long the raster thread sleeps between asking the device what it
+/// has finished while anything is unfinished and nothing else arrives:
+/// [`POLL`] at first, and [`SLOW_POLL`] once the oldest has been unfinished
+/// for [`SLOW_AFTER`], by when a few milliseconds more are not what it
+/// waits on.
+const POLL: Duration = Duration::from_millis(2);
+const SLOW_POLL: Duration = Duration::from_millis(20);
+const SLOW_AFTER: Duration = Duration::from_secs(1);
 
 /// How many different refusals of the device's are said, each once.
 const SAID: usize = 16;
@@ -207,8 +225,15 @@ fn widened(half: u16) -> f32 {
 /// copy in it fills: until it has, those bytes are the device's to write,
 /// and not the application's.
 struct Unfinished {
-    submission: Submission,
+    /// `None` for a submission of nothing, which is finished once those
+    /// before it are.
+    submission: Option<Submission>,
     fills: Vec<u64>,
+    /// Its completion callback's token, told when the device has finished
+    /// it.
+    done: Option<u64>,
+    /// When it was given to the device.
+    since: Instant,
 }
 
 /// What a draw is given for a uniform block or a texture nothing is bound
@@ -289,6 +314,15 @@ pub(crate) struct Resources {
     pipelines: HashMap<u64, Made>,
     /// Submissions the device has not been seen to finish, oldest first.
     unfinished: VecDeque<Unfinished>,
+    /// Commands not yet carried out, oldest first: one that must follow
+    /// something the device has not finished, and every command after it,
+    /// since they are carried out in the order they were sent.
+    held: VecDeque<Command>,
+    /// A test's: the device is not asked what it has finished.
+    #[cfg(test)]
+    frozen: bool,
+    #[cfg(test)]
+    gives_up_after: Option<Duration>,
     /// The textures given to the 2D renderer to draw since its frames were
     /// last waited for.
     shown: HashSet<u64>,
@@ -299,9 +333,11 @@ pub(crate) struct Resources {
 }
 
 impl Resources {
-    /// Carries out one command. What the device refuses is said of the
-    /// resource to the UI thread, which then refuses to use it, and is no
-    /// reason to stop: the frame goes on without it.
+    /// Takes one command, and carries it out unless it must follow
+    /// something the device has not finished: then it is held, with every
+    /// command after it, until [`Self::poll`] finds the device has. The
+    /// device is never waited for here. Each command's bytes stop being
+    /// counted as waiting when it is carried out, and not before.
     pub(crate) fn apply(&mut self, ctx: &mut Context, command: Command) {
         #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
         let vulkan = match ctx {
@@ -309,9 +345,205 @@ impl Resources {
             _ => {
                 // No device of Flutter GPU's: whoever waits is told.
                 command.refused();
+                fl_ui::gpu::carried_out(command.bytes());
                 return;
             }
         };
+        self.advance(vulkan);
+        if !self.held.is_empty() || self.waits(vulkan, &command) {
+            self.held.push_back(command);
+        } else {
+            self.carry_out(vulkan, command);
+        }
+    }
+
+    /// Whether anything waits on the device: a submission it has not
+    /// finished, or a command held behind one. While it does, the raster
+    /// thread asks again between frames ([`Self::poll`]).
+    pub(crate) fn pending(&self) -> bool {
+        !self.unfinished.is_empty() || !self.held.is_empty()
+    }
+
+    /// Whether commands are held, not yet carried out: what was sent
+    /// before now is then not all on the device, and what reads a texture
+    /// of Flutter GPU's, a readback or a frame, would read it as it was
+    /// before them.
+    pub(crate) fn holds(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// How long to sleep before [`Self::poll`] is next worth calling.
+    pub(crate) fn poll_interval(&self) -> Duration {
+        match self.unfinished.front() {
+            Some(oldest) if oldest.since.elapsed() >= SLOW_AFTER => SLOW_POLL,
+            _ => POLL,
+        }
+    }
+
+    /// Asks the device, without waiting, what it has finished: each
+    /// submission it has is let go of and its callback told, in order, and
+    /// the commands held behind them are carried out.
+    pub(crate) fn poll(&mut self, ctx: &mut Context) {
+        #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
+        let vulkan = match ctx {
+            Context::Vulkan(vulkan) => vulkan,
+            _ => return,
+        };
+        self.advance(vulkan);
+    }
+
+    /// Whether `command` must follow something the device has not
+    /// finished: a submission, when as many as may be are unfinished; a
+    /// write to a buffer a copy still fills, whose bytes are the device's
+    /// until it has; and a texture write or a zeroed texture's clear when
+    /// the context has as many of those waiting as it keeps, where it
+    /// would wait for the oldest itself.
+    fn waits(&self, vulkan: &VulkanContext, command: &Command) -> bool {
+        let writes_wait = || vulkan.gpu_adopted_count() >= device::MAX_PENDING_WRITES;
+        match command {
+            Command::Submit { .. } => self.unfinished.len() >= MAX_UNFINISHED,
+            Command::WriteBuffer { id, .. } => self.unfinished.iter().any(|u| u.fills.contains(id)),
+            Command::WriteTexture { .. } => writes_wait(),
+            Command::CreateTexture { spec, .. } => spec.zeroed && writes_wait(),
+            _ => false,
+        }
+    }
+
+    /// Lets go of each submission the device has finished, oldest first,
+    /// and carries out the commands that were held behind them.
+    fn advance(&mut self, vulkan: &mut VulkanContext) {
+        loop {
+            while let Some(oldest) = self.unfinished.front() {
+                let finished = match &oldest.submission {
+                    // A test's device that is never seen to finish.
+                    #[cfg(test)]
+                    Some(_) if self.frozen => Ok(false),
+                    Some(submission) => vulkan
+                        .gpu_wait(submission, Duration::ZERO)
+                        .map_err(|e| e.to_string()),
+                    None => Ok(true),
+                };
+                let finished = match finished {
+                    Ok(false) if oldest.since.elapsed() < self.given_up_after() => break,
+                    Ok(false) => Err(format!(
+                        "the device has not finished it in {:?}",
+                        self.given_up_after()
+                    )),
+                    other => other,
+                };
+                let Some(oldest) = self.unfinished.pop_front() else {
+                    break;
+                };
+                // Finished, so let go of at once. One the device could not
+                // say so of, or has not finished in time, is dropped, and
+                // is the context's from here.
+                let drawn = match (finished, oldest.submission) {
+                    (Ok(_), Some(submission)) => vulkan
+                        .gpu_retire(submission)
+                        .map(drop)
+                        .map_err(|e| e.to_string()),
+                    (Ok(_), None) => Ok(()),
+                    (Err(e), _) => Err(e),
+                };
+                if let Err(e) = &drawn {
+                    self.say(&format!("a submission: {e}"));
+                }
+                finished_submission(oldest.done, drawn.is_ok());
+            }
+            if self.held.is_empty() {
+                return;
+            }
+            // What the context waits on of its own, texture writes and
+            // clears, is let go of as the device finishes it: asked, and
+            // not waited for.
+            let _ = vulkan.gpu_settle(Duration::ZERO);
+            match self.held.front() {
+                Some(next) if !self.waits(vulkan, next) => {}
+                _ => return,
+            }
+            if let Some(next) = self.held.pop_front() {
+                self.carry_out(vulkan, next);
+            }
+        }
+    }
+
+    /// From here the device is not seen to finish anything, or is again:
+    /// for a test of what waits on it, which a fast device gives no time
+    /// to see.
+    #[cfg(test)]
+    pub(crate) fn freeze(&mut self, frozen: bool) {
+        self.frozen = frozen;
+    }
+
+    /// How many commands are held behind what the device has not finished.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Waits up to `timeout` for the device to finish everything, and
+    /// carries out every command held; whether nothing is left. For the
+    /// end of a run, and a test that reads what was drawn: never for a
+    /// frame.
+    pub(crate) fn settle(&mut self, ctx: &mut Context, timeout: Duration) -> bool {
+        #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
+        let vulkan = match ctx {
+            Context::Vulkan(vulkan) => vulkan,
+            _ => return true,
+        };
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.advance(vulkan);
+            if !self.pending() {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let step = left.min(Duration::from_millis(50));
+            match self.unfinished.front().and_then(|u| u.submission.as_ref()) {
+                Some(submission) => {
+                    let _ = vulkan.gpu_wait(submission, step);
+                }
+                // Held behind the context's own writes alone.
+                None => {
+                    let _ = vulkan.gpu_settle(step);
+                }
+            }
+        }
+    }
+
+    /// How long a submission may be unfinished before it is given up on.
+    fn given_up_after(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(after) = self.gives_up_after {
+            return after;
+        }
+        GIVEN_UP_AFTER
+    }
+
+    /// A test's: the device is seen to finish again, and everything is
+    /// waited for.
+    #[cfg(test)]
+    pub(crate) fn finish(&mut self, ctx: &mut Context) {
+        self.frozen = false;
+        assert!(self.settle(ctx, Duration::from_secs(60)));
+    }
+
+    /// A test's: how long a submission may be unfinished before it is given
+    /// up on, in place of [`GIVEN_UP_AFTER`].
+    #[cfg(test)]
+    pub(crate) fn give_up_after(&mut self, after: Duration) {
+        self.gives_up_after = Some(after);
+    }
+
+    /// Carries out one command. What the device refuses is said of the
+    /// resource to the UI thread, which then refuses to use it, and is no
+    /// reason to stop: the frame goes on without it.
+    fn carry_out(&mut self, vulkan: &mut VulkanContext, command: Command) {
+        // Carried out or refused, its bytes no longer wait.
+        fl_ui::gpu::carried_out(command.bytes());
         let (id, done) = match command {
             Command::CreatePipeline { id, spec } => (id, self.create_pipeline(vulkan, id, &spec)),
             Command::DestroyPipeline { id } => {
@@ -321,12 +553,20 @@ impl Resources {
                 return;
             }
             Command::Submit { steps, done, .. } => {
-                let drawn = self.submit(vulkan, &steps, done.is_some());
-                if let Err(why) = &drawn {
-                    self.say(why);
-                }
-                if let Some(token) = done {
-                    fl_ui::gpu::submitted(token, drawn.is_ok());
+                // Its callback is told when the device has finished it and
+                // everything submitted before it, which [`Self::advance`]
+                // finds out; or now, if nothing was given to the device.
+                match self.submit(vulkan, &steps) {
+                    Ok((submission, fills)) => self.unfinished.push_back(Unfinished {
+                        submission,
+                        fills,
+                        done,
+                        since: Instant::now(),
+                    }),
+                    Err(why) => {
+                        self.say(&why);
+                        finished_submission(done, false);
+                    }
                 }
                 return;
             }
@@ -340,9 +580,8 @@ impl Resources {
                 self.create_buffer(vulkan, id, size, host_visible, bytes),
             ),
             Command::WriteBuffer { id, offset, bytes } => {
-                // A copy may be filling it still: waited for, since the
-                // bytes it fills are not written until it has.
-                let filled = self.filled(vulkan, id);
+                // No copy is filling it still: a write to one that is
+                // being filled is held until the device has ([`waits`]).
                 let done = match self.buffers.get_mut(&id) {
                     Some(buffer) => vulkan
                         .gpu_write_buffer(buffer, offset, &bytes)
@@ -361,13 +600,6 @@ impl Resources {
                         vulkan.gpu_destroy_buffer(buffer);
                     }
                 }
-                let done = done.map_err(|why| {
-                    if filled {
-                        why
-                    } else {
-                        format!("a write after a copy the device has not finished: {why}")
-                    }
-                });
                 (id, done)
             }
             Command::DestroyBuffer { id } => {
@@ -518,81 +750,39 @@ impl Resources {
         Ok(())
     }
 
-    /// Records `steps` and gives them to the device, all or none. With
-    /// `wait`, not back until the device has finished them, and everything
-    /// submitted before them.
+    /// Records `steps` and gives them to the device, all or none, without
+    /// waiting for it: the submission, if there was anything to submit, and
+    /// the buffers its copies fill, which a write to one of them is held
+    /// for.
     fn submit(
         &mut self,
         vulkan: &mut VulkanContext,
         steps: &[Step],
-        wait: bool,
-    ) -> Result<(), String> {
-        // Whatever the device has finished since the last is let go of.
-        while let Some(oldest) = self.unfinished.front() {
-            if !matches!(
-                vulkan.gpu_wait(&oldest.submission, Duration::ZERO),
-                Ok(true)
-            ) {
-                break;
-            }
-            if let Some(finished) = self.unfinished.pop_front() {
-                let _ = vulkan.gpu_retire(finished.submission);
-            }
+    ) -> Result<(Option<Submission>, Vec<u64>), String> {
+        if steps.is_empty() {
+            return Ok((None, Vec::new()));
         }
-        if !steps.is_empty() {
-            if self.zeros.is_none() && binds_zeros(steps) {
-                self.zeros = Some(Zeros::make(vulkan)?);
-            }
-            let mut encoder = vulkan
-                .gpu_begin()
-                .map_err(|e| format!("a submission: {e}"))?;
-            if let Err(why) = self.record(vulkan, &mut encoder, steps) {
-                vulkan.gpu_discard(encoder);
-                return Err(why);
-            }
-            let submission = vulkan
-                .gpu_submit_deferred(encoder)
-                .map_err(|e| format!("a submission: {e}"))?;
-            // The buffers its copies fill, for a write to one of them to
-            // wait on.
-            let fills = steps
-                .iter()
-                .filter_map(|step| match step {
-                    Step::Copy(GpuCopy::TextureToBuffer { buffer, .. }) => Some(*buffer),
-                    _ => None,
-                })
-                .collect();
-            self.unfinished.push_back(Unfinished { submission, fills });
+        if self.zeros.is_none() && binds_zeros(steps) {
+            self.zeros = Some(Zeros::make(vulkan)?);
         }
-        // In order: what a later one draws with, an earlier one may be
-        // drawing into.
-        let mut finished = Ok(());
-        while self.unfinished.len() > if wait { 0 } else { MAX_UNFINISHED } {
-            let Some(oldest) = self.unfinished.pop_front() else {
-                break;
-            };
-            // One the device does not finish in time is the context's from
-            // here, which lets go of what it holds when it does.
-            if let Err(e) = vulkan.gpu_retire(oldest.submission) {
-                finished = Err(format!("a submission: {e}"));
-            }
+        let mut encoder = vulkan
+            .gpu_begin()
+            .map_err(|e| format!("a submission: {e}"))?;
+        if let Err(why) = self.record(vulkan, &mut encoder, steps) {
+            vulkan.gpu_discard(encoder);
+            return Err(why);
         }
-        finished
-    }
-
-    /// Waits for the device to finish every copy that fills the buffer
-    /// `id`, and every submission before the last of them, in order.
-    /// Whether it did: one not finished in time is the context's from
-    /// here, and its bytes are still the device's.
-    fn filled(&mut self, vulkan: &mut VulkanContext, id: u64) -> bool {
-        let Some(last) = self.unfinished.iter().rposition(|u| u.fills.contains(&id)) else {
-            return true;
-        };
-        let mut finished = true;
-        for unfinished in self.unfinished.drain(..=last) {
-            finished &= vulkan.gpu_retire(unfinished.submission).is_ok();
-        }
-        finished
+        let submission = vulkan
+            .gpu_submit_deferred(encoder)
+            .map_err(|e| format!("a submission: {e}"))?;
+        let fills = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Copy(GpuCopy::TextureToBuffer { buffer, .. }) => Some(*buffer),
+                _ => None,
+            })
+            .collect();
+        Ok((Some(submission), fills))
     }
 
     fn record(
@@ -1015,13 +1205,13 @@ impl Resources {
     /// The bytes of a buffer, for a test to read what a command wrote.
     #[cfg(test)]
     pub(crate) fn read_buffer(&mut self, ctx: &mut Context, id: u64) -> Option<Vec<u8>> {
+        // What a copy is filling it with is there once the device has.
+        self.finish(ctx);
         #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
         let vulkan = match ctx {
             Context::Vulkan(vulkan) => vulkan,
             _ => return None,
         };
-        // What a copy is filling it with is there once the device has.
-        self.filled(vulkan, id);
         let buffer = self.buffers.get(&id)?;
         vulkan.gpu_read_buffer(buffer, 0, buffer.size()).ok()
     }
@@ -1061,8 +1251,16 @@ impl Resources {
         self.said.clear();
         self.refusals = 0;
         // Not waited for: the context finishes with each as the device
-        // does, and keeps what it draws with until then.
-        self.unfinished.clear();
+        // does, and keeps what it draws with until then. Whoever waits to
+        // be told of one is told it was not seen to finish, and what was
+        // held behind them is not carried out.
+        for unfinished in self.unfinished.drain(..) {
+            finished_submission(unfinished.done, false);
+        }
+        for held in self.held.drain(..) {
+            held.refused();
+            fl_ui::gpu::carried_out(held.bytes());
+        }
         for (_, made) in self.pipelines.drain() {
             destroy_pipeline(vulkan, made);
         }
@@ -1075,6 +1273,16 @@ impl Resources {
         if let Some(zeros) = self.zeros.take() {
             zeros.destroy(vulkan);
         }
+    }
+}
+
+/// A submission is over: the device finished it, or it was never given to
+/// the device. The UI thread counts one fewer unfinished, and its callback,
+/// if it has one, is told whether everything in it was carried out.
+fn finished_submission(done: Option<u64>, drawn: bool) {
+    fl_ui::gpu::finished();
+    if let Some(token) = done {
+        fl_ui::gpu::submitted(token, drawn);
     }
 }
 

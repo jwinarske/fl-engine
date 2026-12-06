@@ -335,6 +335,11 @@ impl Device {
 /// pipelines built since the file was.
 const PIPELINES_SETTLE: Duration = Duration::from_secs(1);
 
+/// How long the end of a run waits for the device to finish what Flutter
+/// GPU gave it, so that what was held behind it is carried out and what
+/// the application let go of is seen to be gone.
+const GPU_SETTLE: Duration = Duration::from_secs(10);
+
 /// How long the raster thread has nothing to draw, after the first frame,
 /// before it makes the pass's buffers ([`Device::make_pass_buffers`]). Long
 /// enough for an app's opening frames to have stopped, short enough to be
@@ -1542,6 +1547,20 @@ impl Drop for RasterThread {
     }
 }
 
+/// Reads an image back and answers whoever asked (`Image.toByteData`).
+fn read_back<T: Target>(target: &mut T, readback: fl_ui::Readback) {
+    // Settled first: what it draws or uploads can free a dead image a
+    // frame is still drawing from, and nothing it reads may still be being
+    // written.
+    target.settle();
+    let format = target.format();
+    let read = target
+        .device()
+        .read_back(&readback.image, format)
+        .map_err(|e| e.to_string());
+    readback.answer(read);
+}
+
 /// Makes the thread's target with `make`, says on `ready` whether it was
 /// made and at what size, and draws what arrives on `rx` into it.
 fn raster_main<T: Target>(
@@ -1585,12 +1604,68 @@ fn raster_main<T: Target>(
     // The last scene that showed an external texture, while it is the last
     // scene: what a texture's new frame draws again.
     let mut textured: Option<Arc<Scene>> = None;
+    // A scene drawn while Flutter GPU's commands were held, to draw again
+    // once they are carried out; and the readbacks asked for meanwhile.
+    let mut stale: Option<Arc<Scene>> = None;
+    let mut kept_back: Vec<fl_ui::Readback> = Vec::new();
+    let mut idle_since = Instant::now();
     loop {
         // The pass's buffers, once the first frame is drawn and nothing is
         // asked for a while; and a pipeline built since the file was
         // written: it is written once nothing has been asked for a while,
         // not in an animation's frames.
-        let work = if pass_buffers_due && r.frames > 0 && r.error.is_none() {
+        // What Flutter GPU waits on the device for is asked after between
+        // frames, and never waited for: a submission's callback is told
+        // when the device has finished it, with no other work arriving to
+        // say so (#133).
+        if target.device().gpu.pending() {
+            let Device { ctx, gpu, .. } = target.device();
+            gpu.poll(ctx);
+        }
+        // What was kept back while commands were held, now that every
+        // command sent before it is carried out: a readback in its turn,
+        // and the last frame again, which drew a texture as it was before
+        // them and may be the last the application sends.
+        let holds = target.device().gpu.holds();
+        if !holds {
+            for readback in kept_back.drain(..) {
+                read_back(&mut target, readback);
+            }
+        }
+        let again = if holds || r.error.is_some() {
+            None
+        } else {
+            stale.take()
+        };
+        let work = if let Some(scene) = again {
+            Work::Scene(scene)
+        } else if target.device().gpu.pending() {
+            let interval = target.device().gpu.poll_interval();
+            match rx.recv_timeout(interval) {
+                Ok(work) => work,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // What waits for nothing to be asked for a while still
+                    // gets its turn while the device is slow.
+                    let idle = idle_since.elapsed();
+                    if pass_buffers_due
+                        && r.frames > 0
+                        && r.error.is_none()
+                        && idle >= PASS_BUFFERS_IDLE
+                    {
+                        pass_buffers_due = false;
+                        let format = target.format();
+                        r.pass_buffers_ahead = target.device().make_pass_buffers(format);
+                    } else if idle >= PIPELINES_SETTLE
+                        && (target.device().pipelines_stale() || target.device().memory_stale())
+                    {
+                        target.device().save_pipelines();
+                        target.device().save_memory();
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if pass_buffers_due && r.frames > 0 && r.error.is_none() {
             match rx.recv_timeout(PASS_BUFFERS_IDLE) {
                 Ok(work) => work,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -1617,8 +1692,13 @@ fn raster_main<T: Target>(
                 Err(_) => break,
             }
         };
+        idle_since = Instant::now();
         let scene = match work {
             Work::Scene(s) => {
+                // Drawn while commands are held, it draws Flutter GPU's
+                // textures as they were before those: drawn again once
+                // they are carried out.
+                stale = target.device().gpu.holds().then(|| Arc::clone(&s));
                 if keeps {
                     last_scene = Some(Arc::clone(&s));
                 }
@@ -1686,7 +1766,10 @@ fn raster_main<T: Target>(
                 }
                 if kept {
                     // Nothing to say it to: its `Texture` is gone.
+                    fl_ui::gpu::carried_out(bytes);
                 } else if r.error.is_none() || command.destroys() {
+                    // Carried out now, or held behind what the device has
+                    // not finished: its bytes wait until it is.
                     let Device { ctx, gpu, .. } = target.device();
                     gpu.apply(ctx, command);
                 } else {
@@ -1694,22 +1777,18 @@ fn raster_main<T: Target>(
                     // application's next use of it is refused and not
                     // taken as done, and a submission's callback is told.
                     command.refused();
+                    fl_ui::gpu::carried_out(bytes);
                 }
-                // Carried out or passed over, its bytes no longer wait.
-                fl_ui::gpu::carried_out(bytes);
                 continue;
             }
             Work::Readback(readback) => {
-                // Settled first: what it draws or uploads can free a dead
-                // image a frame is still drawing from, and nothing it reads
-                // may still be being written.
-                target.settle();
-                let format = target.format();
-                let read = target
-                    .device()
-                    .read_back(&readback.image, format)
-                    .map_err(|e| e.to_string());
-                readback.answer(read);
+                // In its turn: after the commands sent before it, which
+                // are held while the device is behind.
+                if target.device().gpu.holds() {
+                    kept_back.push(readback);
+                } else {
+                    read_back(&mut target, readback);
+                }
                 continue;
             }
         };
@@ -1776,13 +1855,23 @@ fn raster_main<T: Target>(
         // otherwise it goes with the device.
         let waits = !settled && matches!(command, fl_ui::gpu::Command::DestroyTexture { .. });
         if waits {
+            fl_ui::gpu::carried_out(bytes);
         } else if command.destroys() {
             let Device { ctx, gpu, .. } = target.device();
             gpu.apply(ctx, command);
         } else {
             command.refused();
+            fl_ui::gpu::carried_out(bytes);
         }
-        fl_ui::gpu::carried_out(bytes);
+    }
+    // What was held is carried out, the destroys above among them, before
+    // what is left is counted; and a readback kept back is answered.
+    {
+        let Device { ctx, gpu, .. } = target.device();
+        gpu.settle(ctx, GPU_SETTLE);
+    }
+    for readback in kept_back.drain(..) {
+        read_back(&mut target, readback);
     }
     let d = target.device();
     if settled {
@@ -4072,9 +4161,75 @@ mod tests {
             );
         }
 
-        // Submissions nobody waits for are not left to pile up, a
-        // submission of nothing is nothing, and one with a callback is
-        // waited for, with all those before it.
+        // The device is never waited for (#133). While it has not finished
+        // what it was given, the submissions after go to it too, up to as
+        // many as it may have unfinished; the rest are held, with every
+        // command after them, until it has. The test's device is not asked
+        // what it has finished, where a real one is too quick to see.
+        let submit = |gpu: &mut gpu::Resources, ctx: &mut Context| {
+            gpu.apply(
+                ctx,
+                Command::Submit {
+                    steps: vec![Step::Pass(Pass {
+                        colors: vec![over(2, [0.0, 1.0, 0.0, 1.0])],
+                        depth_stencil: None,
+                        draws: vec![copy.clone()],
+                    })],
+                    done: None,
+                    presents: Vec::new(),
+                },
+            );
+        };
+        gpu.finish(ctx);
+        gpu.freeze(true);
+        for _ in 0..gpu::MAX_UNFINISHED + 3 {
+            submit(gpu, ctx);
+        }
+        assert_eq!(gpu.unfinished(), gpu::MAX_UNFINISHED);
+        assert_eq!(gpu.held(), 3);
+        // What comes after a held one is held behind it, whatever it is.
+        let small = TextureSpec {
+            width: 2,
+            height: 2,
+            ..spec
+        };
+        gpu.apply(
+            ctx,
+            Command::CreateTexture {
+                id: 77,
+                spec: small,
+            },
+        );
+        assert_eq!((gpu.held(), gpu.textures()), (4, 3), "not made yet");
+        gpu.poll(ctx);
+        assert_eq!((gpu.unfinished(), gpu.held()), (gpu::MAX_UNFINISHED, 4));
+        assert!(gpu.pending());
+        // The device seen to finish: each goes in its turn.
+        gpu.freeze(false);
+        gpu.poll(ctx);
+        gpu.finish(ctx);
+        assert!(!gpu.pending());
+        assert_eq!((gpu.unfinished(), gpu.held()), (0, 0));
+        assert_eq!(gpu.textures(), 4, "made in its turn");
+        gpu.apply(ctx, Command::DestroyTexture { id: 77 });
+        assert_eq!(gpu.textures(), 3);
+        let pixels = gpu.read_texture(ctx, 2, 0, 0).unwrap();
+        assert_eq!(pixel(&pixels, SIDE, 8, 2), RED);
+
+        // One the device has not finished in time is given up on, and what
+        // was held behind it goes on: here, at once.
+        gpu.freeze(true);
+        gpu.give_up_after(Duration::ZERO);
+        for _ in 0..gpu::MAX_UNFINISHED + 2 {
+            submit(gpu, ctx);
+        }
+        gpu.poll(ctx);
+        assert_eq!((gpu.unfinished(), gpu.held()), (0, 0), "none waited on");
+        gpu.give_up_after(Duration::from_secs(60));
+        gpu.finish(ctx);
+
+        // More than the device may have unfinished, one after another; and
+        // a submission of nothing, which is over once those before it are.
         for _ in 0..12 {
             gpu.apply(
                 ctx,
@@ -4088,7 +4243,6 @@ mod tests {
                     presents: Vec::new(),
                 },
             );
-            assert!(gpu.unfinished() <= 4, "{}", gpu.unfinished());
         }
         gpu.apply(
             ctx,
@@ -4098,7 +4252,8 @@ mod tests {
                 presents: Vec::new(),
             },
         );
-        assert_eq!(gpu.unfinished(), 0);
+        gpu.finish(ctx);
+        assert!(!gpu.pending());
         let pixels = gpu.read_texture(ctx, 2, 0, 0).unwrap();
         assert_eq!(pixel(&pixels, SIDE, 8, 2), RED);
 
@@ -5324,6 +5479,49 @@ mod tests {
             },
         );
         assert_eq!(&gpu.read_buffer(ctx, 11).unwrap()[8..12], [7; 4]);
+        // While a copy fills it, the device not having finished, a write to
+        // it is held and not waited for, with the write to another buffer
+        // that follows it (#133); a write to that other buffer alone goes
+        // at once. Finished, the write lands over the copy.
+        gpu.freeze(true);
+        gpu.apply(
+            ctx,
+            Command::WriteBuffer {
+                id: 10,
+                offset: 0,
+                bytes: vec![1; 4],
+            },
+        );
+        assert_eq!(gpu.held(), 0, "nothing fills that one");
+        gpu.apply(
+            ctx,
+            Command::Submit {
+                steps: vec![Step::Copy(GpuCopy::TextureToBuffer {
+                    texture: 2,
+                    region: region(0, 0, 2, 2),
+                    buffer: 11,
+                    offset: 8,
+                })],
+                done: None,
+                presents: Vec::new(),
+            },
+        );
+        for (id, byte) in [(11, 9), (10, 2)] {
+            gpu.apply(
+                ctx,
+                Command::WriteBuffer {
+                    id,
+                    offset: 8,
+                    bytes: vec![byte; 4],
+                },
+            );
+        }
+        assert_eq!((gpu.unfinished(), gpu.held()), (1, 2));
+        let written = gpu.read_buffer(ctx, 11).unwrap();
+        assert_eq!(&written[8..12], [9; 4], "the write, after the copy");
+        assert_eq!(&written[12..24], &quarter[4..], "the rest of the copy");
+        assert_eq!(&gpu.read_buffer(ctx, 10).unwrap()[8..12], [2; 4]);
+        assert!(!gpu.pending());
 
         // All or none: the first copy is one the device makes, and the
         // second names a texture that is not there.
