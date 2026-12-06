@@ -79,10 +79,10 @@ pub const ILLEGAL_PORT: Dart_Port = 0;
 
 /// The Dart SDK these bindings were generated from. The build script refuses
 /// an artifact directory whose `VERSION` says otherwise.
-pub const DART_SDK_VERSION: &str = "3.14.0";
+pub const DART_SDK_VERSION: &str = "3.14.2";
 /// The `dart-lang/sdk` commit of [`DART_SDK_VERSION`]: the `dart_revision`
 /// pinned by the tracked Flutter release's engine `DEPS`.
-pub const DART_SDK_REVISION: &str = "fa8c1270c374c1346931583a17c3b7f278d3822d";
+pub const DART_SDK_REVISION: &str = "00891b1a251ec6b56a9819c6e2fedad7a9de5372";
 
 /// The kernel binary format the linked VM reads (`kSupportedKernelFormatVersion`
 /// in `runtime/vm/kernel_binary.h`). A dill's header carries the version it was

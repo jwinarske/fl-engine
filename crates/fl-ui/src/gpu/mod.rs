@@ -15,7 +15,7 @@
 //! itself refuses afterwards comes back by [`failed`], and is the answer
 //! the next time that resource is used.
 //!
-//! The natives are those of Flutter 3.50.1. The library is not `dart:ui`, and
+//! The natives are those of Flutter 3.50.2. The library is not `dart:ui`, and
 //! a library of a compiled program cannot be given a resolver: the VM looks
 //! the library up by name to find one, and a precompiled program has no such
 //! table. So the VM finds each symbol in the process, as it does in the

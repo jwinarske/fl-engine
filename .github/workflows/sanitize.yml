@@ -33,8 +33,8 @@ env:
   CARGO_TERM_COLOR: always
   NIGHTLY: nightly-2026-10-13
   TARGET: x86_64-unknown-linux-gnu
-  FLUTTER_VERSION: 3.50.1
-  FLUTTER_COMMIT: ae9b586f34a8443573f82ef57c3bf914a908cbf7
+  FLUTTER_VERSION: 3.50.2
+  FLUTTER_COMMIT: 7ba05ddf9b7af365a5d690bd7c42718d74a17a75
   # Inside the workspace: actions/cache refuses paths with "..".
   FLUTTER_ROOT: ${{ github.workspace }}/.flutter
 
@@ -83,13 +83,13 @@ jobs:
         run: ci/annotate-on-fail.sh cargo xtask fetch-prebuilt --target "$TARGET" --mode ${{ matrix.mode }}
       - name: Fetch the pinned stock SDK
         run: |
-          base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.0/sdk"
+          base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk"
           curl -fsSL --retry 3 -O "$base/dartsdk-linux-x64-release.zip"
           curl -fsSL --retry 3 -O "$base/dartsdk-linux-x64-release.zip.sha256sum"
           sha256sum -c dartsdk-linux-x64-release.zip.sha256sum
           unzip -q dartsdk-linux-x64-release.zip
-          ./dart-sdk/bin/dart --version 2>&1 | grep -F "3.14.0" \
-            || { echo "SDK is not the pinned 3.14.0"; exit 1; }
+          ./dart-sdk/bin/dart --version 2>&1 | grep -F "3.14.2" \
+            || { echo "SDK is not the pinned 3.14.2"; exit 1; }
       # The M2 apps, compiled to kernel by the pinned Flutter release.
       - uses: actions/cache@v4
         with:

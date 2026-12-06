@@ -11,7 +11,7 @@ use std::process::{Command, ExitCode, Output, Stdio};
 
 /// Must agree with `fl-dart-sys`. Read from there rather than repeated would be
 /// better, and is not worth a dependency on the crate this regenerates.
-const PINNED_VERSION: &str = "3.14.0";
+const PINNED_VERSION: &str = "3.14.2";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -347,13 +347,13 @@ mod tests {
     #[test]
     fn asset_id_is_the_one_paired_with_the_name() {
         let body = r#"{"id":1111,"assets":[
-            {"id":681784949,"name":"fl-dart-prebuilt-3.14.0-x86_64-unknown-linux-gnu-jit.tar.xz","uploader":{"id":22}},
-            {"id":681784951,"name":"fl-dart-prebuilt-3.14.0-x86_64-unknown-linux-gnu-aot.tar.xz","uploader":{"id":22}},
+            {"id":681784949,"name":"fl-dart-prebuilt-3.14.2-x86_64-unknown-linux-gnu-jit.tar.xz","uploader":{"id":22}},
+            {"id":681784951,"name":"fl-dart-prebuilt-3.14.2-x86_64-unknown-linux-gnu-aot.tar.xz","uploader":{"id":22}},
             {"id":681784959,"name":"SHA256SUMS","uploader":{"id":22}}]}"#;
         assert_eq!(
             super::asset_id_for(
                 body,
-                "fl-dart-prebuilt-3.14.0-x86_64-unknown-linux-gnu-aot.tar.xz"
+                "fl-dart-prebuilt-3.14.2-x86_64-unknown-linux-gnu-aot.tar.xz"
             ),
             Some(681784951)
         );
@@ -379,13 +379,13 @@ mod tests {
       "url": "https://api.github.com/repos/jwinarske/fl-engine/releases/assets/681784951",
       "id": 681784951,
       "node_id": "RA_kwDOVZIxaM4oozZ3",
-      "name": "fl-dart-prebuilt-3.14.0-x86_64-unknown-linux-gnu-aot.tar.xz",
+      "name": "fl-dart-prebuilt-3.14.2-x86_64-unknown-linux-gnu-aot.tar.xz",
       "label": "",
       "uploader": {
         "login": "github-actions[bot]",
         "id": 41898282
       },
-      "browser_download_url": "https://github.com/jwinarske/fl-engine/releases/download/dart-prebuilt-3.14.0/fl-dart-prebuilt-3.14.0-x86_64-unknown-linux-gnu-aot.tar.xz"
+      "browser_download_url": "https://github.com/jwinarske/fl-engine/releases/download/dart-prebuilt-3.14.2/fl-dart-prebuilt-3.14.2-x86_64-unknown-linux-gnu-aot.tar.xz"
     },
     {
       "id": 681784959,
@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(
             super::asset_id_for(
                 body,
-                "fl-dart-prebuilt-3.14.0-x86_64-unknown-linux-gnu-aot.tar.xz"
+                "fl-dart-prebuilt-3.14.2-x86_64-unknown-linux-gnu-aot.tar.xz"
             ),
             Some(681784951)
         );
