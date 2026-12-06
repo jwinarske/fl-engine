@@ -148,6 +148,7 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         polygon_lines: caps.gpu.fill_mode_non_solid,
         subresource_load: caps.gpu.subresource_load,
         max_color_attachments: limits.max_color_attachments,
+        independent_blend: limits.independent_blend,
         max_pipeline_states: limits.max_pipelines_per_program,
         max_viewport: limits.max_viewport_dimensions,
         viewport_bounds: limits.viewport_bounds_range,

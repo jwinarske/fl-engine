@@ -527,14 +527,14 @@ mod tests {
             .1
     }
 
-    /// impellerc's bundle of the five fixture shaders, as the engine would
+    /// impellerc's bundle of the six fixture shaders, as the engine would
     /// read it: each stage, its inputs and where they lie in a vertex, its
     /// blocks with their std140 offsets, and its textures.
     #[test]
     fn a_bundle_is_read_as_impellerc_wrote_it() {
         let shaders = parse(&fixture()).unwrap();
         let names: Vec<&str> = shaders.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names.len(), 5, "{names:?}");
+        assert_eq!(names.len(), 6, "{names:?}");
 
         let vertex = named(&shaders, "TexturedVertex");
         assert_eq!(vertex.stage, Stage::Vertex);

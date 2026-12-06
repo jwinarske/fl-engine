@@ -444,8 +444,8 @@ fn class<'a>(
 
 /// What a pipeline is drawn with, as bytes: a kind of pass ([`class`]) and
 /// the state of a draw that the device builds a pipeline for. Not the
-/// stencil masks, which it sets for each draw; and one blend, since a
-/// draw's attachments all blend alike.
+/// stencil masks, which it sets for each draw. A blend for each color
+/// attachment, as many as the class says there are.
 fn variant(class: &[u8], state: &DrawState) -> Vec<u8> {
     let face = |face: &StencilFace| {
         [
@@ -455,7 +455,7 @@ fn variant(class: &[u8], state: &DrawState) -> Vec<u8> {
             face.depth_stencil_pass,
         ]
     };
-    let blend = state.blend.first().map(|blend| {
+    let blends = state.blend.iter().flat_map(|blend| {
         [
             u32::from(blend.enabled),
             blend.color_operation,
@@ -477,8 +477,8 @@ fn variant(class: &[u8], state: &DrawState) -> Vec<u8> {
     .into_iter()
     .chain(face(&state.stencil_front))
     .chain(face(&state.stencil_back))
-    .chain(blend.into_iter().flatten());
-    let mut variant = Vec::with_capacity(class.len() + 21);
+    .chain(blends);
+    let mut variant = Vec::with_capacity(class.len() + 14 + 7 * state.blend.len());
     variant.extend_from_slice(class);
     // Every index is one of its enum's, each a few values.
     variant.extend(words.map(|word| {
@@ -1219,10 +1219,13 @@ impl Recording {
         if self.state.polygon_mode == LINE && !device.polygon_lines {
             return false;
         }
-        // Every color attachment blends as the first does. One blended
-        // differently needs the device's `independentBlend`, which nothing
-        // here asks it for, and without which a driver does as it likes.
-        if self.state.blend.windows(2).any(|pair| pair[0] != pair[1]) {
+        // Each color attachment blends its own way where the device has
+        // `independentBlend` (#144). Where it has not, every one blends as
+        // the first does, and a driver does as it likes with one that
+        // differs.
+        debug_assert_eq!(self.state.blend.len(), self.colors.len());
+        let alike = self.state.blend.windows(2).all(|pair| pair[0] == pair[1]);
+        if !alike && !device.independent_blend {
             return false;
         }
 
@@ -3895,8 +3898,9 @@ mod tests {
 
     /// A pass's blending is an entry for each of its color attachments,
     /// each as Impeller starts it, and what is set for one it has not got
-    /// is not kept. Attachments blended differently are not drawn: that
-    /// needs a device feature nothing here asks for.
+    /// is not kept. Attachments blended differently are drawn where the
+    /// device blends each its own way, and refused where it does not; a
+    /// pipeline counts each such blending as a state of its own.
     #[test]
     fn blending_is_each_attachment_s_and_starts_as_impeller_s_does() {
         let eight = GpuDevice {
@@ -3957,11 +3961,31 @@ mod tests {
                 sampler: sampler(0, 0, 0, 0, 0, 1).unwrap(),
             },
         );
-        assert!(two.draw(&eight, 3, 1, false), "both as they start");
+        let alike = GpuDevice {
+            independent_blend: false,
+            ..eight.clone()
+        };
+        assert!(two.draw(&alike, 3, 1, false), "both as they start");
         two.blend(1).unwrap().enabled = true;
-        assert!(!two.draw(&eight, 3, 1, false), "one blended, one not");
+        assert!(!two.draw(&alike, 3, 1, false), "one blended, one not");
+        assert!(two.draw(&eight, 3, 1, false), "each its own way");
         two.blend(0).unwrap().enabled = true;
-        assert!(two.draw(&eight, 3, 1, false), "both alike again");
+        assert!(two.draw(&alike, 3, 1, false), "both alike again");
+        // Three states so far, told apart by the second attachment's
+        // blending as by the first's: a fourth is one too many, and was
+        // not counted when it was refused for its blending.
+        two.blend(1).unwrap().source_color = 0;
+        assert!(!two.draw(&alike, 3, 1, false), "blended differently");
+        let before = two.draws.len();
+        let few = GpuDevice {
+            max_pipeline_states: 3,
+            ..eight.clone()
+        };
+        assert!(!two.draw(&few, 3, 1, false), "a fourth state");
+        assert_eq!(two.draws.len(), before);
+        two.blend(1).unwrap().source_color = SOURCE_ALPHA;
+        two.blend(0).unwrap().enabled = false;
+        assert!(two.draw(&few, 3, 1, false), "the second again");
         // The states are counted in what a pass takes while it waits.
         let (pass, _kept) = two.close();
         let draws_alone = pass.draws.len() * std::mem::size_of::<Draw>();

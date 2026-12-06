@@ -74,6 +74,9 @@ pub struct GpuDevice {
     pub subresource_load: bool,
     /// The most color attachments a pass may have.
     pub max_color_attachments: u32,
+    /// Whether the color attachments of one pass may each blend their own
+    /// way (`independentBlend`); where not, they all blend alike.
+    pub independent_blend: bool,
     /// The most states and kinds of pass one pipeline may be drawn with:
     /// the device keeps a pipeline of its own for each.
     pub max_pipeline_states: u32,
@@ -351,6 +354,7 @@ mod tests {
             polygon_lines: true,
             subresource_load: true,
             max_color_attachments: 4,
+            independent_blend: true,
             max_pipeline_states: 1024,
             max_viewport: [4096, 4096],
             viewport_bounds: [-8192.0, 8191.0],
