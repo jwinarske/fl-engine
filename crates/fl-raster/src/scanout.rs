@@ -288,7 +288,17 @@ impl Target for Scanout {
         // same ring. Whoever asked is told that the frames may be drawing
         // still.
         match &self.target {
-            Some(target) => target.wait_for_rendering().is_ok(),
+            Some(target) => match target.wait_for_rendering() {
+                Ok(()) => true,
+                Err(e) => {
+                    // A loss met here is the context's too, where it is
+                    // looked for: this wait does not say so itself.
+                    if matches!(e, emblema::Error::DeviceLost) {
+                        self.device.ctx.mark_lost();
+                    }
+                    false
+                }
+            },
             None => true,
         }
     }

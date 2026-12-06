@@ -25,7 +25,7 @@
 //! what the Dart side declares.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -438,8 +438,29 @@ static DEVICE: Mutex<Option<(Arc<GpuDevice>, ThreadId)>> = Mutex::new(None);
 /// Called on the UI thread, which is remembered: a context is made there
 /// and nowhere else.
 pub fn set_device(device: Option<GpuDevice>) {
+    // Another device, or none: the one that was lost is no longer the one
+    // spoken of.
+    LOST.store(false, Ordering::Release);
     *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) =
         device.map(|d| (Arc::new(d), std::thread::current().id()));
+}
+
+/// Whether the device was lost ([`lost`]).
+static LOST: AtomicBool = AtomicBool::new(false);
+
+/// Says the device is lost, as a GPU reset loses it: from the thread that
+/// carries commands out, once. Nothing more is sent to it, so everything
+/// Flutter GPU is asked to make, write or submit from here fails with a
+/// Dart error, and every completion callback still waiting is told false
+/// (#133). It stays so until another device is named ([`set_device`]).
+pub fn lost() {
+    LOST.store(true, Ordering::Release);
+    command_buffer::answer_all(false);
+}
+
+/// Whether the device was lost, and nothing can be made or drawn.
+pub fn is_lost() -> bool {
+    LOST.load(Ordering::Acquire)
 }
 
 /// Why this thread has no context, if it has none.
@@ -734,6 +755,11 @@ pub(crate) enum Sent {
 
 /// [`send`], saying why not.
 pub(crate) fn send_or_say(command: Command) -> Sent {
+    // A lost device takes nothing more, but what lets go of something: a
+    // destroy is still carried out, as the device's end would carry it.
+    if is_lost() && !command.destroys() {
+        return Sent::NoOne;
+    }
     let bytes = command.bytes();
     // Before the sink is looked at: a command with no bytes, a destroy
     // among them, from whatever thread, is not kept waiting behind this.

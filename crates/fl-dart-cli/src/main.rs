@@ -259,7 +259,7 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
         println!("{line}");
     }
     // `SystemNavigator.pop`, or an exit the app did not cancel.
-    if run.report.exited {
+    if run.report.exited && !fl_ui::gpu::is_lost() {
         println!("exited: the app asked to leave");
     }
     if let Some(screen) = &screen {
@@ -663,6 +663,14 @@ fn app_once(
     let wake = fl_shell::Wake::default();
     // Held to the end of the run: a signal before then ends the loop.
     let _stop = stop::on_signal(&wake);
+    // A GPU device that is lost draws nothing more: the run ends, with
+    // the loss as its failure, so that whoever started it starts it again
+    // where the display would stay as it was.
+    if let Some(r) = raster {
+        let leave = wake.clone();
+        // After the callbacks the loss answered have been called.
+        r.if_device_lost(move || leave.request_exit_after_replies());
+    }
     let mut cfg = fl_shell::isolate_config(path, &wake);
     cfg.native_assets = Some(Arc::clone(native_assets));
     if !echo {

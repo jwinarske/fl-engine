@@ -1168,6 +1168,8 @@ enum Work {
     Gpu(fl_ui::gpu::Command),
     /// The last scene once more: what the target showed is gone.
     Again,
+    /// What to call, once, if the device is lost: the run is to end.
+    IfLost(Box<dyn FnOnce() + Send>),
     /// An external texture marked a frame or was unregistered: the last
     /// scene that showed a texture is drawn again, as the engine draws its
     /// last layer tree again for one, with the frame it now has.
@@ -1512,6 +1514,17 @@ impl RasterThread {
         }
     }
 
+    /// Names what is called, once and from the raster thread, if the GPU
+    /// device is lost, as a GPU reset loses it. By then nothing more is
+    /// drawn and Flutter GPU is off (`fl_ui::gpu::lost`); what is named
+    /// here ends the run, so that whoever started it can start it again,
+    /// where the display would otherwise stay as it was (#133).
+    pub fn if_device_lost(&self, then: impl FnOnce() + Send + 'static) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Work::IfLost(Box::new(then)));
+        }
+    }
+
     pub fn redrawer(&self) -> impl Fn() + Send + 'static {
         let tx = self.tx.clone();
         move || {
@@ -1544,6 +1557,43 @@ impl RasterThread {
 impl Drop for RasterThread {
     fn drop(&mut self) {
         let _ = self.stop();
+    }
+}
+
+/// `FL_RASTER_LOSE_DEVICE` as read once: the frame after which the device
+/// is said to be lost, for a test of what a lost device does where none is
+/// lost. Unset, empty or no number above 0, never.
+fn lose_device_at() -> Option<u64> {
+    let value = std::env::var("FL_RASTER_LOSE_DEVICE").ok()?;
+    if value.trim().is_empty() {
+        return None;
+    }
+    let frame = value.trim().parse::<u64>().ok().filter(|frame| *frame > 0);
+    if frame.is_none() {
+        eprintln!("fl-raster: FL_RASTER_LOSE_DEVICE={value:?} is not a frame above 0; ignored");
+    }
+    frame
+}
+
+/// The device is lost: said, Flutter GPU is told, which tells every
+/// callback waiting false and takes nothing more; what waits on the device
+/// is let go of; the loss is the run's failure unless something failed
+/// before it; and `then`, if there is one, ends the run.
+fn device_lost<T: Target>(
+    target: &mut T,
+    r: &mut Rastered,
+    then: Option<Box<dyn FnOnce() + Send>>,
+) {
+    eprintln!(
+        "fl-raster: the GPU device is lost; nothing more is drawn, Flutter GPU is off, and the \
+         run ends"
+    );
+    fl_ui::gpu::lost();
+    target.device().gpu.abandon();
+    r.error
+        .get_or_insert_with(|| "the GPU device is lost".to_owned());
+    if let Some(then) = then {
+        then();
     }
 }
 
@@ -1609,11 +1659,11 @@ fn raster_main<T: Target>(
     let mut stale: Option<Arc<Scene>> = None;
     let mut kept_back: Vec<fl_ui::Readback> = Vec::new();
     let mut idle_since = Instant::now();
+    // What to call if the device is lost, and whether it has been.
+    let mut if_lost: Option<Box<dyn FnOnce() + Send>> = None;
+    let mut lost = false;
+    let lose_at = lose_device_at();
     loop {
-        // The pass's buffers, once the first frame is drawn and nothing is
-        // asked for a while; and a pipeline built since the file was
-        // written: it is written once nothing has been asked for a while,
-        // not in an animation's frames.
         // What Flutter GPU waits on the device for is asked after between
         // frames, and never waited for: a submission's callback is told
         // when the device has finished it, with no other work arriving to
@@ -1631,6 +1681,13 @@ fn raster_main<T: Target>(
             for readback in kept_back.drain(..) {
                 read_back(&mut target, readback);
             }
+        }
+        // A device lost, as a GPU reset loses it, is found here whoever met
+        // it, a frame or something of Flutter GPU's, the poll just above
+        // among them, and before anything is waited for.
+        if !lost && target.device().ctx.is_lost() {
+            lost = true;
+            device_lost(&mut target, &mut r, if_lost.take());
         }
         let again = if holds || r.error.is_some() {
             None
@@ -1726,12 +1783,28 @@ fn raster_main<T: Target>(
                 }
             }
             Work::Finish => break,
+            Work::IfLost(then) => {
+                if lost {
+                    // Another run on this thread, whose device was lost
+                    // before it began: told as the first was.
+                    fl_ui::gpu::lost();
+                    then();
+                } else {
+                    if_lost = Some(then);
+                }
+                continue;
+            }
             Work::Again => {
                 // Not a frame of the app's, and its failing is not the
                 // run's: the card may not be back, and the next scene, or
                 // the next of these, finds out.
                 if let (None, Some(scene)) = (&r.error, &last_scene) {
-                    let _ = target.draw(scene);
+                    // A loss it meets is the context's, and found above.
+                    if let Err(RasterError::Emblema(emblema::Error::DeviceLost)) =
+                        target.draw(scene)
+                    {
+                        target.device().ctx.mark_lost();
+                    }
                 }
                 continue;
             }
@@ -1805,6 +1878,9 @@ fn raster_main<T: Target>(
         match drawn {
             Ok(pixels) => {
                 r.frames += 1;
+                if lose_at == Some(r.frames) {
+                    target.device().ctx.mark_lost();
+                }
                 // The frame before goes first: once a scene is done, one
                 // frame's pixels are held, what `wait_drawn` measures by.
                 r.last = pixels;
@@ -1826,14 +1902,25 @@ fn raster_main<T: Target>(
             }
             Err(e) => {
                 in_flight.done();
+                let device_lost = matches!(e, RasterError::Emblema(emblema::Error::DeviceLost));
                 let error = format!("frame {}: {e}", r.frames + 1);
                 // Said now, not only when the run ends: no frame is drawn
                 // after this one, and on a display the last frame drawn
                 // stays up, so the run looks hung until its end says why.
                 eprintln!("fl-raster: {error}; no frame is drawn after it");
                 r.error = Some(error);
+                // A loss a target met in a wait of its own is the context's
+                // too from here. Said first: marking it waits for the
+                // device to be idle, which is the driver's to answer.
+                if device_lost {
+                    target.device().ctx.mark_lost();
+                }
             }
         }
+    }
+    // A loss met by the last thing done is the run's failure all the same.
+    if !lost && target.device().ctx.is_lost() {
+        device_lost(&mut target, &mut r, if_lost.take());
     }
     // What is still referenced once the UI side is done: a leak shows here.
     let settled = target.settle();
