@@ -232,6 +232,8 @@ struct Unfinished {
     /// Its completion callback's token, told when the device has finished
     /// it.
     done: Option<u64>,
+    // Not its `sent`: the UI thread was told the device took it when it
+    // did.
     /// When it was given to the device.
     since: Instant,
 }
@@ -552,19 +554,28 @@ impl Resources {
                 }
                 return;
             }
-            Command::Submit { steps, done, .. } => {
+            Command::Submit {
+                steps, sent, done, ..
+            } => {
                 // Its callback is told when the device has finished it and
                 // everything submitted before it, which [`Self::advance`]
                 // finds out; or now, if nothing was given to the device.
+                // Whether the device took it is said now: all of it or
+                // none, and what none of it was to store the UI thread
+                // takes back (#147).
                 match self.submit(vulkan, &steps) {
-                    Ok((submission, fills)) => self.unfinished.push_back(Unfinished {
-                        submission,
-                        fills,
-                        done,
-                        since: Instant::now(),
-                    }),
+                    Ok((submission, fills)) => {
+                        fl_ui::gpu::taken(sent, true);
+                        self.unfinished.push_back(Unfinished {
+                            submission,
+                            fills,
+                            done,
+                            since: Instant::now(),
+                        });
+                    }
                     Err(why) => {
                         self.say(&why);
+                        fl_ui::gpu::taken(sent, false);
                         finished_submission(done, false);
                     }
                 }
