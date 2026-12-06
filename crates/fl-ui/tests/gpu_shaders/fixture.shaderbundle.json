@@ -4,5 +4,6 @@
   "UnlitFragment": {"type": "fragment", "file": "unlit.frag"},
   "CubeFragment": {"type": "fragment", "file": "cube.frag"},
   "InstancedVertex": {"type": "vertex", "file": "instanced.vert"},
-  "TwoFragment": {"type": "fragment", "file": "two.frag"}
+  "TwoFragment": {"type": "fragment", "file": "two.frag"},
+  "OpaqueFragment": {"type": "fragment", "file": "opaque.frag"}
 }

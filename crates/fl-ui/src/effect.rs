@@ -79,6 +79,16 @@ pub struct Effect {
 /// input's size ([`crate::spirv_images::split`]).
 pub fn adapt(spirv: &[u8], block_floats: usize, filter: bool) -> Result<Effect, String> {
     let split = crate::spirv_images::split(spirv, block_floats, filter)?;
+    // What it draws into has four channels, and it is to write them all:
+    // with no output at location 0, or one of fewer components, the rest
+    // hold what the device likes (#178). impellerc's output and fl-shader's
+    // have `out vec4`; an asset made by hand need not.
+    match crate::gpu::bundle::writes(spirv).map(|writes| writes[0]) {
+        Some(crate::gpu::bundle::ALL_COMPONENTS) => {}
+        Some(0) => return Err("it writes no color at location 0".to_owned()),
+        Some(_) => return Err("its color has fewer than four components".to_owned()),
+        None => return Err("its SPIR-V could not be read".to_owned()),
+    }
     let bytes: Vec<u8> = split.words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let options = naga::front::spv::Options {
         // A fragment stage writes no position, so there is nothing to flip,
@@ -264,6 +274,64 @@ mod tests {
             .map(|u| u.gpu_size())
             .sum();
         adapt(&stage.shader, block.div_ceil(4) as usize, filter)
+    }
+
+    /// A program writes all four components of its color: one whose
+    /// stores are taken out writes none, and one whose output is made a
+    /// vector of three writes too few (#178).
+    #[test]
+    fn a_program_writes_its_whole_color() {
+        const OP_NOP: u32 = 1 << 16;
+        const OP_TYPE_VECTOR: u32 = 23;
+        const OP_STORE: u32 = 62;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/shaders/time.iplr");
+        let mut stages = runtime_stage::decode(&std::fs::read(path).unwrap()).unwrap();
+        let stage = stages.take(Backend::Vulkan).unwrap();
+        let block: u64 = stage
+            .uniforms
+            .iter()
+            .filter(|u| u.kind != UniformType::SampledImage)
+            .map(|u| u.gpu_size())
+            .sum();
+        let floats = block.div_ceil(4) as usize;
+        assert!(adapt(&stage.shader, floats, false).is_ok());
+        let words: Vec<u32> = stage
+            .shader
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .collect();
+        // Each instruction's place, opcode and length.
+        let mut instructions = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            let count = (words[at] >> 16) as usize;
+            instructions.push((at, words[at] & 0xffff, count));
+            at += count;
+        }
+        let bytes =
+            |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+
+        let mut unstored = words.clone();
+        for &(at, op, count) in &instructions {
+            if op == OP_STORE {
+                unstored[at..at + count].fill(OP_NOP);
+            }
+        }
+        assert_eq!(
+            adapt(&bytes(&unstored), floats, false).unwrap_err(),
+            "it writes no color at location 0"
+        );
+
+        let mut narrow = words.clone();
+        for &(at, op, _) in &instructions {
+            if op == OP_TYPE_VECTOR && narrow[at + 3] == 4 {
+                narrow[at + 3] = 3;
+            }
+        }
+        assert_eq!(
+            adapt(&bytes(&narrow), floats, false).unwrap_err(),
+            "its color has fewer than four components"
+        );
     }
 
     /// The globals of what was written, read back.

@@ -442,6 +442,24 @@ fn class<'a>(
     Some(class)
 }
 
+/// What a fragment shader is to write of each of `colors`, a bit for each
+/// channel its format has: red alone of a format of one, all four of one
+/// with alpha. `None` if `texture` has not got one of them, or it is of no
+/// format.
+fn needs<'a>(
+    colors: &[ColorTarget],
+    texture: impl Fn(u64) -> Option<&'a Texture>,
+) -> Option<Vec<u8>> {
+    colors
+        .iter()
+        .map(|color| {
+            let format = texture(color.texture)?.spec.format;
+            let channels = super::format::layout(format as usize)?.channels.min(4);
+            Some(((1u32 << channels) - 1) as u8)
+        })
+        .collect()
+}
+
 /// What a pipeline is drawn with, as bytes: a kind of pass ([`class`]) and
 /// the state of a draw that the device builds a pipeline for. Not the
 /// stencil masks, which it sets for each draw. A blend for each color
@@ -771,6 +789,9 @@ pub(super) struct Recording {
     state: Arc<DrawState>,
     /// The kind of pass it is to a pipeline, once begun ([`class`]).
     class: Vec<u8>,
+    /// What a draw's fragment shader is to write of each color attachment,
+    /// once begun ([`needs`]).
+    needs: Vec<u8>,
     /// The pipeline and state of its last draw, which the pipeline has
     /// counted: draws that follow one another mostly share both.
     counted: Option<(u64, Arc<DrawState>)>,
@@ -1076,6 +1097,9 @@ impl Recording {
         let Some(class) = class(&self.colors, self.depth.as_ref(), texture) else {
             return Err("Failed to begin RenderPass".to_owned());
         };
+        let Some(needs) = needs(&self.colors, texture) else {
+            return Err("Failed to begin RenderPass".to_owned());
+        };
         let place = commands.passes.fetch_add(1, Ordering::Relaxed);
         let mut drawn = commands.drawn.lock().unwrap_or_else(|e| e.into_inner());
         // Every attachment that is loaded, each asked of.
@@ -1127,6 +1151,7 @@ impl Recording {
         self.place = place;
         self.shape = Some(shape);
         self.class = class;
+        self.needs = needs;
         self.commands = Some(commands);
         Ok(())
     }
@@ -1223,13 +1248,23 @@ impl Recording {
         if self.state.polygon_mode == LINE && !device.polygon_lines {
             return false;
         }
-        // The fragment shader writes every color attachment the pass has:
-        // one it has no output for is left holding what the device likes,
-        // which whatever samples or shows the texture then reads (#172).
-        // What it writes besides is dropped, as in a pass of depth alone.
-        let colors = self.colors.len().min(32) as u32;
-        let attached = 1u32.checked_shl(colors).map_or(u32::MAX, |bit| bit - 1);
-        if spec.fragment.writes & attached != attached {
+        // The fragment shader writes every channel of every color
+        // attachment the pass has: what it has no output for, and the alpha
+        // an output of three components leaves, hold what the device likes,
+        // which whatever samples or shows the texture then reads (#172,
+        // #178). What it writes besides is dropped, as in a pass of depth
+        // alone.
+        debug_assert_eq!(self.needs.len(), self.colors.len());
+        let writes = &spec.fragment.writes;
+        let unwritten = |(at, need): (usize, &u8)| writes.get(at).is_none_or(|w| w & need != *need);
+        if let Some((at, need)) = self.needs.iter().enumerate().find(|n| unwritten(*n)) {
+            let wrote = writes.get(at).copied().unwrap_or(0);
+            eprintln!(
+                "fl-ui: Flutter GPU: a draw's fragment shader writes {} of the {} components \
+                 color attachment {at} has: give it an output there of as many",
+                (wrote & need).count_ones(),
+                need.count_ones()
+            );
             return false;
         }
         // Each color attachment blends its own way where the device has
@@ -4115,34 +4150,30 @@ mod tests {
 
     /// A draw's fragment shader writes every color attachment its pass
     /// has: with an output for the first alone, it draws into a pass of one
-    /// and of none, and not into a pass of two (#172).
+    /// and of none, and not into a pass of two (#172). And every channel of
+    /// each: three components do not write a format with alpha, and do one
+    /// of red alone (#178).
     #[test]
     fn a_fragment_shader_writes_every_attachment_of_its_pass() {
+        use crate::gpu::bundle::{ALL_COMPONENTS as ALL, LOCATIONS};
         use crate::gpu::pipeline::tests::{fragment, vertex};
-        let one = || {
+        // A pipeline whose fragment shader writes these components of the
+        // first locations, and nothing of the rest.
+        let writing = |components: &[u8]| {
+            let mut writes = [0; LOCATIONS];
+            writes[..components.len()].copy_from_slice(components);
             Pipeline::of_spec(crate::gpu::pipeline::tests::describe_for_test(
                 vertex(),
                 crate::gpu::bundle::Shader {
-                    writes: 0b01,
+                    writes,
                     ..fragment()
                 },
             ))
         };
-        let both = Pipeline::of_spec(crate::gpu::pipeline::tests::describe_for_test(
-            vertex(),
-            crate::gpu::bundle::Shader {
-                writes: 0b11,
-                ..fragment()
-            },
-        ));
+        let one = || writing(&[ALL]);
+        let both = writing(&[ALL, ALL]);
         // Nothing for the second, though it has one for a third.
-        let gapped = Pipeline::of_spec(crate::gpu::pipeline::tests::describe_for_test(
-            vertex(),
-            crate::gpu::bundle::Shader {
-                writes: 0b101,
-                ..fragment()
-            },
-        ));
+        let gapped = writing(&[ALL, 0, ALL]);
         let mut single = ready();
         single.pipeline = Some(one());
         assert!(single.draw(&device(), 3, 1, false));
@@ -4186,6 +4217,36 @@ mod tests {
         deep.textures = single.textures.clone();
         deep.pipeline = Some(one());
         assert!(deep.draw(&device(), 3, 1, false));
+
+        // Three components leave alpha unwritten, and so do two halves
+        // that miss a component; two that make four write it.
+        single.pipeline = Some(writing(&[0b0111]));
+        assert!(!single.draw(&device(), 3, 1, false), "no alpha");
+        two.pipeline = Some(writing(&[ALL, 0b0111]));
+        assert!(!two.draw(&device(), 3, 1, false), "none in the second");
+        single.pipeline = Some(writing(&[0b1011]));
+        assert!(!single.draw(&device(), 3, 1, false), "no blue");
+        // A format of red alone asks for red alone, and one of red and
+        // green for both.
+        let of = |format: u32, id: u64, components: u8| {
+            let mut pass = Recording::default();
+            let texture = Texture::of_spec(id, texture_spec(format));
+            pass.set_color(&device(), 0, 2, 1, [0.0; 4], &texture, None, 0, 0)
+                .unwrap();
+            pass.begin(Commands::with_room_for(8)).unwrap();
+            pass.vertex = single.vertex.clone();
+            pass.uniforms = single.uniforms.clone();
+            pass.textures = single.textures.clone();
+            pass.pipeline = Some(writing(&[components]));
+            pass.draw(&device(), 3, 1, false)
+        };
+        const R8: u32 = 2;
+        const RG8: u32 = 3;
+        assert!(of(R8, 70, 0b0001));
+        assert!(of(R8, 71, 0b0111), "more than it has is dropped");
+        assert!(!of(R8, 72, 0b0110), "green and blue, and no red");
+        assert!(of(RG8, 73, 0b0011));
+        assert!(!of(RG8, 74, 0b0001));
     }
 
     /// A pass's blending is an entry for each of its color attachments,

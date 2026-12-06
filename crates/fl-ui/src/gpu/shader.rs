@@ -431,7 +431,7 @@ mod tests {
             inputs: Vec::new(),
             blocks: Vec::new(),
             textures: Vec::new(),
-            writes: 1,
+            writes: [bundle::ALL_COMPONENTS; bundle::LOCATIONS],
             spirv: spirv.to_vec(),
         }
     }

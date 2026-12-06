@@ -19,23 +19,29 @@ pub(super) struct Layout {
     /// Depth, stencil, or both: a depth/stencil attachment, never a color
     /// one.
     pub depth_stencil: bool,
+    /// The channels a texel has, of red, green, blue and alpha in that
+    /// order: what a fragment shader's output writes of it. None for depth
+    /// and stencil.
+    pub channels: u32,
 }
 
-const fn texels(bytes: u32) -> Layout {
+const fn texels(bytes: u32, channels: u32) -> Layout {
     Layout {
         block: 1,
         bytes: Some(bytes),
         held: bytes,
         depth_stencil: false,
+        channels,
     }
 }
 
-const fn blocks(block: u32, bytes: u32) -> Layout {
+const fn blocks(block: u32, bytes: u32, channels: u32) -> Layout {
     Layout {
         block,
         bytes: Some(bytes),
         held: bytes,
         depth_stencil: false,
+        channels,
     }
 }
 
@@ -45,42 +51,43 @@ const fn depth_stencil(bytes: Option<u32>, held: u32) -> Layout {
         bytes,
         held,
         depth_stencil: true,
+        channels: 0,
     }
 }
 
 /// Each format's layout, at its index. Index 0, `unknown`, is no format.
 const LAYOUTS: [Option<Layout>; PIXEL_FORMATS] = [
     None,
-    Some(texels(1)),                 // a8UNormInt
-    Some(texels(1)),                 // r8UNormInt
-    Some(texels(2)),                 // r8g8UNormInt
-    Some(texels(4)),                 // r8g8b8a8UNormInt
-    Some(texels(4)),                 // r8g8b8a8UNormIntSRGB
-    Some(texels(4)),                 // b8g8r8a8UNormInt
-    Some(texels(4)),                 // b8g8r8a8UNormIntSRGB
-    Some(texels(16)),                // r32g32b32a32Float
-    Some(texels(8)),                 // r16g16b16a16Float
-    Some(texels(4)),                 // r32Float
+    Some(texels(1, 1)),              // a8UNormInt
+    Some(texels(1, 1)),              // r8UNormInt
+    Some(texels(2, 2)),              // r8g8UNormInt
+    Some(texels(4, 4)),              // r8g8b8a8UNormInt
+    Some(texels(4, 4)),              // r8g8b8a8UNormIntSRGB
+    Some(texels(4, 4)),              // b8g8r8a8UNormInt
+    Some(texels(4, 4)),              // b8g8r8a8UNormIntSRGB
+    Some(texels(16, 4)),             // r32g32b32a32Float
+    Some(texels(8, 4)),              // r16g16b16a16Float
+    Some(texels(4, 1)),              // r32Float
     Some(depth_stencil(Some(1), 1)), // s8UInt
     Some(depth_stencil(None, 4)),    // d24UnormS8Uint
     Some(depth_stencil(None, 8)),    // d32FloatS8UInt
-    Some(blocks(4, 8)),              // bc1RGBAUNormInt
-    Some(blocks(4, 8)),              // bc1RGBAUNormIntSRGB
-    Some(blocks(4, 16)),             // bc3RGBAUNormInt
-    Some(blocks(4, 16)),             // bc3RGBAUNormIntSRGB
-    Some(blocks(4, 16)),             // bc5RGUNormInt
-    Some(blocks(4, 16)),             // bc7RGBAUNormInt
-    Some(blocks(4, 16)),             // bc7RGBAUNormIntSRGB
-    Some(blocks(4, 8)),              // etc2RGB8UNormInt
-    Some(blocks(4, 8)),              // etc2RGB8UNormIntSRGB
-    Some(blocks(4, 16)),             // etc2RGBA8UNormInt
-    Some(blocks(4, 16)),             // etc2RGBA8UNormIntSRGB
-    Some(blocks(4, 16)),             // astc4x4LDR
-    Some(blocks(4, 16)),             // astc4x4LDRSRGB
-    Some(blocks(8, 16)),             // astc8x8LDR
-    Some(blocks(8, 16)),             // astc8x8LDRSRGB
-    Some(blocks(4, 16)),             // astc4x4HDR
-    Some(blocks(8, 16)),             // astc8x8HDR
+    Some(blocks(4, 8, 4)),           // bc1RGBAUNormInt
+    Some(blocks(4, 8, 4)),           // bc1RGBAUNormIntSRGB
+    Some(blocks(4, 16, 4)),          // bc3RGBAUNormInt
+    Some(blocks(4, 16, 4)),          // bc3RGBAUNormIntSRGB
+    Some(blocks(4, 16, 2)),          // bc5RGUNormInt
+    Some(blocks(4, 16, 4)),          // bc7RGBAUNormInt
+    Some(blocks(4, 16, 4)),          // bc7RGBAUNormIntSRGB
+    Some(blocks(4, 8, 3)),           // etc2RGB8UNormInt
+    Some(blocks(4, 8, 3)),           // etc2RGB8UNormIntSRGB
+    Some(blocks(4, 16, 4)),          // etc2RGBA8UNormInt
+    Some(blocks(4, 16, 4)),          // etc2RGBA8UNormIntSRGB
+    Some(blocks(4, 16, 4)),          // astc4x4LDR
+    Some(blocks(4, 16, 4)),          // astc4x4LDRSRGB
+    Some(blocks(8, 16, 4)),          // astc8x8LDR
+    Some(blocks(8, 16, 4)),          // astc8x8LDRSRGB
+    Some(blocks(4, 16, 4)),          // astc4x4HDR
+    Some(blocks(8, 16, 4)),          // astc8x8HDR
 ];
 
 /// The layout of the format at `index`, if it is one.
@@ -134,6 +141,17 @@ mod tests {
                 index == 12 || index == 13,
                 "format {index}"
             );
+            // Red alone of the alpha, red and float formats of one channel,
+            // two of the red and green ones, three of ETC2's without alpha,
+            // none of depth and stencil, and four of the rest.
+            let channels = match index {
+                1 | 2 | 10 => 1,
+                3 | 18 => 2,
+                21 | 22 => 3,
+                11..=13 => 0,
+                _ => 4,
+            };
+            assert_eq!(l.channels, channels, "format {index}");
         }
     }
 
