@@ -30,10 +30,10 @@ A constant shifted past its sign, which none of these shaders has, is
 flutter_scene is under the MIT license, [LICENSE-flutter_scene](../../../../LICENSES/LICENSE-flutter_scene).
 
 `shader_lib/impeller/` holds the two files of Impeller's shader library the
-shaders include, from the pinned SDK (3.50.1). Flutter's files are under its
+shaders include, from the pinned SDK (3.50.2). Flutter's files are under its
 BSD-3-Clause license, [LICENSE-flutter](../../../../LICENSES/LICENSE-flutter).
 
-The reference is the pinned SDK's impellerc (3.50.1), which
+The reference is the pinned SDK's impellerc (3.50.2), which
 `tools/flutter-app/build.sh` keeps as `impellerc.stock`. It needs
 `--gles-language-version=300`, as flutter_scene's hook passes it, or it
 aborts compiling the GLES stages:

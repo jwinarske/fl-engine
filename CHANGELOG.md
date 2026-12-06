@@ -45,7 +45,7 @@ Not published, no versions yet.
 * emblema 0.6.0, with its `gpu` module: the device as a 3D API over it needs it, at the highest Vulkan version the loader and the device share
 ### Flutter 3.50.2
 
-* The pin moves from Flutter 3.50.1 and Dart 3.14.0 to Flutter 3.50.2 and Dart 3.14.2, the SDK its engine DEPS names: the VM built from `00891b1a`, and every lane's Flutter and stock SDK. Dart 3.14.1 and 3.14.2 change the compiler's forwarding of initializing stores, which the JIT VM and `gen_snapshot` carry, and how dart:io resolves a relative executable on macOS, which nothing here builds; the embedding headers, the bindings from them, the snapshot hash (`6b959e99`) and the kernel format are as they were. Flutter 3.50.2 changes nothing in Impeller, `dart:ui` or `package:flutter_gpu` (#187)
+* The pin moves from Flutter 3.50.1 and Dart 3.14.0 to Flutter 3.50.2 and Dart 3.14.2, the SDK its engine DEPS names: the VM built from `00891b1a` and published as `dart-prebuilt-3.14.2`, and every lane's Flutter and stock SDK. Dart 3.14.1 and 3.14.2 change the compiler's forwarding of initializing stores, which the JIT VM and `gen_snapshot` carry, and how dart:io resolves a relative executable on macOS, which nothing here builds; the embedding headers, the bindings from them, the snapshot hash (`6b959e99`) and the kernel format are as they were. Flutter 3.50.2 changes nothing in Impeller, `dart:ui` or `package:flutter_gpu`: every golden is as its `flutter_tester` draws it, and its `impellerc` is the same file as 3.50.1's (#187)
 
 ### Flutter 3.50.1
 

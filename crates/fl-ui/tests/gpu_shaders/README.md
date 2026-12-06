@@ -16,7 +16,7 @@ it does not have.
 second into the library made of the first, and `apps/gpu_passes/assets` a
 copy of the first.
 
-It is the pinned SDK's impellerc (3.50.1). `tools/flutter-app/build.sh` puts
+It is the pinned SDK's impellerc (3.50.2). `tools/flutter-app/build.sh` puts
 fl-shader in the release's cache as `impellerc`, keeping the stock one as
 `impellerc.stock`, which is the one to run, here:
 
