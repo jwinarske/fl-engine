@@ -17,10 +17,30 @@ use super::bundle::{self, Shader as Stage};
 pub(super) struct Shared {
     /// Its stage as the bundle last read has it.
     stage: Arc<Stage>,
-    /// Whether no pipeline has been made of its module as it now is
-    /// (`Shader::IsDirty`): so from the start, and again when its bundle is
-    /// read again with another module for it.
-    dirty: bool,
+    /// The pipelines made of its module as it now is that the device has
+    /// not refused, counted and never let go of: one that is gone counts
+    /// still, as made, and is no longer heard of, so that one the device
+    /// refuses after its object is collected counts too. With none it is
+    /// dirty (`Shader::IsDirty`): so from the
+    /// start, again when its bundle is read again with another module for
+    /// it, and again when the device has refused every pipeline made of it
+    /// (#135).
+    made: u32,
+    /// Which module of its this is, one more for each its bundle gave it:
+    /// a pipeline of an earlier one, refused late, is no pipeline of this.
+    module: u64,
+}
+
+impl Shared {
+    fn dirty(&self) -> bool {
+        self.made == 0
+    }
+
+    /// Its bundle gave it another module: no pipeline is made of that.
+    fn changed(&mut self) {
+        self.made = 0;
+        self.module += 1;
+    }
 }
 
 pub(super) type Handle = Arc<Mutex<Shared>>;
@@ -37,7 +57,8 @@ fn shaders_of(parsed: Vec<(String, Stage)>) -> HashMap<String, Handle> {
         .map(|(name, stage)| {
             let shared = Shared {
                 stage: Arc::new(stage),
-                dirty: true,
+                made: 0,
+                module: 0,
             };
             (name, Arc::new(Mutex::new(shared)))
         })
@@ -58,7 +79,7 @@ impl Library {
                     {
                         let mut shared = handle.lock().unwrap_or_else(|e| e.into_inner());
                         if shared.stage.spirv != stage.spirv {
-                            shared.dirty = true;
+                            shared.changed();
                         }
                         shared.stage = Arc::new(stage);
                     }
@@ -66,7 +87,8 @@ impl Library {
                 }
                 None => Arc::new(Mutex::new(Shared {
                     stage: Arc::new(stage),
-                    dirty: true,
+                    made: 0,
+                    module: 0,
                 })),
             };
             merged.insert(name, handle);
@@ -284,36 +306,50 @@ pub(super) unsafe fn stage_of(raw: *mut c_void) -> Option<Arc<Stage>> {
 /// # Safety
 /// `raw` is the VM's pointer for a `Shader`.
 ///
-/// The shader itself is given back, for the pipeline to say otherwise of
-/// later ([`not_made_into_a_pipeline`]): the device makes the pipeline
-/// after this, and may refuse it.
-pub(super) unsafe fn made_into_a_pipeline(raw: *mut c_void) -> Option<Handle> {
+/// The shader itself is given back, and which module of its the pipeline
+/// is of, for the pipeline to say otherwise of later
+/// ([`not_made_into_a_pipeline`]): the device makes the pipeline after
+/// this, and may refuse it.
+pub(super) unsafe fn made_into_a_pipeline(raw: *mut c_void) -> Option<(Handle, u64)> {
     // SAFETY: per this function's contract.
-    unsafe {
-        peer::with::<ShaderPeer, _>(raw, |shader| {
-            shader.0.lock().unwrap_or_else(|e| e.into_inner()).dirty = false;
-            Arc::clone(&shader.0)
-        })
+    unsafe { peer::with::<ShaderPeer, _>(raw, |shader| made(&shader.0)) }
+}
+
+/// Counts one more pipeline made of `shader` as it now is.
+pub(super) fn made(shader: &Handle) -> (Handle, u64) {
+    let mut shared = shader.lock().unwrap_or_else(|e| e.into_inner());
+    shared.made = shared.made.saturating_add(1);
+    (Arc::clone(shader), shared.module)
+}
+
+/// The device refused a pipeline that was made of `shader` when it had
+/// the module `module`: one fewer is made of that, and none of the module
+/// it has now if its bundle has given it another since.
+pub(super) fn not_made_into_a_pipeline(shader: &Handle, module: u64) {
+    let mut shared = shader.lock().unwrap_or_else(|e| e.into_inner());
+    if shared.module == module {
+        shared.made = shared.made.saturating_sub(1);
     }
 }
 
-/// The device refused the pipeline that was made of `shader`: no pipeline
-/// has been made of it after all.
-pub(super) fn not_made_into_a_pipeline(shader: &Handle) {
-    shader.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
-}
-
 #[cfg(test)]
-pub(super) fn handle_for_test(dirty: bool) -> Handle {
+pub(super) fn handle_for_test() -> Handle {
     Arc::new(Mutex::new(Shared {
         stage: Arc::new(super::pipeline::tests::vertex()),
-        dirty,
+        made: 0,
+        module: 0,
     }))
+}
+
+/// As its bundle read again with another module for it.
+#[cfg(test)]
+pub(super) fn change_for_test(shader: &Handle) {
+    shader.lock().unwrap_or_else(|e| e.into_inner()).changed();
 }
 
 #[cfg(test)]
 pub(super) fn is_dirty(shader: &Handle) -> bool {
-    shader.lock().unwrap_or_else(|e| e.into_inner()).dirty
+    shader.lock().unwrap_or_else(|e| e.into_inner()).dirty()
 }
 
 /// What a native answers for a uniform the shader has not got.
@@ -414,7 +450,7 @@ pub extern "C" fn InternalFlutterGpu_Shader_DebugIsDirty(shader: *mut c_void) ->
     // SAFETY: `shader` is the VM's pointer for the receiver.
     guard(false, || unsafe {
         peer::with::<ShaderPeer, _>(shader, |shader| {
-            shader.0.lock().unwrap_or_else(|e| e.into_inner()).dirty
+            shader.0.lock().unwrap_or_else(|e| e.into_inner()).dirty()
         })
         .unwrap_or(false)
     })
@@ -449,9 +485,8 @@ mod tests {
         let held: HashMap<String, Handle> = library.0.clone();
         // As if a pipeline had been made of each.
         for shader in held.values() {
-            let mut shader = shader.lock().unwrap();
-            assert!(shader.dirty, "dirty from the start");
-            shader.dirty = false;
+            assert!(is_dirty(shader), "dirty from the start");
+            made(shader);
         }
         library.reload(vec![
             ("Same".into(), stage(&[1, 2, 3, 4])),
@@ -463,13 +498,34 @@ mod tests {
         assert_eq!(names, ["Changed", "New", "Same"]);
         let of = |name: &str| {
             let shared = held[name].lock().unwrap();
-            (shared.dirty, shared.stage.spirv.clone())
+            (shared.dirty(), shared.stage.spirv.clone())
         };
         assert_eq!(of("Same"), (false, vec![1, 2, 3, 4]));
         assert_eq!(of("Changed"), (true, vec![9, 9, 9, 9]));
         // Still held by its Dart object, as it was.
         assert_eq!(of("Gone"), (false, vec![1, 2, 3, 4]));
-        assert!(library.0["New"].lock().unwrap().dirty, "no pipeline yet");
+        assert!(library.0["New"].lock().unwrap().dirty(), "no pipeline yet");
+
         assert!(Arc::ptr_eq(&held["Same"], &library.0["Same"]));
+
+        // A pipeline made of a shader and refused after its bundle is read
+        // again: with the same module it is that module's, and the shader
+        // is dirty again; with another it is none of the new one's.
+        let mut library = Library(shaders_of(vec![
+            ("Same".into(), stage(&[1, 2, 3, 4])),
+            ("Changed".into(), stage(&[1, 2, 3, 4])),
+        ]));
+        let (same, same_module) = made(&library.0["Same"]);
+        let (changed, changed_module) = made(&library.0["Changed"]);
+        library.reload(vec![
+            ("Same".into(), stage(&[1, 2, 3, 4])),
+            ("Changed".into(), stage(&[9, 9, 9, 9])),
+        ]);
+        assert!(!is_dirty(&same) && is_dirty(&changed));
+        made(&changed);
+        not_made_into_a_pipeline(&same, same_module);
+        not_made_into_a_pipeline(&changed, changed_module);
+        assert!(is_dirty(&same), "its one pipeline was refused");
+        assert!(!is_dirty(&changed), "one was made of its new module");
     }
 }
