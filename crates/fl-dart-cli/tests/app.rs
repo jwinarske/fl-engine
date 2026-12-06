@@ -2631,6 +2631,52 @@ fn a_signal_ends_a_run_with_its_report() {
     assert!(out.contains("\nraster: frames="), "{out}");
 }
 
+/// A GPU device that is lost ends the run (#133): the ticker, which
+/// animates until stopped, is told after its fifth frame that the device
+/// is lost (`FL_RASTER_LOSE_DEVICE`), and exits by itself, failed and saying
+/// why, where it would have gone on with the display as it was. Whoever
+/// started it can start it again.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn a_lost_device_ends_the_run() {
+    let app = build_app("ticker");
+    // With `--png`, so that there is a device to lose.
+    let png = common::out_dir().join("apps/ticker-lost.png");
+    let mut child = common::fl_dart_cmd()
+        .env("FL_RASTER_LOSE_DEVICE", "5")
+        .args([
+            "run-app".as_ref(),
+            app.as_os_str(),
+            "200x100".as_ref(),
+            "--png".as_ref(),
+            png.as_os_str(),
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It ends by itself, and soon: a minute is far past that.
+    let began = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if began.elapsed() > std::time::Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("the run went on after its device was lost");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let o = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success(), "{o:?}");
+    assert!(
+        err.contains("fl-raster: the GPU device is lost"),
+        "said when it is found: {err}"
+    );
+    assert!(
+        err.contains("fl-dart: the GPU device is lost"),
+        "the run's failure: {err}"
+    );
+}
+
 /// `Image.toByteData` in each `ImageByteFormat` (the toImage plan's step
 /// 3), of a decoded image, a snapshot from `toImageSync` and one from
 /// `toImage`, a float snapshot, and float pixels decoded as each

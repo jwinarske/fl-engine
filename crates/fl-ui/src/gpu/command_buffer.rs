@@ -277,6 +277,15 @@ pub fn submitted(token: u64, success: bool) {
     }
 }
 
+/// Tells every completion callback still waiting `success`: nothing more
+/// will be heard of their submissions.
+pub(crate) fn answer_all(success: bool) {
+    let unanswered: Vec<u64> = waiting(|w| w.keys().copied().collect());
+    for token in unanswered {
+        submitted(token, success);
+    }
+}
+
 /// Lets go of the callbacks of an isolate that is gone: the VM freed their
 /// handles with it.
 pub(crate) fn end_generation() {
@@ -378,6 +387,9 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
                  reads, so the index data is checked.",
             );
         }
+        if super::is_lost() {
+            return string("Failed to submit CommandBuffer: the GPU device is lost.");
+        }
         // Held here, and not on the raster thread, while the device has as
         // many unfinished as may be: refused if it finishes none in time,
         // and the command buffer is as it was.
@@ -459,10 +471,7 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
             // it is only behind, those are answered when the device has
             // finished them.
             if how == super::Sent::NoOne {
-                let unanswered: Vec<u64> = waiting(|w| w.keys().copied().collect());
-                for token in unanswered {
-                    submitted(token, false);
-                }
+                answer_all(false);
             }
             return string("Failed to submit CommandBuffer");
         }

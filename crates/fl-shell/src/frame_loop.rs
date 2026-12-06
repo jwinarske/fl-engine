@@ -183,6 +183,10 @@ struct Pending {
     /// The app asked to leave (`SystemNavigator.pop`, an exit it did not
     /// cancel): the loop returns before its next step.
     exit: bool,
+    /// The loop is to return once the replies queued so far have been
+    /// given: what a lost device asks, so that the callbacks it answers
+    /// are called before the app is gone.
+    leaving: bool,
     /// Messages for the framework, oldest first.
     outbound: VecDeque<Outbound>,
     /// The loop has returned: nothing more is dispatched.
@@ -398,6 +402,17 @@ impl Wake {
         self.inner.changed.notify_one();
     }
 
+    /// Ends the loop as [`Self::request_exit`] does, but after the replies
+    /// already queued have been given to the app: for whoever has just
+    /// answered callbacks and wants them heard. From any thread.
+    pub fn request_exit_after_replies(&self) {
+        let mut p = self.inner.lock();
+        p.leaving = true;
+        p.idle = false;
+        drop(p);
+        self.inner.changed.notify_one();
+    }
+
     /// A frame at the next vsync: what `ScheduleFrame` does.
     pub fn request_frame(&self) {
         let mut p = self.inner.lock();
@@ -572,6 +587,11 @@ fn run_steps(
                 }
                 if std::mem::take(&mut p.replies) {
                     break Step::Replies;
+                }
+                // The replies there were have been given.
+                if p.leaving {
+                    p.exit = true;
+                    break Step::Exit;
                 }
                 if p.messages > 0 {
                     p.messages -= 1;

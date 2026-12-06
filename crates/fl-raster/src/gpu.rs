@@ -1240,8 +1240,24 @@ impl Resources {
         }
     }
 
+    /// Lets go of what waits on the device, which is not waited for: the
+    /// context finishes with each submission as the device does, or never
+    /// where the device is lost. Whoever waits to be told of one is told it
+    /// was not seen to finish, and what was held behind them is not
+    /// carried out.
+    pub(crate) fn abandon(&mut self) {
+        for unfinished in self.unfinished.drain(..) {
+            finished_submission(unfinished.done, false);
+        }
+        for held in self.held.drain(..) {
+            held.refused();
+            fl_ui::gpu::carried_out(held.bytes());
+        }
+    }
+
     /// Destroys everything, before the context goes.
     pub(crate) fn clear(&mut self, ctx: &mut Context) {
+        self.abandon();
         #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
         let vulkan = match ctx {
             Context::Vulkan(vulkan) => vulkan,
@@ -1250,17 +1266,6 @@ impl Resources {
         // The next application's refusals are its own to be told of.
         self.said.clear();
         self.refusals = 0;
-        // Not waited for: the context finishes with each as the device
-        // does, and keeps what it draws with until then. Whoever waits to
-        // be told of one is told it was not seen to finish, and what was
-        // held behind them is not carried out.
-        for unfinished in self.unfinished.drain(..) {
-            finished_submission(unfinished.done, false);
-        }
-        for held in self.held.drain(..) {
-            held.refused();
-            fl_ui::gpu::carried_out(held.bytes());
-        }
         for (_, made) in self.pipelines.drain() {
             destroy_pipeline(vulkan, made);
         }
