@@ -532,8 +532,13 @@ pub enum Command {
     /// the device refuses leaves the others undone. `done` names a
     /// callback to tell ([`submitted`]). `presents` are the surface frames
     /// presented with it, which wait for as long as this does.
+    ///
+    /// `sent` names it to [`taken`], which is told whether the device took
+    /// it: what it was to store is taken back if not (#147). Never 0,
+    /// which names none.
     Submit {
         steps: Vec<Step>,
+        sent: u64,
         done: Option<u64>,
         presents: Vec<Presented>,
     },
@@ -570,7 +575,8 @@ impl Command {
     /// out, for one it passes over or the device refuses.
     pub fn refused(&self) {
         match self {
-            Self::Submit { done, .. } => {
+            Self::Submit { sent, done, .. } => {
+                taken(*sent, false);
                 finished();
                 if let Some(token) = done {
                     submitted(*token, false);
@@ -727,6 +733,16 @@ pub(crate) fn submits() -> bool {
 /// `Submit` it takes; and from here for one that was not sent.
 pub fn finished() {
     UNFINISHED.give(1);
+}
+
+/// Says whether the device took the submission `sent` names: it is the
+/// device's to carry out, or it was refused, whole, and nothing in it is
+/// carried out. From the thread that carries commands out, once for each
+/// `Submit` it takes and before [`finished`]. What a refused submission was
+/// to store is taken back: a texture holds it no longer, to what loads it,
+/// samples it or copies from it afterwards (#147).
+pub fn taken(sent: u64, taken: bool) {
+    pass::taken(sent, taken);
 }
 
 /// The submissions sent and not yet finished, for a run to report.
@@ -1010,6 +1026,7 @@ mod tests {
         assert_eq!((made.id(), made.bytes()), (Some(4), itself));
         let nothing = Command::Submit {
             steps: Vec::new(),
+            sent: 0,
             done: None,
             presents: Vec::new(),
         };

@@ -781,7 +781,7 @@ pub(super) struct Recording {
     place: usize,
     /// Textures it loads or samples that were not seen to hold anything
     /// when it did: each must by the time it is submitted.
-    unshown: Vec<Unshown>,
+    unshown: HashMap<Read, Arc<Texture>>,
     /// What its indexed draws read of their index buffers, on a device
     /// that does not bound a draw's vertex reads: asked of when the
     /// command buffer is submitted ([`Self::reads_past_its_vertices`]).
@@ -1114,19 +1114,18 @@ impl Recording {
                     .filter(|d| d.depth_load == LOAD || d.stencil_load == LOAD)
                     .map(|d| (d.texture, d.level, d.slice)),
             );
+        // Each that no earlier pass or copy of this command buffer stores
+        // is asked of when it is submitted, whatever it holds now: what it
+        // is taken to hold may be a submission's that the device has yet
+        // to take, and does not (#147).
         let mut unshown = Vec::new();
         for (id, level, slice) in loaded {
-            let holds = drawn.contains_key(&(id, level, slice))
-                || texture(id).is_some_and(|t| t.holds(level, slice));
-            if !holds {
+            if !drawn.contains_key(&(id, level, slice)) {
                 unshown.extend(
                     self.kept
                         .get(&id)
                         .and_then(as_texture)
-                        .map(|texture| Unshown {
-                            texture,
-                            at: Some((level, slice)),
-                        }),
+                        .map(|texture| ((id, Some((level, slice))), texture)),
                 );
             }
         }
@@ -1359,7 +1358,7 @@ impl Recording {
         };
 
         let (mut uniforms, mut textures) = (Vec::new(), Vec::new());
-        let mut unshown: Vec<Unshown> = Vec::new();
+        let mut unshown: Vec<Arc<Texture>> = Vec::new();
         for binding in &spec.bindings {
             // A binding both shaders read is bound through either.
             let slots = [
@@ -1401,19 +1400,17 @@ impl Recording {
                 if self.attached(bound.texture.id) || super::has_failed(bound.texture.id) {
                     return false;
                 }
-                // It must hold something by the time this is drawn: it
-                // does, or an earlier pass of this command buffer draws
-                // into it however it stores, or it is asked of again at the
-                // submit. Sampled, emblema asks no more of it than that.
-                let holds = bound.texture.holds_something()
-                    || self.commands.as_ref().is_some_and(|commands| {
-                        commands.touched_before(bound.texture.id, self.place)
-                    });
-                if !holds {
-                    unshown.push(Unshown {
-                        texture: Arc::clone(&bound.texture),
-                        at: None,
-                    });
+                // It must hold something by the time this is drawn: an
+                // earlier pass of this command buffer draws into it
+                // however it stores, or it is asked of at the submit,
+                // whatever it holds now (#147). Sampled, emblema asks no
+                // more of it than that.
+                let drawn_before = self
+                    .commands
+                    .as_ref()
+                    .is_some_and(|commands| commands.touched_before(bound.texture.id, self.place));
+                if !drawn_before {
+                    unshown.push(Arc::clone(&bound.texture));
                 }
                 textures.push(TextureBinding {
                     binding: binding.binding,
@@ -1566,13 +1563,7 @@ impl Recording {
             return false;
         }
         for one in unshown {
-            let known = self
-                .unshown
-                .iter()
-                .any(|u| u.texture.id == one.texture.id && u.at == one.at);
-            if !known {
-                self.unshown.push(one);
-            }
+            self.unshown.entry((one.id, None)).or_insert(one);
         }
         if let Some((read, vertices)) = read {
             // Each read once, with the fewest vertices any draw of it has:
@@ -1629,13 +1620,19 @@ impl Recording {
         (pass, self.kept.drain().map(|(_, what)| what).collect())
     }
 
-    /// Whether the pass loads or samples a texture that holds nothing
-    /// still: asked when its command buffer is submitted, by when whatever
-    /// was to draw into it has been submitted or will not be in time.
+    /// Whether the pass loads or samples a texture that holds nothing, or
+    /// that the device has refused since: asked when its command buffer is
+    /// submitted, by when whatever was to draw into it has been submitted
+    /// or will not be in time, and of every texture no earlier pass of the
+    /// command buffer draws into, since one that held something when the
+    /// pass was recorded may hold it no longer (#147).
     pub(super) fn unshown(&self) -> bool {
-        self.unshown.iter().any(|u| match u.at {
-            Some((level, slice)) => !u.texture.holds(level, slice),
-            None => !u.texture.holds_something(),
+        self.unshown.iter().any(|((id, at), texture)| {
+            super::has_failed(*id)
+                || match at {
+                    Some((level, slice)) => !texture.holds(*level, *slice),
+                    None => !texture.holds_something(),
+                }
         })
     }
 
@@ -1739,12 +1736,9 @@ impl std::hash::Hash for IndexedRead {
     }
 }
 
-/// A texture a pass loads or samples that was not seen to hold anything:
-/// at a level and slice for a load, at any for sampling.
-struct Unshown {
-    texture: Arc<Texture>,
-    at: Option<(u32, u32)>,
-}
+/// A texture a pass loads or samples, by its id: at a level and slice for a
+/// load, at any for sampling.
+type Read = (u64, Option<(u32, u32)>);
 
 /// What a pass leaves something in, as emblema counts it: an attachment
 /// that is stored, at its level and slice; a resolve texture, at its base,
@@ -1811,16 +1805,38 @@ pub(super) fn drawn_by(steps: &[Step]) -> Drawn {
     drawn
 }
 
-/// Says what `drawn` names holds something from now: for passes and
-/// copies that have been sent to be carried out. `kept` is what they name.
-pub(super) fn now_drawn(drawn: &Drawn, kept: &[Arc<dyn Any + Send + Sync>]) {
+/// A submission that was sent and that the device has not yet taken or
+/// refused: what it is to leave something in, and the textures that is of,
+/// for as long as each is anyone's.
+struct Sent {
+    drawn: Drawn,
+    textures: HashMap<u64, std::sync::Weak<Texture>>,
+}
+
+/// Every such submission, by its token: no more than may be unfinished.
+static SENT: Mutex<Option<HashMap<u64, Sent>>> = Mutex::new(None);
+static NEXT_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Says what `drawn` names is taken to hold something from now: for passes
+/// and copies about to be sent to be carried out. `kept` is what they
+/// name. The token is the submission's, for [`taken`] to be told what
+/// became of it.
+///
+/// It is taken to hold it, and not known to: the device may yet refuse the
+/// submission, whole, and then what it was to store holds what it held
+/// (#147).
+pub(super) fn now_drawn(drawn: Drawn, kept: &[Arc<dyn Any + Send + Sync>]) -> u64 {
     // `kept` names a texture once for each pass and copy: each once here.
-    let textures: HashMap<u64, &Texture> = kept
+    let textures: HashMap<u64, Arc<Texture>> = kept
         .iter()
-        .filter_map(|k| k.downcast_ref::<Texture>())
+        .filter_map(|k| Arc::clone(k).downcast::<Texture>().ok())
         .filter(|texture| drawn.touched.contains(&texture.id))
         .map(|texture| (texture.id, texture))
         .collect();
+    let token = NEXT_SENT.fetch_add(1, Ordering::Relaxed);
+    // Under the lock that what is taken back is: a submission refused
+    // meanwhile takes back nothing this one is to store.
+    let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
     for texture in textures.values() {
         texture.now_touched();
     }
@@ -1828,9 +1844,77 @@ pub(super) fn now_drawn(drawn: &Drawn, kept: &[Arc<dyn Any + Send + Sync>]) {
     // which an array has thousands of.
     for &(id, level, slice) in &drawn.stored {
         if let Some(texture) = textures.get(&id) {
-            texture.now_holds(level, slice);
+            texture.sent_to_hold(level, slice);
         }
     }
+    let textures = textures
+        .iter()
+        .map(|(id, texture)| (*id, Arc::downgrade(texture)))
+        .collect();
+    sent.get_or_insert_with(HashMap::new)
+        .insert(token, Sent { drawn, textures });
+    token
+}
+
+/// Says what became of the submission `token` names: the device took it,
+/// and what it stores is there or will be; or it did not, whole, and what
+/// it was to store holds what it held. From the thread that carries
+/// commands out, or from here for one that was not sent. A token that
+/// names none, one already told of among them, is nothing.
+pub(super) fn taken(token: u64, taken: bool) {
+    let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(all) = sent.as_mut() else {
+        return;
+    };
+    let Some(Sent { drawn, textures }) = all.remove(&token) else {
+        return;
+    };
+    // Each once, and let go of after the lock is: the last holder of one
+    // lets it go on the device, which is not for under here.
+    let textures: HashMap<u64, Arc<Texture>> = textures
+        .iter()
+        .filter_map(|(id, texture)| Some((*id, texture.upgrade()?)))
+        .collect();
+    let texture = |id: &u64| textures.get(id);
+    if taken {
+        for id in &drawn.touched {
+            if let Some(texture) = texture(id) {
+                texture.surely_touched();
+            }
+        }
+        for (id, level, slice) in &drawn.stored {
+            if let Some(texture) = texture(id) {
+                texture.now_holds(*level, *slice);
+            }
+        }
+        drop(sent);
+        return;
+    }
+    // Not what another, sent and not yet told of, is to store or draw
+    // into: that one's is still to come.
+    for what in &drawn.stored {
+        if all.values().any(|other| other.drawn.stored.contains(what)) {
+            continue;
+        }
+        if let Some(texture) = texture(&what.0) {
+            texture.not_stored(what.1, what.2);
+        }
+    }
+    for id in &drawn.touched {
+        if all.values().any(|other| other.drawn.touched.contains(id)) {
+            continue;
+        }
+        if let Some(texture) = texture(id) {
+            texture.not_touched();
+        }
+    }
+    drop(sent);
+}
+
+/// Forgets every submission sent and not told of: nothing more is heard of
+/// them, and their textures are an isolate's that is gone.
+pub(super) fn forget_sent() {
+    *SENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// How many draws are recorded in passes not yet submitted, for a run to
@@ -3281,9 +3365,21 @@ mod tests {
         assert!(reader.unshown() && loader.unshown());
         assert!(!drawn.holds_something());
         let (pass, kept) = first.close();
-        now_drawn(&drawn_by(&[Step::Pass(pass)]), &kept);
+        let token = now_drawn(drawn_by(&[Step::Pass(pass)]), &kept);
         assert!(drawn.holds_something(), "submitted");
         assert!(!reader.unshown() && !loader.unshown());
+        // And not shown again if the device then refuses that one: a pass
+        // recorded while it was taken to hold something is asked of it
+        // when its own command buffer is submitted (#147).
+        let mut meanwhile = target(27);
+        meanwhile.begin(Commands::with_room_for(8)).unwrap();
+        sampling(&mut meanwhile, &drawn);
+        let mut loading_meanwhile = loading(&drawn, None);
+        loading_meanwhile.begin(Commands::with_room_for(8)).unwrap();
+        assert!(!meanwhile.unshown() && !loading_meanwhile.unshown());
+        taken(token, false);
+        assert!(reader.unshown() && loader.unshown());
+        assert!(meanwhile.unshown() && loading_meanwhile.unshown());
     }
 
     /// A command buffer's draws are counted, and one past the most it may
@@ -3377,7 +3473,7 @@ mod tests {
             }]),
         ]);
         let kept: Vec<Arc<dyn Any + Send + Sync>> = vec![leveled.clone(), dropped.clone()];
-        now_drawn(&drawn, &kept);
+        let token = now_drawn(drawn, &kept);
         assert!(
             leveled.holds(1, 0) && !leveled.holds(0, 0),
             "its level 1 alone"
@@ -3385,6 +3481,90 @@ mod tests {
         assert!(leveled.holds_something());
         assert!(!dropped.holds(0, 0), "stored as don't-care");
         assert!(dropped.holds_something(), "but drawn into, so sampled");
+        // Refused by the device, neither is: the one stored, and the one
+        // only drawn into.
+        taken(token, false);
+        assert!(!leveled.holds(1, 0) && !leveled.holds_something());
+        assert!(!dropped.holds_something());
+    }
+
+    /// What a submission the device did not take was to store is taken
+    /// back: the texture holds what it is known to, and what another
+    /// submission still on its way is to store (#147).
+    #[test]
+    fn what_a_refused_submission_stored_is_taken_back() {
+        let sending = |texture: &Arc<Texture>| {
+            let drawn = drawn_by(&[Step::Pass(Pass {
+                colors: vec![ColorTarget {
+                    texture: texture.id,
+                    resolve: None,
+                    level: 0,
+                    slice: 0,
+                    load: 1,
+                    store: STORE,
+                    clear: [0.0; 4],
+                }],
+                depth_stencil: None,
+                draws: Vec::new(),
+            })]);
+            let kept: Vec<Arc<dyn Any + Send + Sync>> = vec![texture.clone()];
+            now_drawn(drawn, &kept)
+        };
+        let holds = |texture: &Texture| (texture.holds(0, 0), texture.holds_something());
+
+        // Sent, it is taken to hold something; refused, it holds nothing.
+        let fresh = color(40);
+        let token = sending(&fresh);
+        assert_eq!(holds(&fresh), (true, true));
+        taken(token, false);
+        assert_eq!(holds(&fresh), (false, false));
+        // Told of twice, or of one never sent: nothing.
+        taken(token, true);
+        taken(u64::MAX, true);
+        assert_eq!(holds(&fresh), (false, false));
+
+        // Taken, it holds it whatever is refused afterwards.
+        let token = sending(&fresh);
+        taken(token, true);
+        let later = sending(&fresh);
+        taken(later, false);
+        assert_eq!(holds(&fresh), (true, true));
+
+        // Written to before: a refused submission leaves that.
+        let written = color(41);
+        written.now_holds(0, 0);
+        let token = sending(&written);
+        taken(token, false);
+        assert_eq!(holds(&written), (true, true));
+
+        // Two on their way store the same: it is taken to hold something
+        // until both are refused.
+        let twice = color(42);
+        let (first, second) = (sending(&twice), sending(&twice));
+        taken(first, false);
+        assert_eq!(holds(&twice), (true, true), "the second is still to come");
+        taken(second, false);
+        assert_eq!(holds(&twice), (false, false));
+
+        // Another level of it is its own to hold or not.
+        let leveled = Texture::of_spec(
+            43,
+            TextureSpec {
+                mip_levels: 2,
+                ..texture_spec(RGBA)
+            },
+        );
+        leveled.now_holds(1, 0);
+        let token = sending(&leveled);
+        taken(token, false);
+        assert!(!leveled.holds(0, 0) && leveled.holds(1, 0));
+        assert!(leveled.holds_something(), "its other level was written");
+
+        // A texture gone before its submission is told of is no one's.
+        let gone = color(44);
+        let token = sending(&gone);
+        drop(gone);
+        taken(token, false);
     }
 
     /// What a pass leaves something in, to a later pass of its command

@@ -238,10 +238,17 @@ pub(super) struct Texture {
     /// then that one holds nothing to load or to copy from, as emblema
     /// counts it.
     written: Box<[std::sync::atomic::AtomicU64]>,
+    /// As `written`, of what is known to be there: written to here, or
+    /// stored by a submission the device took. What a submission that was
+    /// only sent stores is in `written` alone until the device has taken
+    /// it, and is taken back if it does not (#147).
+    surely: Box<[std::sync::atomic::AtomicU64]>,
     /// Whether anything was written to it, or a submitted pass drew into
     /// it however it stored: what sampling it needs, which emblema allows
     /// of a texture a pass has left in its shader-read layout.
     touched: std::sync::atomic::AtomicBool,
+    /// As `touched`, of what is known: as `surely` is to `written`.
+    surely_touched: std::sync::atomic::AtomicBool,
 }
 
 impl Texture {
@@ -265,14 +272,21 @@ impl Texture {
     /// Whether it holds anything to sample: something was written to it,
     /// or a submitted pass drew into it.
     pub(super) fn holds_something(&self) -> bool {
+        // Either: what is known is never taken back, though a submission
+        // refused as it was written to may have cleared the other.
         self.touched.load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .surely_touched
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether `level`, `slice` holds something: what loading it as an
     /// attachment, or copying from it, needs.
     pub(super) fn holds(&self, level: u32, slice: u32) -> bool {
         self.bit(level, slice).is_some_and(|(word, bit)| {
-            self.written[word].load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+            let taken = self.written[word].load(std::sync::atomic::Ordering::Relaxed);
+            let known = self.surely[word].load(std::sync::atomic::Ordering::Relaxed);
+            (taken | known) & bit != 0
         })
     }
 
@@ -282,19 +296,64 @@ impl Texture {
         if self.spec.zeroed {
             // Every bit at once: past its levels and slices a bit is never
             // asked of, as `bit` asks of none.
-            for word in self.written.iter() {
+            for word in self.written.iter().chain(self.surely.iter()) {
                 word.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
             }
+            self.surely_touched
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             self.now_touched();
         }
     }
 
-    /// `level`, `slice` holds something from now.
+    /// `level`, `slice` holds something from now, and is known to: a
+    /// write to it was sent, which leaves it holding that or the texture
+    /// refused ([`super::failed`]); or the device took a submission that
+    /// stores it.
     pub(super) fn now_holds(&self, level: u32, slice: u32) {
+        if let Some((word, bit)) = self.bit(level, slice) {
+            self.surely[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            self.written[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.surely_touched
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.now_touched();
+    }
+
+    /// `level`, `slice` is taken to hold something from now: a submission
+    /// that stores it was sent, and the device has not said it took it.
+    pub(super) fn sent_to_hold(&self, level: u32, slice: u32) {
         if let Some((word, bit)) = self.bit(level, slice) {
             self.written[word].fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
         }
         self.now_touched();
+    }
+
+    /// The device took no submission that was to store `level`, `slice`:
+    /// it holds what it is known to, and no more.
+    pub(super) fn not_stored(&self, level: u32, slice: u32) {
+        if let Some((word, bit)) = self.bit(level, slice) {
+            let known = self.surely[word].load(std::sync::atomic::Ordering::Relaxed);
+            self.written[word].fetch_and(known | !bit, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The device took a submission that draws into it.
+    pub(super) fn surely_touched(&self) {
+        self.surely_touched
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.now_touched();
+    }
+
+    /// The device took no submission that was to draw into it: it may be
+    /// sampled if it is known to hold something, and not otherwise.
+    pub(super) fn not_touched(&self) {
+        if !self
+            .surely_touched
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.touched
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// A submitted pass drew into it, whatever it stored: from now it may
@@ -355,6 +414,25 @@ impl TextureRef {
         self.0.spec.format
     }
 
+    /// Whether `level`, `slice` is taken to hold something, and whether
+    /// the texture may be sampled: for fl-raster's tests to ask.
+    #[doc(hidden)]
+    pub fn holds_for_test(&self, level: u32, slice: u32) -> (bool, bool) {
+        (self.0.holds(level, slice), self.0.holds_something())
+    }
+
+    /// As a submission of `steps` about to be sent: what they store in
+    /// `textures` is taken to be held, and the token is the submission's.
+    /// For fl-raster's tests, which send it themselves.
+    #[doc(hidden)]
+    pub fn sent_for_test(steps: &[super::Step], textures: &[&TextureRef]) -> u64 {
+        let kept: Vec<Arc<dyn std::any::Any + Send + Sync>> = textures
+            .iter()
+            .map(|texture| Arc::clone(&texture.0) as Arc<dyn std::any::Any + Send + Sync>)
+            .collect();
+        super::pass::now_drawn(super::pass::drawn_by(steps), &kept)
+    }
+
     /// One for a test of whoever draws it: texture `id` of `spec`, which
     /// the test makes on the device itself. Nothing of the budget, and no
     /// `Texture` of an application's.
@@ -367,7 +445,9 @@ impl TextureRef {
             layout,
             held: 0,
             written: written_bits(&spec),
+            surely: written_bits(&spec),
             touched: std::sync::atomic::AtomicBool::new(false),
+            surely_touched: std::sync::atomic::AtomicBool::new(false),
         })))
     }
 }
@@ -476,7 +556,9 @@ pub(super) fn make(device: &GpuDevice, spec: TextureSpec, layout: Layout) -> Opt
         layout,
         held,
         written: written_bits(&spec),
+        surely: written_bits(&spec),
         touched: std::sync::atomic::AtomicBool::new(false),
+        surely_touched: std::sync::atomic::AtomicBool::new(false),
     });
     texture.holds_zeros();
     // Dropped where it is not sent, which gives the budget back. A unit
@@ -509,7 +591,9 @@ impl Texture {
             layout,
             held: 0,
             written: written_bits(&spec),
+            surely: written_bits(&spec),
             touched: std::sync::atomic::AtomicBool::new(false),
+            surely_touched: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -596,7 +680,9 @@ pub extern "C" fn InternalFlutterGpu_Texture_Initialize(
             layout,
             held,
             written: written_bits(&spec),
+            surely: written_bits(&spec),
             touched: std::sync::atomic::AtomicBool::new(false),
+            surely_touched: std::sync::atomic::AtomicBool::new(false),
         });
         texture.holds_zeros();
         let id = texture.id;

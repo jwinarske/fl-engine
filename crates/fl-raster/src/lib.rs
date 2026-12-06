@@ -4198,6 +4198,7 @@ mod tests {
                         draws: vec![copy.clone()],
                     }),
                 ],
+                sent: 0,
                 done: None,
                 presents: Vec::new(),
             },
@@ -4238,6 +4239,7 @@ mod tests {
                         }],
                     }),
                 ],
+                sent: 0,
                 done: None,
                 presents: Vec::new(),
             },
@@ -4270,6 +4272,7 @@ mod tests {
                         depth_stencil: None,
                         draws: vec![copy.clone()],
                     })],
+                    sent: 0,
                     done: None,
                     presents: Vec::new(),
                 },
@@ -4334,6 +4337,7 @@ mod tests {
                         depth_stencil: None,
                         draws: vec![copy.clone()],
                     })],
+                    sent: 0,
                     done: None,
                     presents: Vec::new(),
                 },
@@ -4343,6 +4347,7 @@ mod tests {
             ctx,
             Command::Submit {
                 steps: Vec::new(),
+                sent: 0,
                 done: Some(u64::MAX),
                 presents: Vec::new(),
             },
@@ -4351,6 +4356,51 @@ mod tests {
         assert!(!gpu.pending());
         let pixels = gpu.read_texture(ctx, 2, 0, 0).unwrap();
         assert_eq!(pixel(&pixels, SIDE, 8, 2), RED);
+
+        // The UI thread is told whether the device took a submission, and
+        // takes back what one it refused was to store (#147): a pass over
+        // a texture the device has and one it has not is refused whole,
+        // and the first is no longer taken to hold anything; a pass over
+        // it alone is taken, and it holds it.
+        let known = fl_ui::gpu::TextureRef::for_test(2, spec).unwrap();
+        let storing = |colors: Vec<ColorTarget>| {
+            vec![Step::Pass(Pass {
+                colors,
+                depth_stencil: None,
+                draws: Vec::new(),
+            })]
+        };
+        let refused = storing(vec![over(2, [0.0; 4]), over(987_654, [0.0; 4])]);
+        let sent = fl_ui::gpu::TextureRef::sent_for_test(&refused, &[&known]);
+        assert_eq!(known.holds_for_test(0, 0), (true, true), "sent");
+        gpu.apply(
+            ctx,
+            Command::Submit {
+                steps: refused,
+                sent,
+                done: None,
+                presents: Vec::new(),
+            },
+        );
+        assert_eq!(known.holds_for_test(0, 0), (false, false), "refused");
+        let pixels = gpu.read_texture(ctx, 2, 0, 0).unwrap();
+        assert_eq!(pixel(&pixels, SIDE, 8, 2), RED, "and it holds what it held");
+        let taken = storing(vec![over(2, [1.0, 0.0, 0.0, 1.0])]);
+        let sent = fl_ui::gpu::TextureRef::sent_for_test(&taken, &[&known]);
+        gpu.apply(
+            ctx,
+            Command::Submit {
+                steps: taken,
+                sent,
+                done: None,
+                presents: Vec::new(),
+            },
+        );
+        assert_eq!(known.holds_for_test(0, 0), (true, true), "taken");
+        gpu.finish(ctx);
+        // A texture of the UI thread's that is let go of says so to the
+        // raster thread, of which this test has none.
+        std::mem::forget(known);
 
         // Copies in their place among passes: bytes into a texture, a pass
         // that samples that texture into another, and that one into a
@@ -4405,6 +4455,7 @@ mod tests {
                         offset: 0,
                     }),
                 ],
+                sent: 0,
                 done: None,
                 presents: Vec::new(),
             },
@@ -4652,6 +4703,7 @@ mod tests {
                         depth_stencil: None,
                         draws: vec![draw],
                     })],
+                    sent: 0,
                     done: None,
                     presents: Vec::new(),
                 },
@@ -4932,6 +4984,7 @@ mod tests {
                         depth_stencil: None,
                         draws: vec![draw],
                     })],
+                    sent: 0,
                     done: None,
                     presents: Vec::new(),
                 },
@@ -5090,6 +5143,7 @@ mod tests {
                     depth_stencil: None,
                     draws: vec![draw],
                 })],
+                sent: 0,
                 done: None,
                 presents: Vec::new(),
             },
@@ -5262,6 +5316,7 @@ mod tests {
                     depth_stencil: None,
                     draws: vec![draw],
                 })],
+                sent: 0,
                 done: None,
                 presents: Vec::new(),
             },
@@ -5441,6 +5496,7 @@ mod tests {
                     }),
                     draws: vec![draw],
                 })],
+                sent: 0,
                 done: None,
                 presents: Vec::new(),
             },
@@ -5546,6 +5602,7 @@ mod tests {
                         offset: 8,
                     }),
                 ],
+                sent: 0,
                 done: None,
                 presents: Vec::new(),
             },
@@ -5597,6 +5654,7 @@ mod tests {
                     buffer: 11,
                     offset: 8,
                 })],
+                sent: 0,
                 done: None,
                 presents: Vec::new(),
             },
@@ -5646,6 +5704,7 @@ mod tests {
                         to: region(0, 0, 2, 2),
                     }),
                 ],
+                sent: 0,
                 done: None,
                 presents: Vec::new(),
             },
@@ -5750,6 +5809,7 @@ mod tests {
                     depth_stencil: None,
                     draws: Vec::new(),
                 })],
+                sent: 0,
                 done: None,
                 presents: Vec::new(),
             },

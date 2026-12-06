@@ -38,9 +38,9 @@ struct Copied {
     copy: GpuCopy,
     /// The buffer and textures it names, alive until it is sent.
     kept: Vec<Arc<dyn Any + Send + Sync>>,
-    /// The texture it reads, and the level and slice, if that was not
-    /// seen to hold anything when the copy was made: it must by the
-    /// submit.
+    /// The texture it reads, and the level and slice, unless something
+    /// before it in its command buffer writes that: it must hold something
+    /// at the submit, whatever it held when the copy was made (#147).
     unshown: Option<(Arc<Texture>, u32, u32)>,
     /// Its command buffer's, where it is counted as waiting until it goes.
     shared: Arc<Commands>,
@@ -190,9 +190,8 @@ impl CommandBuffer {
         );
         let unshown = reads.zip(copy.reads()).and_then(|(t, (id, level, slice))| {
             debug_assert_eq!(t.id, id, "the copy reads the texture it was given");
-            let holds =
-                t.holds(level, slice) || self.shared.written_before((t.id, level, slice), place);
-            (!holds).then(|| (Arc::clone(t), level, slice))
+            let written = self.shared.written_before((t.id, level, slice), place);
+            (!written).then(|| (Arc::clone(t), level, slice))
         });
         if let Some(written) = copy.writes() {
             self.shared.writes(written, place);
@@ -290,6 +289,7 @@ pub(crate) fn answer_all(success: bool) {
 /// handles with it.
 pub(crate) fn end_generation() {
     waiting(|w| w.clear());
+    super::pass::forget_sent();
 }
 
 /// # Safety
@@ -361,10 +361,11 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
                         Item::Pass(pass) => {
                             pass.lock().unwrap_or_else(|e| e.into_inner()).unshown()
                         }
-                        Item::Copy(copied) => copied
-                            .unshown
-                            .as_ref()
-                            .is_some_and(|(t, level, slice)| !t.holds(*level, *slice)),
+                        Item::Copy(copied) => {
+                            copied.unshown.as_ref().is_some_and(|(t, level, slice)| {
+                                super::has_failed(t.id) || !t.holds(*level, *slice)
+                            })
+                        }
                     });
                     (unshown, commands.reads_past_its_vertices())
                 })
@@ -445,20 +446,21 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
             });
             token
         });
-        let drawn = super::pass::drawn_by(&steps);
+        // About to be sent to be drawn: from here each texture the passes
+        // draw into is taken to hold something, to any command buffer,
+        // until the device says it did not take this one.
+        let token = super::pass::now_drawn(super::pass::drawn_by(&steps), &kept);
         let how = super::send_or_say(Command::Submit {
             steps,
+            sent: token,
             done,
             presents,
         });
         let sent = how == super::Sent::Yes;
-        if sent {
-            // Sent to be drawn: from here each texture the passes draw into
-            // holds something, to any command buffer.
-            super::pass::now_drawn(&drawn, &kept);
-        }
         drop(kept);
         if !sent {
+            // Nor one it stores anything of.
+            super::pass::taken(token, false);
             // Not one the device will finish.
             super::finished();
             // Never to be called: its handle is given back now.
@@ -745,7 +747,8 @@ mod tests {
     /// A copy that reads a texture needs it to hold something by the time
     /// it is carried out: what an earlier copy of the same command buffer
     /// writes does at once, what a later one writes does not, and what
-    /// nothing has written is asked of again at the submit.
+    /// nothing in the command buffer has written is asked of at the
+    /// submit.
     #[test]
     fn a_copy_reads_what_holds_something_by_then() {
         let buffer = Buffer::of_size(1, 256);
@@ -797,12 +800,18 @@ mod tests {
         assert!(unshown(&commands)[7], "level 1 written, level 0 read");
 
         // Written by another command buffer's submit, the third holds
-        // something, and a copy made after that needs nothing shown.
+        // something. A copy made after that is asked of it at the submit
+        // all the same: the device may yet refuse that submit (#147).
         third.now_holds_something();
         commands
             .copy(out_of(&third), Some(&third), Vec::new())
             .unwrap();
-        assert!(!unshown(&commands)[8]);
+        assert!(unshown(&commands)[8]);
+        let Some(Item::Copy(last)) = commands.items.last() else {
+            panic!("a copy");
+        };
+        let (read, level, slice) = last.unshown.as_ref().unwrap();
+        assert!(read.holds(*level, *slice), "and is shown to hold it");
 
         commands.submitted = true;
         assert!(commands.copy(into(&first), None, Vec::new()).is_err());
