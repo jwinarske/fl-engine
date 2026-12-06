@@ -4,7 +4,7 @@
 // The natives are named as the engine exports them.
 #![allow(non_snake_case)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -106,6 +106,9 @@ static PIPELINES: AtomicUsize = AtomicUsize::new(0);
 pub(super) struct Pipeline {
     pub(super) id: u64,
     pub(super) spec: Arc<PipelineSpec>,
+    /// What it has been drawn with: one entry for each state and kind of
+    /// pass, as [`Pipeline::count`] has them.
+    drawn: Mutex<HashSet<Box<[u8]>>>,
 }
 
 impl Drop for Pipeline {
@@ -161,7 +164,42 @@ impl Pipeline {
         Some(Arc::new(Pipeline {
             id: super::new_id(),
             spec: Arc::new(spec),
+            drawn: Mutex::default(),
         }))
+    }
+
+    /// Counts a draw with `variant`, the bytes of a state and a kind of
+    /// pass: whether it is one the pipeline had not been drawn with, or
+    /// `None`, with nothing counted, when it would be one more than `most`.
+    ///
+    /// The device builds a pipeline of its own for each, and keeps `most`
+    /// for one program; the draw that needs the next is refused there when
+    /// its command buffer is drawn, long after the call that recorded it
+    /// answered. So they are counted here, where the call can answer.
+    ///
+    /// One counted stays counted while the pipeline lives, drawn in the end
+    /// or not: a command buffer dropped unsubmitted leaves the count higher
+    /// than the device's, and never lower.
+    pub(super) fn count(&self, variant: &[u8], most: usize) -> Option<bool> {
+        let mut drawn = self.drawn.lock().unwrap_or_else(|e| e.into_inner());
+        if drawn.contains(variant) {
+            return Some(false);
+        }
+        if drawn.len() >= most {
+            return None;
+        }
+        drawn.insert(variant.into());
+        Some(true)
+    }
+
+    /// Takes back a [`Self::count`] that said the variant was new, for a
+    /// draw that was refused after it. Between the two no other draw has
+    /// seen it counted: draws are recorded on the UI thread alone.
+    pub(super) fn uncount(&self, variant: &[u8]) {
+        self.drawn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(variant);
     }
 
     /// One for a test, with an id no test gives a buffer or a texture.
@@ -172,6 +210,7 @@ impl Pipeline {
         Arc::new(Pipeline {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             spec: Arc::new(spec),
+            drawn: Mutex::default(),
         })
     }
 }

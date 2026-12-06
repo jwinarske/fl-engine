@@ -74,6 +74,9 @@ pub struct GpuDevice {
     pub subresource_load: bool,
     /// The most color attachments a pass may have.
     pub max_color_attachments: u32,
+    /// The most states and kinds of pass one pipeline may be drawn with:
+    /// the device keeps a pipeline of its own for each.
+    pub max_pipeline_states: u32,
     /// The widest and the tallest a viewport may be.
     pub max_viewport: [u32; 2],
     /// The least and the greatest any edge of a viewport may be at.
@@ -348,6 +351,7 @@ mod tests {
             polygon_lines: true,
             subresource_load: true,
             max_color_attachments: 4,
+            max_pipeline_states: 1024,
             max_viewport: [4096, 4096],
             viewport_bounds: [-8192.0, 8191.0],
             max_uniform_range: 16384,
