@@ -50,7 +50,12 @@ pub enum ImageFilter {
     /// were when the filter was made, as the engine copies them then
     /// (`ReusableFragmentShader::as_image_filter`). Its first image is the
     /// input and is not set; `None` for a shader already disposed.
-    Shader(Option<Arc<FragmentDraw>>),
+    /// `quality` is the `FilterQuality` index that input, the layer being
+    /// filtered, is sampled at.
+    Shader {
+        draw: Option<Arc<FragmentDraw>>,
+        quality: i32,
+    },
 }
 
 type Peer = Option<Arc<ImageFilter>>;
@@ -212,16 +217,18 @@ pub(crate) extern "C" fn init_compose(f: *mut c_void, outer: *mut c_void, inner:
 ///
 /// `quality` is how the shader's input, the layer being filtered, is
 /// sampled (`ImageFilter.shader`'s `filterQuality`, from Flutter 3.50). It
-/// is `none` unless an application says otherwise, and the layer is sampled
-/// at the nearest texel whatever it says: the filter pass has no other
-/// sampler for it yet.
-pub(crate) extern "C" fn init_shader(f: *mut c_void, shader: *mut c_void, _quality: i32) {
+/// is `none` unless an application says otherwise.
+pub(crate) extern "C" fn init_shader(f: *mut c_void, shader: *mut c_void, quality: i32) {
+    // One of `FilterQuality`'s four, as the engine's `SamplingFromIndex`
+    // takes it: what the program and the sampler beside it both go by.
+    let quality = quality.clamp(0, 3);
     guard((), || {
         // SAFETY: shader is the argument's native field, on the mutator
         // thread; f is the receiver's.
         unsafe {
-            let draw = crate::fragment::draw_of_field(shader);
-            set("initShader", f, Some(ImageFilter::Shader(draw)));
+            let draw = crate::fragment::draw_of_field(shader)
+                .map(|draw| crate::fragment::filtering_at(&draw, quality));
+            set("initShader", f, Some(ImageFilter::Shader { draw, quality }));
         }
     });
 }

@@ -15,14 +15,21 @@ class ShaderFilterCells extends StatelessWidget {
 
   /// A filter of its own shader: the floats are read when the filter is
   /// first used, so two filters never share one.
-  ui.ImageFilter _ripple({double wave = 0.03, List<double> tint = const [1, 1, 1]}) {
+  ///
+  /// [quality] is how the filter's input, the layer, is sampled: at the
+  /// nearest texel unless it says otherwise.
+  ui.ImageFilter _ripple({
+    double wave = 0.03,
+    List<double> tint = const [1, 1, 1],
+    FilterQuality quality = FilterQuality.none,
+  }) {
     final shader = program.fragmentShader();
     // uSize first, which the engine writes over.
     final floats = <double>[0, 0, wave, ...tint];
     for (var i = 0; i < floats.length; i++) {
       shader.setFloat(i, floats[i]);
     }
-    return ui.ImageFilter.shader(shader);
+    return ui.ImageFilter.shader(shader, filterQuality: quality);
   }
 
   @override
@@ -53,6 +60,12 @@ class ShaderFilterCells extends StatelessWidget {
           ..scale(0.7, 0.8),
         child: ImageFiltered(imageFilter: _ripple(wave: 0.04), child: pattern),
       ),
+      // The layer sampled between its texels: linearly, and as `high` asks,
+      // which Impeller samples as `medium`, linearly between mip levels a
+      // layer has one of. The first cell is the same ripple at the nearest
+      // texel; here a stripe's edge is blended where the ripple bends it.
+      ImageFiltered(imageFilter: _ripple(quality: FilterQuality.low), child: pattern),
+      ImageFiltered(imageFilter: _ripple(quality: FilterQuality.high), child: pattern),
     ];
     return Directionality(
       textDirection: TextDirection.ltr,
