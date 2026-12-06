@@ -1098,7 +1098,9 @@ fn programs_in(picture: &Picture, out: &mut Vec<ProgramUse>) {
 /// Every fragment program `filter` runs, its compositions' included.
 fn filter_programs_in(filter: &fl_ui::ImageFilter, out: &mut Vec<ProgramUse>) {
     match filter {
-        fl_ui::ImageFilter::Shader(Some(d)) => add_program(out, &d.program, Use::Filter),
+        fl_ui::ImageFilter::Shader { draw: Some(d), .. } => {
+            add_program(out, &d.program, Use::Filter)
+        }
         fl_ui::ImageFilter::Compose { outer, inner, .. } => {
             filter_programs_in(outer, out);
             filter_programs_in(inner, out);
@@ -3020,8 +3022,13 @@ fn image_filter_of(
             image_filter_of(outer, slots, ctm)?,
             image_filter_of(inner, slots, ctm)?,
         )),
-        fl_ui::ImageFilter::Shader(None) => unsupported("a disposed shader's image filter"),
-        fl_ui::ImageFilter::Shader(Some(d)) => {
+        fl_ui::ImageFilter::Shader { draw: None, .. } => {
+            unsupported("a disposed shader's image filter")
+        }
+        fl_ui::ImageFilter::Shader {
+            draw: Some(d),
+            quality,
+        } => {
             if let Err(why) = &d.program.filter {
                 return Err(RasterError::Unsupported(format!(
                     "{} as an image filter: {why}",
@@ -3038,12 +3045,13 @@ fn image_filter_of(
                     d.program.asset
                 ))
             })?;
-            // Nearest, as emblema 0.6 sampled a filter's input; the filter
-            // quality Flutter asks for is #120's.
+            // The layer is sampled as the filter's quality asks, as
+            // Impeller samples it (image_filter.cc, the runtime filter's
+            // first sampler: `ToSamplerDescriptor(input_sampling())`).
             Ok(ImageFilter::Runtime {
                 program,
                 uniforms: d.uniforms.clone(),
-                sampling: Sampling::Nearest,
+                sampling: sampling_of(*quality),
             })
         }
     }

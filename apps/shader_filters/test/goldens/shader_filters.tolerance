@@ -9,7 +9,13 @@
 # frame behind it, as Impeller wraps the parent pass. What differs is the
 # circle drawn with the filter on its paint, along the ripple's edge, and a
 # level here and there where the two resample a stripe's edge.
+#
+# The last two cells sample the layer linearly (`filterQuality` low and
+# high, #120). There the two engines blend a stripe's edge to within a level
+# or two of one another, 14 at most, along the whole ripple: more pixels
+# differ, and none of them by more than 32.
 # Measured 2026-11-29, lavapipe, emblema 0.4.6: 0.255% differ, 0.040% by
-# more than 32.
-differ 0.5
+# more than 32. With the two cells, 2026-12-05, lavapipe, emblema 0.7.1:
+# 0.524% differ, 0.040% by more than 32.
+differ 0.75
 differ_over_32 0.1

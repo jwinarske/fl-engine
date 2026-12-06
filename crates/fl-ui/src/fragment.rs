@@ -615,6 +615,33 @@ pub(crate) unsafe fn draw_of_field(field: *mut c_void) -> Option<Arc<FragmentDra
     .flatten()
 }
 
+/// `draw` as `ImageFilter.shader` runs it with its input, the layer being
+/// filtered, sampled at `quality`, a `FilterQuality` index.
+///
+/// The input is the program's first image, which a shader made for a filter
+/// leaves unset, so its place among the images' qualities says `none`: the
+/// program then snaps each coordinate to a texel's center, whatever the
+/// sampler beside it does. The filter's quality is written there.
+pub(crate) fn filtering_at(draw: &Arc<FragmentDraw>, quality: i32) -> Arc<FragmentDraw> {
+    let Ok(Effect {
+        sampling: Some(at), ..
+    }) = &draw.program.filter
+    else {
+        return Arc::clone(draw);
+    };
+    // As long as the qualities already, which `draw_of_field` placed.
+    let mut uniforms = draw.uniforms.clone();
+    if uniforms.len() < at + 4 {
+        uniforms.resize(at + 4, 0.0);
+    }
+    uniforms[*at] = quality.clamp(0, 3) as f32;
+    Arc::new(FragmentDraw {
+        program: Arc::clone(&draw.program),
+        uniforms,
+        images: draw.images.clone(),
+    })
+}
+
 /// `Void Function(Pointer<Void>)`.
 pub(crate) extern "C" fn shader_dispose(s: *mut c_void) {
     guard((), || {
@@ -674,6 +701,37 @@ mod tests {
                     "{name}"
                 );
             }
+        });
+    }
+
+    /// A filter's quality is written where the program reads its input's:
+    /// the first of the images' qualities, after the block, in the effect
+    /// built to run as a filter. The rest of the draw is as it was.
+    #[test]
+    fn a_filter_s_quality_is_its_input_s() {
+        with_fixtures(|| {
+            let program = Arc::new(load("shaders/stretch_effect.iplr").unwrap().program);
+            let at = program.filter.as_ref().unwrap().sampling.unwrap();
+            assert_eq!(
+                Some(at),
+                program.effect.as_ref().unwrap().sampling,
+                "one place, as a paint's shader or a filter"
+            );
+            let mut uniforms = vec![0.5; at + 4];
+            uniforms[at..].fill(0.0);
+            let draw = Arc::new(FragmentDraw {
+                program,
+                uniforms,
+                images: vec![None],
+            });
+            for (asked, kept) in [(0, 0.0), (1, 1.0), (2, 2.0), (3, 3.0), (-4, 0.0), (9, 3.0)] {
+                let filtering = filtering_at(&draw, asked);
+                assert_eq!(filtering.uniforms[at], kept, "quality {asked}");
+                assert_eq!(filtering.uniforms[..at], draw.uniforms[..at]);
+                assert_eq!(filtering.uniforms[at + 1..], [0.0; 3]);
+                assert!(Arc::ptr_eq(&filtering.program, &draw.program));
+            }
+            assert_eq!(draw.uniforms[at], 0.0, "the shader's own draw is as it was");
         });
     }
 
