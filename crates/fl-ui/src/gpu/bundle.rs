@@ -183,16 +183,29 @@ pub enum View {
     Other,
 }
 
-// SPIR-V opcodes, decorations and dimensions `views` reads.
+// SPIR-V opcodes, decorations, dimensions and the like that `views` and
+// `writes` read.
+const OP_ENTRY_POINT: u32 = 15;
 const OP_TYPE_INT: u32 = 21;
 const OP_TYPE_FLOAT: u32 = 22;
+const OP_TYPE_VECTOR: u32 = 23;
 const OP_TYPE_IMAGE: u32 = 25;
 const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
+const OP_TYPE_ARRAY: u32 = 28;
 const OP_TYPE_POINTER: u32 = 32;
+const OP_CONSTANT: u32 = 43;
+const OP_FUNCTION_CALL: u32 = 57;
 const OP_VARIABLE: u32 = 59;
+const OP_STORE: u32 = 62;
+const OP_COPY_MEMORY: u32 = 63;
+const OP_ACCESS_CHAIN: u32 = 65;
+const OP_IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
 const OP_DECORATE: u32 = 71;
+const DECORATION_LOCATION: u32 = 30;
 const DECORATION_BINDING: u32 = 33;
 const DECORATION_DESCRIPTOR_SET: u32 = 34;
+const STORAGE_OUTPUT: u32 = 3;
+const EXECUTION_FRAGMENT: u32 = 4;
 const DIM_2D: u32 = 1;
 const DIM_CUBE: u32 = 3;
 
@@ -280,6 +293,125 @@ fn views(spirv: &[u8]) -> Option<std::collections::HashMap<(u32, u32), View>> {
     )
 }
 
+/// The color attachments a fragment module writes, a bit for each location
+/// below 32 it has an output at; `None` if the module's instructions run
+/// past its end. The module is whole words with the magic first.
+///
+/// A fragment stage's output at a location is what it writes to the color
+/// attachment of that number. Counted is an output that is the fragment
+/// entry point's, is of floats, as every color format here is read, and is
+/// stored to somewhere in the module: one declared and never written leaves
+/// its attachment as undefined as none at all. An output that is an array
+/// is at as many locations as it has elements, from its own. One with no
+/// location, the depth a shader writes among them, is no attachment's.
+///
+/// Not told apart: an output stored on some paths and not others, and one
+/// of fewer components than its attachment has.
+fn writes(spirv: &[u8]) -> Option<u32> {
+    use std::collections::{HashMap, HashSet};
+    let words: Vec<u32> = spirv
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    // A 32-bit constant's value; the float types, scalars and the vectors
+    // and arrays of them; how many locations a type takes, where more than
+    // one; a pointer type's pointee; and each output variable's pointer
+    // type and location.
+    let mut constants: HashMap<u32, u32> = HashMap::new();
+    let mut floats: HashSet<u32> = HashSet::new();
+    let mut lengths: HashMap<u32, u32> = HashMap::new();
+    let mut pointees: HashMap<u32, u32> = HashMap::new();
+    let mut outputs: Vec<(u32, u32)> = Vec::new();
+    let mut locations: HashMap<u32, u32> = HashMap::new();
+    // What the fragment entry points list as theirs, if there are any, and
+    // what something is stored to, through whatever names it.
+    let mut fragment: Option<HashSet<u32>> = None;
+    let mut stored: HashSet<u32> = HashSet::new();
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let op = words[at] & 0xffff;
+        if count == 0 {
+            return None;
+        }
+        let args = words.get(at + 1..at.checked_add(count)?)?;
+        match (op, args) {
+            // Execution model, function, a name ending in a zero byte, and
+            // the variables it reads and writes.
+            (OP_ENTRY_POINT, [EXECUTION_FRAGMENT, _, named @ ..]) => {
+                let name = named
+                    .iter()
+                    .position(|word| word.to_le_bytes().contains(&0))
+                    .map_or(named.len(), |last| last + 1);
+                fragment
+                    .get_or_insert_with(HashSet::new)
+                    .extend(&named[name..]);
+            }
+            // Type, result, value: one word of it, which a length is.
+            (OP_CONSTANT, [_, id, value]) => {
+                constants.insert(*id, *value);
+            }
+            (OP_TYPE_FLOAT, [id, ..]) => {
+                floats.insert(*id);
+            }
+            // Result, component type, components.
+            (OP_TYPE_VECTOR, [id, of, _]) => {
+                if floats.contains(of) {
+                    floats.insert(*id);
+                }
+            }
+            // Result, element type, length (a constant's id): as many
+            // locations as it has elements, each as many as an element.
+            (OP_TYPE_ARRAY, [id, of, length]) => {
+                let elements = constants.get(length).copied().unwrap_or(1);
+                let each = lengths.get(of).copied().unwrap_or(1);
+                lengths.insert(*id, elements.saturating_mul(each));
+                if floats.contains(of) {
+                    floats.insert(*id);
+                }
+            }
+            // Result, storage class, pointee.
+            (OP_TYPE_POINTER, [id, _, pointee]) => {
+                pointees.insert(*id, *pointee);
+            }
+            // Type, result, storage class.
+            (OP_VARIABLE, [ty, id, STORAGE_OUTPUT, ..]) => outputs.push((*id, *ty)),
+            (OP_DECORATE, [id, DECORATION_LOCATION, location]) => {
+                locations.insert(*id, *location);
+            }
+            // Stored to itself, or copied into; a part of it named, to be
+            // stored to; or handed to a function, which may.
+            (OP_STORE | OP_COPY_MEMORY, [to, ..]) => {
+                stored.insert(*to);
+            }
+            (OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN, [_, _, base, ..]) => {
+                stored.insert(*base);
+            }
+            (OP_FUNCTION_CALL, [_, _, _, given @ ..]) => stored.extend(given),
+            _ => {}
+        }
+        at += count;
+    }
+    let mut written = 0u32;
+    for (id, ty) in outputs {
+        let Some(first) = locations.get(&id).copied() else {
+            continue;
+        };
+        let Some(pointee) = pointees.get(&ty) else {
+            continue;
+        };
+        let its_own = fragment.as_ref().is_none_or(|own| own.contains(&id));
+        if !its_own || !floats.contains(pointee) || !stored.contains(&id) {
+            continue;
+        }
+        let elements = lengths.get(pointee).copied().unwrap_or(1);
+        for location in first..first.saturating_add(elements).min(32) {
+            written |= 1 << location;
+        }
+    }
+    Some(written)
+}
+
 /// One shader of a bundle: its Vulkan stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shader {
@@ -292,6 +424,11 @@ pub struct Shader {
     pub blocks: Vec<Block>,
     /// Its textures, likewise.
     pub textures: Vec<Sampled>,
+    /// The color attachments a fragment stage writes, a bit for each
+    /// location it has an output at: a pass's attachment it has no output
+    /// for is left holding what the device likes (#172). Nothing for a
+    /// vertex stage.
+    pub writes: u32,
     /// The module, whole words with SPIR-V's magic first. Nothing more is
     /// known of it here: the device's side checks it before a driver does.
     pub spirv: Vec<u8>,
@@ -422,6 +559,10 @@ fn shader(t: Table<'_>, budget: &Budget) -> Option<Option<Shader>> {
     inputs.sort_by_key(|i| i.location);
     let blocks = entries(t, 3, budget, |b| block(b, budget))?;
     let views = views(spirv)?;
+    let writes = match stage {
+        Stage::Fragment => writes(spirv)?,
+        _ => 0,
+    };
     let textures = entries(t, 4, budget, |u| {
         if u.u64(1)? == OPTIMIZED_OUT {
             return Some(None);
@@ -450,6 +591,7 @@ fn shader(t: Table<'_>, budget: &Budget) -> Option<Option<Shader>> {
         inputs,
         blocks,
         textures,
+        writes,
         spirv: budget.copy(spirv)?,
     }))
 }
@@ -1027,6 +1169,136 @@ mod tests {
         empty.extend_from_slice(&0u32.to_le_bytes());
         assert!(views(&empty).is_none(), "an instruction of no words");
         assert!(views(&module(&[])).unwrap().is_empty());
+    }
+
+    /// A fragment stage writes the color attachments it has outputs at
+    /// locations for: the fixture's, and a module's whose outputs are an
+    /// array of two from location 1, one with no location, and a variable
+    /// that is no output.
+    #[test]
+    fn a_fragment_stage_writes_where_its_outputs_are() {
+        let shaders = parse(&fixture()).unwrap();
+        assert_eq!(named(&shaders, "UnlitFragment").writes, 0b01);
+        assert_eq!(named(&shaders, "TexturedFragment").writes, 0b01);
+        assert_eq!(named(&shaders, "TwoFragment").writes, 0b11);
+        assert_eq!(
+            named(&shaders, "TexturedVertex").writes,
+            0,
+            "no stage of colors"
+        );
+
+        const INPUT: u32 = 1;
+        // Types and what is common to the modules below: floats, a vector
+        // of four, an unsigned integer, a constant 2, arrays of two and of
+        // two of those, and pointers to each.
+        let types: [&[u32]; 13] = [
+            &[OP_TYPE_FLOAT, 8, 32],
+            &[OP_TYPE_VECTOR, 7, 8, 4],
+            &[OP_TYPE_INT, 9, 32, 0],
+            &[OP_TYPE_VECTOR, 6, 9, 4],
+            &[OP_CONSTANT, 9, 10, 2],
+            &[OP_TYPE_ARRAY, 11, 7, 10],
+            &[OP_TYPE_ARRAY, 15, 11, 10],
+            &[OP_TYPE_POINTER, 12, STORAGE_OUTPUT, 11],
+            &[OP_TYPE_POINTER, 13, STORAGE_OUTPUT, 7],
+            &[OP_TYPE_POINTER, 14, INPUT, 7],
+            &[OP_TYPE_POINTER, 16, STORAGE_OUTPUT, 15],
+            &[OP_TYPE_POINTER, 17, STORAGE_OUTPUT, 6],
+            &[OP_TYPE_POINTER, 18, STORAGE_OUTPUT, 8],
+        ];
+        let with = |more: &[&[u32]]| {
+            let all: Vec<&[u32]> = types.iter().copied().chain(more.iter().copied()).collect();
+            writes(&module(&all))
+        };
+        let made = with(&[
+            &[OP_DECORATE, 20, DECORATION_LOCATION, 1],
+            &[OP_DECORATE, 22, DECORATION_LOCATION, 5],
+            &[OP_DECORATE, 23, DECORATION_LOCATION, 0],
+            &[OP_VARIABLE, 12, 20, STORAGE_OUTPUT],
+            // No location: the depth a shader writes.
+            &[OP_VARIABLE, 18, 21, STORAGE_OUTPUT],
+            // With an initializer, and a float alone.
+            &[OP_VARIABLE, 18, 22, STORAGE_OUTPUT, 10],
+            // An input at location 0 is no output.
+            &[OP_VARIABLE, 14, 23, INPUT],
+            &[OP_ACCESS_CHAIN, 13, 30, 20, 10],
+            &[OP_STORE, 21, 10],
+            &[OP_STORE, 22, 10],
+            &[OP_STORE, 23, 10],
+        ])
+        .unwrap();
+        assert_eq!(made, 0b10_0110, "an array of two from 1, and one at 5");
+        // An array of arrays is at as many locations as it has vectors.
+        let nested = with(&[
+            &[OP_DECORATE, 20, DECORATION_LOCATION, 2],
+            &[OP_VARIABLE, 16, 20, STORAGE_OUTPUT],
+            &[OP_IN_BOUNDS_ACCESS_CHAIN, 13, 30, 20, 10, 10],
+        ]);
+        assert_eq!(nested, Some(0b11_1100));
+        // Not counted: declared and never stored to; of integers; and not
+        // the fragment entry point's, where the module names one. Handed
+        // to a function, or copied into, it may be stored to.
+        let located: [&[u32]; 2] = [
+            &[OP_DECORATE, 20, DECORATION_LOCATION, 0],
+            &[OP_DECORATE, 21, DECORATION_LOCATION, 1],
+        ];
+        let two: [&[u32]; 2] = [
+            &[OP_VARIABLE, 13, 20, STORAGE_OUTPUT],
+            &[OP_VARIABLE, 13, 21, STORAGE_OUTPUT],
+        ];
+        let of = |more: &[&[u32]]| {
+            let all: Vec<&[u32]> = located
+                .iter()
+                .chain(&two)
+                .copied()
+                .chain(more.iter().copied())
+                .collect();
+            with(&all)
+        };
+        assert_eq!(of(&[]), Some(0), "declared, and never stored to");
+        assert_eq!(of(&[&[OP_STORE, 21, 10]]), Some(0b10));
+        assert_eq!(of(&[&[OP_FUNCTION_CALL, 8, 30, 31, 20, 21]]), Some(0b11));
+        assert_eq!(of(&[&[OP_COPY_MEMORY, 20, 21]]), Some(0b01));
+        let integers = with(&[
+            &[OP_DECORATE, 20, DECORATION_LOCATION, 0],
+            &[OP_VARIABLE, 17, 20, STORAGE_OUTPUT],
+            &[OP_STORE, 20, 10],
+        ]);
+        assert_eq!(integers, Some(0), "no color format here is of integers");
+        // "main" and its zero, then what is the entry point's: 21 alone.
+        let main = u32::from_le_bytes(*b"main");
+        const VERTEX: u32 = 0;
+        let stores: [&[u32]; 2] = [&[OP_STORE, 20, 10], &[OP_STORE, 21, 10]];
+        assert_eq!(
+            of(&[
+                &[OP_ENTRY_POINT, EXECUTION_FRAGMENT, 40, main, 0, 21],
+                stores[0],
+                stores[1],
+            ]),
+            Some(0b10)
+        );
+        assert_eq!(
+            of(&[
+                &[OP_ENTRY_POINT, VERTEX, 40, main, 0, 20],
+                &[OP_ENTRY_POINT, EXECUTION_FRAGMENT, 41, main, 0, 21],
+                stores[0],
+                stores[1],
+            ]),
+            Some(0b10),
+            "another stage's output is none of the fragment stage's"
+        );
+        // A location past any attachment is none.
+        let far = with(&[
+            &[OP_DECORATE, 20, DECORATION_LOCATION, 40],
+            &[OP_VARIABLE, 13, 20, STORAGE_OUTPUT],
+            &[OP_STORE, 20, 10],
+        ]);
+        assert_eq!(far, Some(0));
+        assert_eq!(writes(&module(&[])), Some(0));
+        let mut overrun = module(&[&[OP_VARIABLE, 3, 4, STORAGE_OUTPUT]]);
+        let cut = overrun.len() - 4;
+        overrun.truncate(cut);
+        assert!(writes(&overrun).is_none());
     }
 
     /// One shader with one block of one member, and a vector of 64 offsets

@@ -1223,6 +1223,15 @@ impl Recording {
         if self.state.polygon_mode == LINE && !device.polygon_lines {
             return false;
         }
+        // The fragment shader writes every color attachment the pass has:
+        // one it has no output for is left holding what the device likes,
+        // which whatever samples or shows the texture then reads (#172).
+        // What it writes besides is dropped, as in a pass of depth alone.
+        let colors = self.colors.len().min(32) as u32;
+        let attached = 1u32.checked_shl(colors).map_or(u32::MAX, |bit| bit - 1);
+        if spec.fragment.writes & attached != attached {
+            return false;
+        }
         // Each color attachment blends its own way where the device has
         // `independentBlend` (#144). Where it has not, every one blends as
         // the first does, and a driver does as it likes with one that
@@ -4102,6 +4111,81 @@ mod tests {
             assert!(!kinds[..index].contains(kind), "kind {index}");
         }
         assert!(class(&[target(9, None, 2)], None, texture).is_none());
+    }
+
+    /// A draw's fragment shader writes every color attachment its pass
+    /// has: with an output for the first alone, it draws into a pass of one
+    /// and of none, and not into a pass of two (#172).
+    #[test]
+    fn a_fragment_shader_writes_every_attachment_of_its_pass() {
+        use crate::gpu::pipeline::tests::{fragment, vertex};
+        let one = || {
+            Pipeline::of_spec(crate::gpu::pipeline::tests::describe_for_test(
+                vertex(),
+                crate::gpu::bundle::Shader {
+                    writes: 0b01,
+                    ..fragment()
+                },
+            ))
+        };
+        let both = Pipeline::of_spec(crate::gpu::pipeline::tests::describe_for_test(
+            vertex(),
+            crate::gpu::bundle::Shader {
+                writes: 0b11,
+                ..fragment()
+            },
+        ));
+        // Nothing for the second, though it has one for a third.
+        let gapped = Pipeline::of_spec(crate::gpu::pipeline::tests::describe_for_test(
+            vertex(),
+            crate::gpu::bundle::Shader {
+                writes: 0b101,
+                ..fragment()
+            },
+        ));
+        let mut single = ready();
+        single.pipeline = Some(one());
+        assert!(single.draw(&device(), 3, 1, false));
+
+        let mut two = Recording::default();
+        for index in 0..2 {
+            two.set_color(
+                &device(),
+                index,
+                2,
+                1,
+                [0.0; 4],
+                &color(60 + index as u64),
+                None,
+                0,
+                0,
+            )
+            .unwrap();
+        }
+        two.begin(Commands::with_room_for(8)).unwrap();
+        two.vertex = single.vertex.clone();
+        two.uniforms = single.uniforms.clone();
+        two.textures = single.textures.clone();
+        two.pipeline = Some(one());
+        assert!(
+            !two.draw(&device(), 3, 1, false),
+            "the second is not written"
+        );
+        two.pipeline = Some(gapped);
+        assert!(!two.draw(&device(), 3, 1, false));
+        two.pipeline = Some(both);
+        assert!(two.draw(&device(), 3, 1, false));
+
+        // Depth alone: what the shader writes is dropped.
+        let mut deep = Recording::default();
+        deep.set_depth_stencil(&device(), 2, 1, 1.0, 2, 1, 0, &depth(62), 0, 0)
+            .unwrap();
+        deep.begin(Commands::with_room_for(8)).unwrap();
+        deep.vertex = single.vertex.clone();
+        deep.uniforms = single.uniforms.clone();
+        deep.textures = single.textures.clone();
+        deep.pipeline = Some(one());
+        assert!(deep.draw(&device(), 3, 1, false));
     }
 
     /// A pass's blending is an entry for each of its color attachments,
