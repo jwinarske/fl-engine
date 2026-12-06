@@ -9,7 +9,7 @@ on:
     inputs:
       tag:
         description: "Release tag to read SHA256SUMS from"
-        default: "dart-prebuilt-3.14.0"
+        default: "dart-prebuilt-3.14.2"
 
 permissions:
   contents: read
