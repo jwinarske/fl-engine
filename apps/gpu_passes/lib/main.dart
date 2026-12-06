@@ -157,6 +157,20 @@ Future<void> main() async {
     colorAttachmentIndex: 1,
   );
   print('two attachments blended differently: ${said(() => twice.draw(6))}');
+  // A shader with one output writes one attachment: into a pass of two the
+  // second would hold what the device likes, so the draw is refused, where
+  // the stock engine draws it.
+  final gpu.RenderPass half = context.createCommandBuffer().createRenderPass(
+    gpu.RenderTarget(
+      colorAttachments: <gpu.ColorAttachment>[
+        for (int i = 0; i < 2; i++) gpu.ColorAttachment(texture: context.createTexture(private, 16, 16)),
+      ],
+    ),
+  );
+  half.bindPipeline(flat);
+  half.bindVertexBuffer(whole(all));
+  half.bindUniform(frame, whole(info));
+  print('one output for two attachments: ${said(() => half.draw(6))}');
 
   // Two command buffers recorded before either is submitted, one sampling
   // what the other draws. Submitted first, the one that reads reads the

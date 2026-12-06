@@ -724,6 +724,7 @@ pub(super) mod tests {
                 members: Vec::new(),
             }],
             textures: Vec::new(),
+            writes: 0,
             spirv: vec![1, 2, 3, 4],
         }
     }
@@ -747,6 +748,8 @@ pub(super) mod tests {
                 binding: 65,
                 view: View::Texture2D,
             }],
+            // Every attachment a pass may have.
+            writes: u32::MAX,
             spirv: vec![5, 6, 7, 8],
         }
     }

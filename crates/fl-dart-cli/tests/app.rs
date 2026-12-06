@@ -1117,7 +1117,8 @@ after, a shader not asked for before: true
 /// submitted, and reads that texture's zeros if its own goes first (#160);
 /// loading a multisampled texture nothing drew, which is not made holding
 /// zeros, is refused at the submit. Two color attachments of one pass are
-/// blended each its own way (#144). One pipeline is drawn with 1,024
+/// blended each its own way (#144), and a shader with one output is not
+/// drawn into a pass of two (#172). One pipeline is drawn with 1,024
 /// states, as many as the device keeps pipelines for it, and the draw that
 /// needs one more is refused when it is made (#145). An indexed draw whose
 /// index data was not written, or holds an index past its vertex buffer, has
@@ -1209,6 +1210,7 @@ with depth: done
 four samples: done
 more color attachments than any device takes: Exception: A render pass has more color attachments than this device takes: ...
 two attachments blended differently: done
+one output for two attachments: Exception: Failed to append draw
 sampling what another command buffer draws: done
 submitted before it: done
 the one it waits for: done
