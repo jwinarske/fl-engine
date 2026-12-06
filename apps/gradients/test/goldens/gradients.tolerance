@@ -7,5 +7,16 @@
 # different pixels, and one-pixel lines where a sweep jumps, at its cut and
 # where repeated tiles meet, sampled a pixel apart. Measured 2026-10-31,
 # lavapipe: 5.017% differ, 0.028% by more than 32.
+#
+# Flutter 3.50.1's golden differs from 3.47.8's in one cell, the stroked
+# circle in a sweep gradient: 386 pixels, 130 of them on the stroke's two
+# edges by up to 57 levels, the rest inside it by one. Impeller sizes a
+# stroked circle's segments by its scaled outer radius since
+# flutter/flutter#191102, where it added half the stroke's width unscaled:
+# 17 segments a quadrant here, where there were 16. emblema does not draw a
+# circle from Impeller's segments and has no such count to follow. Its frame
+# is neither golden's: in that cell 296 pixels differ by more than 32 from
+# the old and 326 from the new. Measured 2026-12-06, lavapipe: 5.020% differ,
+# 0.030% by more than 32.
 differ 6.0
 differ_over_32 0.1
