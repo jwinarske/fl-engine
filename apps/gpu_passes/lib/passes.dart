@@ -310,9 +310,15 @@ Future<List<String>> record(ByteData bundle) async {
     'into too small a view: ${said(() => commands.copyTextureToBuffer(gpu.TextureRegion(copied), gpu.BufferView(filled, offsetInBytes: 0, lengthInBytes: 32)))}',
   );
 
-  // Submitted, once. Whether the device finished it is main.dart's to
-  // ask: the stock engine's test runner does not survive a completion
-  // callback (flutter_tester 3.50.1 ends with a segmentation fault).
+  // Submitted, once, and not waited for. Whether the device finished it is
+  // main.dart's to ask: the stock engine's test runner does not last long
+  // enough to say. In 3.50.1, on Vulkan, a Flutter GPU pass is begun when
+  // it is made and ended at the submit, so the passes above, several to
+  // this one command buffer, are begun one inside another, and
+  // flutter_tester's device ends with a segmentation fault when it carries
+  // them out (flutter/flutter#191829). The test is over before it does.
+  // Anything that waits here, a completion callback or a delay, waits into
+  // that (#142).
   lines.add('submit: ${said(() => commands.submit())}');
   lines.add('submitted: ${commands.submitted}');
   lines.add('submit again: ${said(() => commands.submit())}');
