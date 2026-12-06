@@ -135,6 +135,29 @@ Future<void> main() async {
     })}',
   );
 
+  // Two color attachments blended each its own way, as the stock engine
+  // draws them: the first not blended, the second added to. Refused where
+  // the device blends every attachment alike, which no device here does.
+  final gpu.RenderPass twice = commands.createRenderPass(
+    gpu.RenderTarget(
+      colorAttachments: <gpu.ColorAttachment>[
+        for (int i = 0; i < 2; i++) gpu.ColorAttachment(texture: context.createTexture(private, 16, 16)),
+      ],
+    ),
+  );
+  twice.bindPipeline(context.createRenderPipeline(vertex, library['TwoFragment']!));
+  twice.bindVertexBuffer(whole(all));
+  twice.bindUniform(frame, whole(info));
+  twice.setColorBlendEnable(true, colorAttachmentIndex: 1);
+  twice.setColorBlendEquation(
+    gpu.ColorBlendEquation(
+      destinationColorBlendFactor: gpu.BlendFactor.one,
+      destinationAlphaBlendFactor: gpu.BlendFactor.one,
+    ),
+    colorAttachmentIndex: 1,
+  );
+  print('two attachments blended differently: ${said(() => twice.draw(6))}');
+
   // Two command buffers recorded before either is submitted, one sampling
   // what the other draws. Submitted first, the one that reads reads the
   // texture's zeros, as the stock engine reads what it holds: a texture
