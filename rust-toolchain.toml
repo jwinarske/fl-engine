@@ -15,4 +15,9 @@
 [toolchain]
 channel = "1.94.1"
 # Named so a fresh clone can run the gate, which lints and checks formatting.
-components = ["clippy", "rustfmt"]
+# rust-src is for the compile_fail tests: with it rustc prints the lines of
+# the standard library a note points at, and without it does not. Their
+# expected output is compared whole, so it is written for one of the two, and
+# naming the component here is what makes every checkout whose toolchain
+# rustup manages that one.
+components = ["clippy", "rustfmt", "rust-src"]

@@ -21,6 +21,12 @@ note: required because it's used within this closure
   |                        ^^^^^^^
 note: required by a bound in `spawn`
  --> $RUST/std/src/thread/functions.rs
+  |
+  | pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+  |        ----- required by a bound in this function
+...
+  |     F: Send + 'static,
+  |        ^^^^ required by this bound in `spawn`
 
 error[E0277]: `*mut _Dart_Isolate` cannot be sent between threads safely
  --> tests/compile_fail/persistent_handle_crosses_threads.rs:6:24
@@ -45,6 +51,12 @@ note: required because it's used within this closure
   |                        ^^^^^^^
 note: required by a bound in `spawn`
  --> $RUST/std/src/thread/functions.rs
+  |
+  | pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+  |        ----- required by a bound in this function
+...
+  |     F: Send + 'static,
+  |        ^^^^ required by this bound in `spawn`
 
 error[E0277]: `*const ()` cannot be sent between threads safely
  --> tests/compile_fail/persistent_handle_crosses_threads.rs:6:24
@@ -59,6 +71,9 @@ error[E0277]: `*const ()` cannot be sent between threads safely
   = help: within `{closure@$DIR/tests/compile_fail/persistent_handle_crosses_threads.rs:6:24: 6:31}`, the trait `Send` is not implemented for `*const ()`
 note: required because it appears within the type `PhantomData<*const ()>`
  --> $RUST/core/src/marker.rs
+  |
+  | pub struct PhantomData<T: PointeeSized>;
+  |            ^^^^^^^^^^^
 note: required because it appears within the type `PersistentHandle`
  --> src/isolate.rs
   |
@@ -71,3 +86,9 @@ note: required because it's used within this closure
   |                        ^^^^^^^
 note: required by a bound in `spawn`
  --> $RUST/std/src/thread/functions.rs
+  |
+  | pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+  |        ----- required by a bound in this function
+...
+  |     F: Send + 'static,
+  |        ^^^^ required by this bound in `spawn`

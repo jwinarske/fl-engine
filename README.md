@@ -90,6 +90,8 @@ Without a VM (lint, docs, compile-fail tests):
     FL_DART_SDK_OUT=none cargo clippy --workspace --all-targets
     FL_DART_SDK_OUT=none cargo test -p fl-dart-vm --features aot --lib --test compile_fail
 
+The compile-fail tests compare rustc's whole output, which includes lines of the standard library's source, so they need the pinned toolchain with its `rust-src` component. rustup installs both from `rust-toolchain.toml`; a toolchain from elsewhere needs the component added, and the expected output is only to be rewritten (`TRYBUILD=overwrite`) with it present.
+
 ## Run
 
 Use the Dart SDK at the pinned version. `fl-dart` is `target/debug/fl-dart`. The AOT and JIT builds write the same binary, so rebuild when switching.
