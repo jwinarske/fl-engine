@@ -39,6 +39,7 @@ mod command_buffer;
 mod context;
 mod copy;
 mod format;
+mod indices;
 mod pass;
 mod pipeline;
 mod shader;

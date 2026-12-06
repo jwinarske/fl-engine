@@ -240,6 +240,30 @@ Future<void> main() async {
   print('states one pipeline is drawn with: $states, and then: $answer');
   varied.setColorBlendEquation(blend(0));
   print('with one of them again: ${said(() => varied.draw(6))}');
+  // An indexed draw reads no vertex its buffer has not got. Which it reads
+  // is in the index data as it is at the submit, so that is where it is
+  // refused, on a device that does not bound the reads itself; the app
+  // lane asks for the check on any device (FL_GPU_CHECK_INDICES).
+  final gpu.DeviceBuffer six = context.createDeviceBuffer(gpu.StorageMode.hostVisible, 12);
+  ByteData shorts(List<int> values) => ByteData.sublistView(Uint16List.fromList(values));
+  String indexed() {
+    final gpu.CommandBuffer indexing = context.createCommandBuffer();
+    final gpu.RenderPass drawn = indexing.createRenderPass(
+      gpu.RenderTarget.singleColor(gpu.ColorAttachment(texture: context.createTexture(private, 16, 16))),
+    );
+    drawn.bindPipeline(flat);
+    drawn.bindVertexBuffer(whole(all));
+    drawn.bindUniform(frame, whole(info));
+    drawn.bindIndexBuffer(whole(six), gpu.IndexType.int16);
+    drawn.drawIndexed(6);
+    return said(() => indexing.submit());
+  }
+
+  print('indices nothing wrote: ${indexed()}');
+  six.overwrite(shorts(<int>[0, 1, 2, 3, 4, 6]));
+  print('a seventh vertex of six: ${indexed()}');
+  six.overwrite(shorts(<int>[0, 1, 2, 3, 4, 5]));
+  print('the sixth: ${indexed()}');
   // A multisampled texture is not made holding zeros: loading one nothing
   // has drawn is refused at the submit, as before.
   if (context.doesSupportOffscreenMSAA) {

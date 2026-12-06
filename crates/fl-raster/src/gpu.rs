@@ -68,6 +68,23 @@ fn requested_budget() -> Option<u64> {
     })
 }
 
+/// `FL_GPU_CHECK_INDICES` as read once: set to anything but nothing or `0`,
+/// an indexed draw's largest index is checked against its vertex buffers
+/// on every device, as it is on one that does not bound those reads
+/// itself. For a test of the check where the device has no need of it.
+fn checks_indices() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let value = std::env::var("FL_GPU_CHECK_INDICES").ok();
+        asks_for_the_check(value.as_deref())
+    })
+}
+
+/// Whether `FL_GPU_CHECK_INDICES` with this value asks for the check.
+fn asks_for_the_check(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), None | Some("" | "0"))
+}
+
 /// A budget as `FL_GPU_BUFFER_MIB` names it, in bytes: `None` where it is
 /// unset or empty, and the value back where it names no size.
 fn parse_budget(value: Option<&str>) -> Result<Option<u64>, &str> {
@@ -148,6 +165,9 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         polygon_lines: caps.gpu.fill_mode_non_solid,
         subresource_load: caps.gpu.subresource_load,
         max_color_attachments: limits.max_color_attachments,
+        // Where the device has not got it, or the check is asked for, the
+        // UI thread checks each indexed draw's largest index (#132).
+        pipeline_robustness: caps.gpu.pipeline_robustness && !checks_indices(),
         independent_blend: limits.independent_blend,
         max_pipeline_states: limits.max_pipelines_per_program,
         max_viewport: limits.max_viewport_dimensions,
@@ -330,15 +350,24 @@ impl Resources {
                     // Not made: said when it was not.
                     None => Ok(()),
                 };
-                if let (Err(why), false) = (&done, filled) {
-                    // The device did not finish the copy in time, and the
-                    // write was refused for that. The bytes are lost and
-                    // the buffer is not: it is no fault of the buffer's.
-                    self.say(&format!(
-                        "a write after a copy the device has not finished: {why}"
-                    ));
-                    return;
+                // A write not carried out leaves the buffer holding what
+                // it held, which is not what the UI thread takes it to
+                // hold: it checked the draws that follow against these
+                // bytes, an indexed draw's largest index among them
+                // (#132). So the buffer goes, and what draws from it is
+                // refused here and said to have failed there.
+                if done.is_err() {
+                    if let Some(buffer) = self.buffers.remove(&id) {
+                        vulkan.gpu_destroy_buffer(buffer);
+                    }
                 }
+                let done = done.map_err(|why| {
+                    if filled {
+                        why
+                    } else {
+                        format!("a write after a copy the device has not finished: {why}")
+                    }
+                });
                 (id, done)
             }
             Command::DestroyBuffer { id } => {
@@ -1164,6 +1193,17 @@ mod tests {
         assert_eq!(buffer_budget(1_073_741_824), 256 * MIB);
         assert_eq!(buffer_budget(2_056_257_536), 514_064_384);
         assert_eq!(buffer_budget(u64::MAX), u64::MAX / 4);
+    }
+
+    /// `FL_GPU_CHECK_INDICES` asks for the check with anything but nothing
+    /// or `0`.
+    #[test]
+    fn the_index_check_is_asked_for_by_name() {
+        assert!(!asks_for_the_check(None));
+        assert!(!asks_for_the_check(Some("")));
+        assert!(!asks_for_the_check(Some(" 0 ")));
+        assert!(asks_for_the_check(Some("1")));
+        assert!(asks_for_the_check(Some("yes")));
     }
 
     /// `FL_GPU_BUFFER_MIB` names a budget in MiB; anything else is no

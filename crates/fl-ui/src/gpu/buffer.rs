@@ -5,10 +5,11 @@
 #![allow(non_snake_case)]
 
 use std::ffi::{c_int, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
+use super::indices::Indices;
 use super::Command;
 
 /// `StorageMode.hostVisible`'s index, and `devicePrivate`'s. A buffer has
@@ -30,6 +31,64 @@ pub(super) struct Buffer {
     host_visible: bool,
     /// What it took of the budget, given back when it goes.
     held: u64,
+    /// The largest index in each part of it, on a device that does not
+    /// bound an indexed draw's vertex reads itself; `None` on one that
+    /// does, where nothing is kept (#132).
+    indices: Option<Mutex<Indices>>,
+}
+
+/// What is known of the largest index a draw reads from a buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Largest {
+    /// The device bounds the draw's reads: nothing is kept to know it by.
+    Bounded,
+    /// No index is larger than this.
+    Known(u32),
+    /// Some of what the draw reads was never written, or was written by
+    /// the device.
+    Unknown,
+}
+
+impl Buffer {
+    fn indices(&self) -> Option<std::sync::MutexGuard<'_, Indices>> {
+        Some(
+            self.indices
+                .as_ref()?
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Whether the largest index in each part of it is kept.
+    pub(super) fn keeps_indices(&self) -> bool {
+        self.indices.is_some()
+    }
+
+    /// `bytes` are written at `offset`, which with them is inside it.
+    fn wrote(&self, offset: u64, bytes: &[u8]) {
+        if let Some(mut indices) = self.indices() {
+            indices.wrote(offset, bytes);
+        }
+    }
+
+    /// What it holds from `offset` on is not known from here: the device
+    /// writes there, or a write there was not sent.
+    pub(super) fn not_known_from(&self, offset: u64) {
+        if let Some(mut indices) = self.indices() {
+            indices.forget(offset, self.size.saturating_sub(offset));
+        }
+    }
+
+    /// The largest index in `length` bytes from `offset`, as 32-bit
+    /// indices if `wide` and 16-bit ones otherwise.
+    pub(super) fn largest_index(&self, offset: u64, length: u64, wide: bool) -> Largest {
+        match self.indices() {
+            None => Largest::Bounded,
+            Some(indices) => indices
+                .largest(offset, length, wide)
+                .map_or(Largest::Unknown, Largest::Known),
+        }
+    }
 }
 
 /// The buffer whose peer `raw` is.
@@ -45,12 +104,30 @@ pub(super) unsafe fn of(raw: *mut c_void) -> Option<Arc<Buffer>> {
 impl Buffer {
     /// One for a test: no object, nothing of the budget.
     pub(super) fn of_size(id: u64, size: u64) -> Arc<Buffer> {
-        Arc::new(Buffer {
+        Arc::new(Self::bare(id, size, None))
+    }
+
+    /// One on a device that does not bound an indexed draw's reads, with
+    /// `bytes` written at `offset`.
+    pub(super) fn of_indices(id: u64, size: u64, offset: u64, bytes: &[u8]) -> Arc<Buffer> {
+        let buffer = Self::bare(id, size, Some(Mutex::new(Indices::new(size))));
+        buffer.wrote(offset, bytes);
+        Arc::new(buffer)
+    }
+
+    /// As [`DeviceBuffer.overwrite`] writes it.
+    pub(super) fn overwrite(&self, offset: u64, bytes: &[u8]) {
+        self.wrote(offset, bytes);
+    }
+
+    fn bare(id: u64, size: u64, indices: Option<Mutex<Indices>>) -> Buffer {
+        Buffer {
             id: crate::gpu::TEST_IDS + id,
             size,
             host_visible: true,
             held: 0,
-        })
+            indices,
+        }
     }
 }
 
@@ -114,7 +191,11 @@ unsafe fn make(
         size,
         host_visible,
         held: size,
+        indices: (!device.pipeline_robustness).then(|| Mutex::new(Indices::new(size))),
     });
+    if let Some(bytes) = &bytes {
+        buffer.wrote(0, bytes);
+    }
     let id = buffer.id;
     // The object's size to the collector: memory it cannot see otherwise.
     let external = usize::try_from(size).unwrap_or(usize::MAX);
@@ -194,11 +275,10 @@ pub extern "C" fn InternalFlutterGpu_DeviceBuffer_Overwrite(
 ) -> bool {
     guard(false, || {
         // SAFETY: `buffer` is the VM's pointer for the receiver.
-        let Some((id, size, host_visible)) =
-            (unsafe { peer::with::<Arc<Buffer>, _>(buffer, |b| (b.id, b.size, b.host_visible)) })
-        else {
+        let Some(buffer) = (unsafe { of(buffer) }) else {
             return false;
         };
+        let (id, size, host_visible) = (buffer.id, buffer.size, buffer.host_visible);
         if !host_visible || super::has_failed(id) {
             return false;
         }
@@ -212,7 +292,15 @@ pub extern "C" fn InternalFlutterGpu_DeviceBuffer_Overwrite(
         if bytes.is_empty() {
             return true;
         }
-        super::send(Command::WriteBuffer { id, offset, bytes })
+        // Known before it is sent, so nothing submitted after this reads
+        // what it was not checked against. One not sent leaves the buffer
+        // as it was, which is no longer what is known of it.
+        buffer.wrote(offset, &bytes);
+        let sent = super::send(Command::WriteBuffer { id, offset, bytes });
+        if !sent {
+            buffer.not_known_from(offset);
+        }
+        sent
     })
 }
 

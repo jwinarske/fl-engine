@@ -74,6 +74,10 @@ pub struct GpuDevice {
     pub subresource_load: bool,
     /// The most color attachments a pass may have.
     pub max_color_attachments: u32,
+    /// Whether the device bounds what an indexed draw reads of its vertex
+    /// buffers (`VK_EXT_pipeline_robustness`). Where not, a draw's largest
+    /// index is checked before it is sent (#132).
+    pub pipeline_robustness: bool,
     /// Whether the color attachments of one pass may each blend their own
     /// way (`independentBlend`); where not, they all blend alike.
     pub independent_blend: bool,
@@ -354,6 +358,7 @@ mod tests {
             polygon_lines: true,
             subresource_load: true,
             max_color_attachments: 4,
+            pipeline_robustness: true,
             independent_blend: true,
             max_pipeline_states: 1024,
             max_viewport: [4096, 4096],

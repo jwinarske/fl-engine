@@ -1119,7 +1119,10 @@ after, a shader not asked for before: true
 /// zeros, is refused at the submit. Two color attachments of one pass are
 /// blended each its own way (#144). One pipeline is drawn with 1,024
 /// states, as many as the device keeps pipelines for it, and the draw that
-/// needs one more is refused when it is made (#145). Copies are made in their place among the
+/// needs one more is refused when it is made (#145). An indexed draw whose
+/// index data was not written, or holds an index past its vertex buffer, has
+/// its command buffer refused at the submit, with the check a device that
+/// does not bound those reads gets asked for here (#132). Copies are made in their place among the
 /// passes, as the stock engine answers them; a copy from a buffer offset
 /// that is no texel's, or of a texture onto itself, is refused when it is
 /// made, and one that reads a texture nothing has written reads its zeros.
@@ -1141,13 +1144,19 @@ after, a shader not asked for before: true
 fn flutter_gpu_records_and_submits_passes_as_the_stock_engine_does() {
     let app = build_app("gpu_passes");
     let png = common::out_dir().join("apps/gpu_passes.png");
-    let o = common::fl_dart(&[
-        "run-app".as_ref(),
-        app.as_os_str(),
-        "64x64".as_ref(),
-        "--png".as_ref(),
-        png.as_os_str(),
-    ]);
+    // With each indexed draw's largest index checked, as on a device that
+    // does not bound what such a draw reads.
+    let o = common::fl_dart_cmd()
+        .env("FL_GPU_CHECK_INDICES", "1")
+        .args([
+            "run-app".as_ref(),
+            app.as_os_str(),
+            "64x64".as_ref(),
+            "--png".as_ref(),
+            png.as_os_str(),
+        ])
+        .output()
+        .unwrap();
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
     let (log, _frames) = out.split_once("frame 1:").unwrap_or((&out, ""));
@@ -1208,6 +1217,9 @@ submitted: done
 anisotropy with a nearest filter: Exception: When SamplerOptions.maxAnisotropy is greater than 1, minFilter, m...
 states one pipeline is drawn with: 1024, and then: Exception: Failed to append draw
 with one of them again: done
+indices nothing wrote: Exception: Failed to submit CommandBuffer: one of its indexed draws reads an...
+a seventh vertex of six: Exception: Failed to submit CommandBuffer: one of its indexed draws reads an...
+the sixth: done
 loading four samples nothing drew: Exception: Failed to submit CommandBuffer: one of its passes loads or sample...
 bytes from no texel: Exception: Failed to append copyBufferToTexture: a buffer offset that is not...
 a texture onto itself: Exception: Failed to append copyTextureToTexture: a texture copied to itself...

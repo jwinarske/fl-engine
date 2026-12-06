@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
+use super::buffer::Buffer;
 use super::copy::GpuCopy;
 use super::pass::{Commands, Recording, Step};
 use super::texture::Texture;
@@ -43,6 +44,23 @@ struct Copied {
     unshown: Option<(Arc<Texture>, u32, u32)>,
     /// Its command buffer's, where it is counted as waiting until it goes.
     shared: Arc<Commands>,
+}
+
+impl Copied {
+    /// It is sent: the buffer it fills, if it fills one, is the device's
+    /// from where it fills it, and holds no index that is known.
+    fn fills(&self) {
+        if let GpuCopy::TextureToBuffer { buffer, offset, .. } = self.copy {
+            let filled = self
+                .kept
+                .iter()
+                .filter_map(|kept| kept.downcast_ref::<Buffer>())
+                .find(|kept| kept.id == buffer);
+            if let Some(filled) = filled {
+                filled.not_known_from(offset);
+            }
+        }
+    }
 }
 
 impl Drop for Copied {
@@ -190,6 +208,29 @@ impl CommandBuffer {
     }
 }
 
+impl CommandBuffer {
+    /// Whether an indexed draw of one of its passes may read a vertex its
+    /// vertex buffers have not got, with what each index buffer holds now
+    /// and what the copies before the pass fill
+    /// ([`Recording::reads_past_its_vertices`]).
+    fn reads_past_its_vertices(&self) -> bool {
+        // Each buffer a copy so far fills, and from where.
+        let mut filled: Vec<(u64, u64)> = Vec::new();
+        self.items.iter().any(|item| match item {
+            Item::Pass(pass) => pass
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reads_past_its_vertices(&filled),
+            Item::Copy(copied) => {
+                if let GpuCopy::TextureToBuffer { buffer, offset, .. } = copied.copy {
+                    filled.push((buffer, offset));
+                }
+                false
+            }
+        })
+    }
+}
+
 /// A completion callback waiting for the device, and the isolate it is of.
 struct Waiting {
     callback: Persistent,
@@ -304,17 +345,22 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
         // Looked at before anything is taken: a command buffer that is
         // refused here is as it was, and may be submitted once what it
         // waits for has been.
-        let Some(Some(unshown)) = peer::with::<CommandBuffer, _>(command_buffer, |commands| {
-            (!commands.submitted).then(|| {
-                commands.items.iter().any(|item| match item {
-                    Item::Pass(pass) => pass.lock().unwrap_or_else(|e| e.into_inner()).unshown(),
-                    Item::Copy(copied) => copied
-                        .unshown
-                        .as_ref()
-                        .is_some_and(|(t, level, slice)| !t.holds(*level, *slice)),
+        let Some(Some((unshown, past))) =
+            peer::with::<CommandBuffer, _>(command_buffer, |commands| {
+                (!commands.submitted).then(|| {
+                    let unshown = commands.items.iter().any(|item| match item {
+                        Item::Pass(pass) => {
+                            pass.lock().unwrap_or_else(|e| e.into_inner()).unshown()
+                        }
+                        Item::Copy(copied) => copied
+                            .unshown
+                            .as_ref()
+                            .is_some_and(|(t, level, slice)| !t.holds(*level, *slice)),
+                    });
+                    (unshown, commands.reads_past_its_vertices())
                 })
             })
-        }) else {
+        else {
             return string("Failed to submit CommandBuffer");
         };
         if unshown {
@@ -322,6 +368,14 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
                 "Failed to submit CommandBuffer: one of its passes loads or samples a texture \
                  that nothing has been written to or drawn into, or one of its copies reads \
                  one. If another command buffer draws into it, submit that one first.",
+            );
+        }
+        if past {
+            return string(
+                "Failed to submit CommandBuffer: one of its indexed draws reads an index past \
+                 its vertex buffer, or index data that has not been written or that a copy \
+                 from a texture fills. This device does not bound what an indexed draw \
+                 reads, so the index data is checked.",
             );
         }
         let Some((items, presents)) = peer::with::<CommandBuffer, _>(command_buffer, |commands| {
@@ -350,6 +404,7 @@ pub extern "C" fn InternalFlutterGpu_CommandBuffer_Submit(
                     }
                 }
                 Item::Copy(mut copied) => {
+                    copied.fills();
                     steps.push(Step::Copy(copied.copy));
                     kept.append(&mut copied.kept);
                 }
@@ -601,6 +656,64 @@ mod tests {
                 Item::Pass(_) => false,
             })
             .collect()
+    }
+
+    /// An indexed draw is checked against what its index buffer holds when
+    /// the command buffer is submitted, in the order of its passes and
+    /// copies: a copy that fills the buffer before the pass leaves it
+    /// nothing known, and one after the pass does not (#132).
+    #[test]
+    fn an_indexed_draw_is_asked_of_in_its_place() {
+        let indices = Buffer::of_indices(1, 256, 0, &[0, 0, 1, 0, 2, 0]);
+        let source = texture(2);
+        let fill = || texture_to_buffer(&source, (0, 0, 4, 4), &indices, 64).unwrap();
+        let pass = |offset, vertices| {
+            Item::Pass(Arc::new(Mutex::new(Recording::reading(
+                &indices, offset, 6, vertices,
+            ))))
+        };
+
+        let mut drawn = commands();
+        drawn.items.push(pass(0, 3));
+        assert!(!drawn.reads_past_its_vertices());
+        drawn.items.push(pass(0, 2));
+        assert!(drawn.reads_past_its_vertices(), "index 2 of two vertices");
+
+        // Filled from byte 64 on: a read before that is as it was, after
+        // the copy or before it.
+        let mut filled = commands();
+        filled.copy(fill(), Some(&source), Vec::new()).unwrap();
+        filled.items.push(pass(0, 3));
+        assert!(!filled.reads_past_its_vertices());
+        // A read of what the copy fills, recorded before the copy and
+        // after it.
+        indices.overwrite(64, &[0; 6]);
+        let mut before = commands();
+        before.items.push(pass(64, 3));
+        before.copy(fill(), Some(&source), Vec::new()).unwrap();
+        assert!(!before.reads_past_its_vertices());
+        let mut after = commands();
+        after.copy(fill(), Some(&source), Vec::new()).unwrap();
+        after.items.push(pass(64, 3));
+        assert!(after.reads_past_its_vertices());
+
+        // Sent, the copy leaves what it fills unknown to every command
+        // buffer after it, and what lies before that as it was.
+        let kept: Vec<Arc<dyn Any + Send + Sync>> = vec![source.clone(), indices.clone()];
+        let mut sent = commands();
+        sent.copy(fill(), Some(&source), kept).unwrap();
+        assert!(!before.reads_past_its_vertices());
+        for item in &sent.items {
+            if let Item::Copy(copied) = item {
+                copied.fills();
+            }
+        }
+        let mut later = commands();
+        later.items.push(pass(64, 3));
+        assert!(later.reads_past_its_vertices());
+        later.items.clear();
+        later.items.push(pass(0, 3));
+        assert!(!later.reads_past_its_vertices());
     }
 
     /// A copy that reads a texture needs it to hold something by the time
