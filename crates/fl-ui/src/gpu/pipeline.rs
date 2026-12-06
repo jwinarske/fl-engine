@@ -122,12 +122,13 @@ impl Drop for Pipeline {
     }
 }
 
-/// The shaders each live pipeline was made of, by its id: weakly, since a
-/// pipeline does not keep its library's shaders alive.
+/// The shaders each live pipeline was made of, by its id, until the device
+/// refuses it: weakly, since a pipeline does not keep its library's
+/// shaders alive, and each with which module of its the pipeline is of.
 static SHADERS: Mutex<Option<MadeOf>> = Mutex::new(None);
 
 /// A pipeline's shaders, by its id.
-type MadeOf = HashMap<u64, Vec<Weak<Mutex<Shared>>>>;
+type MadeOf = HashMap<u64, Vec<(Weak<Mutex<Shared>>, u64)>>;
 
 fn shaders<R>(f: impl FnOnce(&mut MadeOf) -> R) -> R {
     f(SHADERS
@@ -137,19 +138,26 @@ fn shaders<R>(f: impl FnOnce(&mut MadeOf) -> R) -> R {
 }
 
 /// Remembers which shaders the pipeline `id` was made of.
-fn made_of(id: u64, of: Vec<Handle>) {
-    shaders(|s| s.insert(id, of.iter().map(Arc::downgrade).collect()));
+fn made_of(id: u64, of: Vec<(Handle, u64)>) {
+    let of = of
+        .iter()
+        .map(|(shader, module)| (Arc::downgrade(shader), *module))
+        .collect();
+    shaders(|s| s.insert(id, of));
 }
 
-/// The device refused to make the pipeline `id`: its shaders are dirty
-/// again, since no pipeline was made of them (`Shader::IsDirty`). Nothing
-/// for an id that is no pipeline's.
+/// The device refused to make the pipeline `id`: one fewer pipeline is
+/// made of each of its shaders, which is dirty again if that was the last
+/// (`Shader::IsDirty`), and stays clean if another pipeline of it was made
+/// (#135). Nothing for an id that is no pipeline's, or of one said twice.
 pub(super) fn not_made(id: u64) {
-    // Taken out under the lock and marked outside it: a shader's own lock
-    // is never taken under this one.
-    let of = shaders(|s| s.get(&id).cloned()).unwrap_or_default();
-    for shader in of.iter().filter_map(Weak::upgrade) {
-        super::shader::not_made_into_a_pipeline(&shader);
+    // Taken out under the lock, so that it is said once, and counted
+    // outside it: a shader's own lock is never taken under this one.
+    let of = shaders(|s| s.remove(&id)).unwrap_or_default();
+    for (shader, module) in of {
+        if let Some(shader) = shader.upgrade() {
+            super::shader::not_made_into_a_pipeline(&shader, module);
+        }
     }
 }
 
@@ -676,7 +684,7 @@ pub extern "C" fn InternalFlutterGpu_RenderPipeline_Initialize(
         // remembered, since the device has yet to make the pipeline and
         // what it refuses makes them dirty again ([`not_made`]). Before the
         // command is sent: the device may refuse it before this returns.
-        let made: Vec<Handle> = [vertex_shader, fragment_shader]
+        let made: Vec<(Handle, u64)> = [vertex_shader, fragment_shader]
             .into_iter()
             .filter_map(|raw| super::shader::made_into_a_pipeline(raw))
             .collect();
@@ -993,13 +1001,17 @@ pub(super) mod tests {
 
     /// A shader is clean once a pipeline is made of it, and dirty again if
     /// the device then refuses that pipeline; a refusal of anything else,
-    /// or of a pipeline that is gone, changes nothing.
+    /// or of a pipeline that is gone, changes nothing. One that two
+    /// pipelines are made of stays clean when the device refuses either,
+    /// and is dirty when it has refused both (#135).
     #[test]
     fn a_pipeline_the_device_refuses_leaves_its_shaders_dirty() {
-        use crate::gpu::shader::{handle_for_test, is_dirty};
-        let (vertex, fragment) = (handle_for_test(false), handle_for_test(false));
+        use crate::gpu::shader::{change_for_test, handle_for_test, is_dirty, made};
+        let (vertex, fragment) = (handle_for_test(), handle_for_test());
+        assert!(is_dirty(&vertex) && is_dirty(&fragment), "from the start");
         let pipeline = Pipeline::of_spec(spec());
-        made_of(pipeline.id, vec![vertex.clone(), fragment.clone()]);
+        made_of(pipeline.id, vec![made(&vertex), made(&fragment)]);
+        assert!(!is_dirty(&vertex) && !is_dirty(&fragment));
         not_made(pipeline.id + 1);
         assert!(!is_dirty(&vertex) && !is_dirty(&fragment));
         crate::gpu::failed(pipeline.id + 1);
@@ -1007,17 +1019,45 @@ pub(super) mod tests {
         not_made(pipeline.id);
         assert!(is_dirty(&vertex) && is_dirty(&fragment));
 
-        // Gone with its pipeline, and nothing is said of a shader that is
-        // itself gone.
-        let other = handle_for_test(false);
+        // Two pipelines share the vertex shader: refused one, it is clean
+        // on the strength of the other; said twice, that one is counted
+        // once; refused both, it is dirty.
+        let (shared, one, other) = (handle_for_test(), handle_for_test(), handle_for_test());
+        let (first, second) = (Pipeline::of_spec(spec()), Pipeline::of_spec(spec()));
+        made_of(first.id, vec![made(&shared), made(&one)]);
+        made_of(second.id, vec![made(&shared), made(&other)]);
+        not_made(first.id);
+        not_made(first.id);
+        assert!(!is_dirty(&shared), "the second was made of it");
+        assert!(is_dirty(&one) && !is_dirty(&other));
+        not_made(second.id);
+        assert!(is_dirty(&shared) && is_dirty(&other));
+
+        // A pipeline that is gone was still made: its shaders stay clean.
+        let kept = handle_for_test();
         let id = {
             let pipeline = Pipeline::of_spec(spec());
-            made_of(pipeline.id, vec![other.clone(), handle_for_test(false)]);
+            made_of(pipeline.id, vec![made(&kept), made(&handle_for_test())]);
             pipeline.id
         };
-        not_made(id);
-        assert!(!is_dirty(&other), "a pipeline that is gone has no shaders");
         assert!(shaders(|s| !s.contains_key(&id)));
+        not_made(id);
+        assert!(!is_dirty(&kept), "a pipeline that is gone is not heard of");
+
+        // A pipeline of the module a shader had before its bundle gave it
+        // another, refused late, is none of the new one's: one made of
+        // that since still counts.
+        let reloaded = handle_for_test();
+        let old = Pipeline::of_spec(spec());
+        made_of(old.id, vec![made(&reloaded)]);
+        change_for_test(&reloaded);
+        assert!(is_dirty(&reloaded), "no pipeline of its new module");
+        let new = Pipeline::of_spec(spec());
+        made_of(new.id, vec![made(&reloaded)]);
+        not_made(old.id);
+        assert!(!is_dirty(&reloaded));
+        not_made(new.id);
+        assert!(is_dirty(&reloaded));
     }
 
     #[test]
