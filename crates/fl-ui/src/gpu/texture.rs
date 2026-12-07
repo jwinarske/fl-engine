@@ -878,6 +878,10 @@ pub(super) mod tests {
             max_color_attachments: 4,
             pipeline_robustness: true,
             independent_blend: true,
+            stencil_masks: crate::gpu::StencilMasks::known(crate::gpu::Masks {
+                held_back: true,
+                per_face: true,
+            }),
             max_pipeline_states: 1024,
             max_viewport: [4096, 4096],
             viewport_bounds: [-8192.0, 8191.0],

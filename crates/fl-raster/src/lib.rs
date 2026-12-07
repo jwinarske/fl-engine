@@ -1668,12 +1668,19 @@ fn raster_main<T: Target>(
     ready: &mpsc::Sender<Result<Ready, RasterError>>,
     in_flight: &InFlight,
 ) -> Rastered {
+    let masks;
     let mut target = match make() {
         Ok(mut t) => {
             let d = t.device();
+            let measure = gpu::measures_stencil_masks();
+            let gpu = gpu::describe(&d.ctx, measure);
+            masks = gpu
+                .as_ref()
+                .filter(|_| measure)
+                .map(|g| g.stencil_masks.clone());
             let _ = ready.send(Ok(Ready {
                 size: (d.width, d.height),
-                gpu: gpu::describe(&d.ctx),
+                gpu,
             }));
             t
         }
@@ -1687,6 +1694,9 @@ fn raster_main<T: Target>(
     {
         let Device { ctx, glyphs, .. } = target.device();
         glyphs.warm(ctx);
+        if let Some(masks) = &masks {
+            gpu::measure_stencil_masks(ctx, masks);
+        }
     }
     let mut pass_buffers_due = target.device().needs_more_than_its_block();
     let (width, height) = (target.device().width, target.device().height);
@@ -3787,8 +3797,29 @@ mod tests {
         );
     }
 
-    /// A float snapshot is drawn in its own format and sampled into the
-    /// frame's: half red in `Rgba32Float`, drawn as half red.
+    /// The device is described with what its name says of stencil write
+    /// masks, to be measured where that is asked for, and the measurement
+    /// says what was found: on lavapipe, that both work (#193).
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn stencil_write_masks_are_measured_after_the_device_is_described() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let ctx = &mut target.device.ctx;
+        assert!(gpu::describe(ctx, false)
+            .unwrap()
+            .stencil_masks
+            .is_measured());
+        let masks = gpu::describe(ctx, true).unwrap().stencil_masks;
+        assert!(!masks.is_measured());
+        gpu::measure_stencil_masks(ctx, &masks);
+        assert!(masks.is_measured());
+        let both = fl_ui::gpu::Masks {
+            held_back: true,
+            per_face: true,
+        };
+        assert_eq!(masks.wait(), both);
+    }
+
     /// Flutter GPU's commands are carried out in the order they are sent: a
     /// buffer holds what it was made with and then what was written into
     /// it, a write to one that was never made is nothing, one the device
@@ -3992,6 +4023,8 @@ mod tests {
         assert!(gpu.read_texture(ctx, 3, 0, 0).is_none());
     }
 
+    /// A float snapshot is drawn in its own format and sampled into the
+    /// frame's: half red in `Rgba32Float`, drawn as half red.
     #[test]
     #[ignore = "app lane: needs a Vulkan driver"]
     fn a_float_snapshot_is_drawn_and_sampled() {
@@ -4680,7 +4713,7 @@ mod tests {
             [0.0, 0.0, 1.0, 0.0],
             [0.0, 0.0, -1.0, 0.0],
         ];
-        let anisotropy = gpu::describe(ctx).unwrap().max_sampler_anisotropy;
+        let anisotropy = gpu::describe(ctx, false).unwrap().max_sampler_anisotropy;
         for (face, (direction, color)) in directions.iter().zip(faces).enumerate() {
             // `CubeInfo`: the direction, in a buffer of its own.
             let id = 20 + face as u64;
@@ -5072,7 +5105,7 @@ mod tests {
         const SIDE: u32 = 4;
         let mut target = Offscreen::new(16, 16).unwrap();
         let Device { ctx, gpu, .. } = &mut target.device;
-        if !gpu::describe(ctx).unwrap().independent_blend {
+        if !gpu::describe(ctx, false).unwrap().independent_blend {
             // The UI thread refuses the draw there, and none reaches here.
             return;
         }
@@ -5444,7 +5477,7 @@ mod tests {
         gpu.apply(ctx, Command::CreateTexture { id: 1, spec: color });
         // Impeller's default depth and stencil format, as the device has it:
         // d24UnormS8Uint where it draws into it, d32FloatS8UInt otherwise.
-        let formats = gpu::describe(ctx).unwrap().formats;
+        let formats = gpu::describe(ctx, false).unwrap().formats;
         let format = [12, 13]
             .into_iter()
             .find(|&f| formats[f as usize].render_target)

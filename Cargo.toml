@@ -144,3 +144,18 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# emblema main, for its stencil write-mask probe (emblema #363, #414), which
+# fl-engine runs at device setup (#193). Remove once emblema releases past
+# 0.7.1.
+[patch.crates-io]
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
+emblema-core = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
+emblema-geometry = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
+emblema-hal-vulkan = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
+emblema-present = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
+emblema-renderer = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
+emblema-shaders = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
+emblema-text = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
