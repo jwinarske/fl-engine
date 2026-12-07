@@ -228,7 +228,11 @@ fn front(
     // glslang counts them; what it refuses after, under another.
     let glsl = |lines: &[&str]| Error(diagnostic::compile_failed(input, lines));
     let framed = |e: Error| glsl(&e.0.lines().collect::<Vec<_>>());
-    let src = include::resolve(input, includes).map_err(|e| {
+    let bundle = matches!(mode, rewrite::Mode::Bundle { .. });
+    let taken = |text: &str, is_marker: &dyn Fn(usize, usize) -> bool| {
+        rewrite::first_include(text, bundle, defines, is_marker)
+    };
+    let src = include::resolve(input, includes, taken).map_err(|e| {
         if e.0 == diagnostic::OPEN_FAILED {
             e
         } else {

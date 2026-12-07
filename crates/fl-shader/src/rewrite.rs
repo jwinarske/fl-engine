@@ -62,7 +62,7 @@
 use pp_rs::pp::Preprocessor;
 use pp_rs::token::{Punct, TokenValue};
 
-use crate::include::Resolved;
+use crate::include::{self, Resolved};
 use crate::{Defines, Error};
 
 /// The default block's name, which impellerc's IPLR gives it.
@@ -278,11 +278,14 @@ fn without_half_suffixes(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
-fn preprocess(src: &Resolved, bundle: bool, defines: &Defines) -> Result<Vec<Tok>, Error> {
-    let mut starts = vec![0usize];
-    starts.extend(src.text.match_indices('\n').map(|(i, _)| i + 1));
-    let text = without_half_suffixes(&src.text);
-    let mut pp = Preprocessor::new(&text);
+/// A preprocessor over `text`, with impellerc's macros for the stage and
+/// those `defines` gives.
+fn preprocessor<'a>(
+    text: &'a str,
+    bundle: bool,
+    defines: &Defines,
+) -> Result<Preprocessor<'a>, Error> {
+    let mut pp = Preprocessor::new(text);
     let (own, others): (&[&str], &[&str]) = if bundle {
         (&BUNDLE_DEFINES, &BUNDLE_OTHERS)
     } else {
@@ -307,6 +310,43 @@ fn preprocess(src: &Resolved, bundle: bool, defines: &Defines) -> Result<Vec<Tok
             ))
         })?;
     }
+    Ok(pp)
+}
+
+/// The line, counted from 0, of the first include marker
+/// ([`crate::include`]) that `text`, preprocessed as it will be compiled,
+/// passes on and `is_marker` takes for one: the next include taken. `None`
+/// where it passes on none, or stops at a mistake first, which compiling it
+/// reports.
+pub(crate) fn first_include(
+    text: &str,
+    bundle: bool,
+    defines: &Defines,
+    is_marker: &dyn Fn(usize, usize) -> bool,
+) -> Option<usize> {
+    let mut starts = vec![0usize];
+    starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+    let text = without_half_suffixes(text);
+    let pp = preprocessor(&text, bundle, defines).ok()?;
+    for item in pp {
+        let token = item.ok()?;
+        if let TokenValue::Ident(name) = &token.value {
+            if let Some(n) = include::marker_index(name) {
+                let line = line_of(&starts, token.location.start as usize).saturating_sub(1);
+                if is_marker(line, n) {
+                    return Some(line);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn preprocess(src: &Resolved, bundle: bool, defines: &Defines) -> Result<Vec<Tok>, Error> {
+    let mut starts = vec![0usize];
+    starts.extend(src.text.match_indices('\n').map(|(i, _)| i + 1));
+    let text = without_half_suffixes(&src.text);
+    let pp = preprocessor(&text, bundle, defines)?;
     let mut out = Vec::new();
     for item in pp {
         let token = item.map_err(|(e, at)| {
