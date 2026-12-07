@@ -157,7 +157,13 @@ impl Device {
     /// whoever makes it.
     fn new(width: u32, height: u32, memory: Option<memory::Kept>) -> Result<Device, RasterError> {
         let memory = memory.map(|kept| {
-            let key = memory::key_at_samples(kept.key, requested_samples());
+            // Before there is a device to ask: a run that names no count
+            // has the default's line, whatever its driver takes for the
+            // default ([`default_samples`]). On Mesa's pvr that is the
+            // line of a run at one sample, and a run asked for four there
+            // shares it.
+            let samples = requested_samples().unwrap_or(CANVAS_SAMPLES);
+            let key = memory::key_at_samples(kept.key, samples);
             memory::Record::load(memory::Kept { key, ..kept }, width, height)
         });
         let blocks = memory_blocks(
@@ -621,9 +627,10 @@ impl Offscreen {
     }
 
     /// Builds the pipelines an app's first frames need, ahead of them:
-    /// source-over at one sample and at the canvas's (four, or what
-    /// `FL_CANVAS_SAMPLES` sets), with and without a clip, for solid colors, gradients and glyphs, for rounded
-    /// rectangles and shadows, and for images and layers; and a clip's mask.
+    /// source-over at one sample and at the canvas's (four, one on Mesa's
+    /// `pvr`, or what `FL_CANVAS_SAMPLES` sets), with and without a clip,
+    /// for solid colors, gradients and glyphs, for rounded rectangles and
+    /// shadows, and for images and layers; and a clip's mask.
     /// On a device without advanced blending, those three again blending in
     /// the shader, for the advanced modes: on a Pi 4 with Mesa's shader cache
     /// empty about 630 ms each a format, which the first such draw paid,
@@ -1213,24 +1220,38 @@ impl InFlight {
 const PIPELINE_DEPTH: usize = 2;
 
 /// The sample count a canvas antialiases at where `FL_CANVAS_SAMPLES` names
-/// none: emblema's `Canvas` default.
+/// none and the driver is not one of [`default_samples`]'s: emblema's
+/// `Canvas` default.
 const CANVAS_SAMPLES: u32 = 4;
 
-/// The sample count `ctx`'s canvases antialias at: `FL_CANVAS_SAMPLES` or
-/// [`CANVAS_SAMPLES`], and where the device has not that count, the most it
-/// has below it.
+/// The sample count `ctx`'s canvases antialias at: `FL_CANVAS_SAMPLES`, or
+/// where it names none what [`default_samples`] takes for the driver, and
+/// where the device has not that count, the most it has below it.
 ///
 /// `FL_CANVAS_SAMPLES=1` draws every frame without multisampling: a path's
 /// edges are whole pixels (rounded rectangles and strokes stay smooth,
 /// drawn from their distance), and a frame's pass needs no multisample
-/// buffer. For a
-/// driver whose multisampled passes go wrong, as Mesa's `pvr` on a
-/// BeaglePlay does where a fragment shader needs more than 64 temps (only
-/// the first 16x16 tile written, the rest zero), and for a GPU too small
-/// for the frames at four.
+/// buffer. For a GPU too small for the frames at four, and for a driver
+/// whose multisampled passes go wrong that [`default_samples`] does not
+/// know.
 fn canvas_samples(ctx: &Context) -> u32 {
-    let counts = ctx.capabilities().sample_counts;
-    let requested = requested_samples();
+    let caps = ctx.capabilities();
+    let requested = requested_samples().unwrap_or_else(|| {
+        let samples = default_samples(&caps.device_name, caps.gpu.subresource_load);
+        if samples != CANVAS_SAMPLES {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!(
+                    "fl-raster: {} with Mesa's pvr driver draws multisampled passes wrong; \
+                     drawing at {samples} sample (FL_CANVAS_SAMPLES={CANVAS_SAMPLES} to \
+                     multisample all the same)",
+                    caps.device_name
+                );
+            });
+        }
+        samples
+    });
+    let counts = caps.sample_counts;
     let samples = supported_samples(requested, |n| counts.supports(n));
     if samples != requested {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -1243,28 +1264,53 @@ fn canvas_samples(ctx: &Context) -> u32 {
     samples
 }
 
-/// `FL_CANVAS_SAMPLES` as read once, at the first canvas.
-fn requested_samples() -> u32 {
-    static REQUESTED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+/// The sample count a canvas antialiases at on this driver where
+/// `FL_CANVAS_SAMPLES` names none: [`CANVAS_SAMPLES`], and 1 on Mesa's
+/// `pvr`.
+///
+/// On `pvr` a multisampled pass whose fragment shader is allocated more
+/// than 64 temps resolves to zeros (#150): every 2D frame on Mesa 26.0.8,
+/// where emblema's shaders take 67 to 97, and snapshots and images still on
+/// Mesa main at 650f0f9. No Mesa is known to have it fixed, so no version
+/// is excepted.
+///
+/// The driver is told by two things, since emblema says no driver's name:
+/// a device named PowerVR, and one emblema found to load only an
+/// attachment's base level and slice (`subresource_load` false), which it
+/// says of Mesa's driver by its Vulkan driver id and not of Imagination's
+/// own. Below Vulkan 1.2, where there is no driver id, emblema says it of
+/// any PowerVR, and so does this.
+fn default_samples(device_name: &str, subresource_load: bool) -> u32 {
+    if device_name.contains("PowerVR") && !subresource_load {
+        1
+    } else {
+        CANVAS_SAMPLES
+    }
+}
+
+/// `FL_CANVAS_SAMPLES` as read once, at the first canvas: `None` where it
+/// names no count.
+fn requested_samples() -> Option<u32> {
+    static REQUESTED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *REQUESTED.get_or_init(|| {
         let value = std::env::var("FL_CANVAS_SAMPLES").ok();
         parse_samples(value.as_deref()).unwrap_or_else(|value| {
             eprintln!(
                 "fl-raster: FL_CANVAS_SAMPLES={value:?} is not 1, 2, 4, 8 or 16; \
-                 taking {CANVAS_SAMPLES}"
+                 taking the driver's default"
             );
-            CANVAS_SAMPLES
+            None
         })
     })
 }
 
-/// A sample count as `FL_CANVAS_SAMPLES` names it: [`CANVAS_SAMPLES`] where
-/// it is unset or empty, and the value back where it names no count.
-fn parse_samples(value: Option<&str>) -> Result<u32, &str> {
+/// A sample count as `FL_CANVAS_SAMPLES` names it: `None` where it is unset
+/// or empty, and the value back where it names no count.
+fn parse_samples(value: Option<&str>) -> Result<Option<u32>, &str> {
     match value.map(str::trim) {
-        None | Some("") => Ok(CANVAS_SAMPLES),
+        None | Some("") => Ok(None),
         Some(v) => match v.parse() {
-            Ok(n @ (1 | 2 | 4 | 8 | 16)) => Ok(n),
+            Ok(n @ (1 | 2 | 4 | 8 | 16)) => Ok(Some(n)),
             _ => Err(v),
         },
     }
@@ -3268,16 +3314,33 @@ mod tests {
 
     #[test]
     fn fl_canvas_samples_names_a_count_or_is_refused() {
-        assert_eq!(parse_samples(None), Ok(CANVAS_SAMPLES));
-        assert_eq!(parse_samples(Some("")), Ok(CANVAS_SAMPLES));
-        assert_eq!(parse_samples(Some(" ")), Ok(CANVAS_SAMPLES));
+        assert_eq!(parse_samples(None), Ok(None));
+        assert_eq!(parse_samples(Some("")), Ok(None));
+        assert_eq!(parse_samples(Some(" ")), Ok(None));
         for n in [1, 2, 4, 8, 16] {
-            assert_eq!(parse_samples(Some(&n.to_string())), Ok(n));
+            assert_eq!(parse_samples(Some(&n.to_string())), Ok(Some(n)));
         }
-        assert_eq!(parse_samples(Some(" 1\n")), Ok(1));
+        assert_eq!(parse_samples(Some(" 1\n")), Ok(Some(1)));
         for bad in ["0", "3", "32", "-4", "four", "4x"] {
             assert_eq!(parse_samples(Some(bad)), Err(bad));
         }
+    }
+
+    #[test]
+    fn mesa_s_pvr_draws_at_one_sample_by_default() {
+        // A BeaglePlay's, as emblema names it and finds it.
+        assert_eq!(default_samples("PowerVR A-Series AXE-1-16M", false), 1);
+        // Imagination's own driver, which emblema finds to load any level.
+        assert_eq!(
+            default_samples("PowerVR A-Series AXE-1-16M", true),
+            CANVAS_SAMPLES
+        );
+        // Another driver emblema might find the same fault in.
+        assert_eq!(default_samples("V3D 7.1.7.0", false), CANVAS_SAMPLES);
+        assert_eq!(
+            default_samples("llvmpipe (LLVM 21.1.8, 256 bits)", true),
+            CANVAS_SAMPLES
+        );
     }
 
     #[test]
