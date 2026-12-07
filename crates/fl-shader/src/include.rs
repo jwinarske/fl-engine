@@ -134,8 +134,9 @@ fn append(
             }
             if rest.starts_with("error") {
                 // naga's preprocessor lexes a directive's text even in a
-                // branch that is not taken, and a quote is no GLSL token.
-                out.text.push_str(&line.replace('"', " "));
+                // branch that is not taken, and a quote or an apostrophe is
+                // no GLSL token.
+                out.text.push_str(&line.replace(['"', '\''], " "));
                 out.text.push('\n');
                 out.origins.push((file, at));
                 continue;

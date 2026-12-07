@@ -101,7 +101,45 @@ fn the_fixture_bundles_are_read_as_impellerc_wrote_them() {
                 .unwrap();
         let ours = bundle::read(&ours.bundle).unwrap();
         assert_eq!(describe(&ours), describe(&stock), "{name}");
+        assert_eq!(invalid(&ours), Vec::<String>::new(), "{name}");
     }
+}
+
+/// What spirv-val says of each stage's SPIR-V it refuses, against Vulkan
+/// 1.1, which impellerc compiles a bundle's Vulkan stage for. Nothing where
+/// the host has no spirv-val.
+fn invalid(stages: &[(String, Stage)]) -> Vec<String> {
+    let has = std::process::Command::new("spirv-val")
+        .arg("--version")
+        .output()
+        .is_ok();
+    if !has {
+        return Vec::new();
+    }
+    // Tests run at once and bundles share names: each check a file of its own.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut refused = Vec::new();
+    for (name, stage) in stages {
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "fl-shader-bundle-{}-{n}-{name}.spv",
+            std::process::id()
+        ));
+        std::fs::write(&path, &stage.shader).unwrap();
+        let out = std::process::Command::new("spirv-val")
+            .args(["--target-env", "vulkan1.1"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        if !out.status.success() {
+            refused.push(format!(
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    refused
 }
 
 fn corpus_includes() -> Vec<PathBuf> {
@@ -122,7 +160,9 @@ fn flutter_scene_s_shaders_are_compiled_as_impellerc_compiles_them() {
         &dir(),
     );
     let ours = fl_shader::compile_bundle(&json, &corpus_includes()).unwrap();
-    let ours = describe(&bundle::read(&ours.bundle).unwrap());
+    let stages = bundle::read(&ours.bundle).unwrap();
+    assert_eq!(invalid(&stages), Vec::<String>::new());
+    let ours = describe(&stages);
     let stock = std::fs::read_to_string(dir().join("flutter_scene.reflection.txt")).unwrap();
     if let Ok(path) = std::env::var("FL_SHADER_OURS") {
         std::fs::write(path, &ours).unwrap();
@@ -524,4 +564,129 @@ fn a_quoted_include_may_hold_two_slashes() {
     std::fs::create_dir_all(src.0.join("sub")).unwrap();
     std::fs::write(src.0.join("sub/b.glsl"), "const float K = 1.0;\n").unwrap();
     assert!(src.compile(&[("F", "fragment", "a.frag")]).is_ok());
+}
+
+fn defines(values: &[&str]) -> fl_shader::Defines {
+    let values: Vec<String> = values.iter().map(|v| (*v).to_owned()).collect();
+    fl_shader::Defines::parse(&values).unwrap()
+}
+
+/// `--define` reaches every shader of a bundle: a name alone defined
+/// empty, a name and a value as the value. impellerc's own macros may be
+/// named again only as they are, and a shader's own `#define` of a name
+/// must agree with it.
+#[test]
+fn a_define_reaches_every_shader_of_a_bundle() {
+    let src = Sources::new(
+        "define",
+        &[
+            (
+                "a.vert",
+                "#ifndef ON\n#error ON is not defined\n#endif\n\
+                 layout(location = LOC) in vec3 position;\n\
+                 void main() { gl_Position = vec4(position, 1.0); }\n",
+            ),
+            (
+                "a.frag",
+                "#ifndef ON\n#error ON is not defined\n#endif\n\
+                 out vec4 c;\nvoid main() { c = vec4(SCALE); }\n",
+            ),
+            (
+                "b.frag",
+                "#define SCALE 0.5\nout vec4 c;\nvoid main() { c = vec4(SCALE); }\n",
+            ),
+        ],
+    );
+    let includes = [src.0.clone()];
+    let compile = |entries: &[(&str, &str, &str)], d: &[&str]| {
+        fl_shader::compile_bundle_with(&src.manifest(entries), &includes, &defines(d))
+            .map(|out| bundle::read(&out.bundle).unwrap())
+            .map_err(|e| e.0)
+    };
+    let both = [("V", "vertex", "a.vert"), ("F", "fragment", "a.frag")];
+    let given = ["ON", "LOC 3", "SCALE 0.5"];
+
+    let stages = compile(&both, &given).unwrap();
+    assert_eq!(one(&stages, "V").inputs[0].location, 3);
+    assert!(compile(&both, &["LOC 3", "SCALE 0.5"]).is_err());
+    assert!(compile(&both, &["ON", "SCALE 0.5"]).is_err());
+
+    let mine = [&given[..], &["IMPELLER_DEVICE", "IMPELLER_TARGET_VULKAN"]].concat();
+    assert!(compile(&both, &mine).is_ok());
+    assert!(compile(&both, &[&given[..], &["IMPELLER_TARGET_METAL"]].concat()).is_ok());
+    for again in [
+        "IMPELLER_DEVICE 1",
+        "IMPELLER_TARGET_VULKAN 1",
+        "IMPELLER_TARGET_METAL 1",
+        "IMPELLER_TARGET_OPENGLES 1",
+    ] {
+        let e = compile(&both, &[&given[..], &[again]].concat()).unwrap_err();
+        assert!(e.contains("Macro redefined"), "{again}: {e}");
+    }
+
+    let own = [("F", "fragment", "b.frag")];
+    assert!(compile(&own, &["SCALE 0.5"]).is_ok());
+    assert!(compile(&own, &["SCALE 1.0"]).is_err());
+}
+
+/// A bundle's stage is not a runtime stage: `IMPELLER_GRAPHICS_BACKEND` is
+/// not defined, so Flutter's runtime-effect header refuses it, as it does
+/// in impellerc.
+#[test]
+fn a_bundle_is_no_runtime_effect() {
+    let src = Sources::new(
+        "runtime-effect",
+        &[
+            (
+                "a.frag",
+                "#include <flutter/runtime_effect.glsl>\nout vec4 c;\n\
+                 void main() { c = vec4(FlutterFragCoord(), 0.0, 1.0); }\n",
+            ),
+            (
+                "b.frag",
+                "#ifdef IMPELLER_GRAPHICS_BACKEND\n#error a runtime stage's\n#endif\n\
+                 #if !defined(IMPELLER_DEVICE) || !defined(IMPELLER_TARGET_VULKAN)\n\
+                 #error not impellerc's\n#endif\nout vec4 c;\nvoid main() { c = vec4(1.0); }\n",
+            ),
+        ],
+    );
+    let includes = [
+        src.0.clone(),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("shader_lib"),
+    ];
+    let compile = |file: &str| {
+        fl_shader::compile_bundle(&src.manifest(&[("F", "fragment", file)]), &includes)
+    };
+    assert!(compile("a.frag").is_err());
+    let b = compile("b.frag");
+    assert!(b.is_ok(), "{b:?}");
+}
+
+/// The command line hands `--define` on, and refuses one impellerc would
+/// read as defining nothing.
+#[test]
+fn the_command_line_takes_define() {
+    let src = Sources::new(
+        "cli-define",
+        &[("a.frag", "out vec4 c;\nvoid main() { c = vec4(SCALE); }\n")],
+    );
+    let out = src.0.join("a.shaderbundle");
+    let run = |define: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_fl-shader"))
+            .arg(format!("--sl={}", out.display()))
+            .arg(format!(
+                "--shader-bundle={}",
+                src.manifest(&[("F", "fragment", "a.frag")])
+            ))
+            .arg(define)
+            .output()
+            .unwrap()
+    };
+    let ok = run("--define=SCALE 0.5");
+    assert!(ok.status.success(), "{ok:?}");
+    assert!(ok.stderr.is_empty());
+    let refused = run("--define=SCALE=0.5");
+    assert!(!refused.status.success());
+    let e = String::from_utf8_lossy(&refused.stderr);
+    assert!(e.contains("--define=SCALE 0.5"), "{e}");
 }

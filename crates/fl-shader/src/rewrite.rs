@@ -1,8 +1,9 @@
 //! Flutter's shader dialect rewritten into GLSL naga's front end reads,
 //! doing what glslang and impellerc do that naga does not.
 //!
-//! The source is preprocessed first, with impellerc's macros, so the
-//! rewrite sees tokens: macros expanded, inactive branches gone. Then:
+//! The source is preprocessed first, with impellerc's macros and those
+//! `--define` gives, so the rewrite sees tokens: macros expanded, inactive
+//! branches gone. Then:
 //!
 //! - `#version` becomes 460 core, which impellerc forces whatever the file
 //!   says. Precision qualifiers go: 4.60 core gives them no meaning.
@@ -37,7 +38,8 @@
 //! shader bundles do from its runtime stages:
 //!
 //! - `IMPELLER_TARGET_VULKAN` is defined, as `shader_bundle.cc` defines it
-//!   for the Vulkan stage.
+//!   for the Vulkan stage, and `IMPELLER_GRAPHICS_BACKEND`, a runtime
+//!   stage's, is not.
 //! - Uniforms are declared in blocks, which are kept, each std140 at set
 //!   0. A loose uniform is refused.
 //! - Bindings go in declaration order, blocks and samplers alike, from 0 in
@@ -61,7 +63,7 @@ use pp_rs::pp::Preprocessor;
 use pp_rs::token::{Punct, TokenValue};
 
 use crate::include::Resolved;
-use crate::Error;
+use crate::{Defines, Error};
 
 /// The default block's name, which impellerc's IPLR gives it.
 pub(crate) const BLOCK: &str = "_RESERVED_IDENTIFIER_FIXUP_gl_DefaultUniformBlock";
@@ -133,8 +135,35 @@ impl Tok {
 }
 
 /// impellerc's macros for a Vulkan runtime stage, defined empty as shaderc
-/// defines a macro given without a value.
-const DEFINES: [&str; 2] = ["IMPELLER_GRAPHICS_BACKEND", "IMPELLER_DEVICE"];
+/// defines a macro given without a value (`compiler.cc`).
+const PROGRAM_DEFINES: [&str; 2] = ["IMPELLER_GRAPHICS_BACKEND", "IMPELLER_DEVICE"];
+
+/// impellerc's macros for a bundle's Vulkan stage: `IMPELLER_DEVICE`, which
+/// it defines for every stage, and what `shader_bundle.cc` adds for
+/// Vulkan. Not `IMPELLER_GRAPHICS_BACKEND`, which is a runtime stage's: a
+/// bundled shader that includes `flutter/runtime_effect.glsl` meets its
+/// `#error`, as it does in impellerc.
+const BUNDLE_DEFINES: [&str; 2] = ["IMPELLER_DEVICE", "IMPELLER_TARGET_VULKAN"];
+
+/// What impellerc defines for the stages it compiles beside the Vulkan one,
+/// which fl-shader does not write: `--define` may name them only empty, as
+/// impellerc refuses another definition while compiling those. The SkSL
+/// and GLES runtime stages', which `flutter build` always asks for.
+const PROGRAM_OTHERS: [&str; 3] = [
+    "SKIA_GRAPHICS_BACKEND",
+    "IMPELLER_TARGET_OPENGLES",
+    "IMPELLER_OPENGLES_UNFLIPPED_DEPRECATED",
+];
+
+/// A bundle's Metal and OpenGL stages', which impellerc compiles before
+/// its Vulkan stage (`shader_bundle.cc`).
+const BUNDLE_OTHERS: [&str; 5] = [
+    "IMPELLER_TARGET_METAL",
+    "IMPELLER_TARGET_METAL_IOS",
+    "IMPELLER_TARGET_METAL_DESKTOP",
+    "IMPELLER_TARGET_OPENGLES",
+    "IMPELLER_TARGET_OPENGL",
+];
 
 const PRECISION: [&str; 3] = ["highp", "mediump", "lowp"];
 
@@ -249,19 +278,34 @@ fn without_half_suffixes(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
 }
 
-fn preprocess(src: &Resolved, bundle: bool) -> Result<Vec<Tok>, Error> {
+fn preprocess(src: &Resolved, bundle: bool, defines: &Defines) -> Result<Vec<Tok>, Error> {
     let mut starts = vec![0usize];
     starts.extend(src.text.match_indices('\n').map(|(i, _)| i + 1));
     let text = without_half_suffixes(&src.text);
     let mut pp = Preprocessor::new(&text);
-    for name in DEFINES {
+    let (own, others): (&[&str], &[&str]) = if bundle {
+        (&BUNDLE_DEFINES, &BUNDLE_OTHERS)
+    } else {
+        (&PROGRAM_DEFINES, &PROGRAM_OTHERS)
+    };
+    for name in own {
         pp.add_define(name, "")
             .map_err(|(e, _)| Error(format!("defining {name}: {e:?}")))?;
     }
-    // What impellerc's shader_bundle.cc defines for a bundle's Vulkan stage.
-    if bundle {
-        pp.add_define("IMPELLER_TARGET_VULKAN", "")
-            .map_err(|(e, _)| Error(format!("defining IMPELLER_TARGET_VULKAN: {e:?}")))?;
+    // `--define`s, after impellerc's own; naming one of those, or one of
+    // its other stages', is allowed only as impellerc defines it, empty.
+    for (name, body) in defines.iter() {
+        if (own.contains(&name) || others.contains(&name)) && !body.is_empty() {
+            return Err(Error(format!(
+                "<command line>: error: '#define' : Macro redefined; different substitutions: \
+                 {name}"
+            )));
+        }
+        pp.add_define(name, body).map_err(|(e, _)| {
+            Error(format!(
+                "<command line>: error: --define={name} {body}: {e:?}"
+            ))
+        })?;
     }
     let mut out = Vec::new();
     for item in pp {
@@ -1034,15 +1078,19 @@ pub(crate) enum Mode {
     Bundle { vertex: bool },
 }
 
-/// `src` rewritten for `mode`.
-pub(crate) fn rewrite_as(src: &Resolved, mode: Mode) -> Result<Rewritten, Error> {
+/// `src` rewritten for `mode`, with the macros `defines` gives.
+pub(crate) fn rewrite_as(
+    src: &Resolved,
+    mode: Mode,
+    defines: &Defines,
+) -> Result<Rewritten, Error> {
     let bundle = matches!(mode, Mode::Bundle { .. });
     // Bundle: each block's statement start, and the order of blocks and
     // samplers as declared, for bindings.
     let mut blocks: Vec<usize> = Vec::new();
     let mut declared: Vec<Option<String>> = Vec::new();
     let mut cubes: Vec<String> = Vec::new();
-    let mut t = preprocess(src, bundle)?;
+    let mut t = preprocess(src, bundle, defines)?;
     // Precision qualifiers mean nothing to 4.60 core, and naga refuses them
     // on parameters; a precision statement goes with them.
     t.retain(|x| !PRECISION.contains(&x.text.as_str()) || x.kind != Kind::Ident);

@@ -44,11 +44,12 @@ jobs:
       - run: cargo fmt --all --check
       # The KMS platform holds its devices through libseat and reads them
       # through libinput and libudev (brief M4 §4): found with pkg-config,
-      # linked from the system, never built.
-      - name: libseat, libinput and libudev
+      # linked from the system, never built. spirv-val checks what fl-shader
+      # writes; its tests pass over the check where there is none.
+      - name: libseat, libinput, libudev and spirv-val
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libseat-dev libinput-dev libudev-dev
+          sudo apt-get install -y -qq libseat-dev libinput-dev libudev-dev spirv-tools
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p fl-dart-cli --no-default-features --features jit --all-targets -- -D warnings
       # The KMS platform's half of fl-dart. Checked, not linked: libxkbcommon
