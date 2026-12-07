@@ -142,6 +142,41 @@ fn compile_source(name: &str, source: &str) -> Result<fl_shader::Compiled, fl_sh
     out
 }
 
+/// `--define` reaches a `FragmentProgram`'s shader. impellerc's own macros,
+/// for this stage and the SkSL and GLES stages it compiles beside it, may
+/// be named again only as they are; a bundle's `IMPELLER_TARGET_VULKAN` is
+/// not one of them.
+#[test]
+fn a_define_reaches_a_fragment_program() {
+    let dir = std::env::temp_dir().join(format!("fl-shader-{}-define", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("defined.frag");
+    std::fs::write(
+        &path,
+        "#version 460 core\n#include <flutter/runtime_effect.glsl>\nout vec4 c;\n\
+         void main() {\n#ifndef ON\n#error ON is not defined\n#endif\n  c = vec4(SCALE);\n}\n",
+    )
+    .unwrap();
+    let compile = |values: &[&str]| {
+        let values: Vec<String> = values.iter().map(|v| (*v).to_owned()).collect();
+        let defines = fl_shader::Defines::parse(&values).unwrap();
+        fl_shader::compile_with(&path, &includes(), &defines).map_err(|e| e.0)
+    };
+    assert!(compile(&["ON", "SCALE 0.5"]).is_ok());
+    assert!(compile(&["SCALE 0.5"]).is_err());
+    assert!(compile(&["ON", "SCALE 0.5", "IMPELLER_GRAPHICS_BACKEND"]).is_ok());
+    assert!(compile(&["ON", "SCALE 0.5", "IMPELLER_TARGET_VULKAN 1"]).is_ok());
+    for again in [
+        "IMPELLER_DEVICE 1",
+        "IMPELLER_TARGET_OPENGLES 1",
+        "SKIA_GRAPHICS_BACKEND 1",
+    ] {
+        let e = compile(&["ON", "SCALE 0.5", again]).unwrap_err();
+        assert!(e.contains("Macro redefined"), "{again}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A mistake is reported at its file and line, past an include.
 #[test]
 fn an_error_names_its_file_and_line() {

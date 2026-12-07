@@ -14,6 +14,10 @@
 //!   [--include=<dir>]... [--depfile=<d>] [--gles-language-version=<n>]
 //! ```
 //!
+//! Either takes `--define=<name>` or `--define=<name> <value>`, any number,
+//! as impellerc takes them ([`fl_shader::Defines`]). No caller seen passes
+//! one.
+//!
 //! Only the Vulkan stage is written. The other targets are accepted and left
 //! out, since fl-engine reads the Vulkan stage on every backend. A flag it
 //! does not know is an error naming it, so a flutter tool that starts
@@ -34,11 +38,13 @@ struct Args {
     input_type: Option<String>,
     includes: Vec<PathBuf>,
     depfile: Option<PathBuf>,
+    defines: Vec<String>,
 }
 
 const USAGE: &str = "usage: fl-shader --runtime-stage-vulkan --iplr --sl=<out.iplr> \
 --spirv=<out.spirv> --input=<shader.frag> --input-type=frag [--include=<dir>]... \
-[--depfile=<out.d>] [--sksl] [--runtime-stage-gles] [--runtime-stage-gles3]";
+[--depfile=<out.d>] [--define=<name>[ <value>]]... [--sksl] [--runtime-stage-gles] \
+[--runtime-stage-gles3]";
 
 fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args::default();
@@ -64,6 +70,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--input-type" => a.input_type = value.map(str::to_owned),
             "--include" => a.includes.push(path()?),
             "--depfile" => a.depfile = Some(path()?),
+            "--define" => a.defines.push(value.unwrap_or_default().to_owned()),
             _ => {
                 return Err(format!(
                     "unknown flag {flag}; fl-shader takes the flags `flutter build` passes \
@@ -112,7 +119,8 @@ fn run(a: &Args) -> Result<Vec<String>, String> {
     let (Some(input), Some(sl), Some(spirv)) = (&a.input, &a.sl, &a.spirv) else {
         return Err(USAGE.to_owned());
     };
-    let out = fl_shader::compile(input, &a.includes).map_err(|e| e.0)?;
+    let defines = fl_shader::Defines::parse(&a.defines).map_err(|e| e.0)?;
+    let out = fl_shader::compile_with(input, &a.includes, &defines).map_err(|e| e.0)?;
     write(sl, &out.iplr)?;
     write(spirv, &out.spirv)?;
     if let Some(depfile) = &a.depfile {
@@ -132,6 +140,7 @@ struct BundleArgs {
     manifest: Option<String>,
     includes: Vec<PathBuf>,
     depfile: Option<PathBuf>,
+    defines: Vec<String>,
 }
 
 /// Whether this is a shader bundle's run.
@@ -164,6 +173,7 @@ fn parse_bundle(args: impl Iterator<Item = String>) -> Result<BundleArgs, String
             }
             "--include" => a.includes.push(path()?),
             "--depfile" => a.depfile = Some(path()?),
+            "--define" => a.defines.push(value.unwrap_or_default().to_owned()),
             // The GLES stage's, which is not written; and impellerc's own
             // help says it ignores --spirv for a bundle.
             "--gles-language-version" | "--spirv" => {}
@@ -185,7 +195,8 @@ fn run_bundle(a: &BundleArgs) -> Result<(), String> {
     let (Some(sl), Some(manifest)) = (&a.sl, &a.manifest) else {
         return Err(BUNDLE_USAGE.to_owned());
     };
-    let out = fl_shader::compile_bundle(manifest, &a.includes).map_err(|e| e.0)?;
+    let defines = fl_shader::Defines::parse(&a.defines).map_err(|e| e.0)?;
+    let out = fl_shader::compile_bundle_with(manifest, &a.includes, &defines).map_err(|e| e.0)?;
     write(sl, &out.bundle)?;
     if let Some(depfile) = &a.depfile {
         let line = format!("{}: {}\n", sl.display(), out.included.join(" "));
@@ -195,7 +206,8 @@ fn run_bundle(a: &BundleArgs) -> Result<(), String> {
 }
 
 const BUNDLE_USAGE: &str = "usage: fl-shader --sl=<out.shaderbundle> --shader-bundle=<JSON> \
-[--include=<dir>]... [--depfile=<out.d>] [--gles-language-version=<n>]";
+[--include=<dir>]... [--depfile=<out.d>] [--define=<name>[ <value>]]... \
+[--gles-language-version=<n>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -254,6 +266,34 @@ mod tests {
         .unwrap();
         assert_eq!(a.includes.len(), 2);
         assert_eq!(a.depfile.as_deref(), Some(Path::new("out/a.d")));
+    }
+
+    #[test]
+    fn define_is_taken_by_both_kinds_of_run() {
+        let a = parse(
+            [
+                "--runtime-stage-vulkan",
+                "--iplr",
+                "--sl=a",
+                "--spirv=b",
+                "--input=c",
+                "--input-type=frag",
+                "--define=A",
+                "--define=B 2",
+            ]
+            .map(str::to_owned)
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(a.defines, ["A", "B 2"]);
+        let b = parse_bundle(
+            ["--sl=a", "--shader-bundle={}", "--define=C=1", "--define"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        // Read as given; `Defines::parse` refuses both.
+        assert_eq!(b.defines, ["C=1", ""]);
     }
 
     #[test]

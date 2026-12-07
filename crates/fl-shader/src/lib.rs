@@ -30,6 +30,7 @@
 //! shaders, under the MIT license in `LICENSES/LICENSE-flutter_scene`.
 
 pub mod bundle;
+mod define;
 mod diagnostic;
 mod fb;
 mod include;
@@ -39,6 +40,8 @@ mod rewrite;
 mod spirv;
 
 use std::path::{Path, PathBuf};
+
+pub use define::Defines;
 
 /// Why a shader did not compile, as a message for the person who wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +105,16 @@ pub(crate) fn entry_point_name_for(input: &Path, stage: &str) -> String {
 /// Compiles the fragment shader at `input`, resolving `#include` against
 /// the working directory and then `includes`, as impellerc does.
 pub fn compile(input: &Path, includes: &[PathBuf]) -> Result<Compiled, Error> {
-    let (src, rw, mut module) = front(input, includes, rewrite::Mode::Program)?;
+    compile_with(input, includes, &Defines::default())
+}
+
+/// [`compile`], with the macros `defines` gives (`--define`).
+pub fn compile_with(
+    input: &Path,
+    includes: &[PathBuf],
+    defines: &Defines,
+) -> Result<Compiled, Error> {
+    let (src, rw, mut module) = front(input, includes, rewrite::Mode::Program, defines)?;
 
     let size = reflect::block_size(&module);
     if size > MAX_UNIFORM_BUFFER_SIZE {
@@ -161,6 +173,16 @@ pub struct CompiledBundle {
 /// Files and `#include` are resolved as [`compile`] resolves them. A
 /// compute shader is left out: fl-engine reads no compute stage.
 pub fn compile_bundle(manifest: &str, includes: &[PathBuf]) -> Result<CompiledBundle, Error> {
+    compile_bundle_with(manifest, includes, &Defines::default())
+}
+
+/// [`compile_bundle`], with the macros `defines` gives (`--define`) in
+/// every shader.
+pub fn compile_bundle_with(
+    manifest: &str,
+    includes: &[PathBuf],
+    defines: &Defines,
+) -> Result<CompiledBundle, Error> {
     let entries = bundle::manifest(manifest)?;
     let mut stages = Vec::new();
     let mut included = Vec::new();
@@ -171,7 +193,8 @@ pub fn compile_bundle(manifest: &str, includes: &[PathBuf]) -> Result<CompiledBu
             bundle::Kind::Compute => continue,
         };
         let input = Path::new(&entry.file);
-        let (src, rw, mut module) = front(input, includes, rewrite::Mode::Bundle { vertex })?;
+        let (src, rw, mut module) =
+            front(input, includes, rewrite::Mode::Bundle { vertex }, defines)?;
         let stage = if vertex {
             naga::ShaderStage::Vertex
         } else {
@@ -199,6 +222,7 @@ fn front(
     input: &Path,
     includes: &[PathBuf],
     mode: rewrite::Mode,
+    defines: &Defines,
 ) -> Result<(include::Resolved, rewrite::Rewritten, naga::Module), Error> {
     // impellerc reports each mistake in the GLSL under one header, as
     // glslang counts them; what it refuses after, under another.
@@ -211,7 +235,7 @@ fn front(
             framed(e)
         }
     })?;
-    let rw = rewrite::rewrite_as(&src, mode).map_err(framed)?;
+    let rw = rewrite::rewrite_as(&src, mode, defines).map_err(framed)?;
 
     let stage = match mode {
         rewrite::Mode::Bundle { vertex: true } => naga::ShaderStage::Vertex,
