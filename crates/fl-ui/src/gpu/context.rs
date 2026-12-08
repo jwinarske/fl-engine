@@ -4,7 +4,8 @@
 #![allow(non_snake_case)]
 
 use std::ffi::{c_int, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
@@ -81,6 +82,9 @@ pub struct GpuDevice {
     /// Whether the color attachments of one pass may each blend their own
     /// way (`independentBlend`); where not, they all blend alike.
     pub independent_blend: bool,
+    /// What the device does with a stencil write mask, measured on the
+    /// raster thread after the device is described (#193).
+    pub stencil_masks: StencilMasks,
     /// The most states and kinds of pass one pipeline may be drawn with:
     /// the device keeps a pipeline of its own for each.
     pub max_pipeline_states: u32,
@@ -145,6 +149,97 @@ impl GpuDevice {
             return false;
         }
         (!shader_read || uses.sampled) && (!render_target || uses.render_target)
+    }
+}
+
+/// What a device does with a stencil write mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Masks {
+    /// Whether a mask keeps bits from being written. Where not, a draw that
+    /// writes stencil through a mask of fewer than all eight bits is
+    /// refused: the device would write them all.
+    pub held_back: bool,
+    /// Whether each face's mask is its own. Where not, a draw whose back
+    /// face writes stencil through a mask other than the front's is
+    /// refused: the device would use the front's for both.
+    pub per_face: bool,
+}
+
+/// How long a draw that needs [`Masks`] waits for them to be measured
+/// before it goes by what the device's name says: 5 s, once.
+const MEASURE_WAIT: Duration = Duration::from_secs(5);
+
+/// [`Masks`] as the device's name says they are, until the raster thread
+/// has measured them ([`StencilMasks::measured`]), where it is asked to.
+/// It measures them after it has described the device, while the
+/// application starts: a submission for each depth and stencil format,
+/// waited for, which takes 76 ms on a Raspberry Pi 5.
+///
+/// Read only by a draw that writes stencil through a mask, which waits for
+/// the measurement if it has not been made.
+#[derive(Clone)]
+pub struct StencilMasks(Arc<(Mutex<(Masks, bool)>, Condvar)>);
+
+impl StencilMasks {
+    /// What the device's name says, to be measured.
+    pub fn named(masks: Masks) -> StencilMasks {
+        StencilMasks(Arc::new((Mutex::new((masks, false)), Condvar::new())))
+    }
+
+    /// Known already, with nothing to wait for.
+    pub fn known(masks: Masks) -> StencilMasks {
+        StencilMasks(Arc::new((Mutex::new((masks, true)), Condvar::new())))
+    }
+
+    /// What was measured: from the raster thread, once.
+    pub fn measured(&self, masks: Masks) {
+        let (cell, ready) = &*self.0;
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) = (masks, true);
+        ready.notify_all();
+    }
+
+    /// Whether the answer is settled: measured, known without measuring,
+    /// or given up waiting for.
+    pub fn is_measured(&self) -> bool {
+        self.now().1
+    }
+
+    /// The answer, once measured. If that takes longer than 5 s, what the
+    /// name says, without waiting again until a measurement arrives: a
+    /// raster thread that never measures keeps one draw waiting, not every
+    /// one.
+    pub fn wait(&self) -> Masks {
+        self.wait_at_most(MEASURE_WAIT)
+    }
+
+    fn wait_at_most(&self, longest: Duration) -> Masks {
+        let (cell, ready) = &*self.0;
+        let held = cell.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut held, _) = ready
+            .wait_timeout_while(held, longest, |(_, known)| !*known)
+            .unwrap_or_else(|e| e.into_inner());
+        held.1 = true;
+        held.0
+    }
+
+    fn now(&self) -> (Masks, bool) {
+        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl std::fmt::Debug for StencilMasks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (masks, known) = self.now();
+        f.debug_struct("StencilMasks")
+            .field("masks", &masks)
+            .field("measured", &known)
+            .finish()
+    }
+}
+
+impl PartialEq for StencilMasks {
+    fn eq(&self, other: &StencilMasks) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.now() == other.now()
     }
 }
 
@@ -360,11 +455,50 @@ mod tests {
             max_color_attachments: 4,
             pipeline_robustness: true,
             independent_blend: true,
+            stencil_masks: StencilMasks::known(Masks {
+                held_back: true,
+                per_face: true,
+            }),
             max_pipeline_states: 1024,
             max_viewport: [4096, 4096],
             viewport_bounds: [-8192.0, 8191.0],
             max_uniform_range: 16384,
         }
+    }
+
+    /// A draw that needs the masks waits for the raster thread to measure
+    /// them, and is answered with what it measured (#193).
+    #[test]
+    fn stencil_masks_are_waited_for_until_measured() {
+        let named = Masks {
+            held_back: true,
+            per_face: true,
+        };
+        let found = Masks {
+            held_back: false,
+            per_face: true,
+        };
+        let masks = StencilMasks::named(named);
+        assert!(!masks.is_measured());
+        let raster = masks.clone();
+        let measuring = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            raster.measured(found);
+        });
+        assert_eq!(masks.wait(), found);
+        assert!(masks.is_measured());
+        measuring.join().unwrap();
+        // Never measured: one wait, and then the name's answer at once,
+        // until a measurement arrives.
+        let never = StencilMasks::named(named);
+        assert_eq!(never.wait_at_most(Duration::from_millis(20)), named);
+        assert!(never.is_measured());
+        assert_eq!(never.wait_at_most(Duration::from_secs(60)), named);
+        never.measured(found);
+        assert_eq!(never.wait(), found);
+        // Known from the start: nothing waited for.
+        assert!(StencilMasks::known(named).is_measured());
+        assert_eq!(StencilMasks::known(named).wait(), named);
     }
 
     /// Impeller's choices, in its order, and `unknown` where the device has

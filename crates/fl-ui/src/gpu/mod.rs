@@ -48,7 +48,9 @@ mod texture;
 
 pub use command_buffer::submitted;
 pub(crate) use command_buffer::{awaited as awaited_submissions, end_generation};
-pub use context::{FormatUses, GpuDevice, COMPRESSION_FAMILIES, PIXEL_FORMATS};
+pub use context::{
+    FormatUses, GpuDevice, Masks, StencilMasks, COMPRESSION_FAMILIES, PIXEL_FORMATS,
+};
 pub use copy::{GpuCopy, Region};
 pub use pass::unsubmitted_draws;
 pub use pass::{

@@ -178,6 +178,13 @@ Dart error if it is past a vertex buffer, or if the index data was never
 written or is filled by a copy from a texture. `FL_GPU_CHECK_INDICES=1` asks for
 the same check on a device that bounds the reads itself.
 
+A draw that writes stencil through a write mask the device does not honor is
+refused with a Dart error. Which devices do not is known by name, and
+emblema measures a format at the first such draw into it, inside a frame.
+`FL_GPU_MEASURE_STENCIL=1` measures each depth and stencil format while the
+application starts instead: 76 ms on a Raspberry Pi 5, 125 ms on an i.MX 8M
+Plus.
+
 Notes:
 
 * A snapshot from another SDK is refused, with both versions named

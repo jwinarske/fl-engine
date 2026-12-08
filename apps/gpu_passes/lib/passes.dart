@@ -275,6 +275,30 @@ Future<List<String>> record(ByteData bundle) async {
   lines.add('depth at level 1: ${atLevel(1)}');
   lines.add('depth at level 2 of 2: ${atLevel(2)}');
 
+  // Stencil written through a write mask of four bits on both faces, and
+  // through a back face's mask that is not the front's (#193). Both are
+  // drawn on lavapipe, as by the stock engine; a device that does not
+  // honor the mask refuses them.
+  String stencil(int front, int back) => said(() {
+    final gpu.RenderPass pass = commands.createRenderPass(
+      gpu.RenderTarget.singleColor(
+        gpu.ColorAttachment(texture: second),
+        depthStencilAttachment: gpu.DepthStencilAttachment(texture: levels, mipLevel: 1, depthClearValue: 1),
+      ),
+    );
+    pass.bindPipeline(context.createRenderPipeline(vertex, unlit));
+    pass.bindVertexBuffer(whole(all));
+    pass.bindUniform(frame, whole(white));
+    gpu.StencilConfig writing(int mask) =>
+        gpu.StencilConfig(depthStencilPassOperation: gpu.StencilOperation.incrementClamp, writeMask: mask);
+    pass.setStencilConfig(writing(front), targetFace: gpu.StencilFace.front);
+    pass.setStencilConfig(writing(back), targetFace: gpu.StencilFace.back);
+    pass.draw(6);
+    return null;
+  });
+  lines.add('stencil through a mask: ${stencil(0x0f, 0x0f)}');
+  lines.add('a back face with its own mask: ${stencil(0xff, 0x0f)}');
+
   // Copies, in their place among the passes: bytes into a texture, part
   // of what the first pass drew into that texture, and the texture into a
   // buffer.

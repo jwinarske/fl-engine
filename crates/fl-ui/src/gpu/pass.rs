@@ -151,6 +151,20 @@ impl Default for StencilFace {
     }
 }
 
+impl StencilFace {
+    /// Whether any outcome of the test changes the stencil value:
+    /// `StencilOperation.keep` is index 0.
+    fn writes(&self) -> bool {
+        [
+            self.stencil_failure,
+            self.depth_failure,
+            self.depth_stencil_pass,
+        ]
+        .iter()
+        .any(|op| *op != 0)
+    }
+}
+
 /// What a draw is made with besides its pipeline. Every index is one of
 /// its enum's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +179,36 @@ pub struct DrawState {
     pub depth_compare: u32,
     pub stencil_front: StencilFace,
     pub stencil_back: StencilFace,
+}
+
+impl DrawState {
+    /// Why a device with `device`'s stencil write masks would draw this
+    /// wrong, if it would. Of a mask's bits only the low eight are a
+    /// stencil value's, as emblema reads them.
+    ///
+    /// Only a draw that writes through a mask asks the device, and may wait
+    /// for its masks to be measured.
+    fn stencil_mask_refusal(&self, device: &GpuDevice) -> Option<&'static str> {
+        let (front, back) = (&self.stencil_front, &self.stencil_back);
+        let held_back = |f: &StencilFace| f.writes() && f.write_mask & 0xff != 0xff;
+        let through_a_mask = held_back(front) || held_back(back);
+        let back_own = back.writes() && back.write_mask & 0xff != front.write_mask & 0xff;
+        if !through_a_mask && !back_own {
+            return None;
+        }
+        let masks = device.stencil_masks.wait();
+        if !masks.held_back && through_a_mask {
+            return Some(
+                "a mask that holds bits back; this device writes every bit whatever the mask",
+            );
+        }
+        if !masks.per_face && back_own {
+            return Some(
+                "a back face mask other than the front's; this device uses the front's for both",
+            );
+        }
+        None
+    }
 }
 
 impl Default for DrawState {
@@ -1274,6 +1318,16 @@ impl Recording {
         let alike = self.state.blend.windows(2).all(|pair| pair[0] == pair[1]);
         if !alike && !device.independent_blend {
             return false;
+        }
+        // Stencil written through a mask the device does not honor: every
+        // bit written whatever the mask, or both faces through the front's
+        // (#193). Refused here, as emblema would refuse the command buffer
+        // at the submit.
+        if self.depth.is_some() {
+            if let Some(why) = self.state.stencil_mask_refusal(device) {
+                eprintln!("fl-ui: Flutter GPU: a draw writes stencil through {why}");
+                return false;
+            }
         }
 
         let mut kept: Vec<(u64, Arc<dyn Any + Send + Sync>)> = Vec::new();
@@ -2610,6 +2664,7 @@ mod tests {
     use super::*;
     use crate::gpu::pipeline::tests::spec;
     use crate::gpu::texture::{Kind as TextureKind, TextureSpec};
+    use crate::gpu::{Masks, StencilMasks};
 
     const T: u64 = crate::gpu::TEST_IDS;
     const RGBA: u32 = 4;
@@ -4246,6 +4301,92 @@ mod tests {
         // And another pipeline counts its own.
         deep.pipeline = Some(Pipeline::of_spec(spec()));
         assert!(draw(&mut deep));
+    }
+
+    /// A draw that writes stencil through a mask the device does not honor
+    /// is refused at the call: one holding bits back where every bit is
+    /// written, and a back face's own where the front's is used for both
+    /// (#193). A mask that writes nothing, or has no stencil to write, is
+    /// drawn.
+    #[test]
+    fn a_stencil_mask_the_device_does_not_honor_is_refused() {
+        let ready_deep = || {
+            let flat = ready();
+            let mut deep = Recording::default();
+            deep.set_color(&device(), 0, 2, 1, [0.0; 4], &color(1), None, 0, 0)
+                .unwrap();
+            deep.set_depth_stencil(&device(), 2, 1, 1.0, 2, 1, 0, &depth(3), 0, 0)
+                .unwrap();
+            deep.begin(Commands::with_room_for(MAX_DRAWS)).unwrap();
+            deep.pipeline = flat.pipeline.clone();
+            deep.vertex = flat.vertex.clone();
+            deep.uniforms = flat.uniforms.clone();
+            deep.textures = flat.textures.clone();
+            deep
+        };
+        let with = |held_back, per_face| GpuDevice {
+            stencil_masks: StencilMasks::known(Masks {
+                held_back,
+                per_face,
+            }),
+            ..device()
+        };
+        let every_bit = with(false, true);
+        let front_for_both = with(true, false);
+        // Written on a pass: `StencilOperation.setToReferenceValue` is 2.
+        let mut pass = ready_deep();
+        pass.state().stencil_front.depth_stencil_pass = 2;
+        pass.state().stencil_back.depth_stencil_pass = 2;
+        assert!(pass.draw(&every_bit, 3, 1, false), "every bit, as it asks");
+        assert!(pass.draw(&front_for_both, 3, 1, false), "the same mask");
+        // Bits above the eighth are no stencil value's.
+        pass.state().stencil_front.write_mask = 0x1ff;
+        pass.state().stencil_back.write_mask = 0x0ff;
+        assert!(pass.draw(&every_bit, 3, 1, false), "eight bits each");
+        assert!(pass.draw(&front_for_both, 3, 1, false), "eight bits each");
+
+        pass.state().stencil_front.write_mask = 0x0f;
+        pass.state().stencil_back.write_mask = 0x0f;
+        let before = pass.draws.len();
+        assert!(!pass.draw(&every_bit, 3, 1, false), "bits held back");
+        assert_eq!(pass.draws.len(), before, "nothing recorded");
+        assert!(pass.draw(&front_for_both, 3, 1, false), "the front's mask");
+        assert!(pass.draw(&device(), 3, 1, false));
+
+        pass.state().stencil_back.write_mask = 0xf0;
+        assert!(!pass.draw(&front_for_both, 3, 1, false), "the back's own");
+        assert!(pass.draw(&device(), 3, 1, false));
+        // A back face that keeps the value writes nothing.
+        pass.state().stencil_back.depth_stencil_pass = 0;
+        assert!(pass.draw(&front_for_both, 3, 1, false), "nothing written");
+        pass.state().stencil_front.depth_stencil_pass = 0;
+        assert!(pass.draw(&every_bit, 3, 1, false), "nothing written");
+        // The back face alone writes, through a mask that holds bits back
+        // and is not the front's.
+        pass.state().stencil_back.depth_stencil_pass = 2;
+        assert!(
+            !pass.draw(&every_bit, 3, 1, false),
+            "the back's bits held back"
+        );
+        assert!(!pass.draw(&front_for_both, 3, 1, false), "the back's own");
+        pass.state().stencil_back.write_mask = 0x0f;
+        assert!(pass.draw(&front_for_both, 3, 1, false), "the front's mask");
+        assert!(
+            !pass.draw(&every_bit, 3, 1, false),
+            "the back's bits held back"
+        );
+        // Every bit, through a back mask that is not the front's.
+        pass.state().stencil_back.write_mask = 0xff;
+        assert!(pass.draw(&every_bit, 3, 1, false), "every bit");
+        assert!(!pass.draw(&front_for_both, 3, 1, false), "the back's own");
+
+        // Without a stencil attachment there is nothing to write.
+        let mut flat = ready();
+        flat.state().stencil_front.depth_stencil_pass = 2;
+        flat.state().stencil_front.write_mask = 0x0f;
+        flat.state().stencil_back.write_mask = 0xf0;
+        assert!(flat.draw(&every_bit, 3, 1, false));
+        assert!(flat.draw(&front_for_both, 3, 1, false));
     }
 
     /// A draw refused for want of room in its command buffer leaves its

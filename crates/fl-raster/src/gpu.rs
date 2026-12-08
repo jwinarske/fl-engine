@@ -13,9 +13,9 @@ use emblema::vulkan::gpu::{
 use emblema::vulkan::VulkanContext;
 use emblema::Context;
 use fl_ui::gpu::{
-    Command, FormatUses, GpuCopy, GpuDevice, PipelineSpec, Region, Scalar, Step, TextureKind,
-    TextureSpec, TextureStorage, COMPRESSION_FAMILIES, PIXEL_FORMATS, ZERO_CUBE, ZERO_TEXTURE,
-    ZERO_UNIFORMS, ZERO_UNIFORM_BYTES,
+    Command, FormatUses, GpuCopy, GpuDevice, Masks, PipelineSpec, Region, Scalar, StencilMasks,
+    Step, TextureKind, TextureSpec, TextureStorage, COMPRESSION_FAMILIES, PIXEL_FORMATS, ZERO_CUBE,
+    ZERO_TEXTURE, ZERO_UNIFORMS, ZERO_UNIFORM_BYTES,
 };
 
 /// The name of the entry point in a module `impellerc` makes, whatever the
@@ -98,9 +98,23 @@ fn checks_indices() -> bool {
     })
 }
 
-/// Whether `FL_GPU_CHECK_INDICES` with this value asks for the check.
+/// Whether `FL_GPU_CHECK_INDICES` with this value asks for the check, and
+/// `FL_GPU_MEASURE_STENCIL` for the measurement.
 fn asks_for_the_check(value: Option<&str>) -> bool {
     !matches!(value.map(str::trim), None | Some("" | "0"))
+}
+
+/// `FL_GPU_MEASURE_STENCIL` as read once: set to anything but nothing or
+/// `0`, the raster thread measures what the device does with a stencil
+/// write mask once it has described the device ([`measure_stencil_masks`]).
+/// Unset, the device's name answers, and emblema measures a format at the
+/// first draw that writes stencil through a mask into it, inside a frame.
+pub(crate) fn measures_stencil_masks() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let value = std::env::var("FL_GPU_MEASURE_STENCIL").ok();
+        asks_for_the_check(value.as_deref())
+    })
 }
 
 /// A budget as `FL_GPU_BUFFER_MIB` names it, in bytes: `None` where it is
@@ -132,8 +146,9 @@ const FAMILIES: [std::ops::RangeInclusive<usize>; COMPRESSION_FAMILIES] =
 /// What `ctx`'s device can do for Flutter GPU, asked of it once: the UI
 /// thread answers an application's questions from this without the device.
 /// `None` for a context that is not Vulkan's, which Flutter GPU is not
-/// drawn with.
-pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
+/// drawn with. With `measure`, its stencil write masks are to be measured
+/// ([`measure_stencil_masks`]), and a draw that needs them waits for that.
+pub(crate) fn describe(ctx: &Context, measure: bool) -> Option<GpuDevice> {
     #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
     let vulkan = match ctx {
         Context::Vulkan(vulkan) => vulkan,
@@ -187,11 +202,43 @@ pub(crate) fn describe(ctx: &Context) -> Option<GpuDevice> {
         // UI thread checks each indexed draw's largest index (#132).
         pipeline_robustness: caps.gpu.pipeline_robustness && !checks_indices(),
         independent_blend: limits.independent_blend,
+        // What the device's name says, until `measure_stencil_masks`.
+        stencil_masks: if measure {
+            StencilMasks::named(masks(&limits))
+        } else {
+            StencilMasks::known(masks(&limits))
+        },
         max_pipeline_states: limits.max_pipelines_per_program,
         max_viewport: limits.max_viewport_dimensions,
         viewport_bounds: limits.viewport_bounds_range,
         max_uniform_range: limits.max_uniform_buffer_range,
     })
+}
+
+/// What `limits` say of stencil write masks.
+fn masks(limits: &device::Limits) -> Masks {
+    Masks {
+        held_back: limits.stencil_write_mask,
+        per_face: limits.stencil_write_mask_per_face,
+    }
+}
+
+/// Measures what `ctx`'s device does with a stencil write mask, and says so
+/// to `masks`, which [`describe`] gave the device's name's answer (#193).
+/// Left to the first draw that needs it, the wait would land inside a
+/// frame. Where it fails, the answer is the formats measured before the
+/// failure with the name's, and the first draw into a format not measured
+/// measures it.
+pub(crate) fn measure_stencil_masks(ctx: &mut Context, masks: &StencilMasks) {
+    #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
+    let vulkan = match ctx {
+        Context::Vulkan(vulkan) => vulkan,
+        _ => return,
+    };
+    if let Err(e) = vulkan.gpu_measure_stencil_write_masks() {
+        eprintln!("fl-raster: Flutter GPU: stencil write masks not measured: {e}");
+    }
+    masks.measured(self::masks(&vulkan.gpu_limits()));
 }
 
 /// A pipeline on the device: the program, and the two shaders it is made
