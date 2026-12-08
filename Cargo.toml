@@ -115,9 +115,13 @@ naga = { version = "23", default-features = false }
 # (#160); and texture arrays (emblema #379, `TextureType::Texture2DArray`),
 # which `texture2DArray` makes (#121). It also keeps a Vivante GPU's
 # uniform-block arrays whole and its GBM device for the process.
-emblema = { version = "0.7.1", default-features = false }
-emblema-hal = { version = "0.7.1" }
-emblema-present-drm = { version = "0.7.1" }
+# 0.8 for its stencil write-mask probe (emblema #363, #414), which
+# `FL_GPU_MEASURE_STENCIL=1` runs at device setup (#193). 0.8 moves
+# emblema-hal's dma-buf and sync_file API behind features, which the
+# facade turns on for Linux, where fl-engine uses it.
+emblema = { version = "0.8.0", default-features = false }
+emblema-hal = { version = "0.8.0" }
+emblema-present-drm = { version = "0.8.0" }
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }
@@ -144,18 +148,3 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
-
-# emblema main, for its stencil write-mask probe (emblema #363, #414), which
-# fl-engine runs at device setup (#193). Remove once emblema releases past
-# 0.7.1.
-[patch.crates-io]
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
-emblema-core = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
-emblema-geometry = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
-emblema-hal-vulkan = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
-emblema-present = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
-emblema-renderer = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
-emblema-shaders = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
-emblema-text = { git = "https://github.com/jwinarske/emblema", rev = "1cf4bb0" }
