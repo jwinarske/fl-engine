@@ -119,9 +119,12 @@ naga = { version = "23", default-features = false }
 # `FL_GPU_MEASURE_STENCIL=1` runs at device setup (#193). 0.8 moves
 # emblema-hal's dma-buf and sync_file API behind features, which the
 # facade turns on for Linux, where fl-engine uses it.
-emblema = { version = "0.8.0", default-features = false }
-emblema-hal = { version = "0.8.0" }
-emblema-present-drm = { version = "0.8.0" }
+# 0.8.1 for two fixes on an i.MX 8M Plus's GC7000UL under Vivante's Vulkan
+# (emblema #433, #432): images sampled at their center, and a path clip
+# after an unclipped draw admitting nothing.
+emblema = { version = "0.8.1", default-features = false }
+emblema-hal = { version = "0.8.1" }
+emblema-present-drm = { version = "0.8.1" }
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }
