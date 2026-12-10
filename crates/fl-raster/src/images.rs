@@ -709,8 +709,11 @@ fn import_dma_buf(
     ))
 }
 
-// The one test here imports dma-bufs a Vulkan producer exported.
-#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+// The one test here imports dma-bufs a Vulkan producer exported. The two
+// conditions are separate attributes: clippy takes a module for tests, and
+// allows them `unwrap`, only by a `#[cfg(test)]` of its own.
+#[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
