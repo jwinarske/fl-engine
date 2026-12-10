@@ -44,7 +44,8 @@ dictionary = ["fl-ui/dictionary"]
 # display `--kms` draws to, with the seat's devices and the cursor. It links
 # the system's libxkbcommon, libseat, libinput and libudev, which a host or
 # a cross sysroot may lack, so it is asked for; the board kit's fl-dart-kms
-# is built with it.
+# is built with it. Linux only: elsewhere emblema refuses the dma-buf its
+# `drm` feature turns on, before anything here compiles.
 kms = ["dep:fl-platform-kms", "fl-raster/scanout"]
 
 [dependencies]

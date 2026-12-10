@@ -12,6 +12,14 @@
 //! beside it, libseat, through drmkit-session, and libinput and libudev,
 //! through drmkit-input.
 //! Nothing above `fl-input` names this crate (D8).
+//!
+//! Linux only: KMS, libseat, libinput and libudev are Linux's. Elsewhere the
+//! crate is empty and its dependencies are not built, so the workspace still
+//! checks there. `fl-dart`'s `kms` feature, the one way into it, cannot be
+//! built off Linux anyway: it turns on emblema's `drm`, which emblema
+//! refuses there.
+
+#![cfg(target_os = "linux")]
 
 mod capture;
 mod compose;
