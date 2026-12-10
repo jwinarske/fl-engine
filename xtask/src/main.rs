@@ -126,7 +126,7 @@ fn run_bindgen(
         // they land in the tree.
         let text = std::fs::read_to_string(out)
             .map_err(|e| format!("rereading {}: {e}", out.display()))?;
-        let lf = text.replace("\r\n", "\n");
+        let lf = text.replace("\r\n", "\n").replace('\r', "\n");
         if lf != text {
             std::fs::write(out, lf)
                 .map_err(|e| format!("rewriting {} with LF endings: {e}", out.display()))?;

@@ -42,10 +42,17 @@ compile_error!(
      `cargo xtask bindgen` first"
 );
 
+// The two selectors spell the same predicates as the guard above, rather than
+// a looser `target_env = "msvc"`, so the file chosen can never drift from the
+// targets the guard admits.
 mod api {
-    #[cfg(not(target_env = "msvc"))]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     include!("bindings/dart_api.rs");
-    #[cfg(target_env = "msvc")]
+    #[cfg(all(
+        target_os = "windows",
+        target_env = "msvc",
+        target_pointer_width = "64"
+    ))]
     include!("bindings/dart_api_msvc.rs");
 }
 pub use api::*;
@@ -53,9 +60,13 @@ pub use api::*;
 #[cfg(feature = "tools")]
 mod tools {
     use super::api::*;
-    #[cfg(not(target_env = "msvc"))]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     include!("bindings/dart_tools_api.rs");
-    #[cfg(target_env = "msvc")]
+    #[cfg(all(
+        target_os = "windows",
+        target_env = "msvc",
+        target_pointer_width = "64"
+    ))]
     include!("bindings/dart_tools_api_msvc.rs");
 }
 #[cfg(feature = "tools")]
