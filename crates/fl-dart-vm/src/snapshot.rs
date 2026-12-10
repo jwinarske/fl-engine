@@ -104,9 +104,10 @@ pub(crate) fn mismatch_from_message(msg: &str) -> Option<DartError> {
 /// `SymbolMapping` path in `runtime/dart_snapshot.cc`).
 ///
 /// Since Dart 3.13 a snapshot is one data section and one text section,
-/// `_kDartSnapshotData` and `_kDartSnapshotText`; the separate VM and isolate
-/// snapshots older embedders loaded four symbols for are gone, as is any
-/// snapshot argument to `Dart_Initialize`. Flutter's `libapp.so` and the ELF
+/// `kDartSnapshotData` and `kDartSnapshotText` (`dlsym` takes them with a
+/// leading underscore on ELF); the separate VM and isolate snapshots older
+/// embedders loaded four symbols for are gone, as is any snapshot argument to
+/// `Dart_Initialize`. Flutter's `libapp.so` and the ELF
 /// `dart compile aot-snapshot` writes have this same shape and both load this
 /// way, as does the Mach-O dylib it writes for macOS (`--target-os macos`,
 /// its default there), which dyld opens; on macOS an ELF snapshot does not
@@ -177,11 +178,8 @@ impl AotSnapshot {
                 Err(e)
             }
         };
-        // The names `dlsym` takes, from the header: `_kDartSnapshotData` on
-        // ELF, `kDartSnapshotData` on Darwin, whose `dlsym` adds the
-        // underscore Mach-O symbols carry.
-        let data = lookup(c_symbol(sys::kSnapshotDataCSymbol)?)?;
-        let text = lookup(c_symbol(sys::kSnapshotTextCSymbol)?)?;
+        let data = lookup(SNAPSHOT_DATA)?;
+        let text = lookup(SNAPSHOT_TEXT)?;
         let snap = AotSnapshot { handle, data, text };
         // SAFETY: data points at a mapped snapshot section, which starts with
         // at least a full header (magic, length, kind, hash) when it is one;
@@ -227,12 +225,25 @@ fn symbol(handle: *mut c_void, name: &CStr) -> Result<*const u8, DartError> {
     }
 }
 
-/// One of the header's `kSnapshot*CSymbol` names, which bindgen carries as
-/// NUL-terminated bytes, as the `CStr` `dlsym` takes.
+/// The names `dlsym` takes, from the header: `_kDartSnapshotData` on ELF,
+/// `kDartSnapshotData` on Darwin, whose `dlsym` adds the underscore Mach-O
+/// symbols carry. Checked at compile time, so `open` has no error path between
+/// `dlopen` and the lookups that close the handle on failure.
 #[cfg(feature = "aot")]
-fn c_symbol(name: &'static [u8]) -> Result<&'static CStr, DartError> {
-    CStr::from_bytes_with_nul(name)
-        .map_err(|e| DartError::Api(format!("snapshot symbol name {name:?}: {e}")))
+const SNAPSHOT_DATA: &CStr = c_symbol(sys::kSnapshotDataCSymbol);
+#[cfg(feature = "aot")]
+const SNAPSHOT_TEXT: &CStr = c_symbol(sys::kSnapshotTextCSymbol);
+
+/// One of the header's `kSnapshot*CSymbol` names, which bindgen carries as
+/// NUL-terminated bytes, as the `CStr` `dlsym` takes. Called only to
+/// initialize the consts above, so a bad binding fails the build, not a run.
+#[cfg(feature = "aot")]
+#[allow(clippy::panic)]
+const fn c_symbol(name: &'static [u8]) -> &'static CStr {
+    match CStr::from_bytes_with_nul(name) {
+        Ok(c) => c,
+        Err(_) => panic!("a kSnapshot*CSymbol binding is not one NUL-terminated name"),
+    }
 }
 
 #[cfg(feature = "aot")]
