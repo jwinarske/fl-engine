@@ -174,8 +174,11 @@ impl AotSnapshot {
                 Err(e)
             }
         };
-        let data = lookup(c"_kDartSnapshotData")?;
-        let text = lookup(c"_kDartSnapshotText")?;
+        // The names `dlsym` takes, from the header: `_kDartSnapshotData` on
+        // ELF, `kDartSnapshotData` on Darwin, whose `dlsym` adds the
+        // underscore Mach-O symbols carry.
+        let data = lookup(c_symbol(sys::kSnapshotDataCSymbol)?)?;
+        let text = lookup(c_symbol(sys::kSnapshotTextCSymbol)?)?;
         let snap = AotSnapshot { handle, data, text };
         // SAFETY: data points at a mapped snapshot section, which starts with
         // at least a full header (magic, length, kind, hash) when it is one;
@@ -221,6 +224,14 @@ fn symbol(handle: *mut c_void, name: &CStr) -> Result<*const u8, DartError> {
     }
 }
 
+/// One of the header's `kSnapshot*CSymbol` names, which bindgen carries as
+/// NUL-terminated bytes, as the `CStr` `dlsym` takes.
+#[cfg(feature = "aot")]
+fn c_symbol(name: &'static [u8]) -> Result<&'static CStr, DartError> {
+    CStr::from_bytes_with_nul(name)
+        .map_err(|e| DartError::Api(format!("snapshot symbol name {name:?}: {e}")))
+}
+
 #[cfg(feature = "aot")]
 fn dl_error() -> String {
     // SAFETY: dlerror returns null or a thread-local C string.
@@ -229,8 +240,12 @@ fn dl_error() -> String {
 
 #[cfg(feature = "aot")]
 const RTLD_NOW: c_int = 2;
-#[cfg(feature = "aot")]
+/// glibc's and musl's value; Darwin's is 4, and there a mode naming neither
+/// `RTLD_LOCAL` nor `RTLD_GLOBAL` is global.
+#[cfg(all(feature = "aot", not(target_vendor = "apple")))]
 const RTLD_LOCAL: c_int = 0;
+#[cfg(all(feature = "aot", target_vendor = "apple"))]
+const RTLD_LOCAL: c_int = 4;
 
 #[cfg(feature = "aot")]
 #[link(name = "dl")]

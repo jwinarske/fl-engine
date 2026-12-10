@@ -42,13 +42,19 @@ fn bindgen() -> Result<(), String> {
     let out = root.join("crates/fl-dart-sys/src/bindings");
 
     // A C enum is `int` under MSVC but `unsigned int` under the Itanium/System V
-    // ABI the Linux builds use, so the two need their own bindings. bindgen reads
-    // the host target's ABI, so the host this runs on picks which flavor it
-    // writes: run it once on Linux and once on Windows to regenerate both.
-    // Any other host would write one flavor's file with a third ABI's layout, so
-    // refuse it here -- the same two-target rule fl-dart-sys's lib.rs enforces.
+    // ABI the Linux builds use, so the two need their own bindings. macOS shares
+    // Linux's ABI but not its headers' text: `dart_api.h` names the snapshot
+    // symbols for `dlsym` without their leading underscore on Darwin, whose
+    // `dlsym` adds it, so macOS has a third flavor. bindgen reads the host
+    // target's ABI and predefines, so the host this runs on picks which flavor
+    // it writes: run it once on each of Linux, macOS and Windows to regenerate
+    // all three. Any other host would write one flavor's file with another
+    // target's layout, so refuse it here -- the same three-target rule
+    // fl-dart-sys's lib.rs enforces.
     let (api_rs, tools_rs) = if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
         ("dart_api.rs", "dart_tools_api.rs")
+    } else if cfg!(all(target_os = "macos", target_pointer_width = "64")) {
+        ("dart_api_darwin.rs", "dart_tools_api_darwin.rs")
     } else if cfg!(all(
         target_os = "windows",
         target_env = "msvc",
@@ -57,8 +63,8 @@ fn bindgen() -> Result<(), String> {
         ("dart_api_msvc.rs", "dart_tools_api_msvc.rs")
     } else {
         return Err(
-            "cargo xtask bindgen must run on 64-bit Linux or 64-bit Windows MSVC: \
-                    bindgen reads the host ABI, and fl-dart-sys has bindings only for those two"
+            "cargo xtask bindgen must run on 64-bit Linux, 64-bit macOS or 64-bit Windows \
+                    MSVC: bindgen reads the host ABI, and fl-dart-sys has bindings only for those three"
                 .to_owned(),
         );
     };
