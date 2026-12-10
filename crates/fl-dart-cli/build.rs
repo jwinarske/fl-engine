@@ -27,11 +27,27 @@
 //! (`DynamicLibrary.open('libfoo.so')`); fl-dart copied into a bundle's root
 //! finds the same ones. RUNPATH, not RPATH: `LD_LIBRARY_PATH` still comes
 //! first, and the libraries fl-dart opens do not inherit it.
+//!
+//! Apple's linker takes neither GNU flag, and says so (#192). There the same
+//! three patterns are `-exported_symbol`s, spelled with the underscore Mach-O
+//! symbols carry, and they likewise export those alone and keep them from
+//! `-dead_strip`; a pattern that matches nothing is not an error. The rpath
+//! is `@executable_path/lib`, dyld's `$ORIGIN`. Checked with a debug and a
+//! fat-LTO stripped release build on macOS: the patterns' symbols resolve
+//! through `dlsym(RTLD_DEFAULT)`, and other `#[no_mangle]` functions do not.
 fn main() {
+    const EXPORTS: [&str; 3] = ["fl_dart_*", "FlutterDesktop*", "InternalFlutterGpu_*"];
+    if std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple") {
+        println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/lib");
+        for pattern in EXPORTS {
+            println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbol,_{pattern}");
+        }
+        return;
+    }
     println!("cargo:rustc-link-arg-bins=-Wl,--enable-new-dtags,-rpath,$ORIGIN/lib");
-    println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=fl_dart_*");
-    println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=FlutterDesktop*");
-    println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol=InternalFlutterGpu_*");
+    for pattern in EXPORTS {
+        println!("cargo:rustc-link-arg-bins=-Wl,--export-dynamic-symbol={pattern}");
+    }
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("riscv64") {
         println!("cargo:rustc-link-arg-bins=-Wl,--no-relax");
     }
