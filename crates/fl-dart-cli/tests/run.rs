@@ -18,7 +18,7 @@
 
 mod common;
 
-use common::{compile, fl_dart, out_dir, MODE};
+use common::{compile, fl_dart, out_dir, remove_stale, MODE};
 use std::process::Output;
 
 fn run(name: &str, extra: &[&str]) -> Output {
@@ -106,7 +106,20 @@ fn snapshot_from_another_sdk_is_named_as_a_version_mismatch() {
         "mismatch.{}",
         if cfg!(feature = "jit") { "dill" } else { "aot" }
     ));
+    remove_stale(&bad);
     std::fs::write(&bad, &bytes).unwrap();
+    // On macOS the snapshot is a code-signed Mach-O dylib, and the kernel
+    // kills a process that maps a page whose signature no longer matches:
+    // SIGKILL, with nothing said. A snapshot another SDK wrote is signed as
+    // its own, so the edited copy is signed again, ad hoc as the SDK signs.
+    if cfg!(target_os = "macos") {
+        let st = std::process::Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&bad)
+            .status()
+            .unwrap();
+        assert!(st.success(), "codesign {}", bad.display());
+    }
 
     let o = fl_dart(&[MODE.1.as_ref(), bad.as_os_str()]);
     assert_eq!(o.status.code(), Some(254), "{o:?}");

@@ -31,6 +31,16 @@ pub const DART_TARGET_ARCH: Option<&str> = if cfg!(target_arch = "aarch64") {
     None
 };
 
+/// `dart compile --target-os` for the OS under test, beside the architecture
+/// above. On macOS the SDK writes a Mach-O dylib, which dyld opens; for Linux
+/// an ELF shared object. Naming Linux on a Mac asked for ELF, which dyld
+/// refuses ("slice is not valid mach-o file").
+pub const DART_TARGET_OS: &str = if cfg!(target_os = "macos") {
+    "macos"
+} else {
+    "linux"
+};
+
 /// Compiled programs, by name and kind. Tests run in parallel and several
 /// compile the same program: without this they raced to write one output file,
 /// and a test could read it half written.
@@ -47,10 +57,14 @@ pub fn compile(name: &str, kind: &str) -> PathBuf {
         .join(format!("{name}.dart"));
     let ext = if kind == "kernel" { "dill" } else { "aot" };
     let out = out_dir().join(format!("{name}.{ext}"));
+    // A new file, not one written over: macOS keeps a signed Mach-O's
+    // signature with its file, and one rewritten in place can be killed
+    // when it is next mapped, re-signed or not.
+    remove_stale(&out);
     let mut cmd = Command::new(dart());
     cmd.args(["compile", kind]);
     if let (Some(arch), "aot-snapshot") = (DART_TARGET_ARCH, kind) {
-        cmd.args(["--target-os", "linux", "--target-arch", arch]);
+        cmd.args(["--target-os", DART_TARGET_OS, "--target-arch", arch]);
     }
     let st = cmd.arg(&src).arg("-o").arg(&out).output().unwrap();
     assert!(
@@ -206,4 +220,14 @@ fn build_app_now(name: &str) -> PathBuf {
         String::from_utf8_lossy(&st.stderr)
     );
     out.join(file)
+}
+
+/// Removes a file a test is about to write, so that the write makes a new
+/// one. A file that is not there is what is wanted.
+pub fn remove_stale(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("remove {}: {e}", path.display()),
+    }
 }
