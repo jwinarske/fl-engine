@@ -63,6 +63,11 @@ enum Texture {
     /// The buffers a dma-buf producer has handed over, the newest -- what is
     /// drawn -- last; at most [`MAX_IMPORTS`]. Not counted in
     /// [`GpuImages::bytes`]: the memory is the producer's.
+    ///
+    /// A frame holds owned fds, so this variant and its machinery stand
+    /// wherever `std::os::fd` does -- every Unix, macOS included, where the
+    /// import is refused -- and are gone off Unix.
+    #[cfg(unix)]
     Imported {
         imports: Vec<Import>,
         /// What is drawn of the newest, from its top left corner.
@@ -70,6 +75,7 @@ enum Texture {
     },
 }
 
+#[cfg(unix)]
 struct Import {
     key: fl_ui::texture::BufferKey,
     image: Image,
@@ -79,6 +85,7 @@ struct Import {
 /// The buffers of one dma-buf texture kept imported: what a producer
 /// cycles through, a swapchain's three and one spare. Past that the least
 /// recently shown goes.
+#[cfg(unix)]
 const MAX_IMPORTS: usize = 4;
 
 impl Texture {
@@ -86,6 +93,7 @@ impl Texture {
     fn shown(&self) -> Option<(&Image, Extent2D, Extent2D)> {
         match self {
             Texture::Written { image, size, .. } => Some((image, *size, *size)),
+            #[cfg(unix)]
             Texture::Imported { imports, visible } => {
                 imports.last().map(|i| (&i.image, i.size, *visible))
             }
@@ -482,6 +490,7 @@ impl GpuImages {
     /// be drawing from is destroyed, and its failure is this one's. A buffer
     /// the device will not import is the inner error: the texture keeps
     /// what it showed.
+    #[cfg(unix)]
     pub(crate) fn show_dma_buf(
         &mut self,
         ctx: &mut Context,
@@ -550,6 +559,7 @@ impl GpuImages {
                 self.bytes -= bytes;
                 ctx.destroy_image(image);
             }
+            #[cfg(unix)]
             Some(Texture::Imported { imports, .. }) => {
                 for i in imports {
                     ctx.destroy_image(i.image);
@@ -697,7 +707,9 @@ fn import_dma_buf(
 
 /// Elsewhere a dma-buf frame is refused, its planes closed as it drops: the
 /// texture keeps what it showed, as for a buffer the device will not import.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+/// macOS reaches this; off Unix the whole dma-buf path is gone, so `frame`'s
+/// type -- which holds owned fds -- is not even named there.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn import_dma_buf(
     _ctx: &mut Context,
     _frame: fl_ui::texture::DmaBufFrame,

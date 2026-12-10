@@ -29,6 +29,11 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+// A frame carries owned file descriptors, so every dma-buf item below stands
+// wherever `std::os::fd` does -- on Unix -- and is gone off it. The import
+// itself is narrower still (Linux and Android, in fl-raster): elsewhere on
+// Unix, macOS among it, a frame is taken and then refused at import.
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -46,6 +51,7 @@ pub const DMA_BUF_MAX_PLANES: usize = 4;
 
 /// How long the raster thread waits on a frame's acquire fence before it
 /// gives the frame up.
+#[cfg(unix)]
 const ACQUIRE_TIMEOUT_MS: i32 = 1000;
 
 /// The largest side a frame may have, emblema's own limit for an image.
@@ -96,6 +102,7 @@ pub struct FlutterDesktopGpuSurfaceDescriptor {
 
 /// `FlutterDesktopDmaBuf`: a dma-buf frame, premultiplied, its descriptors
 /// lent for the callback's duration.
+#[cfg(unix)]
 #[repr(C)]
 pub struct FlutterDesktopDmaBuf {
     /// `sizeof(FlutterDesktopDmaBuf)`.
@@ -149,6 +156,7 @@ pub type Completion = unsafe extern "C" fn(*mut c_void);
 #[derive(Clone, Copy)]
 enum Source {
     Pixels(PixelBufferCallback),
+    #[cfg(unix)]
     DmaBuf(GpuSurfaceCallback),
 }
 
@@ -219,6 +227,7 @@ pub enum Frame {
         rgba: Vec<u8>,
     },
     /// The producer's dma-buf, to be imported, or found among those already.
+    #[cfg(unix)]
     DmaBuf(DmaBufFrame),
     /// The callback gave nothing usable; the texture keeps its last frame.
     Refused(&'static str),
@@ -239,9 +248,13 @@ pub fn frame(id: i64, width: usize, height: usize) -> Frame {
         entry.available = false;
         (entry.source, entry.user_data)
     };
+    // Off Unix `Source` has only `Pixels`, so this match is one arm; on Unix
+    // it is two. Let it read as a match on both rather than split the dispatch.
+    #[cfg_attr(not(unix), allow(clippy::infallible_destructuring_match))]
     let callback = match source {
         Source::Pixels(callback) => callback,
         // SAFETY: the producer's callback and its user data, as registered.
+        #[cfg(unix)]
         Source::DmaBuf(callback) => {
             return unsafe { dma_buf_frame(callback, width, height, user_data) }
         }
@@ -282,6 +295,7 @@ fn copy_pixels(b: &FlutterDesktopPixelBuffer) -> Frame {
 }
 
 /// A dma-buf frame, its descriptors the engine's own.
+#[cfg(unix)]
 pub struct DmaBufFrame {
     /// The buffer's size.
     pub width: u32,
@@ -298,6 +312,7 @@ pub struct DmaBufFrame {
 }
 
 /// One plane: a duplicate of the producer's descriptor, its offset and pitch.
+#[cfg(unix)]
 pub struct DmaBufPlane {
     pub fd: OwnedFd,
     pub offset: u32,
@@ -307,6 +322,7 @@ pub struct DmaBufPlane {
 /// A dma-buf's identity, the first plane's inode, with the layout it was
 /// handed over at: a buffer handed over again at another layout is imported
 /// again.
+#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BufferKey {
     pub dev: u64,
@@ -324,6 +340,7 @@ pub struct BufferKey {
 /// # Safety
 ///
 /// `callback` is a producer's, called with its `user_data`.
+#[cfg(unix)]
 unsafe fn dma_buf_frame(
     callback: GpuSurfaceCallback,
     width: usize,
@@ -356,6 +373,7 @@ unsafe fn dma_buf_frame(
     }
 }
 
+#[cfg(unix)]
 fn take_dma_buf(
     d: &FlutterDesktopGpuSurfaceDescriptor,
     b: &FlutterDesktopDmaBuf,
@@ -425,6 +443,7 @@ fn take_dma_buf(
 
 /// Whether a `sync_file` signals within [`ACQUIRE_TIMEOUT_MS`]: it reads as
 /// ready once it has.
+#[cfg(unix)]
 fn signaled(fence: rustix::fd::BorrowedFd<'_>) -> bool {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
     let mut fds = [PollFd::new(&fence, PollFlags::IN)];
@@ -510,6 +529,7 @@ pub unsafe extern "C" fn FlutterDesktopTextureRegistrarRegisterExternalTexture(
             };
             (Source::Pixels(callback), config.user_data)
         }
+        #[cfg(unix)]
         GPU_SURFACE_TEXTURE => {
             // SAFETY: a GPU-surface texture's union member.
             let config = unsafe { info.config.gpu_surface_config };
@@ -527,6 +547,17 @@ pub unsafe extern "C" fn FlutterDesktopTextureRegistrarRegisterExternalTexture(
                 return -1;
             };
             (Source::DmaBuf(callback), config.user_data)
+        }
+        // Off Unix there are no file descriptors to take a dma-buf's planes
+        // by, so there is nowhere to draw a GPU-surface texture: refuse one at
+        // registration. (On Unix past Linux and Android it is taken here and
+        // refused at import instead, with the reason the device gives.)
+        #[cfg(not(unix))]
+        GPU_SURFACE_TEXTURE => {
+            eprintln!(
+                "fl-ui: a GPU-surface texture was registered; dma-buf textures are not drawn on this platform"
+            );
+            return -1;
         }
         _ => return -1,
     };
@@ -677,11 +708,18 @@ mod tests {
             offset_of!(FlutterDesktopGpuSurfaceDescriptor, release_callback),
             56
         );
+        // FlutterDesktopDmaBuf stands only on Unix; its layout is checked there.
+        #[cfg(unix)]
         assert_eq!(size_of::<FlutterDesktopDmaBuf>(), 80);
+        #[cfg(unix)]
         assert_eq!(offset_of!(FlutterDesktopDmaBuf, modifier), 16);
+        #[cfg(unix)]
         assert_eq!(offset_of!(FlutterDesktopDmaBuf, fds), 24);
+        #[cfg(unix)]
         assert_eq!(offset_of!(FlutterDesktopDmaBuf, offsets), 40);
+        #[cfg(unix)]
         assert_eq!(offset_of!(FlutterDesktopDmaBuf, pitches), 56);
+        #[cfg(unix)]
         assert_eq!(offset_of!(FlutterDesktopDmaBuf, acquire_fence), 72);
     }
 
