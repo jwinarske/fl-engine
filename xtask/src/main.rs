@@ -41,6 +41,28 @@ fn bindgen() -> Result<(), String> {
         .join("include");
     let out = root.join("crates/fl-dart-sys/src/bindings");
 
+    // A C enum is `int` under MSVC but `unsigned int` under the Itanium/System V
+    // ABI the Linux builds use, so the two need their own bindings. bindgen reads
+    // the host target's ABI, so the host this runs on picks which flavor it
+    // writes: run it once on Linux and once on Windows to regenerate both.
+    // Any other host would write one flavor's file with a third ABI's layout, so
+    // refuse it here -- the same two-target rule fl-dart-sys's lib.rs enforces.
+    let (api_rs, tools_rs) = if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+        ("dart_api.rs", "dart_tools_api.rs")
+    } else if cfg!(all(
+        target_os = "windows",
+        target_env = "msvc",
+        target_pointer_width = "64"
+    )) {
+        ("dart_api_msvc.rs", "dart_tools_api_msvc.rs")
+    } else {
+        return Err(
+            "cargo xtask bindgen must run on 64-bit Linux or 64-bit Windows MSVC: \
+                    bindgen reads the host ABI, and fl-dart-sys has bindings only for those two"
+                .to_owned(),
+        );
+    };
+
     // C enums become newtypes over their integer, not Rust enums: the VM is
     // free to hand back a value a newer header added, and a Rust enum holding a
     // discriminant it does not declare is undefined behavior.
@@ -54,20 +76,20 @@ fn bindgen() -> Result<(), String> {
     ];
     run_bindgen(
         &include.join("dart_native_api.h"),
-        &out.join("dart_api.rs"),
+        &out.join(api_rs),
         &common,
-        &["--allowlist-file", ".*/dart_(api|native_api)\\.h"],
+        &["--allowlist-file", ".*[/\\\\]dart_(api|native_api)\\.h"],
         &include,
     )?;
     // The tools header is bound on its own and leans on the types above, so it
     // is generated without following references back into dart_api.h.
     run_bindgen(
         &include.join("dart_tools_api.h"),
-        &out.join("dart_tools_api.rs"),
+        &out.join(tools_rs),
         &common,
         &[
             "--allowlist-file",
-            ".*/dart_tools_api\\.h",
+            ".*[/\\\\]dart_tools_api\\.h",
             "--no-recursive-allowlist",
         ],
         &include,
@@ -99,6 +121,16 @@ fn run_bindgen(
         .status()
         .map_err(|e| format!("cannot run `bindgen` (is bindgen-cli installed?): {e}"))?;
     if status.success() {
+        // bindgen writes the host's line endings; a Windows host produces CRLF.
+        // The checked-in bindings are LF on every platform, so normalize before
+        // they land in the tree.
+        let text = std::fs::read_to_string(out)
+            .map_err(|e| format!("rereading {}: {e}", out.display()))?;
+        let lf = text.replace("\r\n", "\n");
+        if lf != text {
+            std::fs::write(out, lf)
+                .map_err(|e| format!("rewriting {} with LF endings: {e}", out.display()))?;
+        }
         println!("wrote {}", out.display());
         Ok(())
     } else {
