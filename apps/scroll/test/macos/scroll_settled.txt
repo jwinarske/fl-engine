@@ -1,0 +1,5 @@
+settled 159.0
+settled 240.2
+settled 592.5
+settled 698.5
+settled 645.5

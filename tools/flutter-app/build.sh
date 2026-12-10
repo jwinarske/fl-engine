@@ -5,12 +5,20 @@
 #
 #   build.sh <flutter-root> <app-dir> <out-dir> [target | kernel]
 #
-#   target: x86_64-unknown-linux-gnu (default) | aarch64-unknown-linux-gnu
-#           | riscv64gc-unknown-linux-gnu
+#   target: x86_64-unknown-linux-gnu (default on Linux)
+#           | aarch64-unknown-linux-gnu | riscv64gc-unknown-linux-gnu
 #           (the other two cross-compiled on an x64 host: Flutter's
 #           linux-arm64 gen_snapshot is itself an arm64 binary and it has
 #           none for riscv64, so the Dart SDK's x64-to-target one, the same
 #           VM revision, is used instead)
+#           | aarch64-apple-darwin (default on a Mac, and built on one)
+#
+# For macOS the snapshot is a Mach-O dylib, from the release gen_snapshot
+# `flutter build macos` uses, which dyld opens; Flutter's own macOS build
+# wraps the same code in an App.framework. It keeps the Linux names below
+# (<app>.so, lib/libapp.so): they are what fl-dart looks for, and dyld goes
+# by a file's contents, not its name. Its asset platform is darwin, and its
+# code assets go to native_assets/macos/.
 #   kernel: <out-dir>/<app>.dill instead, for fl-dart's JIT build: the
 #           non-product platform, linked in, as `flutter run` compiles in
 #           debug mode but in one file. Architecture-independent.
@@ -46,14 +54,30 @@ set -euo pipefail
 flutter_root="$(cd "$1" && pwd)"
 app="$(cd "$2" && pwd)"
 out="$(mkdir -p "$3" && cd "$3" && pwd)"
-target="${4:-x86_64-unknown-linux-gnu}"
+# What the host's flutter tool precaches, and the target built by default.
+if [[ "$(uname -s)" == Darwin ]]; then
+  # Apple silicon alone: fl-dart has no VM for an Intel Mac, whose
+  # KosmicKrisp does not run there either.
+  [[ "$(uname -m)" == arm64 ]] \
+    || { echo "build.sh: no macOS target for an Intel Mac; fl-dart runs on Apple silicon" >&2; exit 1; }
+  precache=--macos
+  target="${4:-aarch64-apple-darwin}"
+else
+  precache=--linux
+  target="${4:-x86_64-unknown-linux-gnu}"
+fi
 name="$(basename "$app")"
 
+apple=
 case "$target" in
   x86_64-unknown-linux-gnu) engine=linux-x64-release; platform=linux-x64 ;;
   aarch64-unknown-linux-gnu) engine=linux-arm64-release; cross=arm64; platform=linux-arm64 ;;
   riscv64gc-unknown-linux-gnu) engine=; cross=riscv64; platform=linux-riscv64 ;;
-  kernel) engine=; platform=linux-x64 ;;
+  aarch64-apple-darwin)
+    [[ "$precache" == --macos ]] || { echo "build.sh: $target is built on a Mac" >&2; exit 1; }
+    engine=darwin-x64-release; platform=darwin; apple=1 ;;
+  # The kernel's code assets are the host's: it is run there.
+  kernel) engine=; if [[ "$precache" == --macos ]]; then platform=darwin; else platform=linux-x64; fi ;;
   *) echo "build.sh: unsupported target $target" >&2; exit 1 ;;
 esac
 
@@ -65,10 +89,12 @@ repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # under a cross or sanitizer build), in a target directory of its own.
 install_fl_shader() {
   local host shader dir
-  case "$(uname -m)" in
-    x86_64) host=linux-x64 ;;
-    aarch64) host=linux-arm64 ;;
-    *) echo "build.sh: no Flutter host artifacts for $(uname -m)" >&2; exit 1 ;;
+  # A Mac's host artifacts are in darwin-x64 on either architecture.
+  case "$(uname -s)/$(uname -m)" in
+    Linux/x86_64) host=linux-x64 ;;
+    Linux/aarch64) host=linux-arm64 ;;
+    Darwin/*) host=darwin-x64 ;;
+    *) echo "build.sh: no Flutter host artifacts for $(uname -s) $(uname -m)" >&2; exit 1 ;;
   esac
   shader="${FL_SHADER:-}"
   if [[ -z "$shader" ]]; then
@@ -79,7 +105,7 @@ install_fl_shader() {
   fi
   [[ -x "$shader" ]] || { echo "build.sh: no fl-shader at $shader" >&2; exit 1; }
   dir="$cache/artifacts/engine/$host"
-  [[ -d "$dir" ]] || { echo "build.sh: $dir missing; run 'flutter precache --linux' at $flutter_root" >&2; exit 1; }
+  [[ -d "$dir" ]] || { echo "build.sh: $dir missing; run 'flutter precache $precache' at $flutter_root" >&2; exit 1; }
   # The stock impellerc kept beside it, from whichever stock one is in place:
   # the first install's, or one a Flutter upgrade or `flutter precache` has
   # since unpacked over fl-shader, whose engine the kept one may not be. It
@@ -130,7 +156,9 @@ fi
 # The asset bundle, both modes. Release, so no kernel_blob.bin rides along.
 # For the target's platform: the build hooks make its code assets, which go
 # to native_assets/linux/ under the target's key in NativeAssetsManifest.json
-# (the kernel is run on the host).
+# (the kernel is run on the host). For a Mac the tool wraps each in a
+# framework, native_assets/<name>.framework, which the manifest names by
+# @rpath.
 rm -rf "$out/$name.assets"
 (cd "$app" && "$flutter_root/bin/flutter" build bundle --release --no-pub \
   --target-platform "$platform" --asset-dir "$out/$name.assets" >/dev/null)
@@ -157,7 +185,16 @@ bundle() {
   # The code assets in lib/ too, where `flutter build linux` puts them: a
   # bare name given to DynamicLibrary.open is found there through fl-dart's
   # RUNPATH, $ORIGIN/lib, as through the engine library's in a stock bundle.
+  # On a Mac each is a framework, which dyld finds by @rpath in fl-dart's
+  # rpath, @executable_path/lib, as Linux's is found by its RUNPATH.
   local asset
+  if [[ "$platform" == darwin ]]; then
+    for asset in "$out/$name.assets/native_assets/"*.framework; do
+      [[ -d "$asset" ]] || continue
+      cp -R "$asset" "$out/$name/lib/"
+    done
+    return
+  fi
   for asset in "$out/$name.assets/native_assets/linux/"*; do
     [[ -f "$asset" ]] || continue
     ln -f "$asset" "$out/$name/lib/" 2>/dev/null || cp -f "$asset" "$out/$name/lib/"
@@ -180,14 +217,14 @@ fi
 if [[ "$target" == kernel ]]; then
   sdk_root="$cache/artifacts/engine/common/flutter_patched_sdk"
   for f in "$dart" "$fes" "$sdk_root/platform_strong.dill"; do
-    [[ -e "$f" ]] || { echo "build.sh: $f missing; run 'flutter precache --linux' at $flutter_root" >&2; exit 1; }
+    [[ -e "$f" ]] || { echo "build.sh: $f missing; run 'flutter precache $precache' at $flutter_root" >&2; exit 1; }
   done
   "$dart" "$fes" \
     --sdk-root "$sdk_root/" --target=flutter --no-print-incremental-dependencies \
     -Ddart.vm.profile=false -Ddart.vm.product=false \
     --link-platform \
     --packages "$packages" \
-    "${plugins[@]}" \
+    ${plugins[@]+"${plugins[@]}"} \
     --output-dill "$out/$name.dill" \
     "$app/lib/main.dart" >/dev/null
   bundle "$out/$name.dill" app.dill
@@ -200,6 +237,9 @@ trap 'rm -rf "$work"' EXIT
 
 sdk_root="$cache/artifacts/engine/common/flutter_patched_sdk_product"
 gen_snapshot="$cache/artifacts/engine/$engine/gen_snapshot"
+# A Mac's is named for the architecture it compiles for, as flutter_tools
+# runs it; the binary itself is universal.
+[[ -z "$apple" ]] || gen_snapshot="$cache/artifacts/engine/$engine/gen_snapshot_arm64"
 if [[ -n "${cross:-}" && ( "$(uname -m)" == x86_64 || -z "$engine" ) ]]; then
   [[ "$(uname -m)" == x86_64 ]] || { echo "build.sh: $target is cross-compiled on an x64 host only" >&2; exit 1; }
   # dartdev fetches its cross gen_snapshot on the first cross compile.
@@ -214,7 +254,7 @@ if [[ -n "${cross:-}" && ( "$(uname -m)" == x86_64 || -z "$engine" ) ]]; then
   [[ -x "$gen_snapshot" ]] || { echo "build.sh: dartdev left no cross gen_snapshot at $gen_snapshot" >&2; exit 1; }
 fi
 for f in "$dart" "$fes" "$sdk_root/platform_strong.dill" "$gen_snapshot"; do
-  [[ -e "$f" ]] || { echo "build.sh: $f missing; run 'flutter precache --linux' at $flutter_root" >&2; exit 1; }
+  [[ -e "$f" ]] || { echo "build.sh: $f missing; run 'flutter precache $precache' at $flutter_root" >&2; exit 1; }
 done
 
 "$dart" "$fes" \
@@ -222,9 +262,17 @@ done
   -Ddart.vm.profile=false -Ddart.vm.product=true \
   --aot --tfa \
   --packages "$packages" \
-  "${plugins[@]}" \
+  ${plugins[@]+"${plugins[@]}"} \
   --output-dill "$work/app.dill" \
   "$app/lib/main.dart"
-"$gen_snapshot" --deterministic --snapshot_kind=app-aot-elf --elf="$out/$name.so" --strip "$work/app.dill"
+if [[ -n "$apple" ]]; then
+  # A Mach-O dylib, which dyld opens, written as a new file: macOS keeps a
+  # signed binary's signature with its file, and one rewritten in place can
+  # be killed when it is next mapped.
+  rm -f "$out/$name.so"
+  "$gen_snapshot" --deterministic --snapshot_kind=app-aot-macho-dylib --macho="$out/$name.so" --strip "$work/app.dill"
+else
+  "$gen_snapshot" --deterministic --snapshot_kind=app-aot-elf --elf="$out/$name.so" --strip "$work/app.dill"
+fi
 bundle "$out/$name.so" libapp.so
 echo "wrote $out/$name.so and the bundle $out/$name"

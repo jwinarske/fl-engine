@@ -26,6 +26,10 @@ use crate::error::{cstr, malloc_string};
 /// found because the engine's library carries `RUNPATH $ORIGIN` and sits in
 /// the bundle's `lib/` beside it. Here the search is explicit: each of
 /// `search` in order, then the loader's own search.
+///
+/// For a macOS bundle it writes `["absolute",
+/// "@rpath/foo.framework/foo"]`, which dyld resolves in the runner's rpath.
+/// That is looked for in `search` too, then left to dyld as it is.
 #[derive(Debug, Default, Clone)]
 pub struct NativeAssets {
     assets: HashMap<String, Vec<String>>,
@@ -54,6 +58,12 @@ impl NativeAssets {
         };
         let path = location.get(1).map(String::as_str);
         match (location.first().map(String::as_str), path) {
+            (Some("absolute"), Some(p)) if p.starts_with("@rpath/") => {
+                match p.strip_prefix("@rpath/").and_then(|rest| self.find(rest)) {
+                    Some(found) => open(&found),
+                    None => open(Path::new(p)),
+                }
+            }
             (Some("absolute"), Some(p)) if p.contains('/') => open(Path::new(p)),
             (Some("absolute" | "relative"), Some(p)) => match self.find(p) {
                 Some(found) => open(&found),
@@ -267,6 +277,28 @@ mod tests {
         let e = a.open("package:p/q.dart").unwrap_err();
         assert!(
             e.contains(&dir.join("libnot.so").display().to_string()),
+            "{e}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_rpath_name_is_found_in_the_search_directories_first() {
+        // As a macOS bundle's manifest names a framework's library.
+        let dir =
+            std::env::temp_dir().join(format!("fl-native-assets-rpath-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("not.framework")).unwrap();
+        std::fs::write(dir.join("not.framework/not"), b"not a library").unwrap();
+        let a = assets(
+            &[(
+                "package:p/q.dart",
+                &["absolute", "@rpath/not.framework/not"],
+            )],
+            vec![PathBuf::from("/nonexistent"), dir.clone()],
+        );
+        let e = a.open("package:p/q.dart").unwrap_err();
+        assert!(
+            e.contains(&dir.join("not.framework/not").display().to_string()),
             "{e}"
         );
         std::fs::remove_dir_all(&dir).unwrap();

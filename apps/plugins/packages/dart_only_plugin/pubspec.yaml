@@ -1,5 +1,5 @@
 name: dart_only_plugin
-description: fl-engine test plugin. Its Linux implementation is Dart alone, as path_provider_linux's is.
+description: fl-engine test plugin. Its Linux and macOS implementations are Dart alone, as path_provider_linux's is.
 publish_to: none
 environment:
   sdk: ^3.13.0
@@ -13,4 +13,6 @@ flutter:
   plugin:
     platforms:
       linux:
+        dartPluginClass: DartOnlyPlugin
+      macos:
         dartPluginClass: DartOnlyPlugin

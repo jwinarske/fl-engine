@@ -1,0 +1,11 @@
+# fragment_wide.png, the shared golden, against fl-engine's frame on macOS:
+# emblema's runtime effects on KosmicKrisp at DPR 2. The stock engine draws
+# the same golden on a Mac's Metal as on lavapipe, byte for byte, so there is
+# no macOS golden, only this. Percent of pixels allowed to differ in any
+# channel, and by more than 32.
+#
+# More bands than on lavapipe differ, by the blend's rounding, and none by
+# more than 32. Measured 2026-12-10, KosmicKrisp on an Apple M5 Pro: 7.158%
+# differ, 0.000% by more than 32.
+differ 8.0
+differ_over_32 0.1
