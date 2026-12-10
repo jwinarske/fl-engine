@@ -5,6 +5,7 @@
 #   build.sh <sdk-checkout> <target> <mode> <out-dir>
 #
 #   target: x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | riscv64gc-unknown-linux-gnu
+#           | aarch64-apple-darwin (on a Mac)
 #   mode:   jit (x86_64 only) | aot | aot-nossl | jit-asan | jit-tsan (x86_64 only)
 #
 # aot-nossl is aot with dart:io built without secure sockets (the SDK's
@@ -22,6 +23,11 @@
 # This is the one place C++ is compiled for fl-engine (brief §4.1). It needs
 # what a Dart SDK build needs -- depot_tools on PATH and a synced checkout --
 # and nothing cargo knows about.
+#
+# On a Mac it runs under the system's bash 3.2, so it has no `mapfile` and
+# expands an array that may be empty as ${a[@]+"${a[@]}"}. The tarball needs
+# GNU tar (`gtar`, Homebrew's gnu-tar) for its fixed order and times. The
+# SDK's macOS build needs Xcode itself, not only the command-line tools.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -55,7 +61,19 @@ case "$target" in
   x86_64-unknown-linux-gnu) arch=x64 ;;
   aarch64-unknown-linux-gnu) arch=arm64 ;;
   riscv64gc-unknown-linux-gnu) arch=riscv64 ;;
+  aarch64-apple-darwin) arch=arm64 ;;
   *) die "unsupported target $target" ;;
+esac
+# The SDK builds for the host's OS: a Darwin target is built on a Mac, a
+# Linux one on Linux. Either way the archive carries the toolchain's libc++;
+# an Apple target's link.txt also names the frameworks dart:io uses.
+apple=""
+case "$target" in
+  *-apple-darwin)
+    [[ "$(uname -s)" == Darwin ]] || die "$target is built on a Mac"
+    apple=1
+    ;;
+  *) [[ "$(uname -s)" == Linux ]] || die "$target is built on Linux" ;;
 esac
 # Sanitizer variants are JIT only. A sanitized VM's snapshot feature string
 # names the sanitizer, so AOT would need a gen_snapshot of its own; kernel
@@ -95,7 +113,7 @@ esac
 # Graft the shim into the checkout and make it reachable from the root, since
 # gn only evaluates files the default graph references.
 rm -rf "$sdk/fl_dart"
-cp -r "$here/fl_dart" "$sdk/fl_dart"
+cp -R "$here/fl_dart" "$sdk/fl_dart"
 grep -q '"//fl_dart:all"' "$sdk/BUILD.gn" || cat >> "$sdk/BUILD.gn" <<'GN'
 
 # Added by fl-engine's tools/dart-prebuilt/build.sh.
@@ -104,12 +122,21 @@ group("fl_dart") {
 }
 GN
 
+# The SDK's mac toolchain also looks up an iOS SDK, which a macOS build never
+# uses and an Xcode without its iOS platform lacks. Given a path, it does not
+# look: the macOS SDK's stands in.
+if [[ -n "$apple" ]]; then
+  mac_sdk="$(xcrun --sdk macosx --show-sdk-path)" || die "no macOS SDK from xcrun"
+  gn_args+=(--gn-args "ios_sdk_path=\"$mac_sdk\"")
+fi
 (cd "$sdk" && python3 tools/build.py --no-rbe --mode "$build_mode" --arch "$arch" \
-  --sanitizer "$sanitizer" "${gn_args[@]}" "fl_dart_$base")
+  --sanitizer "$sanitizer" ${gn_args[@]+"${gn_args[@]}"} "fl_dart_$base")
 
 conf="$(cd "$sdk" && python3 -c "import sys; sys.path.insert(0, 'tools'); import utils; print(utils.GetBuildConf('$build_mode', '$arch', None, '$sanitizer'))")"
-archive="$(find "$sdk/out/$conf" -name "libfl_dart_$base.a" -print -quit)"
-[[ -n "$archive" ]] || die "no libfl_dart_$base.a under out/$conf"
+# out/ on Linux, xcodebuild/ on a Mac: the SDK's own answer, not restated.
+build_root="$(cd "$sdk" && python3 -c "import sys; sys.path.insert(0, 'tools'); import utils; print(utils.GetBuildRoot(utils.GuessOS(), '$build_mode', '$arch', None, '$sanitizer'))")"
+archive="$(find "$sdk/$build_root" -name "libfl_dart_$base.a" -print -quit)"
+[[ -n "$archive" ]] || die "no libfl_dart_$base.a under $build_root"
 
 # The SDK's toolchain is clang with libc++, linked statically into every SDK
 # binary (`-static-libstdc++` in build/config/linux/BUILD.gn): dartaotruntime
@@ -123,6 +150,7 @@ archive="$(find "$sdk/out/$conf" -name "libfl_dart_$base.a" -print -quit)"
 # is asked with has to be the one it knows.
 case "$target" in
   riscv64gc-*) clang_triple="riscv64-unknown-linux-gnu" ;;
+  *-apple-darwin) clang_triple="$target" ;;
   *) clang_triple="${target%%-*}-unknown-linux-gnu" ;;
 esac
 # The toolchain is a busybox-style LLVM package: `clang` is a symlink to
@@ -131,7 +159,12 @@ esac
 # and 6 failed on, one tool per annotation. The layout is known
 # (buildtools/<host>-<cpu>/clang/bin); a symlink-tolerant find is the
 # fallback for the day it moves.
-bin="$sdk/buildtools/linux-x64/clang/bin"
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) host_tools=mac-arm64 ;;
+  Darwin-x86_64) host_tools=mac-x64 ;;
+  *) host_tools=linux-x64 ;;
+esac
+bin="$sdk/buildtools/$host_tools/clang/bin"
 if [[ ! -x "$bin/clang" ]]; then
   bin="$(dirname "$(find "$sdk/buildtools" -name clang -path '*/bin/*' -print -quit)")"
 fi
@@ -157,9 +190,22 @@ fi
 # The toolchain knows where its own runtime libraries are; asking it is the
 # answer that survives a package relayout. The find is a fallback for a clang
 # that answers with a bare name (what --print-file-name does for a miss).
+#
+# On macOS this is what the SDK's own binaries link too (build/config/mac's
+# `-nostdlib++` and the toolchain's libc++.a), not the system's libc++,
+# whose `std::__1` the archive's `std::__2` would not find. There it is one
+# universal archive with libc++abi inside, so it is thinned to the target's
+# architecture before it is merged.
 cxx_a="$("$clang" --target="$clang_triple" --print-file-name=libc++.a)"
 if [[ ! -f "$cxx_a" ]]; then
-  cxx_a="$(find "$sdk/buildtools" -type f -name libc++.a -path "*${clang_triple%%-*}*" -print -quit)"
+  # A Linux target's is in a directory named for its triple. A Mac's is the
+  # one universal archive at the top of the host toolchain's lib, whose path
+  # names neither aarch64 nor the target.
+  if [[ -n "$apple" ]]; then
+    cxx_a="$(find "$sdk/buildtools/$host_tools" -type f -path '*/clang/lib/libc++.a' -print -quit)"
+  else
+    cxx_a="$(find "$sdk/buildtools" -type f -name libc++.a -path "*${clang_triple%%-*}*" -print -quit)"
+  fi
 fi
 if [[ ! -f "$cxx_a" ]]; then
   echo "build.sh: libc++ candidates under buildtools:" >&2
@@ -187,18 +233,20 @@ fi
 # without one fails here rather than at a downstream link.
 for sym in fl_dart_io_bootstrap fl_dart_io_cleanup fl_dart_io_setup_isolate \
   fl_dart_io_set_max_concurrency fl_dart_io_max_concurrency; do
-  grep -E " T ${sym}\$" "$defined" >/dev/null || die "$archive does not define $sym"
+  # Mach-O names carry a leading underscore.
+  grep -E " T _?${sym}\$" "$defined" >/dev/null || die "$archive does not define $sym"
 done
 own_cxx=""
-grep -E ' [TWV] __cxa_' "$defined" >/dev/null && own_cxx=1
+grep -E ' [TWV] _?__cxa_' "$defined" >/dev/null && own_cxx=1
 sdk_cxx_a=""
 has_sdk_cxx() { [[ -n "$own_cxx" ]] && grep -w _ZNSt2_d5mutex4lockEv "$defined" >/dev/null; }
 if [[ "$sanitizer" == tsan ]] && ! has_sdk_cxx; then
   # The objects GN compiled for //third_party/libcxx and libcxxabi, when the
   # static library did not take them in: archived here and merged below.
-  mapfile -t cxx_objs < <(find "$sdk/out/$conf/obj/third_party/libcxx" \
-    "$sdk/out/$conf/obj/third_party/libcxxabi" -name '*.o' 2>/dev/null | sort)
-  echo "build.sh: archive lacks the SDK's libc++; ${#cxx_objs[@]} libcxx/libcxxabi objects in out/$conf" >&2
+  cxx_objs=()
+  while IFS= read -r o; do cxx_objs+=("$o"); done < <(find "$sdk/$build_root/obj/third_party/libcxx" \
+    "$sdk/$build_root/obj/third_party/libcxxabi" -name '*.o' 2>/dev/null | sort)
+  echo "build.sh: archive lacks the SDK's libc++; ${#cxx_objs[@]} libcxx/libcxxabi objects in $build_root" >&2
   if [[ ${#cxx_objs[@]} -gt 0 ]]; then
     sdk_cxx_a="$(mktemp -d)/libsdk_cxx.a"
     "$llvm_ar" rcs "$sdk_cxx_a" "${cxx_objs[@]}"
@@ -220,7 +268,7 @@ rm -f "$defined"
 # Some clang packages merge libc++abi into libc++.a; its absence is a shape,
 # not an error, so the merge below adds it only when it exists on its own.
 cxx_abi=""
-[[ -f "$cxx_lib/libc++abi.a" ]] && cxx_abi="$cxx_lib/libc++abi.a"
+[[ -n "$cxx_lib" && -f "$cxx_lib/libc++abi.a" ]] && cxx_abi="$cxx_lib/libc++abi.a"
 if [[ -n "$own_cxx" ]]; then
   echo "build.sh: archive carries the SDK's own libc++; toolchain's not merged"
 else
@@ -234,6 +282,29 @@ lib="$dest/lib/$target/$mode"
 mkdir -p "$lib" "$dest/include"
 # An MRI script merges whole archives without extracting members whose names
 # collide across them. llvm-ar was located above, beside clang.
+# A Mac toolchain's runtime archives are universal, and an archive merged
+# into ours has to be of the target's architecture alone. Each one merged is
+# thinned to it here, when it holds more than one; one of the target's
+# architecture alone is merged as it is, and one without it is refused.
+for_target() {
+  local a="$1" archs
+  [[ -n "$apple" ]] || { echo "$a"; return; }
+  [[ -x "$bin/llvm-lipo" ]] || die "no llvm-lipo beside clang in $bin"
+  archs="$("$bin/llvm-lipo" -archs "$a")" || die "llvm-lipo cannot read $a"
+  if [[ "$archs" == "$arch" ]]; then
+    echo "$a"
+  elif [[ " $archs " == *" $arch "* ]]; then
+    "$bin/llvm-lipo" "$a" -thin "$arch" -output "$stage/$arch-$(basename "$a")" \
+      || die "cannot thin $a to $arch"
+    echo "$stage/$arch-$(basename "$a")"
+  else
+    die "$a holds $archs, not $arch"
+  fi
+}
+if [[ -z "$own_cxx" ]]; then
+  cxx_a="$(for_target "$cxx_a")"
+  [[ -z "$cxx_abi" ]] || cxx_abi="$(for_target "$cxx_abi")"
+fi
 mri="$stage/merge.mri"
 {
   echo "CREATE $lib/libfl_dart_$base.a"
@@ -258,7 +329,54 @@ case "$sanitizer" in
   asan) sanitizer_line=$'sanitizer=address\n' ;;
   tsan) sanitizer_line=$'sanitizer=thread\n' ;;
 esac
-cat > "$lib/link.txt" <<LINK
+gn="$sdk/buildtools/gn"
+[[ -x "$gn" ]] || gn="$(command -v gn)" || die "no gn in buildtools or on PATH"
+if [[ -n "$apple" ]]; then
+  # The frameworks and system libraries are GN's, of what this target links,
+  # as NOTICES' list is below: a pin that adds one adds its line.
+  # Every line gn gives is written or refused: one this cannot write as a
+  # directive (a library given by path, say) stops the build here, rather
+  # than leave the link it would have needed short.
+  gn_lines() {
+    local field="$1" line
+    (cd "$sdk" && "$gn" desc "$build_root" "//fl_dart:fl_dart_$base" "$field") \
+      || die "gn desc $field failed for //fl_dart:fl_dart_$base"
+  }
+  # Read into variables first, so that gn's failure stops the build: inside a
+  # process substitution it would end only the subshell.
+  gn_frameworks="$(gn_lines frameworks)"
+  gn_libs="$(gn_lines libs)"
+  frameworks=""
+  while IFS= read -r line; do
+    line="$(echo "$line" | tr -d '[:space:]')"
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ ^([A-Za-z0-9_+-]+)\.framework$ ]] \
+      || die "gn lists a framework link.txt cannot name: '$line'"
+    frameworks+="framework=${BASH_REMATCH[1]}"$'\n'
+  done <<<"$gn_frameworks"
+  libs=""
+  while IFS= read -r line; do
+    line="$(echo "$line" | tr -d '[:space:]')"
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ ^[A-Za-z0-9_.+-]+$ ]] \
+      || die "gn lists a library link.txt cannot name as system=: '$line'"
+    libs+="system=$line"$'\n'
+  done <<<"$gn_libs"
+  frameworks="$(printf '%s' "$frameworks" | sort -u)"
+  libs="$(printf '%s' "$libs" | sort -u)"
+  [[ -n "$frameworks" ]] || die "gn lists no frameworks for //fl_dart:fl_dart_$base"
+  grep -qx 'framework=CoreFoundation' <<<"$frameworks" \
+    || die "gn's frameworks for //fl_dart:fl_dart_$base, as read, have no CoreFoundation: $frameworks"
+  cat > "$lib/link.txt" <<LINK
+# Written by tools/dart-prebuilt/build.sh from $conf at $revision.
+static=fl_dart_$base
+${sanitizer_line}# No cxx= line: the archive carries the toolchain's libc++ and libc++abi,
+# merged in by build.sh, as the SDK's own macOS binaries link them.
+$frameworks
+$libs
+LINK
+else
+  cat > "$lib/link.txt" <<LINK
 # Written by tools/dart-prebuilt/build.sh from $conf at $revision.
 static=fl_dart_$base
 ${sanitizer_line}# No cxx= line: the archive carries its own libc++ and libc++abi, merged in by
@@ -267,21 +385,25 @@ system=dl
 system=pthread
 system=m
 LINK
+fi
 
 # NOTICES: the license of everything the archive carries, which a binary
 # linking it has to reproduce. The list is GN's, of what this target links,
 # so a mode without secure sockets names no BoringSSL and a pin that adds a
 # dependency adds its license. Each third_party directory is one entry, its
 # license at its top or in its src/; one with neither fails the build.
-gn="$sdk/buildtools/gn"
-[[ -x "$gn" ]] || gn="$(command -v gn)" || die "no gn in buildtools or on PATH"
-mapfile -t deps < <(cd "$sdk" && "$gn" desc "out/$conf" "//fl_dart:fl_dart_$base" deps --all \
+deps=()
+while IFS= read -r d; do deps+=("$d"); done < <(cd "$sdk" && "$gn" desc "$build_root" "//fl_dart:fl_dart_$base" deps --all \
   | sed -n 's#^ *//\(\([^:]*/\)\{0,1\}third_party/[^/:]*\).*#\1#p' | sort -u)
 [[ ${#deps[@]} -gt 0 ]] || die "gn lists no third_party dependencies of //fl_dart:fl_dart_$base"
 # The toolchain's libc++ and libc++abi, when merged above, are LLVM's, under
 # the license of the checkout's copies of them.
-[[ -z "$own_cxx" ]] && deps+=(third_party/libcxx third_party/libcxxabi)
-mapfile -t deps < <(printf '%s\n' "${deps[@]}" | sort -u)
+if [[ -z "$own_cxx" ]]; then
+  deps+=(third_party/libcxx third_party/libcxxabi)
+fi
+sorted=()
+while IFS= read -r d; do sorted+=("$d"); done < <(printf '%s\n' "${deps[@]}" | sort -u)
+deps=("${sorted[@]}")
 license_of() {
   local d
   for d in "$sdk/$1" "$sdk/$1/src"; do
@@ -314,7 +436,16 @@ echo "build.sh: NOTICES for: Dart SDK ${deps[*]}"
 
 name="fl-dart-prebuilt-$version-$target-$mode"
 # Deterministic tarball: the checksum names the content, not the build time.
-tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+# GNU tar's flags; a Mac's tar is bsdtar, which has none of --sort and
+# --mtime, so there it is Homebrew's gtar.
+tar=tar
+[[ "$(uname -s)" == Darwin ]] && tar=gtar
+command -v "$tar" >/dev/null || die "no $tar: install GNU tar (brew install gnu-tar)"
+"$tar" --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
   -C "$stage" -cJf "$out/$name.tar.xz" "$version"
-(cd "$out" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
+if command -v sha256sum >/dev/null; then
+  (cd "$out" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
+else
+  (cd "$out" && shasum -a 256 "$name.tar.xz" > "$name.tar.xz.sha256")
+fi
 echo "wrote $out/$name.tar.xz"

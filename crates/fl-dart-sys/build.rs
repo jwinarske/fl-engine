@@ -152,6 +152,9 @@ fn main() {
             // produces a binary that links and then fails in ways that are slow
             // to trace back here. The pipeline knows which; this obeys.
             "cxx" | "system" => println!("cargo:rustc-link-lib=dylib={}", name.trim()),
+            // An Apple framework the archive uses: dart:io's CoreFoundation,
+            // CoreServices, Foundation and Security on macOS.
+            "framework" => println!("cargo:rustc-link-lib=framework={}", name.trim()),
             // The sanitizer the archive was instrumented with. Its runtime is
             // not in the archive: rustc links its own for `-Zsanitizer`, and
             // two runtimes in one process do not work. A mismatch here means

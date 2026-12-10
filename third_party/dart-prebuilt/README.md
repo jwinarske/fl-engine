@@ -65,7 +65,30 @@ fl-dart-sys links this build for the feature `no-secure-sockets`.
 
 `cxx` names a C++ runtime to link dynamically. The pipeline never writes it:
 its archives carry the toolchain's static libc++, the way every SDK binary
-does, so a board needs no C++ runtime installed. The directive exists for an
-artifact built some other way (a distro's shared libstdc++, say), and it is a
-line in this file rather than a `cfg` in the build script because it depends
-on which toolchain built the archives, not on which target they are for.
+does, so a board needs no C++ runtime installed. That holds on macOS too,
+where the SDK's binaries link the toolchain's libc++, not the system's, and
+the archive could not use the system's: its C++ is compiled against the
+toolchain's headers, whose `std::__2` the system's `std::__1` does not have.
+The directive exists for an artifact built some other way (a distro's shared
+libstdc++, say), and it is a line in this file rather than a `cfg` in the
+build script because it depends on which toolchain built the archives, not on
+which target they are for.
+
+`framework` names an Apple framework to link, as `-framework`: on macOS,
+dart:io's CoreFoundation, CoreServices, Foundation and Security. The pipeline
+writes these, and the `system` libraries beside them, from what GN says the
+target links, so a pin that adds one adds its line.
+
+```
+static=fl_dart_aot   # aarch64-apple-darwin
+framework=CoreFoundation
+framework=CoreServices
+framework=Foundation
+framework=Security
+system=dl
+system=objc
+system=pthread
+```
+
+The macOS archives are built on a Mac with Xcode; the SDK's build looks up the
+macOS SDK through `xcodebuild`, which the command-line tools alone lack.
