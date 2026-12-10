@@ -283,9 +283,16 @@ mod tests {
         assert_eq!(a.available(), "Available native assets: package:p/q.dart.");
     }
 
+    /// A system library with `cos` in it, by the name its loader finds it:
+    /// glibc's libm, or Darwin's libSystem, which dyld opens from its cache.
+    #[cfg(not(target_vendor = "apple"))]
+    const SYSTEM_LIBM: &str = "libm.so.6";
+    #[cfg(target_vendor = "apple")]
+    const SYSTEM_LIBM: &str = "libSystem.B.dylib";
+
     #[test]
     fn a_system_library_opens_and_resolves() {
-        let a = assets(&[("package:p/q.dart", &["system", "libm.so.6"])], vec![]);
+        let a = assets(&[("package:p/q.dart", &["system", SYSTEM_LIBM])], vec![]);
         let h = a.open("package:p/q.dart").unwrap();
         assert!(!h.is_null());
         let mut err: *mut c_char = std::ptr::null_mut();
