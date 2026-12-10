@@ -517,23 +517,10 @@ impl GpuImages {
             }
         };
         let size = Extent2D::new(frame.width, frame.height);
-        let key = frame.key;
-        let desc = emblema::ExternalImageDesc {
-            planes: frame
-                .planes
-                .into_iter()
-                .map(|p| emblema::DmaBufPlane {
-                    fd: p.fd,
-                    offset: p.offset,
-                    stride: p.pitch,
-                })
-                .collect(),
-            fourcc: emblema::Fourcc(frame.fourcc),
-            modifier: emblema::Modifier(frame.modifier),
-        };
-        let image = match ctx.import_image(desc, size, format) {
+        let key = frame.key.clone();
+        let image = match import_dma_buf(ctx, frame, size, format) {
             Ok(image) => image,
-            Err(e) => return Ok(Err(e.into())),
+            Err(e) => return Ok(Err(e)),
         };
         let t = self.textures.entry(id).or_insert(Texture::Imported {
             imports: Vec::new(),
@@ -680,7 +667,53 @@ impl<'a> Slots<'a> {
     }
 }
 
+/// `frame`'s buffer imported as an image of `size` in `format`.
+///
+/// Where emblema imports dma-bufs: Linux and Android, the targets its facade
+/// turns `emblema-hal/dma-buf` on for. `unix` would be wrong -- it holds on
+/// macOS, where there is no dma-buf.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn import_dma_buf(
+    ctx: &mut Context,
+    frame: fl_ui::texture::DmaBufFrame,
+    size: Extent2D,
+    format: PixelFormat,
+) -> Result<Image, RasterError> {
+    let desc = emblema::ExternalImageDesc {
+        planes: frame
+            .planes
+            .into_iter()
+            .map(|p| emblema::DmaBufPlane {
+                fd: p.fd,
+                offset: p.offset,
+                stride: p.pitch,
+            })
+            .collect(),
+        fourcc: emblema::Fourcc(frame.fourcc),
+        modifier: emblema::Modifier(frame.modifier),
+    };
+    ctx.import_image(desc, size, format).map_err(Into::into)
+}
+
+/// Elsewhere a dma-buf frame is refused, its planes closed as it drops: the
+/// texture keeps what it showed, as for a buffer the device will not import.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn import_dma_buf(
+    _ctx: &mut Context,
+    _frame: fl_ui::texture::DmaBufFrame,
+    _size: Extent2D,
+    _format: PixelFormat,
+) -> Result<Image, RasterError> {
+    Err(RasterError::Unsupported(
+        "a dma-buf texture off Linux and Android".into(),
+    ))
+}
+
+// The one test here imports dma-bufs a Vulkan producer exported. The two
+// conditions are separate attributes: clippy takes a module for tests, and
+// allows them `unwrap`, only by a `#[cfg(test)]` of its own.
 #[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
