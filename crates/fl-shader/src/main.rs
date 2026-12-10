@@ -105,13 +105,19 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
 /// Writes `bytes` to `path` through a file beside it, so a reader never
 /// sees half of it, readable by all as impellerc leaves its output.
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
     let mut part = path.as_os_str().to_owned();
     part.push(format!(".part{}", std::process::id()));
     let part = PathBuf::from(part);
     let fail = |e: std::io::Error| format!("could not write {}: {e}", path.display());
     std::fs::write(&part, bytes).map_err(fail)?;
-    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644)).map_err(fail)?;
+    // impellerc leaves its output readable by all; match that where the platform
+    // has Unix permission bits. Windows has no equivalent and leaves the file
+    // readable by default.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644)).map_err(fail)?;
+    }
     std::fs::rename(&part, path).map_err(fail)
 }
 
