@@ -259,8 +259,15 @@ fn read_limited(path: &Path, what: &str, limit: u64) -> Result<Vec<u8>, AssetErr
 pub type NativeAssetMap = std::collections::HashMap<String, Vec<String>>;
 
 /// The manifest's name for the platform this is built for, `linux_x64` and
-/// the like (the engine's `kTarget`, `assets/native_assets.cc`).
-pub const NATIVE_ASSETS_TARGET: &str = if cfg!(target_arch = "x86_64") {
+/// the like (the engine's `kTarget`, `assets/native_assets.cc`); on macOS
+/// `macos_arm64` or `macos_x64`.
+pub const NATIVE_ASSETS_TARGET: &str = if cfg!(target_os = "macos") {
+    if cfg!(target_arch = "aarch64") {
+        "macos_arm64"
+    } else {
+        "macos_x64"
+    }
+} else if cfg!(target_arch = "x86_64") {
     "linux_x64"
 } else if cfg!(target_arch = "aarch64") {
     "linux_arm64"

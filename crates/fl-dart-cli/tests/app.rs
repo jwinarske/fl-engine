@@ -93,11 +93,22 @@ fn a_dart_plugin_is_registered_before_main_and_compute_runs() {
 fn a_code_asset_is_bound_through_the_bundles_manifest() {
     let app = build_app("native_assets");
     let bundle = app.with_extension("");
-    assert!(bundle.join("lib/libnative_add.so").is_file());
+    // On macOS the flutter tool wraps it in a framework.
+    let library = if cfg!(target_os = "macos") {
+        "lib/native_add.framework/native_add"
+    } else {
+        "lib/libnative_add.so"
+    };
+    assert!(bundle.join(library).is_file(), "{library}");
     // A copy, not a symlink: $ORIGIN is the directory of the file run.
+    // On macOS not a hard link either: the kernel gives dyld one of a hard
+    // linked file's names as the executable's path, either one, so the
+    // build's fl-dart could take the bundle's @executable_path.
     let runner = bundle.join("fl-dart");
     let _ = std::fs::remove_file(&runner);
-    if std::fs::hard_link(env!("CARGO_BIN_EXE_fl-dart"), &runner).is_err() {
+    if cfg!(target_os = "macos")
+        || std::fs::hard_link(env!("CARGO_BIN_EXE_fl-dart"), &runner).is_err()
+    {
         std::fs::copy(env!("CARGO_BIN_EXE_fl-dart"), &runner).unwrap();
     }
     let fl_dart = std::path::PathBuf::from(env!("CARGO_BIN_EXE_fl-dart"));
@@ -205,6 +216,10 @@ fn network_images_load_over_https() {
             "/CN=localhost",
             "-addext",
             "subjectAltName=DNS:localhost",
+            // What Apple's trust evaluation, which dart:io uses on macOS,
+            // requires of a TLS server's certificate beside its name.
+            "-addext",
+            "extendedKeyUsage=serverAuth",
             "-keyout",
         ])
         .arg(dir.join("key.pem"))
@@ -320,10 +335,13 @@ fn an_app_run_from_its_bundle_finds_its_own_version_beside_the_runner() {
     let bundle = so.with_extension("");
     assert!(bundle.join("data/flutter_assets/version.json").is_file());
     // A copy, not a symlink: Dart resolves the running executable through
-    // /proc/self/exe, which names the link's target.
+    // /proc/self/exe, which names the link's target. On macOS not a hard
+    // link either, whose names the kernel gives the executable either of.
     let runner = bundle.join("fl-dart");
     let _ = std::fs::remove_file(&runner);
-    if std::fs::hard_link(env!("CARGO_BIN_EXE_fl-dart"), &runner).is_err() {
+    if cfg!(target_os = "macos")
+        || std::fs::hard_link(env!("CARGO_BIN_EXE_fl-dart"), &runner).is_err()
+    {
         std::fs::copy(env!("CARGO_BIN_EXE_fl-dart"), &runner).unwrap();
     }
     let o = std::process::Command::new(&runner)
@@ -700,7 +718,47 @@ fn counter_renders_without_a_dart_error() {
     Pop
   Pop
 ";
-    assert_eq!(out, want);
+    assert_eq!(out, with_page_shadow(want));
+}
+
+/// A scene as macOS draws it: Material's routes there take the Cupertino
+/// page transition, whose edge shadow is painted before the page, in one
+/// picture of 20 one-pixel bands (`_CupertinoEdgeShadowPainter`), in every
+/// frame. Elsewhere the scene as it is.
+fn with_page_shadow(scene: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return scene.to_owned();
+    }
+    let shadow = format!("      AddPicture\n{}", "        Rect\n".repeat(20));
+    let mut out = String::new();
+    for line in scene.split_inclusive('\n') {
+        if let Some(rest) = line.strip_prefix("frame ") {
+            // One picture and its 20 draws more.
+            let mut words: Vec<String> = rest.split(' ').map(str::to_owned).collect();
+            for w in &mut words {
+                for (key, more) in [("pictures=", 1), ("draws=", 20)] {
+                    if let Some(n) = w
+                        .strip_prefix(key)
+                        .and_then(|n| n.trim().parse::<u32>().ok())
+                    {
+                        *w = format!(
+                            "{key}{}{}",
+                            n + more,
+                            if w.ends_with('\n') { "\n" } else { "" }
+                        );
+                    }
+                }
+            }
+            out.push_str("frame ");
+            out.push_str(&words.join(" "));
+            continue;
+        }
+        out.push_str(line);
+        if line == "    PushOffset\n" {
+            out.push_str(&shadow);
+        }
+    }
+    out
 }
 
 /// Exit criterion 1: each image source and draw, against the golden.
@@ -1478,21 +1536,51 @@ fn natives_matches_its_golden() {
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn counter_matches_its_golden() {
+    require_macos_goldens("counter", &["counter", "counter_tapped"]);
+    let fonts = counter_fonts();
+    let args: Vec<&std::ffi::OsStr> = fonts.iter().map(AsRef::as_ref).collect();
+    matches_golden_with("counter", (1200, 900), 3, &args);
+}
+
+/// On macOS, `apps/<app>`'s goldens `names` made with macOS's conventions,
+/// which a frame drawn with them is compared against: not the shared ones,
+/// which a missing macOS golden would otherwise fall back to and fail on.
+fn require_macos_goldens(app: &str, names: &[&str]) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let dir = repo().join(format!("apps/{app}/test/goldens/macos"));
+    for name in names {
+        for ext in ["png", "tolerance"] {
+            let file = dir.join(format!("{name}.{ext}"));
+            assert!(
+                file.is_file(),
+                "no {}: on Linux, in apps/{app}, run `FL_GOLDEN_PLATFORM=macos flutter test \
+                 --enable-impeller --update-goldens test/golden_test.dart`, then give each a tolerance",
+                file.display()
+            );
+        }
+    }
+}
+
+/// The counter's `--font` arguments: Roboto and MaterialIcons from the
+/// Flutter cache, as its golden test loads them. On macOS, Material's text
+/// asks for `.AppleSystemUIFont`, which the golden test there is given as
+/// the same Roboto, and so is this.
+fn counter_fonts() -> Vec<String> {
     let root = std::env::var("FLUTTER_ROOT").unwrap();
     let fonts = format!("{root}/bin/cache/artifacts/material_fonts");
-    let roboto = format!("Roboto={fonts}/Roboto-Regular.ttf");
-    let icons = format!("MaterialIcons={fonts}/MaterialIcons-Regular.otf");
-    matches_golden_with(
-        "counter",
-        (1200, 900),
-        3,
-        &[
-            "--font".as_ref(),
-            roboto.as_ref(),
-            "--font".as_ref(),
-            icons.as_ref(),
-        ],
-    );
+    let mut args = vec![
+        "--font".to_owned(),
+        format!("Roboto={fonts}/Roboto-Regular.ttf"),
+        "--font".to_owned(),
+        format!("MaterialIcons={fonts}/MaterialIcons-Regular.otf"),
+    ];
+    if cfg!(target_os = "macos") {
+        args.push("--font".to_owned());
+        args.push(format!(".AppleSystemUIFont={fonts}/Roboto-Regular.ttf"));
+    }
+    args
 }
 
 /// `--times`: after the frames, the UI thread's builds, the raster
@@ -1539,27 +1627,22 @@ fn times_are_reported_when_asked_for() {
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn counter_counts_three_scripted_taps() {
-    let root = std::env::var("FLUTTER_ROOT").unwrap();
-    let fonts = format!("{root}/bin/cache/artifacts/material_fonts");
-    let roboto = format!("Roboto={fonts}/Roboto-Regular.ttf");
-    let icons = format!("MaterialIcons={fonts}/MaterialIcons-Regular.otf");
+    require_macos_goldens("counter", &["counter", "counter_tapped"]);
+    let fonts = counter_fonts();
     let app = build_app("counter");
     let taps = repo().join("apps/counter/test/taps.txt");
     let png = common::out_dir().join("apps/counter_tapped.png");
     let _ = std::fs::remove_file(&png);
-    let o = common::fl_dart(&[
-        "run-app".as_ref(),
-        app.as_os_str(),
-        "1200x900@3".as_ref(),
-        "--font".as_ref(),
-        roboto.as_ref(),
-        "--font".as_ref(),
-        icons.as_ref(),
+    let mut args: Vec<&std::ffi::OsStr> =
+        vec!["run-app".as_ref(), app.as_os_str(), "1200x900@3".as_ref()];
+    args.extend(fonts.iter().map(AsRef::<std::ffi::OsStr>::as_ref));
+    args.extend::<[&std::ffi::OsStr; 4]>([
         "--input".as_ref(),
         taps.as_os_str(),
         "--png".as_ref(),
         png.as_os_str(),
     ]);
+    let o = common::fl_dart(&args);
     assert!(o.status.success(), "{o:?}");
     // The first frame, and each tap's: the count laid out anew, then the
     // ripple's frames.
@@ -1706,10 +1789,10 @@ fn material_records_the_expected_scene() {
 ";
     assert_eq!(
         String::from_utf8_lossy(&o.stdout),
-        format!(
+        with_page_shadow(&format!(
             "frame 1: view 0 800x600 layers=3 pictures=1 draws=5\n{frame}\
              frame 2: view 0 800x600 layers=3 pictures=1 draws=5\n{frame}"
-        )
+        ))
     );
 }
 
@@ -1756,10 +1839,21 @@ fn compare_with_golden(name: &str, png: &std::path::Path, size: (u32, u32)) {
 /// As [`compare_with_golden`], against `apps/<app>`'s golden `name`: an
 /// app with more than one.
 fn compare_with_golden_named(app: &str, name: &str, png: &std::path::Path, (w, h): (u32, u32)) {
-    let goldens = repo().join(format!("apps/{app}/test/goldens"));
+    // On macOS, `goldens/macos/`'s where it has one: a golden with macOS's
+    // conventions (the app's golden test with FL_GOLDEN_PLATFORM=macos), or
+    // a tolerance for KosmicKrisp against the shared golden.
+    let shared = repo().join(format!("apps/{app}/test/goldens"));
+    let file = |ext: &str| {
+        let mac = shared.join("macos").join(format!("{name}.{ext}"));
+        if cfg!(target_os = "macos") && mac.is_file() {
+            mac
+        } else {
+            shared.join(format!("{name}.{ext}"))
+        }
+    };
     let ours = read_png(png, (w, h));
-    let theirs = read_png(&goldens.join(format!("{name}.png")), (w, h));
-    let tolerance = std::fs::read_to_string(goldens.join(format!("{name}.tolerance"))).unwrap();
+    let theirs = read_png(&file("png"), (w, h));
+    let tolerance = std::fs::read_to_string(file("tolerance")).unwrap();
     let limit = |key: &str| -> f64 {
         tolerance
             .lines()
@@ -2411,7 +2505,14 @@ fn scroll_settles_where_the_stock_framework_does() {
             .collect()
     };
     let ours = settled(&out);
-    let theirs = settled(&std::fs::read_to_string(dir.join("scroll_settled.txt")).unwrap());
+    // macOS's scroll physics are its own: its reference is the stock
+    // framework's with the platform macOS, made on a Mac.
+    let reference = if cfg!(target_os = "macos") {
+        dir.join("macos/scroll_settled.txt")
+    } else {
+        dir.join("scroll_settled.txt")
+    };
+    let theirs = settled(&std::fs::read_to_string(reference).unwrap());
     // The wheel, the drag, the fling, the pan, the wheel back.
     assert_eq!(theirs.len(), 5);
     assert_eq!(ours.len(), theirs.len(), "{ours:?}\n{out}");

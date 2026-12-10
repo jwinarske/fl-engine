@@ -1,8 +1,11 @@
 // The reference: the stock framework under flutter_tester, given the
 // scrolls test/scroll.txt gives fl-dart, logs where each leaves the list
-// (docs/m4-input.md exit criterion 4).
+// (docs/m4-input.md exit criterion 4). The platform is Linux, as fl-engine
+// reports it; with FL_GOLDEN_PLATFORM=macos it is macOS, with its scroll
+// physics, for fl-engine's macOS reference, test/macos/scroll_settled.txt.
 //
 //     flutter test --update-goldens
+//     FL_GOLDEN_PLATFORM=macos flutter test --update-goldens
 //
 // The events are what the engine's packet converter makes of the
 // embedder's, sent to the framework's binding with the script's times
@@ -17,7 +20,8 @@ import 'package:scroll/list.dart';
 
 void main() {
   testWidgets('scroll', (WidgetTester tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    final bool mac = Platform.environment['FL_GOLDEN_PLATFORM'] == 'macos';
+    debugDefaultTargetPlatformOverride = mac ? TargetPlatform.macOS : TargetPlatform.linux;
     tester.view.physicalSize = const Size(1200, 900);
     tester.view.devicePixelRatio = 3;
     addTearDown(tester.view.reset);
@@ -86,7 +90,7 @@ void main() {
     await tester.pumpAndSettle();
 
     final String out = '${lines.where((String l) => l.startsWith('settled ')).join('\n')}\n';
-    final File expected = File('test/scroll_settled.txt');
+    final File expected = File(mac ? 'test/macos/scroll_settled.txt' : 'test/scroll_settled.txt');
     if (autoUpdateGoldenFiles) {
       expected.writeAsStringSync(out);
     } else {

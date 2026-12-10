@@ -463,7 +463,8 @@ fn set_assets(
 /// The code assets an app's bundle maps, looked for where `flutter build
 /// linux` puts them, the bundle's `lib/` beside the program, and then where
 /// `flutter build bundle` stages them, the asset bundle's
-/// `native_assets/linux/`.
+/// `native_assets/linux/` (on macOS `native_assets/` itself, which holds
+/// a framework for each).
 fn native_assets(
     path: &str,
     bundle: Option<&fl_assets::Bundle>,
@@ -479,7 +480,11 @@ fn native_assets(
         .parent()
         .map(std::path::Path::to_path_buf)
         .into_iter()
-        .chain([bundle.root().join("native_assets").join("linux")])
+        .chain([if cfg!(target_os = "macos") {
+            bundle.root().join("native_assets")
+        } else {
+            bundle.root().join("native_assets").join("linux")
+        }])
         .collect();
     Ok(std::sync::Arc::new(fl_dart_vm::NativeAssets::new(
         assets, search,

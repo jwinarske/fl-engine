@@ -7,6 +7,7 @@
 // bundle's engine finds in lib/ by its RUNPATH, as fl-dart run from a
 // bundle's root does by its own.
 import 'dart:ffi';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
@@ -17,9 +18,12 @@ external int _getpid();
 
 int _addInCompute(int x) => native_add(x, 3);
 
+// On macOS the flutter tool wraps the library in a framework and names it
+// by @rpath, which dyld looks for in the runner's rpath, as Linux's bare
+// name is looked for in its RUNPATH.
 String _bareOpen() {
   try {
-    DynamicLibrary.open('libnative_add.so');
+    DynamicLibrary.open(Platform.isMacOS ? '@rpath/native_add.framework/native_add' : 'libnative_add.so');
     return 'found';
   } on ArgumentError {
     return 'not found';
