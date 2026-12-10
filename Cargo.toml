@@ -151,3 +151,21 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# emblema main, for what it has done on macOS since 0.8.1 (fl-engine #192):
+# a context made on KosmicKrisp with MoltenVK installed beside it, which
+# needs portability enumeration (emblema #387), `Auto` taking KosmicKrisp,
+# sync_file capabilities false off Linux, and the superellipse's outline the
+# same arithmetic on every libm (#444). Remove once emblema releases past
+# 0.8.1.
+[patch.crates-io]
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
+emblema-core = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
+emblema-geometry = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
+emblema-hal-vulkan = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
+emblema-present = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
+emblema-renderer = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
+emblema-shaders = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
+emblema-text = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
