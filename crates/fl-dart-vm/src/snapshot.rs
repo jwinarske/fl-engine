@@ -108,7 +108,9 @@ pub(crate) fn mismatch_from_message(msg: &str) -> Option<DartError> {
 /// snapshots older embedders loaded four symbols for are gone, as is any
 /// snapshot argument to `Dart_Initialize`. Flutter's `libapp.so` and the ELF
 /// `dart compile aot-snapshot` writes have this same shape and both load this
-/// way. (Running one also needs the VM started with `--precompilation`, which
+/// way, as does the Mach-O dylib it writes for macOS (`--target-os macos`,
+/// its default there), which dyld opens; on macOS an ELF snapshot does not
+/// load. (Running one also needs the VM started with `--precompilation`, which
 /// `Vm::init` passes in AOT builds; without it the VM treats AOT code as JIT
 /// code and crashes at the first native call.)
 ///
@@ -134,10 +136,11 @@ unsafe impl Sync for AotSnapshot {}
 
 #[cfg(feature = "aot")]
 impl AotSnapshot {
-    /// `dlopen`s an AOT ELF snapshot -- a `libapp.so` from Flutter's tooling,
-    /// or `dart compile aot-snapshot` output -- and checks its version.
+    /// `dlopen`s an AOT snapshot -- a `libapp.so` from Flutter's tooling, or
+    /// `dart compile aot-snapshot` output, ELF on Linux and a Mach-O dylib on
+    /// macOS -- and checks its version.
     ///
-    /// A snapshot is machine code, and `dlopen` runs its ELF initializers, so
+    /// A snapshot is machine code, and `dlopen` runs its initializers, so
     /// opening one runs it: only open snapshots from a source you would run a
     /// binary from. The version check below happens after the library is
     /// mapped, so it protects against mismatched builds, not hostile files.
