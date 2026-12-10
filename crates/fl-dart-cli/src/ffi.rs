@@ -259,6 +259,7 @@ pub extern "C" fn fl_dart_texture_next(id: i64) -> bool {
 /// texture of type `fl_ui::texture::GPU_SURFACE_DMA_BUF`. Each buffer is
 /// [`DMA_BUF_WIDTH`] wide, the columns past the pattern's 64 magenta: only
 /// the visible 64 by 64 may be drawn.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct DmaBufProducer {
     ctx: emblema::vulkan::VulkanContext,
     buffers: [DmaBufBuffer; 2],
@@ -269,6 +270,7 @@ struct DmaBufProducer {
     descriptor: fl_ui::texture::FlutterDesktopGpuSurfaceDescriptor,
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 struct DmaBufBuffer {
     texture: emblema::vulkan::VulkanTexture,
     /// The export's planes, kept open for as long as the buffer lives.
@@ -277,17 +279,21 @@ struct DmaBufBuffer {
 }
 
 /// A buffer's width: the pattern, then a 16-texel magenta margin.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const DMA_BUF_WIDTH: u32 = TEXTURE_SIDE as u32 + 16;
 
 // SAFETY: the descriptor's handle points into the producer's own box, and
 // the device is only used under the lock.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 unsafe impl Send for DmaBufProducer {}
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 static DMA_BUF_PRODUCER: std::sync::Mutex<Option<Box<DmaBufProducer>>> =
     std::sync::Mutex::new(None);
 
 /// Draws the pattern at `phase` into `target`: cell `(x, y)` from the top
 /// left, `PALETTE[(x + 4 * y + 5 * phase) % 8]`, and the margin magenta.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn draw_pattern(
     ctx: &mut emblema::vulkan::VulkanContext,
     target: &mut emblema::vulkan::VulkanTexture,
@@ -325,6 +331,7 @@ fn draw_pattern(
     ctx.submit_batch(target, &batch, PassDescriptor::clear([0.0, 0.0, 0.0, 1.0]))
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
 impl DmaBufProducer {
     fn new() -> Result<Box<DmaBufProducer>, emblema::Error> {
         let mut ctx = emblema::vulkan::VulkanContext::new(emblema::vulkan::DevicePreference::Auto)?;
@@ -398,6 +405,7 @@ impl DmaBufProducer {
 
 /// Makes the dma-buf test producer: whether this machine has a device that
 /// exports one.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[no_mangle]
 pub extern "C" fn fl_dart_texture_dmabuf_init() -> bool {
     let mut slot = DMA_BUF_PRODUCER.lock().unwrap_or_else(|e| e.into_inner());
@@ -418,6 +426,7 @@ pub extern "C" fn fl_dart_texture_dmabuf_init() -> bool {
 
 /// `FlutterDesktopGpuSurfaceTextureCallback`: the front buffer, lent until
 /// the next call; nothing to release.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[no_mangle]
 pub extern "C" fn fl_dart_texture_dmabuf(
     _width: usize,
@@ -434,6 +443,7 @@ pub extern "C" fn fl_dart_texture_dmabuf(
 
 /// Draws the pattern's next phase into the back buffer, hands that over,
 /// and marks texture `id`'s frame available: whether it exists.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[no_mangle]
 pub extern "C" fn fl_dart_texture_dmabuf_next(id: i64) -> bool {
     {
@@ -456,4 +466,34 @@ pub extern "C" fn fl_dart_texture_dmabuf_next(id: i64) -> bool {
         std::ptr::null_mut(),
         id,
     )
+}
+
+// Off Linux and Android there is no dma-buf to export: the producer's three
+// entry points stay, as `apps/textures` looks them up by name, and say there
+// is none.
+
+/// No dma-buf test producer here.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[no_mangle]
+pub extern "C" fn fl_dart_texture_dmabuf_init() -> bool {
+    eprintln!("fl-dart: no dma-buf test producer: dma-buf is Linux's and Android's");
+    false
+}
+
+/// No front buffer: there is no producer.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[no_mangle]
+pub extern "C" fn fl_dart_texture_dmabuf(
+    _width: usize,
+    _height: usize,
+    _user_data: *mut std::ffi::c_void,
+) -> *const fl_ui::texture::FlutterDesktopGpuSurfaceDescriptor {
+    std::ptr::null()
+}
+
+/// Nothing drawn: there is no producer.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[no_mangle]
+pub extern "C" fn fl_dart_texture_dmabuf_next(_id: i64) -> bool {
+    false
 }
