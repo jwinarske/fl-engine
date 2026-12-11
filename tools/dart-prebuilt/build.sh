@@ -176,7 +176,24 @@ if [[ -n "$windows" ]]; then
   gn="$sdk/buildtools/win/gn.exe"
   [[ -x "$gn" ]] || gn="$sdk/buildtools/gn.exe"
   [[ -x "$gn" ]] || gn="$(command -v gn)" || die "no gn in buildtools or on PATH"
-  gn_desc() { (cd "$sdk" && "$gn" desc "$build_root" "//fl_dart:fl_dart_$base" "$@") | tr -d '\r'; }
+  # MSYS turns an argument starting `//` into `/`, so gn would be given
+  # `/fl_dart:...`; MSYS_NO_PATHCONV passes the label as written. gn reports
+  # its errors on stdout, so a failure's output is shown with it.
+  gn_desc() {
+    (cd "$sdk" && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+      "$gn" desc "$build_root" "//fl_dart:fl_dart_$base" "$@") | tr -d '\r'
+  }
+  # gn's output is many lines; an Actions annotation keeps only the first
+  # unless the newlines are encoded, so they are, for the annotation only.
+  die_gn() {
+    echo "build.sh: $*" >&2
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+      local m="build.sh: $*"
+      m="${m//%/%25}"; m="${m//$'\r'/%0D}"; m="${m//$'\n'/%0A}"
+      echo "::error::$m"
+    fi
+    exit 1
+  }
 
   # The shim's C entry points and the secure-socket switch are checked in the
   # objects, as on Unix, with the toolchain's llvm-nm. A Windows toolchain is
@@ -218,7 +235,7 @@ if [[ -n "$windows" ]]; then
   # The system libraries this target links, as gn reports them: dart:io's on
   # Windows (ws2_32, iphlpapi, and the rest). gn lists each as `name.lib`;
   # fl-dart-sys's link.txt wants the bare stem, as `system=`.
-  gn_libs="$(gn_desc libs)" || die "gn desc libs failed for //fl_dart:fl_dart_$base"
+  gn_libs="$(gn_desc libs)" || die_gn "gn desc libs failed for //fl_dart:fl_dart_$base: $gn_libs"
   libs=""
   while IFS= read -r line; do
     line="$(echo "$line" | tr -d '[:space:]')"
@@ -247,8 +264,11 @@ LINK
   # NOTICES: the license of everything the archive carries, as on Unix. The
   # list is gn's, of what this target links; no libc++ is merged on Windows,
   # so none is added.
+  # Read into a variable first, so that gn's failure stops the build: inside
+  # a process substitution it would end only the subshell.
+  gn_deps="$(gn_desc deps --all)" || die_gn "gn desc deps failed for //fl_dart:fl_dart_$base: $gn_deps"
   deps=()
-  while IFS= read -r d; do deps+=("$d"); done < <(gn_desc deps --all \
+  while IFS= read -r d; do deps+=("$d"); done < <(printf '%s\n' "$gn_deps" \
     | sed -n 's#^ *//\(\([^:]*/\)\{0,1\}third_party/[^/:]*\).*#\1#p' | sort -u)
   [[ ${#deps[@]} -gt 0 ]] || die "gn lists no third_party dependencies of //fl_dart:fl_dart_$base"
   license_of() {
@@ -288,11 +308,10 @@ LINK
   command -v xz >/dev/null || die "no xz on PATH, needed for the .tar.xz"
   tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
     -C "$stage" -cJf "$out/$name.tar.xz" "$version"
-  if command -v sha256sum >/dev/null; then
-    (cd "$out" && sha256sum "$name.tar.xz" > "$name.tar.xz.sha256")
-  else
-    (cd "$out" && shasum -a 256 "$name.tar.xz" > "$name.tar.xz.sha256")
-  fi
+  # Written as `<hash>  <name>`, as on Unix: MSYS's sha256sum writes
+  # `<hash> *<name>`, which the publish job's match on " <name>" misses.
+  sum="$(sha256sum < "$out/$name.tar.xz")" || die "sha256sum failed on $name.tar.xz"
+  printf '%s  %s\n' "${sum%% *}" "$name.tar.xz" > "$out/$name.tar.xz.sha256"
   echo "wrote $out/$name.tar.xz"
   exit 0
 fi
