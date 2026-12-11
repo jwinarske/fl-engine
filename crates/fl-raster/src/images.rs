@@ -1,6 +1,6 @@
 //! The GPU image cache (brief M3 §4, §6): each dart:ui image uploaded once,
-//! kept while its [`ImageData`] lives, destroyed on the first frame after
-//! the last reference goes.
+//! kept while its [`ImageData`] lives, and destroyed once the last
+//! reference has gone and the frames that may draw it have finished.
 //!
 //! Keyed by the `Arc`'s address and held by a `Weak`, so the cache never
 //! keeps an image alive and Dart's lifetimes decide GPU memory. An entry
@@ -50,9 +50,35 @@ pub struct GpuImages {
     /// `ImageFilter.shader` is registered a second time, its filter build,
     /// under its asset key and [`Use::Filter`].
     programs: HashMap<(String, Use), (Arc<FragmentProgram>, u32)>,
+    /// Images out of `map`, nothing referring to them any more or replaced,
+    /// that frames submitted before may still be drawing: each with the
+    /// newest such frame, and destroyed once that has finished (#203).
+    /// Out of `map`, so an image landing at the same address is not
+    /// mistaken for one.
+    buried: Vec<Buried>,
+    /// The newest frame submitted that may draw from these images, as the
+    /// target numbers them; 0 where the target waits for each frame.
+    submitted: u64,
+    /// The least frame an image buried now waits for. 1 after a ring whose
+    /// frames could not be waited for: the new ring's first frame, on the
+    /// same queue, finishes after the old ring's last. Otherwise 0.
+    floor: u64,
     bytes: u64,
     _raster_thread: PhantomData<*const ()>,
 }
+
+struct Buried {
+    /// The newest frame that may draw it.
+    frame: u64,
+    image: Image,
+    bytes: u64,
+}
+
+/// What may be held waiting for frames to finish before they are waited
+/// for. A frame finishes within a few of being submitted; this is reached
+/// only when the GPU falls far behind, or a target says nothing finished.
+const MAX_BURIED: usize = 64;
+const MAX_BURIED_BYTES: u64 = 64 << 20;
 
 enum Texture {
     Written {
@@ -103,6 +129,9 @@ impl Default for GpuImages {
             map: HashMap::new(),
             textures: HashMap::new(),
             programs: HashMap::new(),
+            buried: Vec::new(),
+            submitted: 0,
+            floor: 0,
             bytes: 0,
             _raster_thread: PhantomData,
         }
@@ -119,7 +148,9 @@ impl GpuImages {
         self.map.is_empty()
     }
 
-    /// Their device memory, mip levels included.
+    /// Their device memory, mip levels included, and that of images taken
+    /// out of the cache and held until the frames that may draw them finish:
+    /// those are not in [`GpuImages::len`].
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -137,7 +168,7 @@ impl GpuImages {
                 return Ok(());
             }
             // A stale entry at a reused address.
-            self.remove(ctx, k);
+            self.bury(k);
         }
         // A snapshot is drawn, not uploaded: by `crate::draw_snapshots`, in
         // the frame that first draws it. And a Flutter GPU texture is on
@@ -219,7 +250,6 @@ impl GpuImages {
     /// texture is smaller; `bytes` is its device memory.
     pub(crate) fn insert_drawn(
         &mut self,
-        ctx: &mut Context,
         data: &Arc<ImageData>,
         image: Image,
         format: PixelFormat,
@@ -227,7 +257,7 @@ impl GpuImages {
     ) {
         let k = key(data);
         // A stale entry at a reused address.
-        self.remove(ctx, k);
+        self.bury(k);
         self.bytes += bytes;
         self.map.insert(
             k,
@@ -244,9 +274,7 @@ impl GpuImages {
     }
 
     /// Whether `data`, a Flutter GPU texture's image, is held as nothing:
-    /// what it is drawn as until the texture has something in it. Putting
-    /// the texture in its place destroys that texel, which a frame may
-    /// still be drawing from.
+    /// what it is drawn as until the texture has something in it.
     pub(crate) fn lent_nothing(&self, data: &Arc<ImageData>) -> bool {
         self.map
             .get(&key(data))
@@ -278,8 +306,17 @@ impl GpuImages {
             #[allow(unreachable_patterns)]
             _ => PixelFormat::Rgba8Unorm,
         };
-        // What was lent before, or a stale entry at a reused address.
-        self.remove(ctx, k);
+        // What was lent before goes now: destroying a lent texture's wrapper
+        // releases nothing, its owner's image included. Anything else here
+        // waits for the frames that may draw it.
+        if self.map.get(&k).is_some_and(|e| e.lent) {
+            if let Some(e) = self.map.remove(&k) {
+                self.bytes -= e.bytes;
+                ctx.destroy_image(e.image);
+            }
+        } else {
+            self.bury(k);
+        }
         self.map.insert(
             k,
             Entry {
@@ -355,7 +392,7 @@ impl GpuImages {
             ctx.destroy_image(image);
             return Err(e.into());
         }
-        self.insert_drawn(ctx, data, image, PixelFormat::Rgba8Unorm, 4);
+        self.insert_drawn(data, image, PixelFormat::Rgba8Unorm, 4);
         if let Some(e) = self.map.get_mut(&key(data)) {
             e.failed = true;
         }
@@ -370,13 +407,18 @@ impl GpuImages {
             .map(|e| (&e.image, e.size))
     }
 
-    /// Whether [`GpuImages::sweep`] has anything to destroy.
-    pub(crate) fn has_dead(&self) -> bool {
-        self.map.values().any(|e| e.data.strong_count() == 0)
+    /// Says that frames up to `frame`, as the target numbers them, have
+    /// been submitted, and may draw from the images held now. Only a scanout
+    /// target numbers its frames.
+    #[cfg_attr(not(feature = "scanout"), allow(dead_code))]
+    pub(crate) fn submitted(&mut self, frame: u64) {
+        self.submitted = frame;
     }
 
-    /// Destroys the images nothing refers to any more.
-    pub(crate) fn sweep(&mut self, ctx: &mut Context) {
+    /// Takes the images nothing refers to any more out of the cache, to be
+    /// destroyed once the frames that may draw them have finished; and
+    /// destroys those held for frames up to `finished`, which have.
+    pub(crate) fn retire(&mut self, ctx: &mut Context, finished: u64) {
         let dead: Vec<usize> = self
             .map
             .iter()
@@ -384,14 +426,82 @@ impl GpuImages {
             .map(|(k, _)| *k)
             .collect();
         for k in dead {
-            self.remove(ctx, k);
+            self.bury(k);
+        }
+        let done: Vec<Buried> = self
+            .buried
+            .extract_if(.., |b| b.frame <= finished)
+            .collect();
+        self.destroy(ctx, done);
+    }
+
+    /// Destroys what is held for frames submitted so far, once the caller
+    /// has waited for all of them. What waits for a ring that could not be
+    /// waited for stays, until the new ring's first frame finishes.
+    pub(crate) fn settled(&mut self, ctx: &mut Context) {
+        self.retire(ctx, self.submitted);
+    }
+
+    /// The frames up to which a wait for everything submitted covers what is
+    /// held; for a caller that waited, to pass as `finished`.
+    pub(crate) fn settled_through(&self) -> u64 {
+        self.submitted
+    }
+
+    /// A new ring numbers its frames from 1. What was held for the old
+    /// ring's goes now if those were waited for; otherwise it waits for the
+    /// new ring's first frame, which finishes after them.
+    #[cfg_attr(not(feature = "scanout"), allow(dead_code))]
+    pub(crate) fn new_ring(&mut self, ctx: &mut Context, old_finished: bool) {
+        self.submitted = 0;
+        if old_finished {
+            self.floor = 0;
+            self.free_buried(ctx);
+        } else {
+            self.floor = 1;
+            for b in &mut self.buried {
+                b.frame = 1;
+            }
         }
     }
 
-    fn remove(&mut self, ctx: &mut Context, k: usize) {
+    /// Whether more is held for frames still drawing than is let wait: the
+    /// caller waits for them and calls [`GpuImages::settled`].
+    pub(crate) fn holds_too_much(&self) -> bool {
+        self.buried.len() > MAX_BURIED
+            || self.buried.iter().map(|b| b.bytes).sum::<u64>() > MAX_BURIED_BYTES
+    }
+
+    /// Destroys every image held for frames to finish: for once they all
+    /// have, on every ring.
+    pub(crate) fn free_buried(&mut self, ctx: &mut Context) {
+        let all = std::mem::take(&mut self.buried);
+        self.destroy(ctx, all);
+    }
+
+    /// Destroys the images nothing refers to any more, and those held for
+    /// frames to finish, without asking whether they have.
+    #[cfg(test)]
+    pub(crate) fn sweep(&mut self, ctx: &mut Context) {
+        self.retire(ctx, u64::MAX);
+    }
+
+    fn destroy(&mut self, ctx: &mut Context, buried: Vec<Buried>) {
+        for b in buried {
+            self.bytes -= b.bytes;
+            ctx.destroy_image(b.image);
+        }
+    }
+
+    /// Takes the entry at `k` out of the cache, to be destroyed once the
+    /// frames submitted so far have finished.
+    fn bury(&mut self, k: usize) {
         if let Some(e) = self.map.remove(&k) {
-            self.bytes -= e.bytes;
-            ctx.destroy_image(e.image);
+            self.buried.push(Buried {
+                frame: self.submitted.max(self.floor),
+                image: e.image,
+                bytes: e.bytes,
+            });
         }
     }
 
@@ -431,8 +541,9 @@ impl GpuImages {
     pub(crate) fn clear(&mut self, ctx: &mut Context) {
         let keys: Vec<usize> = self.map.keys().copied().collect();
         for k in keys {
-            self.remove(ctx, k);
+            self.bury(k);
         }
+        self.free_buried(ctx);
         let ids: Vec<i64> = self.textures.keys().copied().collect();
         for id in ids {
             self.remove_texture(ctx, id);

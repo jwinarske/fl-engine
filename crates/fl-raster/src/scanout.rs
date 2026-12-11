@@ -154,14 +154,29 @@ impl Scanout {
     /// Makes the ring, over the output as it stands, the old one's
     /// buffers gone first. The device's size is the ring's.
     fn build(&mut self) -> Result<(), RasterError> {
-        let vk = match &mut self.device.ctx {
+        let Device { ctx, images, .. } = &mut self.device;
+        let vk = match ctx {
             Context::Vulkan(vk) => vk,
             #[allow(unreachable_patterns)]
             _ => return Err(RasterError::Unsupported("scanout without Vulkan".into())),
         };
         if let Some(old) = self.target.take() {
+            // Its serials go with it, so the images held for its frames are
+            // freed once those have finished. If they could not be waited
+            // for, the images are held until the new ring's first frame
+            // finishes, which on the same queue is after them, or go with
+            // the device.
+            let finished = old.wait_for_serial(vk, old.last_serial()).is_ok();
             old.destroy(vk);
+            images.new_ring(ctx, finished);
+        } else {
+            images.new_ring(ctx, true);
         }
+        let vk = match ctx {
+            Context::Vulkan(vk) => vk,
+            #[allow(unreachable_patterns)]
+            _ => return Err(RasterError::Unsupported("scanout without Vulkan".into())),
+        };
         self.reconfigured.store(false, Ordering::Release);
         // The renderer's own buffers, handed to the display; and where the
         // display takes none of those (a display controller apart from the
@@ -206,8 +221,21 @@ impl Scanout {
             .as_mut()
             .ok_or_else(|| RasterError::Unsupported("a destroyed target".into()))?;
         let begun = Instant::now();
-        // The frame before may still be drawing: it is waited for only if
-        // this one destroys or writes an image it may be drawn from.
+        // The frames before may still be drawing. An image nothing refers to
+        // any more is destroyed once those that may draw it have finished,
+        // which is asked without waiting; they are waited for only if this
+        // frame writes an image they may be drawn from.
+        let finished = match &*ctx {
+            Context::Vulkan(vk) => match target.completed_serial(vk) {
+                Ok(serial) => serial.get(),
+                // Recorded on the context, where it is looked for.
+                Err(e @ emblema::Error::DeviceLost) => return Err(e.into()),
+                // Nothing is known to have finished: what waits is held.
+                Err(_) => 0,
+            },
+            #[allow(unreachable_patterns)]
+            _ => 0,
+        };
         let format = target.format();
         let (recording, slots) = record(
             ctx,
@@ -217,6 +245,7 @@ impl Scanout {
             (*width, *height),
             format,
             scene,
+            finished,
             &mut || Ok(target.wait_for_rendering()?),
         )?;
         stages.record.add(begun);
@@ -245,6 +274,10 @@ impl Scanout {
         stages.wait.add(begun);
         let begun = Instant::now();
         target.submit_recording(vk, &recording, &textures)?;
+        drop(textures);
+        drop(slots);
+        // What the cache holds now, this frame may draw.
+        images.submitted(target.last_serial().get());
         stages.draw.add(begun);
         let begun = Instant::now();
         target.present(vk)?;

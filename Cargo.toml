@@ -122,9 +122,14 @@ naga = { version = "23", default-features = false }
 # 0.8.1 for two fixes on an i.MX 8M Plus's GC7000UL under Vivante's Vulkan
 # (emblema #433, #432): images sampled at their center, and a path clip
 # after an unclipped draw admitting nothing.
-emblema = { version = "0.8.1", default-features = false }
-emblema-hal = { version = "0.8.1" }
-emblema-present-drm = { version = "0.8.1" }
+# 0.9 for frame serials on the scanout target (emblema #453, #456), which
+# free an image no frame still draws without waiting for the GPU (#203),
+# and the macOS work main was patched in for (#192): portability
+# enumeration, `Auto` taking KosmicKrisp, sync_file capabilities false off
+# Linux, and the superellipse's outline the same on every libm.
+emblema = { version = "0.9.0", default-features = false }
+emblema-hal = { version = "0.9.0" }
+emblema-present-drm = { version = "0.9.0" }
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }
@@ -151,21 +156,3 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
-
-# emblema main, for what it has done on macOS since 0.8.1 (fl-engine #192):
-# a context made on KosmicKrisp with MoltenVK installed beside it, which
-# needs portability enumeration (emblema #387), `Auto` taking KosmicKrisp,
-# sync_file capabilities false off Linux, and the superellipse's outline the
-# same arithmetic on every libm (#444). Remove once emblema releases past
-# 0.8.1.
-[patch.crates-io]
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
-emblema-core = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
-emblema-geometry = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
-emblema-hal-vulkan = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
-emblema-present = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
-emblema-renderer = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
-emblema-shaders = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
-emblema-text = { git = "https://github.com/jwinarske/emblema", rev = "d1a910e" }
