@@ -172,8 +172,9 @@ fi
 #
 # gn.exe writes CRLF, which every parse of its output here strips.
 if [[ -n "$windows" ]]; then
-  gn="$sdk/buildtools/gn.exe"
-  [[ -x "$gn" ]] || gn="$sdk/buildtools/gn"
+  # The SDK's tools/gn.py runs buildtools/win/gn.exe on Windows.
+  gn="$sdk/buildtools/win/gn.exe"
+  [[ -x "$gn" ]] || gn="$sdk/buildtools/gn.exe"
   [[ -x "$gn" ]] || gn="$(command -v gn)" || die "no gn in buildtools or on PATH"
   gn_desc() { (cd "$sdk" && "$gn" desc "$build_root" "//fl_dart:fl_dart_$base" "$@") | tr -d '\r'; }
 

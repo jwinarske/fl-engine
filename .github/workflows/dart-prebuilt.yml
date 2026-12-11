@@ -219,18 +219,48 @@ jobs:
           if [[ "$RUNNER_ARCH" == ARM64 ]]; then
             requires+=(Microsoft.VisualStudio.Component.VC.Tools.ARM64)
           fi
-          vs="$("$vswhere" -latest -products '*' -requires "${requires[@]}" \
-            -property installationPath | tr -d '\r')" || vs=""
+          # 2022 is what the scripts know; a newer one (the Arm64 image has
+          # only 18) is taken if there is no 2022.
+          find_vs() {
+            "$vswhere" -latest -products '*' -requires "${requires[@]}" "$@" \
+              -property installationPath | tr -d '\r'
+          }
+          vs="$(find_vs -version '[17.0,18.0)')" || vs=""
+          [[ -n "$vs" ]] || vs="$(find_vs)" || vs=""
           if [[ -z "$vs" ]]; then
             "$vswhere" -all -products '*' -format text || true
             echo "::error::no Visual Studio with ${requires[*]}"
             exit 1
           fi
-          # The SDK's scripts take whatever is found as 2022; a newer one is
-          # logged here so a failure later can be traced to it.
           version="$("$vswhere" -path "$vs" -property installationVersion | tr -d '\r')" || true
           echo "Visual Studio $version: $vs"
           echo "vs2022_install=$vs" >> "$GITHUB_ENV"
+
+          # The scripts take what is found as 2022 and copy the C runtime
+          # from its Microsoft.VC143.CRT. A newer one names that folder for
+          # its own toolset (VC145 for 18), so the name is taken from the
+          # newest Redist the scripts will pick.
+          vst="$RUNNER_TEMP/dart/sdk/build/vs_toolchain.py"
+          grep -q "^    '2022': 'VC143'," "$vst" \
+            || { echo "::error::no '2022': 'VC143' entry in $vst"; exit 1; }
+          # The same folder the scripts' FindVCRedistRoot takes: the highest
+          # VC/Redist/MSVC/14.*. vswhere's path is a Windows one; find and ls
+          # are given it in Unix form.
+          vs_unix="$(cygpath -u "$vs")"
+          redist="$(ls -d "$vs_unix"/VC/Redist/MSVC/14.*/ 2>/dev/null | sort -V | tail -1)" || redist=""
+          crt=""
+          if [[ -n "$redist" ]]; then
+            crt="$(find "$redist" -maxdepth 2 -type d -name 'Microsoft.VC*.CRT' -print -quit)" || crt=""
+          fi
+          [[ -n "$crt" ]] || { echo "::error::no Microsoft.VC*.CRT under $vs/VC/Redist/MSVC"; exit 1; }
+          toolset="$(basename "$crt")"
+          toolset="${toolset#Microsoft.}"
+          toolset="${toolset%.CRT}"
+          [[ "$toolset" =~ ^VC[0-9]+$ ]] || { echo "::error::unexpected C runtime folder $crt"; exit 1; }
+          echo "C runtime toolset: $toolset ($redist)"
+          if [[ "$toolset" != VC143 ]]; then
+            sed -i "s/^    '2022': 'VC143',/    '2022': '$toolset',/" "$vst"
+          fi
 
           kits="/c/Program Files (x86)/Windows Kits/10/Include"
           have=""

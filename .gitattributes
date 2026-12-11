@@ -2,3 +2,8 @@
 # (see xtask's run_bindgen). Pin them LF in every working tree so a regeneration
 # on Windows, or a clone with core.autocrlf=true, does not reintroduce CRLF churn.
 crates/fl-dart-sys/src/bindings/*.rs text eol=lf
+
+# The Dart VM pipeline's scripts and patch are applied as written: a CRLF
+# checkout (Git for Windows' default) leaves the patch unable to apply to the
+# SDK's LF sources.
+tools/dart-prebuilt/** text eol=lf
