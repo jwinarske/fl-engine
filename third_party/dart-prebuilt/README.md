@@ -11,7 +11,7 @@ holding what cargo needs to link the VM and nothing cargo would have to build.
                               and jit-asan | jit-tsan for the sanitizer lanes)
     link.txt                  what to link, in order -- see below
     NOTICES                   the licenses of what the archive carries -- see below
-    *.a
+    *.a                       (Unix) or *.lib (Windows MSVC)
   snapshots/                  fetched: platform dill and any VM snapshot blobs
   bin/host/gen_snapshot       fetched
 ```
@@ -92,3 +92,18 @@ system=pthread
 
 The macOS archives are built on a Mac with Xcode; the SDK's build looks up the
 macOS SDK through `xcodebuild`, which the command-line tools alone lack.
+
+On Windows the archive is `fl_dart_<mode>.lib`, not `lib<name>.a`, and it
+links the MSVC C runtime, which rustc supplies: nothing is merged into it and
+`link.txt` writes no `cxx=` line. `system=` names the Windows import libraries
+GN reports for the target (`ws2_32`, `iphlpapi` and the rest dart:io uses),
+each without its `.lib` suffix. The Windows archives are built on a Windows
+runner (`x86_64-pc-windows-msvc` on `windows-2022`, `aarch64-pc-windows-msvc`
+on `windows-11-arm`), under Git Bash.
+
+```
+static=fl_dart_aot   # aarch64-pc-windows-msvc: fl_dart_aot.lib
+system=advapi32
+system=ws2_32
+system=iphlpapi
+```

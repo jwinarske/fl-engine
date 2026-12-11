@@ -7,11 +7,11 @@
 # anything downstream can fetch it.
 #
 # Built once for each set of inputs (#122). What a VM is built from is the
-# pin, the pipeline's scripts and this file; a run that built all eleven from
+# pin, the pipeline's scripts and this file; a run that built all fifteen from
 # them leaves a marker artifact named for their hash, and a later run with
 # the same hash builds nothing. A pull request's path filter matches every
 # push once the pull request touches the pin, whatever the push changed, so
-# without this each push built the eleven again, over an hour of runner time
+# without this each push built the fifteen again, over an hour of runner time
 # each. A dispatch that publishes takes that run's archives too: what is
 # published is then the bytes built on the pull request, not a second build
 # of the same inputs.
@@ -71,7 +71,7 @@ jobs:
       # fork's pull request can upload an artifact of any name, and what it
       # built is never taken for ours. (That holds while no workflow here
       # runs a fork's code as the repository's own, as `pull_request_target`
-      # would.) The run must be this workflow's, and still have all eleven
+      # would.) The run must be this workflow's, and still have all fifteen
       # archives: one deleted since would otherwise be published short.
       - name: Built before
         id: built
@@ -80,7 +80,7 @@ jobs:
           MARKER: dart-prebuilt-inputs-${{ steps.key.outputs.key }}
           REBUILD: ${{ inputs.rebuild }}
           # As many as the build's matrix has.
-          ARCHIVES: 11
+          ARCHIVES: 15
         run: |
           run=""
           if [ "$REBUILD" != "true" ]; then
@@ -112,10 +112,18 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == ''
     name: ${{ matrix.target }} ${{ matrix.mode }}
-    # Linux's archives are built on Linux and Apple's on a Mac: the SDK builds
-    # for the host's OS.
+    # Linux's archives are built on Linux, Apple's on a Mac, Windows's on
+    # Windows: the SDK builds for the host's OS.
     runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
     timeout-minutes: 240
+    # build.sh is a bash script; on the Windows runners the steps run under
+    # Git Bash rather than PowerShell. DEPOT_TOOLS_WIN_TOOLCHAIN=0 makes
+    # depot_tools use the runner's own Visual Studio, not Google's internal one.
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEPOT_TOOLS_WIN_TOOLCHAIN: 0
     strategy:
       fail-fast: false
       matrix:
@@ -139,6 +147,13 @@ jobs:
           # KosmicKrisp has no Intel Mac.
           - { target: aarch64-apple-darwin, mode: aot, os: macos-26 }
           - { target: aarch64-apple-darwin, mode: aot-nossl, os: macos-26 }
+          # Windows on x86_64 (windows-2022) and on Arm64 (windows-11-arm),
+          # each built natively. No jit, as on Linux's and macOS's non-x86_64
+          # targets: JIT is the x86_64 dev hosts' mode.
+          - { target: x86_64-pc-windows-msvc, mode: aot, os: windows-2022 }
+          - { target: x86_64-pc-windows-msvc, mode: aot-nossl, os: windows-2022 }
+          - { target: aarch64-pc-windows-msvc, mode: aot, os: windows-11-arm }
+          - { target: aarch64-pc-windows-msvc, mode: aot-nossl, os: windows-11-arm }
     steps:
       - uses: actions/checkout@v4
 
@@ -165,6 +180,14 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install gnu-tar
 
+      # The Dart checkout nests deeper than Windows's default path limit, so
+      # long paths are turned on; the free space it must fit in is reported.
+      - name: Windows build prerequisites
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.longpaths true
+          df -h /c || true
+
       - name: depot_tools
         run: |
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
@@ -186,7 +209,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # All eleven built: the marker a later run with the same inputs finds.
+  # All fifteen built: the marker a later run with the same inputs finds.
   built:
     needs: [plan, build]
     runs-on: ubuntu-24.04

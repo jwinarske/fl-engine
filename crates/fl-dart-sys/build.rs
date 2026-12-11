@@ -83,6 +83,9 @@ fn main() {
     check_version(&root);
 
     let target = env::var("TARGET").expect("set by cargo");
+    // MSVC archives are `<name>.lib`, not `lib<name>.a`; cargo reports the
+    // target's environment for the build script.
+    let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let sanitizer = sanitizer();
     // A sanitized Rust build links the VM built with the same sanitizer, in
     // its own directory: `jit-asan`, `jit-tsan`. The variant follows
@@ -138,7 +141,16 @@ fn main() {
         });
         match kind.trim() {
             "static" => {
-                let file = lib_dir.join(format!("lib{}.a", name.trim()));
+                // The `static=` directive rustc is given is the bare name
+                // whatever the target: rustc knows the convention. The check
+                // that the archive is really there has to spell the file,
+                // though, and MSVC names it `<name>.lib` where every other
+                // target names it `lib<name>.a`.
+                let file = if is_msvc {
+                    lib_dir.join(format!("{}.lib", name.trim()))
+                } else {
+                    lib_dir.join(format!("lib{}.a", name.trim()))
+                };
                 if !file.is_file() {
                     panic!(
                         "fl-dart-sys: {} names {}, which is not there\n{FETCH_HINT}",
