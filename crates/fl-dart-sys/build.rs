@@ -121,6 +121,24 @@ fn main() {
         )
     });
     println!("cargo:rerun-if-changed={}", manifest.display());
+    // The Windows archives are built with the static C runtime (/MT), as the
+    // SDK builds everything on Windows. Rust links the dynamic one unless
+    // `+crt-static` is set, and a link of both either fails (LNK2038, LNK2005)
+    // or quietly carries two C runtimes with two heaps, so the mismatch is
+    // named here, once an archive is there to be linked.
+    let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|f| f == "crt-static");
+    if is_msvc && !crt_static {
+        panic!(
+            "fl-dart-sys: {target} needs `-C target-feature=+crt-static`: the Dart VM \
+             archive is built with the static C runtime (/MT), and linking it with the \
+             dynamic one fails or carries two C runtimes. This workspace sets it under \
+             [target.{target}] rustflags in .cargo/config.toml; RUSTFLAGS or \
+             CARGO_ENCODED_RUSTFLAGS, when set, replace that, so add it to them."
+        );
+    }
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     // Downstream build scripts (the CLI's, which wants the snapshots beside the
     // libraries) read this as DEP_DART_ROOT.

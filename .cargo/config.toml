@@ -2,3 +2,13 @@
 # surfaced as ci's first annotated failure: "no such command: xtask".
 [alias]
 xtask = "run -p xtask --"
+
+# The Dart VM's Windows archives are built with the static C runtime (/MT),
+# as the SDK builds everything on Windows. Rust links the dynamic one unless
+# told otherwise, and the two cannot share a link, so Windows builds here take
+# the static one; fl-dart-sys's build script refuses a build that does not.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

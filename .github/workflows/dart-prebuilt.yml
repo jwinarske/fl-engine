@@ -247,6 +247,11 @@ jobs:
           # VC/Redist/MSVC/14.*. vswhere's path is a Windows one; find and ls
           # are given it in Unix form.
           vs_unix="$(cygpath -u "$vs")"
+          # The MSVC tools vcvarsall picks by default, recorded in link.txt:
+          # a consumer must link with that toolset or a newer one.
+          tools="$(tr -d '\r[:space:]' < "$vs_unix/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt" 2>/dev/null)" || tools=""
+          echo "MSVC tools: ${tools:-unknown}"
+          echo "FL_DART_MSVC=$version (MSVC ${tools:-unknown})" >> "$GITHUB_ENV"
           redist="$(ls -d "$vs_unix"/VC/Redist/MSVC/14.*/ 2>/dev/null | sort -V | tail -1)" || redist=""
           crt=""
           if [[ -n "$redist" ]]; then

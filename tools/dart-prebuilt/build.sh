@@ -70,9 +70,9 @@ esac
 # The SDK builds for the host's OS: a Darwin target is built on a Mac, a
 # Linux one on Linux, a Windows one on Windows. A Unix archive carries the
 # toolchain's libc++; an Apple target's link.txt also names the frameworks
-# dart:io uses. A Windows archive instead links the MSVC C runtime, which
-# rustc supplies, so none is merged and link.txt names the system libraries
-# gn reports.
+# dart:io uses. A Windows archive instead links the static MSVC C runtime
+# (/MT), which the consumer's link supplies with +crt-static, so none is
+# merged and link.txt names the system libraries gn reports.
 apple=""
 windows=""
 case "$target" in
@@ -162,13 +162,14 @@ else
   [[ -n "$archive" ]] || die "no libfl_dart_$base.a under $build_root"
 fi
 
-# Windows: the self-contained archive links the MSVC C runtime, which rustc
-# supplies, so nothing is merged into it and none of the libc++ machinery
-# below runs. It is copied as it is, with a link.txt naming the system
-# libraries gn reports and a NOTICES of what it carries. This branch is kept
-# self-contained rather than sharing the Unix path's helpers, so that path
-# stays byte-identical for targets this host cannot build; it is first
-# validated by the dart-prebuilt workflow on a Windows runner.
+# Windows: the self-contained archive links the static MSVC C runtime (/MT),
+# which a +crt-static Rust link supplies, so nothing is merged into it and
+# none of the libc++ machinery below runs. It is copied as it is, with a
+# link.txt naming the system libraries gn reports and a NOTICES of what it
+# carries. This branch is kept self-contained rather than sharing the Unix
+# path's helpers, so that path stays byte-identical for targets this host
+# cannot build; it is first validated by the dart-prebuilt workflow on a
+# Windows runner.
 #
 # gn.exe writes CRLF, which every parse of its output here strips.
 if [[ -n "$windows" ]]; then
@@ -222,6 +223,21 @@ if [[ -n "$windows" ]]; then
   fi
   rm -f "$defined"
 
+  # The C runtime, as the objects ask the linker for it: link.txt and
+  # fl-dart-sys tell consumers to link the static one (+crt-static), so the
+  # archive is held to it. /MT writes /DEFAULTLIB:libcmt into every object;
+  # the dynamic (msvcrt) and debug (libcmtd, msvcrtd) ones must not appear.
+  readobj="$(dirname "$nm")/llvm-readobj.exe"
+  [[ -x "$readobj" ]] || readobj="$(dirname "$nm")/llvm-readobj"
+  [[ -x "$readobj" ]] || die "no llvm-readobj beside $nm to check $archive's C runtime"
+  directives="$("$readobj" --coff-directives "$archive" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" \
+    || die "llvm-readobj failed on $archive"
+  grep -E '/defaultlib:"?libcmt(\.lib)?"?( |$)' <<<"$directives" >/dev/null \
+    || die "$archive asks for no libcmt: not built with the static C runtime (/MT)"
+  if grep -E '/defaultlib:"?(msvcrt|msvcrtd|libcmtd)(\.lib)?"?( |$)' <<<"$directives" >/dev/null; then
+    die "$archive asks for the dynamic or debug C runtime, not only the static one (/MT)"
+  fi
+
   stage="$(mktemp -d)"
   trap 'rm -rf "$stage"' EXIT
   dest="$stage/$version"
@@ -257,7 +273,8 @@ if [[ -n "$windows" ]]; then
   cat > "$lib/link.txt" <<LINK
 # Written by tools/dart-prebuilt/build.sh from $conf at $revision.
 static=fl_dart_$base
-${sanitizer_line}# No cxx= line: the archive links the MSVC C runtime, which rustc supplies.
+${sanitizer_line}# No cxx= line: the archive links the static MSVC C runtime (/MT); link with +crt-static.
+# Built with Visual Studio ${FL_DART_MSVC:-(not recorded)}; link with that toolset or a newer one.
 $libs
 LINK
 
