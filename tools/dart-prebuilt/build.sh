@@ -245,7 +245,7 @@ if [[ -n "$windows" ]]; then
       || die "gn lists a library link.txt cannot name as system=: '$line'"
     libs+="system=$line"$'\n'
   done <<<"$gn_libs"
-  libs="$(printf '%s' "$libs" | sort -u)"
+  libs="$(printf '%s' "$libs" | LC_ALL=C sort -u)"
   # As the Apple path requires CoreFoundation, a Windows build must link
   # Winsock: an empty or ws2_32-less list is gn not propagating dart:io's
   # libraries to the static_library, which would link short downstream.
@@ -269,7 +269,7 @@ LINK
   gn_deps="$(gn_desc deps --all)" || die_gn "gn desc deps failed for //fl_dart:fl_dart_$base: $gn_deps"
   deps=()
   while IFS= read -r d; do deps+=("$d"); done < <(printf '%s\n' "$gn_deps" \
-    | sed -n 's#^ *//\(\([^:]*/\)\{0,1\}third_party/[^/:]*\).*#\1#p' | sort -u)
+    | sed -n 's#^ *//\(\([^:]*/\)\{0,1\}third_party/[^/:]*\).*#\1#p' | LC_ALL=C sort -u)
   [[ ${#deps[@]} -gt 0 ]] || die "gn lists no third_party dependencies of //fl_dart:fl_dart_$base"
   license_of() {
     local d

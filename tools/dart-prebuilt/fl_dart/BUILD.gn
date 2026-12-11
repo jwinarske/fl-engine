@@ -31,6 +31,23 @@ template("fl_dart") {
     if (dart_disable_secure_socket) {
       defines = [ "DART_IO_SECURE_SOCKET_DISABLED" ]
     }
+    # The SDK names dart:io's Windows system libraries (Winsock and the rest)
+    # on its executables only (runtime/bin's dart_executable), not on the
+    # source sets this archive is made of. They are named here, the same
+    # list, so that gn reports them and link.txt carries them.
+    if (is_win) {
+      libs = [
+        # ole32.dll contains CoTaskMemAlloc, which package:ffi looks up
+        # with `DynamicLibrary.process()`.
+        "ole32.lib",
+        "iphlpapi.lib",
+        "psapi.lib",
+        "ws2_32.lib",
+        "Rpcrt4.lib",
+        "shlwapi.lib",
+        "winmm.lib",
+      ]
+    }
     # TSan (and MSan) builds compile their own instrumented libc++, in its own
     # ABI namespace (std::_d), which BUILDCONFIG.gn adds to executables only.
     # A static library has to carry it itself; build.sh then skips merging
