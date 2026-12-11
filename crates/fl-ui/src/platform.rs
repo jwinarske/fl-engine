@@ -568,11 +568,43 @@ pub(crate) extern "C" fn request_dart_performance_mode(mode: i32) -> i32 {
             return PERFORMANCE_MODE.load(Ordering::Relaxed);
         }
         PERFORMANCE_MODE.store(mode, Ordering::Relaxed);
+        // Dart_PerformanceMode wraps the C enum, which is unsigned under the
+        // 64-bit Linux and macOS ABIs and signed under Windows MSVC; cast with
+        // the same per-target predicates fl-dart-sys uses to pick the bindings,
+        // so the two cannot drift. On any other target fl-dart-sys's own
+        // compile_error! fires; this one keeps the failure here as clear,
+        // rather than a bare "cannot find value `raw`" on top of it.
+        #[cfg(not(any(
+            all(
+                any(target_os = "linux", target_os = "macos"),
+                target_pointer_width = "64"
+            ),
+            all(
+                target_os = "windows",
+                target_env = "msvc",
+                target_pointer_width = "64"
+            )
+        )))]
+        compile_error!(
+            "request_dart_performance_mode: Dart_PerformanceMode's signedness \
+             is known only for the targets fl-dart-sys ships bindings for \
+             (64-bit Linux, macOS and Windows MSVC); add this target's cast \
+             alongside fl-dart-sys's bindings"
+        );
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            target_pointer_width = "64"
+        ))]
+        let raw = mode as std::ffi::c_uint;
+        #[cfg(all(
+            target_os = "windows",
+            target_env = "msvc",
+            target_pointer_width = "64"
+        ))]
+        let raw = mode as std::ffi::c_int;
         // SAFETY: a native: the isolate is current, as the VM's call
         // requires; the mode is one of its four.
-        let before = unsafe {
-            sys::Dart_SetPerformanceMode(sys::Dart_PerformanceMode(mode as std::ffi::c_uint))
-        };
+        let before = unsafe { sys::Dart_SetPerformanceMode(sys::Dart_PerformanceMode(raw)) };
         before.0 as i32
     })
 }

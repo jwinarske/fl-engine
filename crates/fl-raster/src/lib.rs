@@ -468,6 +468,9 @@ fn textures(
                 }
                 images.write_texture(ctx, *id, Extent2D::new(width, height), &rgba)?;
             }
+            // A dma-buf frame carries owned fds, so the variant stands on Unix
+            // (fl-ui gates it); the import past Linux and Android refuses it.
+            #[cfg(unix)]
             fl_ui::texture::Frame::DmaBuf(frame) => {
                 // A buffer this device will not import is the producer's to
                 // hear about, not the frame's: the texture keeps what it had.

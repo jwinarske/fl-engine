@@ -13,6 +13,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -102,27 +103,32 @@ impl Compiled {
     }
 }
 
-/// `data` to `path`, by a file beside it renamed over it: readable by its
-/// owner alone, in a directory made the same way if there is none. Nothing
-/// is written of nothing, or of more than `limit`.
+/// `data` to `path`, by a file beside it renamed over it: on Unix readable by
+/// its owner alone, in a directory made the same way if there is none; off Unix
+/// both take the default permissions. Nothing is written of nothing, or of more
+/// than `limit`.
 pub(crate) fn write(path: &Path, data: &[u8], limit: usize) -> io::Result<()> {
     if data.is_empty() || data.len() > limit {
         return Ok(());
     }
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    // The owner-only modes have no Windows equivalent; there the cache lives
+    // under the user's profile and takes the default permissions.
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir)?;
     let mut beside = path.as_os_str().to_owned();
     beside.push(format!(".{}", std::process::id()));
     let beside = PathBuf::from(beside);
     // Not through a link somebody left there: made new, or not at all.
     let _ = fs::remove_file(&beside);
-    let done = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let done = options
         .open(&beside)
         .and_then(|mut file| file.write_all(data))
         .and_then(|()| fs::rename(&beside, path));
