@@ -61,7 +61,11 @@ fl-raster = { workspace = true }
 # draws a frame and exports it, as a camera or another renderer would.
 emblema = { workspace = true, features = ["vulkan"] }
 emblema-hal = { workspace = true }
-# SIGINT and SIGTERM end a run as its end would (src/stop.rs).
+
+# SIGINT and SIGTERM end a run as its end would (src/stop.rs). Off Unix the
+# same file handles the console control events instead, through a Win32 call
+# it declares itself, so libc is wanted only here.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
