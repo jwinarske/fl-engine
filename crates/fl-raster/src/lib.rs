@@ -11,6 +11,7 @@
 //! here fails the frame and names what it was. Pixels that are quietly wrong
 //! are the failure goldens exist to catch, and they would catch it late.
 
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -192,12 +193,14 @@ impl Device {
 
     /// `image`'s texels, read back from the device: drawn first if it is a
     /// snapshot not drawn yet, uploaded if it is a decoded image not yet
-    /// up. The target's frames are settled by the caller, so nothing here
-    /// waits for one.
+    /// up. The caller waits for the target's frames first, so nothing here
+    /// waits for one, and says whether that wait finished (`settled`): if it
+    /// did not, nothing held for those frames is freed here.
     fn read_back(
         &mut self,
         image: &Arc<ImageData>,
         format: PixelFormat,
+        settled: bool,
     ) -> Result<(Vec<u8>, fl_ui::Texels), RasterError> {
         let Device {
             ctx,
@@ -213,6 +216,7 @@ impl Device {
                 .read(ctx, texture.id(), texture.format())
                 .map_err(RasterError::Unsupported);
         }
+        let finished = if settled { images.settled_through() } else { 0 };
         draw_snapshots(
             ctx,
             images,
@@ -220,7 +224,16 @@ impl Device {
             gpu,
             format,
             &[Arc::clone(image)],
-            &mut || Ok(()),
+            finished,
+            &mut || {
+                if settled {
+                    Ok(())
+                } else {
+                    Err(RasterError::Unsupported(
+                        "frames still drawing hold too many images to read one back".into(),
+                    ))
+                }
+            },
         )?;
         images.upload(ctx, image)?;
         images.read(ctx, image)
@@ -494,10 +507,16 @@ fn textures(
 /// Images nothing refers to any more are destroyed first; images the scene
 /// draws and an upload has not seen are uploaded.
 ///
+/// An image nothing refers to now is destroyed once the frames that may
+/// draw it have finished: `finished` is the newest frame known to have, as
+/// the target numbers them ([`GpuImages::submitted`]), and `u64::MAX` for a
+/// target that waits for each frame.
+///
 /// `settle` is called before an image a frame before may be drawn from is
-/// destroyed or written: an image nothing refers to now, the glyph atlas when
-/// this frame adds to it. A target that waits for each frame has nothing to
-/// settle; one that does not waits for its frames there.
+/// destroyed or written: the glyph atlas when this frame adds to it, and
+/// the images held for frames to finish once there are too many. A target
+/// that waits for each frame has nothing to settle; one that does not waits
+/// for its frames there.
 #[allow(clippy::too_many_arguments)]
 fn record<'a>(
     ctx: &mut Context,
@@ -507,12 +526,14 @@ fn record<'a>(
     (width, height): (u32, u32),
     format: PixelFormat,
     scene: &Scene,
+    finished: u64,
     settle: &mut dyn FnMut() -> Result<(), RasterError>,
 ) -> Result<(emblema::Recording, Slots<'a>), RasterError> {
-    if images.has_dead() {
+    images.retire(ctx, finished);
+    if images.holds_too_much() {
         settle()?;
+        images.settled(ctx);
     }
-    images.sweep(ctx);
     let mut found = Vec::new();
     let mut programs = Vec::new();
     for op in &scene.ops {
@@ -534,8 +555,8 @@ fn record<'a>(
             _ => {}
         }
     }
-    draw_snapshots(ctx, images, glyphs, gpu, format, &found, settle)?;
-    lend_textures(ctx, images, gpu, &found, settle)?;
+    draw_snapshots(ctx, images, glyphs, gpu, format, &found, finished, settle)?;
+    lend_textures(ctx, images, gpu, &found)?;
     for image in &found {
         images.upload(ctx, image)?;
     }
@@ -811,6 +832,8 @@ impl Offscreen {
             (*width, *height),
             PixelFormat::Rgba8Unorm,
             scene,
+            // Each frame is read back, and so finished, before the next.
+            u64::MAX,
             &mut || Ok(()),
         )?;
         stages.record.add(begun);
@@ -824,6 +847,8 @@ impl Offscreen {
         let begun = Instant::now();
         let pixels = ctx.read(surface)?;
         stages.show.add(begun);
+        // Read back, so finished: what this frame buried is drawn by nothing.
+        images.free_buried(ctx);
         Ok(pixels)
     }
 
@@ -873,18 +898,14 @@ fn lend_textures(
     images: &mut GpuImages,
     gpu: &mut gpu::Resources,
     found: &[Arc<ImageData>],
-    settle: &mut dyn FnMut() -> Result<(), RasterError>,
 ) -> Result<(), RasterError> {
     for data in found {
         let Some(texture) = data.texture() else {
             continue;
         };
+        // The texel it was drawn as while it held nothing is replaced, and
+        // destroyed once the frames that may draw it have finished.
         let image = gpu.lend(ctx, texture.id());
-        // The texel it was drawn as while it held nothing goes, and a
-        // frame may still be drawing from that.
-        if image.is_some() && images.lent_nothing(data) {
-            settle()?;
-        }
         images.lend(ctx, data, image)?;
     }
     Ok(())
@@ -901,6 +922,7 @@ fn lend_textures(
 /// them, and a scene can only hold images made before it, so there is no
 /// cycle. A snapshot the device cannot draw is kept as nothing, and the
 /// frame goes on.
+#[allow(clippy::too_many_arguments)]
 fn draw_snapshots(
     ctx: &mut Context,
     images: &mut GpuImages,
@@ -908,6 +930,7 @@ fn draw_snapshots(
     gpu: &mut gpu::Resources,
     format: PixelFormat,
     found: &[Arc<ImageData>],
+    finished: u64,
     settle: &mut dyn FnMut() -> Result<(), RasterError>,
 ) -> Result<(), RasterError> {
     let mut stack: Vec<(Arc<ImageData>, Option<Snapshot>)> = found
@@ -940,13 +963,13 @@ fn draw_snapshots(
     }
     for (data, what) in order {
         let drawn = match what {
-            Snapshot::Scene(scene) => {
-                draw_snapshot(ctx, images, glyphs, gpu, format, &data, &scene, settle)
-            }
+            Snapshot::Scene(scene) => draw_snapshot(
+                ctx, images, glyphs, gpu, format, &data, &scene, finished, settle,
+            ),
             Snapshot::Failed(why) => Err(RasterError::Unsupported(why)),
         };
         match drawn {
-            Ok((image, format, bytes)) => images.insert_drawn(ctx, &data, image, format, bytes),
+            Ok((image, format, bytes)) => images.insert_drawn(&data, image, format, bytes),
             Err(e) => {
                 eprintln!(
                     "fl-raster: a {}x{} snapshot draws as nothing: {e}",
@@ -982,6 +1005,7 @@ fn draw_snapshot(
     target: PixelFormat,
     data: &Arc<ImageData>,
     scene: &Arc<Scene>,
+    finished: u64,
     settle: &mut dyn FnMut() -> Result<(), RasterError>,
 ) -> Result<(emblema::Image, PixelFormat, u64), RasterError> {
     let format = snapshot_format(data.format, target);
@@ -1017,7 +1041,9 @@ fn draw_snapshot(
     };
     let mut surface = ctx.create_surface(Extent2D::new(size.0, size.1), format)?;
     let drawn = (|| {
-        let (recording, slots) = record(ctx, images, glyphs, gpu, size, target, scene, settle)?;
+        let (recording, slots) = record(
+            ctx, images, glyphs, gpu, size, target, scene, finished, settle,
+        )?;
         ctx.draw_with_images(&mut surface, &recording, &slots.table)?;
         Ok::<_, RasterError>(())
     })();
@@ -1653,13 +1679,75 @@ fn read_back<T: Target>(target: &mut T, readback: fl_ui::Readback) {
     // Settled first: what it draws or uploads can free a dead image a
     // frame is still drawing from, and nothing it reads may still be being
     // written.
-    target.settle();
+    let settled = target.settle();
     let format = target.format();
     let read = target
         .device()
-        .read_back(&readback.image, format)
+        .read_back(&readback.image, format, settled)
         .map_err(|e| e.to_string());
     readback.answer(read);
+}
+
+/// Carries out one of Flutter GPU's commands, or holds it behind what the
+/// device has not finished; after a failure, says it was refused.
+fn carry_out_gpu<T: Target>(target: &mut T, r: &Rastered, command: fl_ui::gpu::Command) {
+    // After a failure the device is not asked for more; what
+    // the application made is let go of all the same.
+    let bytes = command.bytes();
+    // A texture a frame was given to draw outlasts that frame.
+    // Where the frame cannot be waited for, the texture stays
+    // on the device until the device goes: kept too long, and
+    // not sampled once it is gone.
+    let mut kept = false;
+    if let fl_ui::gpu::Command::DestroyTexture { id } = &command {
+        if target.device().gpu.shown(*id) {
+            if target.settle() {
+                target.device().gpu.settled();
+            } else {
+                kept = true;
+            }
+        }
+    }
+    if kept {
+        // Nothing to say it to: its `Texture` is gone.
+        fl_ui::gpu::carried_out(bytes);
+    } else if r.error.is_none() || command.destroys() {
+        // Carried out now, or held behind what the device has
+        // not finished: its bytes wait until it is.
+        let Device { ctx, gpu, .. } = target.device();
+        gpu.apply(ctx, command);
+    } else {
+        // Not made, not written or not drawn: said, so the
+        // application's next use of it is refused and not
+        // taken as done, and a submission's callback is told.
+        command.refused();
+        fl_ui::gpu::carried_out(bytes);
+    }
+}
+
+/// Takes out of `backlog` Flutter GPU's commands that may be carried out
+/// before the work ahead of them: what is made, written or submitted, in
+/// the order sent, up to the first destroy, readback, end or loss. A scene
+/// queued before them then draws what they leave, as the stock engine's
+/// does: its Flutter GPU calls are carried out on the UI thread, ahead of
+/// the raster thread's frames (#201). A destroy keeps its turn, after the
+/// scenes that may draw what it lets go of, and a readback reads what was
+/// sent before it.
+fn passing_commands(backlog: &mut VecDeque<Work>) -> Vec<fl_ui::gpu::Command> {
+    let mut passing = Vec::new();
+    let mut i = 0;
+    while i < backlog.len() {
+        match &backlog[i] {
+            Work::Gpu(command) if !command.destroys() => {
+                if let Some(Work::Gpu(command)) = backlog.remove(i) {
+                    passing.push(command);
+                }
+            }
+            Work::Scene(_) | Work::Upload(_) | Work::Again | Work::Textures => i += 1,
+            Work::Gpu(_) | Work::Readback(_) | Work::IfLost(_) | Work::Finish => break,
+        }
+    }
+    passing
 }
 
 /// Makes the thread's target with `make`, says on `ready` whether it was
@@ -1724,6 +1812,9 @@ fn raster_main<T: Target>(
     let mut if_lost: Option<Box<dyn FnOnce() + Send>> = None;
     let mut lost = false;
     let lose_at = lose_device_at();
+    // Work taken off the channel ahead of its turn, to find the commands
+    // that pass it ([`passing_commands`]), and taken in its turn from here.
+    let mut backlog: VecDeque<Work> = VecDeque::new();
     loop {
         // What Flutter GPU waits on the device for is asked after between
         // frames, and never waited for: a submission's callback is told
@@ -1757,6 +1848,8 @@ fn raster_main<T: Target>(
         };
         let work = if let Some(scene) = again {
             Work::Scene(scene)
+        } else if let Some(work) = backlog.pop_front() {
+            work
         } else if target.device().gpu.pending() {
             let interval = target.device().gpu.poll_interval();
             match rx.recv_timeout(interval) {
@@ -1811,6 +1904,18 @@ fn raster_main<T: Target>(
             }
         };
         idle_since = Instant::now();
+        // Before a frame is drawn, which may hold this thread for a vsync
+        // or more: Flutter GPU's commands sent since are carried out first,
+        // so a submission reaches the device without waiting behind the
+        // frames queued ahead of it (#201).
+        if matches!(work, Work::Scene(_) | Work::Again | Work::Textures) {
+            while let Ok(next) = rx.try_recv() {
+                backlog.push_back(next);
+            }
+            for command in passing_commands(&mut backlog) {
+                carry_out_gpu(&mut target, &r, command);
+            }
+        }
         let scene = match work {
             Work::Scene(s) => {
                 // Drawn while commands are held, it draws Flutter GPU's
@@ -1873,46 +1978,14 @@ fn raster_main<T: Target>(
                 // A failed upload is retried, and named, by the frame that
                 // draws the image.
                 if r.error.is_none() {
-                    // An upload can free a dead image whose address the new
-                    // one has.
-                    target.settle();
+                    // Nothing waits: what it replaces is held for the frames
+                    // that may draw it (#203).
                     let _ = target.device().upload(&image);
                 }
                 continue;
             }
             Work::Gpu(command) => {
-                // After a failure the device is not asked for more; what
-                // the application made is let go of all the same.
-                let bytes = command.bytes();
-                // A texture a frame was given to draw outlasts that frame.
-                // Where the frame cannot be waited for, the texture stays
-                // on the device until the device goes: kept too long, and
-                // not sampled once it is gone.
-                let mut kept = false;
-                if let fl_ui::gpu::Command::DestroyTexture { id } = &command {
-                    if target.device().gpu.shown(*id) {
-                        if target.settle() {
-                            target.device().gpu.settled();
-                        } else {
-                            kept = true;
-                        }
-                    }
-                }
-                if kept {
-                    // Nothing to say it to: its `Texture` is gone.
-                    fl_ui::gpu::carried_out(bytes);
-                } else if r.error.is_none() || command.destroys() {
-                    // Carried out now, or held behind what the device has
-                    // not finished: its bytes wait until it is.
-                    let Device { ctx, gpu, .. } = target.device();
-                    gpu.apply(ctx, command);
-                } else {
-                    // Not made, not written or not drawn: said, so the
-                    // application's next use of it is refused and not
-                    // taken as done, and a submission's callback is told.
-                    command.refused();
-                    fl_ui::gpu::carried_out(bytes);
-                }
+                carry_out_gpu(&mut target, &r, command);
                 continue;
             }
             Work::Readback(readback) => {
@@ -1994,7 +2067,10 @@ fn raster_main<T: Target>(
     // the application and not with the device.
     drop(last_scene);
     drop(textured);
-    while let Ok(work) = rx.try_recv() {
+    let rest = backlog
+        .into_iter()
+        .chain(std::iter::from_fn(|| rx.try_recv().ok()));
+    for work in rest {
         let Work::Gpu(command) = work else {
             continue;
         };
@@ -2027,7 +2103,14 @@ fn raster_main<T: Target>(
     }
     // Producers whose textures went in the last frames are told.
     d.release_textures();
-    d.images.sweep(&mut d.ctx);
+    // What frames may still be drawing from goes with the device, after its
+    // target, if they could not be waited for.
+    let finished = if settled {
+        d.images.settled_through()
+    } else {
+        0
+    };
+    d.images.retire(&mut d.ctx, finished);
     r.gpu_images = d.images.len();
     r.gpu_bytes = d.images.bytes();
     r.gpu_buffers = d.gpu.buffers();
@@ -3693,6 +3776,63 @@ mod tests {
                 ..Paint::default()
             },
         }])
+    }
+
+    /// Flutter GPU's commands pass the frames queued ahead of them, in the
+    /// order sent, and stop at a destroy, which keeps its turn after the
+    /// frames that may draw what it lets go of, and at the thread's end
+    /// (#201).
+    #[test]
+    fn flutter_gpu_s_commands_pass_queued_frames_up_to_a_destroy() {
+        use fl_ui::gpu::Command;
+        let write = |id| Command::WriteBuffer {
+            id,
+            offset: 0,
+            bytes: vec![1],
+        };
+        let submit = Command::Submit {
+            steps: Vec::new(),
+            sent: 1,
+            done: None,
+            presents: Vec::new(),
+        };
+        let scene = scene_of(picture(Vec::new()));
+        let mut backlog: VecDeque<Work> = VecDeque::from(vec![
+            Work::Scene(Arc::clone(&scene)),
+            Work::Gpu(write(1)),
+            Work::Again,
+            Work::Textures,
+            Work::Gpu(submit.clone()),
+            Work::Gpu(Command::DestroyBuffer { id: 2 }),
+            Work::Gpu(write(3)),
+            Work::Scene(Arc::clone(&scene)),
+        ]);
+        assert_eq!(passing_commands(&mut backlog), vec![write(1), submit]);
+        let left: Vec<&str> = backlog
+            .iter()
+            .map(|w| match w {
+                Work::Scene(_) => "scene",
+                Work::Again => "again",
+                Work::Textures => "textures",
+                Work::Gpu(Command::DestroyBuffer { .. }) => "destroy",
+                Work::Gpu(Command::WriteBuffer { .. }) => "write",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            left,
+            ["scene", "again", "textures", "destroy", "write", "scene"]
+        );
+        // Nothing passes the destroy now at the front of the commands.
+        assert!(passing_commands(&mut backlog).is_empty());
+        assert_eq!(backlog.len(), 6);
+
+        // Nor the end of the thread.
+        let mut backlog =
+            VecDeque::from(vec![Work::Gpu(write(4)), Work::Finish, Work::Gpu(write(5))]);
+        assert_eq!(passing_commands(&mut backlog), vec![write(4)]);
+        assert!(matches!(backlog.front(), Some(Work::Finish)));
+        assert_eq!(backlog.len(), 2);
     }
 
     fn scene_of(picture: Arc<Picture>) -> Arc<Scene> {
@@ -5859,7 +5999,7 @@ mod tests {
         let drawn = target.render(&scene).unwrap();
         assert_eq!(pixel(&drawn, 16, 8, 8), [0, 0, 0, 0]);
         assert!(!target.device.gpu.shown(ID), "nothing of it was drawn");
-        assert!(target.device.read_back(&image, format).is_err());
+        assert!(target.device.read_back(&image, format, true).is_err());
 
         // Written: its left half red and its right blue.
         let texels: Vec<u8> = (0..16)
@@ -5884,7 +6024,7 @@ mod tests {
         assert_eq!(pixel(&drawn, 16, 3, 8), [255, 0, 0, 255]);
         assert_eq!(pixel(&drawn, 16, 12, 8), [0, 0, 255, 255]);
         assert!(target.device.gpu.shown(ID));
-        let (read, layout) = target.device.read_back(&image, format).unwrap();
+        let (read, layout) = target.device.read_back(&image, format, true).unwrap();
         assert_eq!(layout, fl_ui::Texels::Rgba8);
         assert_eq!(read, texels);
         // The image is the texture's, and none of the renderer's memory.
@@ -5969,6 +6109,81 @@ mod tests {
         assert_eq!(target.device.gpu.textures(), 0);
     }
 
+    /// An image nothing refers to any more, or one replaced, is held until
+    /// the frames that may draw it have finished, rather than waited for
+    /// (#203); past a bound the caller waits and everything held goes.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_dead_image_is_held_until_the_frames_that_may_draw_it_finish() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let Device { ctx, images, .. } = &mut target.device;
+
+        let decoded = Arc::new(ImageData::new(8, 4, vec![255; 8 * 4 * 4]));
+        images.upload(ctx, &decoded).unwrap();
+        let bytes = images.bytes();
+        images.submitted(5);
+        drop(decoded);
+        images.retire(ctx, 4);
+        assert_eq!(images.len(), 0, "out of the cache at once");
+        assert_eq!(images.bytes(), bytes, "and held for frame 5");
+        images.retire(ctx, 5);
+        assert_eq!(images.bytes(), 0, "destroyed once frame 5 has finished");
+
+        // Replaced: the first texel is held for the frames before.
+        let failed = Arc::new(ImageData::snapshot(
+            4,
+            4,
+            TexelFormat::Rgba8,
+            Snapshot::Failed("refused".into()),
+        ));
+        images.submitted(7);
+        images.insert_failed(ctx, &failed).unwrap();
+        images.insert_failed(ctx, &failed).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images.bytes(), 8);
+        images.retire(ctx, 6);
+        assert_eq!(images.bytes(), 8);
+        images.retire(ctx, 7);
+        assert_eq!(images.bytes(), 4);
+
+        // Nothing finishing: held up to the bound, then freed by the caller.
+        for frame in 8..8 + 64 {
+            images.submitted(frame);
+            images.insert_failed(ctx, &failed).unwrap();
+            images.retire(ctx, 0);
+            assert!(!images.holds_too_much(), "frame {frame}");
+        }
+        images.submitted(100);
+        images.insert_failed(ctx, &failed).unwrap();
+        assert!(images.holds_too_much());
+        images.free_buried(ctx);
+        assert!(!images.holds_too_much());
+        assert_eq!(images.bytes(), 4, "only the image in use");
+
+        // A new ring after one whose frames could not be waited for: what
+        // was held for them, and what dies before the new ring's first
+        // frame, waits for that frame, through a wait on the empty new ring.
+        let old = Arc::new(ImageData::new(4, 4, vec![255; 4 * 4 * 4]));
+        images.upload(ctx, &old).unwrap();
+        images.submitted(102);
+        images.insert_failed(ctx, &failed).unwrap();
+        let held = images.bytes();
+        images.new_ring(ctx, false);
+        drop(old);
+        images.retire(ctx, 0);
+        images.settled(ctx);
+        assert_eq!(images.bytes(), held, "held for the new ring's first frame");
+        images.retire(ctx, 1);
+        assert_eq!(images.bytes(), 4, "freed once that frame has finished");
+        images.new_ring(ctx, true);
+
+        // At the end, everything goes.
+        drop(failed);
+        images.submitted(101);
+        images.sweep(ctx);
+        assert_eq!((images.len(), images.bytes()), (0, 0));
+    }
+
     /// `Image.toByteData`'s read: a decoded image comes back as the pixels
     /// it was decoded with, from the first level of its mip chain; a
     /// snapshot no frame has drawn is drawn to be read; one that could not
@@ -5980,7 +6195,7 @@ mod tests {
         let format = target.format();
         let pixels: Vec<u8> = (0..8 * 4 * 4).map(|i| (i * 7 % 251) as u8).collect();
         let decoded = Arc::new(ImageData::new(8, 4, pixels.clone()));
-        let (read, layout) = target.device.read_back(&decoded, format).unwrap();
+        let (read, layout) = target.device.read_back(&decoded, format, true).unwrap();
         assert_eq!(layout, fl_ui::Texels::Rgba8);
         assert_eq!(read, pixels, "the decoded image");
 
@@ -5990,7 +6205,7 @@ mod tests {
             TexelFormat::Rgba8,
             Snapshot::Scene(scene_of(half_red())),
         ));
-        let (read, _) = target.device.read_back(&snapshot, format).unwrap();
+        let (read, _) = target.device.read_back(&snapshot, format, true).unwrap();
         assert_eq!(pixel(&read, 16, 4, 8), [255, 0, 0, 255]);
         assert_eq!(pixel(&read, 16, 12, 8), [0, 0, 0, 0]);
 
@@ -6000,7 +6215,7 @@ mod tests {
             TexelFormat::Rgba8,
             Snapshot::Failed("refused".into()),
         ));
-        let e = target.device.read_back(&failed, format).unwrap_err();
+        let e = target.device.read_back(&failed, format, true).unwrap_err();
         assert!(e.to_string().contains("could not be drawn"), "{e}");
     }
 
