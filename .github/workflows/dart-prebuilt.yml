@@ -200,6 +200,56 @@ jobs:
           gclient config --name sdk --unmanaged https://dart.googlesource.com/sdk.git
           gclient sync --no-history --shallow --revision "sdk@$rev"
 
+      # The SDK's toolchain scripts look for Visual Studio 2022 only at its
+      # default paths, which the Arm64 image does not use, and name a Windows
+      # SDK the runners may not have (3.14.2's setup_toolchain.py names
+      # 10.0.28000.0, its vs_toolchain.py 10.0.26100.0). vswhere's answer is
+      # given as vs2022_install, which the scripts take first, and a named
+      # SDK the runner lacks is replaced by the newest one it has.
+      - name: Visual Studio and Windows SDK
+        if: runner.os == 'Windows'
+        run: |
+          # Each step's errors are reported before it exits, not left to
+          # bash's -e, which would end the step without saying why.
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          [[ -f "$vswhere" ]] || { echo "::error::no vswhere at $vswhere"; exit 1; }
+          # vcvarsall runs the x64-hosted tools, "amd64_arm64" for an Arm64
+          # target, so an Arm64 build also needs the Arm64 libraries.
+          requires=(Microsoft.VisualStudio.Component.VC.Tools.x86.x64)
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+            requires+=(Microsoft.VisualStudio.Component.VC.Tools.ARM64)
+          fi
+          vs="$("$vswhere" -latest -products '*' -requires "${requires[@]}" \
+            -property installationPath | tr -d '\r')" || vs=""
+          if [[ -z "$vs" ]]; then
+            "$vswhere" -all -products '*' -format text || true
+            echo "::error::no Visual Studio with ${requires[*]}"
+            exit 1
+          fi
+          # The SDK's scripts take whatever is found as 2022; a newer one is
+          # logged here so a failure later can be traced to it.
+          version="$("$vswhere" -path "$vs" -property installationVersion | tr -d '\r')" || true
+          echo "Visual Studio $version: $vs"
+          echo "vs2022_install=$vs" >> "$GITHUB_ENV"
+
+          kits="/c/Program Files (x86)/Windows Kits/10/Include"
+          have=""
+          for v in $(ls "$kits" | grep '^10\.' | sort -V); do
+            if [[ -f "$kits/$v/um/windows.h" ]]; then have="$v"; fi
+          done
+          [[ -n "$have" ]] || { echo "::error::no Windows SDK under $kits"; exit 1; }
+          echo "Newest Windows SDK: $have"
+          for f in build/toolchain/win/setup_toolchain.py build/vs_toolchain.py; do
+            f="$RUNNER_TEMP/dart/sdk/$f"
+            [[ -f "$f" ]] || { echo "::error::no $f"; exit 1; }
+            named="$(sed -n "s/^SDK_VERSION = '\(.*\)'.*/\1/p" "$f")"
+            [[ -n "$named" ]] || { echo "::error::no SDK_VERSION in $f"; exit 1; }
+            if [[ ! -f "$kits/$named/um/windows.h" ]]; then
+              echo "$f names $named, which this runner lacks; using $have"
+              sed -i "s/^SDK_VERSION = '$named'/SDK_VERSION = '$have'/" "$f"
+            fi
+          done
+
       - name: Build
         run: tools/dart-prebuilt/build.sh "$RUNNER_TEMP/dart/sdk" "${{ matrix.target }}" "${{ matrix.mode }}" dist
 
