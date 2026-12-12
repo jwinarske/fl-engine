@@ -83,6 +83,9 @@ fn main() {
     check_version(&root);
 
     let target = env::var("TARGET").expect("set by cargo");
+    // MSVC archives are `<name>.lib`, not `lib<name>.a`; cargo reports the
+    // target's environment for the build script.
+    let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let sanitizer = sanitizer();
     // A sanitized Rust build links the VM built with the same sanitizer, in
     // its own directory: `jit-asan`, `jit-tsan`. The variant follows
@@ -118,6 +121,24 @@ fn main() {
         )
     });
     println!("cargo:rerun-if-changed={}", manifest.display());
+    // The Windows archives are built with the static C runtime (/MT), as the
+    // SDK builds everything on Windows. Rust links the dynamic one unless
+    // `+crt-static` is set, and a link of both either fails (LNK2038, LNK2005)
+    // or quietly carries two C runtimes with two heaps, so the mismatch is
+    // named here, once an archive is there to be linked.
+    let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
+        .unwrap_or_default()
+        .split(',')
+        .any(|f| f == "crt-static");
+    if is_msvc && !crt_static {
+        panic!(
+            "fl-dart-sys: {target} needs `-C target-feature=+crt-static`: the Dart VM \
+             archive is built with the static C runtime (/MT), and linking it with the \
+             dynamic one fails or carries two C runtimes. This workspace sets it under \
+             [target.{target}] rustflags in .cargo/config.toml; RUSTFLAGS or \
+             CARGO_ENCODED_RUSTFLAGS, when set, replace that, so add it to them."
+        );
+    }
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     // Downstream build scripts (the CLI's, which wants the snapshots beside the
     // libraries) read this as DEP_DART_ROOT.
@@ -138,7 +159,16 @@ fn main() {
         });
         match kind.trim() {
             "static" => {
-                let file = lib_dir.join(format!("lib{}.a", name.trim()));
+                // The `static=` directive rustc is given is the bare name
+                // whatever the target: rustc knows the convention. The check
+                // that the archive is really there has to spell the file,
+                // though, and MSVC names it `<name>.lib` where every other
+                // target names it `lib<name>.a`.
+                let file = if is_msvc {
+                    lib_dir.join(format!("{}.lib", name.trim()))
+                } else {
+                    lib_dir.join(format!("lib{}.a", name.trim()))
+                };
                 if !file.is_file() {
                     panic!(
                         "fl-dart-sys: {} names {}, which is not there\n{FETCH_HINT}",

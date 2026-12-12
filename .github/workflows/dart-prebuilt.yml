@@ -7,11 +7,11 @@
 # anything downstream can fetch it.
 #
 # Built once for each set of inputs (#122). What a VM is built from is the
-# pin, the pipeline's scripts and this file; a run that built all eleven from
+# pin, the pipeline's scripts and this file; a run that built all fifteen from
 # them leaves a marker artifact named for their hash, and a later run with
 # the same hash builds nothing. A pull request's path filter matches every
 # push once the pull request touches the pin, whatever the push changed, so
-# without this each push built the eleven again, over an hour of runner time
+# without this each push built the fifteen again, over an hour of runner time
 # each. A dispatch that publishes takes that run's archives too: what is
 # published is then the bytes built on the pull request, not a second build
 # of the same inputs.
@@ -71,7 +71,7 @@ jobs:
       # fork's pull request can upload an artifact of any name, and what it
       # built is never taken for ours. (That holds while no workflow here
       # runs a fork's code as the repository's own, as `pull_request_target`
-      # would.) The run must be this workflow's, and still have all eleven
+      # would.) The run must be this workflow's, and still have all fifteen
       # archives: one deleted since would otherwise be published short.
       - name: Built before
         id: built
@@ -80,7 +80,7 @@ jobs:
           MARKER: dart-prebuilt-inputs-${{ steps.key.outputs.key }}
           REBUILD: ${{ inputs.rebuild }}
           # As many as the build's matrix has.
-          ARCHIVES: 11
+          ARCHIVES: 15
         run: |
           run=""
           if [ "$REBUILD" != "true" ]; then
@@ -112,10 +112,18 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == ''
     name: ${{ matrix.target }} ${{ matrix.mode }}
-    # Linux's archives are built on Linux and Apple's on a Mac: the SDK builds
-    # for the host's OS.
+    # Linux's archives are built on Linux, Apple's on a Mac, Windows's on
+    # Windows: the SDK builds for the host's OS.
     runs-on: ${{ matrix.os || 'ubuntu-24.04' }}
     timeout-minutes: 240
+    # build.sh is a bash script; on the Windows runners the steps run under
+    # Git Bash rather than PowerShell. DEPOT_TOOLS_WIN_TOOLCHAIN=0 makes
+    # depot_tools use the runner's own Visual Studio, not Google's internal one.
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEPOT_TOOLS_WIN_TOOLCHAIN: 0
     strategy:
       fail-fast: false
       matrix:
@@ -139,6 +147,13 @@ jobs:
           # KosmicKrisp has no Intel Mac.
           - { target: aarch64-apple-darwin, mode: aot, os: macos-26 }
           - { target: aarch64-apple-darwin, mode: aot-nossl, os: macos-26 }
+          # Windows on x86_64 (windows-2022) and on Arm64 (windows-11-arm),
+          # each built natively. No jit, as on Linux's and macOS's non-x86_64
+          # targets: JIT is the x86_64 dev hosts' mode.
+          - { target: x86_64-pc-windows-msvc, mode: aot, os: windows-2022 }
+          - { target: x86_64-pc-windows-msvc, mode: aot-nossl, os: windows-2022 }
+          - { target: aarch64-pc-windows-msvc, mode: aot, os: windows-11-arm }
+          - { target: aarch64-pc-windows-msvc, mode: aot-nossl, os: windows-11-arm }
     steps:
       - uses: actions/checkout@v4
 
@@ -165,6 +180,14 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install gnu-tar
 
+      # The Dart checkout nests deeper than Windows's default path limit, so
+      # long paths are turned on; the free space it must fit in is reported.
+      - name: Windows build prerequisites
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.longpaths true
+          df -h /c || true
+
       - name: depot_tools
         run: |
           git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
@@ -177,6 +200,91 @@ jobs:
           gclient config --name sdk --unmanaged https://dart.googlesource.com/sdk.git
           gclient sync --no-history --shallow --revision "sdk@$rev"
 
+      # The SDK's toolchain scripts look for Visual Studio 2022 only at its
+      # default paths, which the Arm64 image does not use, and name a Windows
+      # SDK the runners may not have (3.14.2's setup_toolchain.py names
+      # 10.0.28000.0, its vs_toolchain.py 10.0.26100.0). vswhere's answer is
+      # given as vs2022_install, which the scripts take first, and a named
+      # SDK the runner lacks is replaced by the newest one it has.
+      - name: Visual Studio and Windows SDK
+        if: runner.os == 'Windows'
+        run: |
+          # Each step's errors are reported before it exits, not left to
+          # bash's -e, which would end the step without saying why.
+          vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+          [[ -f "$vswhere" ]] || { echo "::error::no vswhere at $vswhere"; exit 1; }
+          # vcvarsall runs the x64-hosted tools, "amd64_arm64" for an Arm64
+          # target, so an Arm64 build also needs the Arm64 libraries.
+          requires=(Microsoft.VisualStudio.Component.VC.Tools.x86.x64)
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+            requires+=(Microsoft.VisualStudio.Component.VC.Tools.ARM64)
+          fi
+          # 2022 is what the scripts know; a newer one (the Arm64 image has
+          # only 18) is taken if there is no 2022.
+          find_vs() {
+            "$vswhere" -latest -products '*' -requires "${requires[@]}" "$@" \
+              -property installationPath | tr -d '\r'
+          }
+          vs="$(find_vs -version '[17.0,18.0)')" || vs=""
+          [[ -n "$vs" ]] || vs="$(find_vs)" || vs=""
+          if [[ -z "$vs" ]]; then
+            "$vswhere" -all -products '*' -format text || true
+            echo "::error::no Visual Studio with ${requires[*]}"
+            exit 1
+          fi
+          version="$("$vswhere" -path "$vs" -property installationVersion | tr -d '\r')" || true
+          echo "Visual Studio $version: $vs"
+          echo "vs2022_install=$vs" >> "$GITHUB_ENV"
+
+          # The scripts take what is found as 2022 and copy the C runtime
+          # from its Microsoft.VC143.CRT. A newer one names that folder for
+          # its own toolset (VC145 for 18), so the name is taken from the
+          # newest Redist the scripts will pick.
+          vst="$RUNNER_TEMP/dart/sdk/build/vs_toolchain.py"
+          grep -q "^    '2022': 'VC143'," "$vst" \
+            || { echo "::error::no '2022': 'VC143' entry in $vst"; exit 1; }
+          # The same folder the scripts' FindVCRedistRoot takes: the highest
+          # VC/Redist/MSVC/14.*. vswhere's path is a Windows one; find and ls
+          # are given it in Unix form.
+          vs_unix="$(cygpath -u "$vs")"
+          # The MSVC tools vcvarsall picks by default, recorded in link.txt:
+          # a consumer must link with that toolset or a newer one.
+          tools="$(tr -d '\r[:space:]' < "$vs_unix/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt" 2>/dev/null)" || tools=""
+          echo "MSVC tools: ${tools:-unknown}"
+          echo "FL_DART_MSVC=$version (MSVC ${tools:-unknown})" >> "$GITHUB_ENV"
+          redist="$(ls -d "$vs_unix"/VC/Redist/MSVC/14.*/ 2>/dev/null | sort -V | tail -1)" || redist=""
+          crt=""
+          if [[ -n "$redist" ]]; then
+            crt="$(find "$redist" -maxdepth 2 -type d -name 'Microsoft.VC*.CRT' -print -quit)" || crt=""
+          fi
+          [[ -n "$crt" ]] || { echo "::error::no Microsoft.VC*.CRT under $vs/VC/Redist/MSVC"; exit 1; }
+          toolset="$(basename "$crt")"
+          toolset="${toolset#Microsoft.}"
+          toolset="${toolset%.CRT}"
+          [[ "$toolset" =~ ^VC[0-9]+$ ]] || { echo "::error::unexpected C runtime folder $crt"; exit 1; }
+          echo "C runtime toolset: $toolset ($redist)"
+          if [[ "$toolset" != VC143 ]]; then
+            sed -i "s/^    '2022': 'VC143',/    '2022': '$toolset',/" "$vst"
+          fi
+
+          kits="/c/Program Files (x86)/Windows Kits/10/Include"
+          have=""
+          for v in $(ls "$kits" | grep '^10\.' | sort -V); do
+            if [[ -f "$kits/$v/um/windows.h" ]]; then have="$v"; fi
+          done
+          [[ -n "$have" ]] || { echo "::error::no Windows SDK under $kits"; exit 1; }
+          echo "Newest Windows SDK: $have"
+          for f in build/toolchain/win/setup_toolchain.py build/vs_toolchain.py; do
+            f="$RUNNER_TEMP/dart/sdk/$f"
+            [[ -f "$f" ]] || { echo "::error::no $f"; exit 1; }
+            named="$(sed -n "s/^SDK_VERSION = '\(.*\)'.*/\1/p" "$f")"
+            [[ -n "$named" ]] || { echo "::error::no SDK_VERSION in $f"; exit 1; }
+            if [[ ! -f "$kits/$named/um/windows.h" ]]; then
+              echo "$f names $named, which this runner lacks; using $have"
+              sed -i "s/^SDK_VERSION = '$named'/SDK_VERSION = '$have'/" "$f"
+            fi
+          done
+
       - name: Build
         run: tools/dart-prebuilt/build.sh "$RUNNER_TEMP/dart/sdk" "${{ matrix.target }}" "${{ matrix.mode }}" dist
 
@@ -186,7 +294,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # All eleven built: the marker a later run with the same inputs finds.
+  # All fifteen built: the marker a later run with the same inputs finds.
   built:
     needs: [plan, build]
     runs-on: ubuntu-24.04

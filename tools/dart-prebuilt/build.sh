@@ -6,6 +6,7 @@
 #
 #   target: x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | riscv64gc-unknown-linux-gnu
 #           | aarch64-apple-darwin (on a Mac)
+#           | x86_64-pc-windows-msvc | aarch64-pc-windows-msvc (on Windows)
 #   mode:   jit (x86_64 only) | aot | aot-nossl | jit-asan | jit-tsan (x86_64 only)
 #
 # aot-nossl is aot with dart:io built without secure sockets (the SDK's
@@ -62,16 +63,29 @@ case "$target" in
   aarch64-unknown-linux-gnu) arch=arm64 ;;
   riscv64gc-unknown-linux-gnu) arch=riscv64 ;;
   aarch64-apple-darwin) arch=arm64 ;;
+  x86_64-pc-windows-msvc) arch=x64 ;;
+  aarch64-pc-windows-msvc) arch=arm64 ;;
   *) die "unsupported target $target" ;;
 esac
 # The SDK builds for the host's OS: a Darwin target is built on a Mac, a
-# Linux one on Linux. Either way the archive carries the toolchain's libc++;
-# an Apple target's link.txt also names the frameworks dart:io uses.
+# Linux one on Linux, a Windows one on Windows. A Unix archive carries the
+# toolchain's libc++; an Apple target's link.txt also names the frameworks
+# dart:io uses. A Windows archive instead links the static MSVC C runtime
+# (/MT), which the consumer's link supplies with +crt-static, so none is
+# merged and link.txt names the system libraries gn reports.
 apple=""
+windows=""
 case "$target" in
   *-apple-darwin)
     [[ "$(uname -s)" == Darwin ]] || die "$target is built on a Mac"
     apple=1
+    ;;
+  *-pc-windows-msvc)
+    case "$(uname -s)" in
+      MINGW* | MSYS* | CYGWIN*) : ;;
+      *) die "$target is built on Windows (under Git Bash or MSYS2)" ;;
+    esac
+    windows=1
     ;;
   *) [[ "$(uname -s)" == Linux ]] || die "$target is built on Linux" ;;
 esac
@@ -133,10 +147,191 @@ fi
   --sanitizer "$sanitizer" ${gn_args[@]+"${gn_args[@]}"} "fl_dart_$base")
 
 conf="$(cd "$sdk" && python3 -c "import sys; sys.path.insert(0, 'tools'); import utils; print(utils.GetBuildConf('$build_mode', '$arch', None, '$sanitizer'))")"
-# out/ on Linux, xcodebuild/ on a Mac: the SDK's own answer, not restated.
+# out/ on Linux, xcodebuild/ on a Mac, out\ on Windows: the SDK's own answer,
+# not restated. Windows gives it with backslashes, which Git Bash does not
+# walk, so they are turned to forward slashes.
 build_root="$(cd "$sdk" && python3 -c "import sys; sys.path.insert(0, 'tools'); import utils; print(utils.GetBuildRoot(utils.GuessOS(), '$build_mode', '$arch', None, '$sanitizer'))")"
-archive="$(find "$sdk/$build_root" -name "libfl_dart_$base.a" -print -quit)"
-[[ -n "$archive" ]] || die "no libfl_dart_$base.a under $build_root"
+build_root="${build_root//\\//}"
+# MSVC names the static library `fl_dart_<base>.lib`; every Unix toolchain
+# names it `libfl_dart_<base>.a`.
+if [[ -n "$windows" ]]; then
+  archive="$(find "$sdk/$build_root" -name "fl_dart_$base.lib" -print -quit)"
+  [[ -n "$archive" ]] || die "no fl_dart_$base.lib under $build_root"
+else
+  archive="$(find "$sdk/$build_root" -name "libfl_dart_$base.a" -print -quit)"
+  [[ -n "$archive" ]] || die "no libfl_dart_$base.a under $build_root"
+fi
+
+# Windows: the self-contained archive links the static MSVC C runtime (/MT),
+# which a +crt-static Rust link supplies, so nothing is merged into it and
+# none of the libc++ machinery below runs. It is copied as it is, with a
+# link.txt naming the system libraries gn reports and a NOTICES of what it
+# carries. This branch is kept self-contained rather than sharing the Unix
+# path's helpers, so that path stays byte-identical for targets this host
+# cannot build; it is first validated by the dart-prebuilt workflow on a
+# Windows runner.
+#
+# gn.exe writes CRLF, which every parse of its output here strips.
+if [[ -n "$windows" ]]; then
+  # The SDK's tools/gn.py runs buildtools/win/gn.exe on Windows.
+  gn="$sdk/buildtools/win/gn.exe"
+  [[ -x "$gn" ]] || gn="$sdk/buildtools/gn.exe"
+  [[ -x "$gn" ]] || gn="$(command -v gn)" || die "no gn in buildtools or on PATH"
+  # MSYS turns an argument starting `//` into `/`, so gn would be given
+  # `/fl_dart:...`; MSYS_NO_PATHCONV passes the label as written. gn reports
+  # its errors on stdout, so a failure's output is shown with it.
+  gn_desc() {
+    (cd "$sdk" && MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' \
+      "$gn" desc "$build_root" "//fl_dart:fl_dart_$base" "$@") | tr -d '\r'
+  }
+  # gn's output is many lines; an Actions annotation keeps only the first
+  # unless the newlines are encoded, so they are, for the annotation only.
+  die_gn() {
+    echo "build.sh: $*" >&2
+    if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+      local m="build.sh: $*"
+      m="${m//%/%25}"; m="${m//$'\r'/%0D}"; m="${m//$'\n'/%0A}"
+      echo "::error::$m"
+    fi
+    exit 1
+  }
+
+  # The shim's C entry points and the secure-socket switch are checked in the
+  # objects, as on Unix, with the toolchain's llvm-nm. A Windows toolchain is
+  # buildtools/win-<cpu>/clang/bin; a find is the fallback if that moves.
+  nm=""
+  for d in "$sdk"/buildtools/win-*/clang/bin; do
+    for cand in "$d/llvm-nm.exe" "$d/llvm-nm"; do
+      [[ -x "$cand" ]] && { nm="$cand"; break 2; }
+    done
+  done
+  [[ -n "$nm" ]] || nm="$(find "$sdk/buildtools" -name 'llvm-nm*' -path '*/bin/*' -print -quit)"
+  [[ -n "$nm" && -x "$nm" ]] || die "no llvm-nm under buildtools to check $archive"
+  defined="$(mktemp)"
+  "$nm" --defined-only "$archive" | tr -d '\r' > "$defined" || die "llvm-nm failed on $archive"
+  # Undecorated on x64 and arm64 COFF; the leading-underscore form is tolerated.
+  for sym in fl_dart_io_bootstrap fl_dart_io_cleanup fl_dart_io_setup_isolate \
+    fl_dart_io_set_max_concurrency fl_dart_io_max_concurrency; do
+    grep -E " [Tt] _?${sym}\$" "$defined" >/dev/null || die "$archive does not define $sym"
+  done
+  # dart::bin::SSLFilter::Init is MSVC-mangled as `?Init@SSLFilter@bin@dart@@`;
+  # only the real (secure-socket) build defines it, not the nossl stub.
+  if grep 'Init@SSLFilter@bin@dart' "$defined" >/dev/null; then
+    [[ "$mode" != aot-nossl ]] || die "$archive defines dart::bin::SSLFilter::Init: built with secure sockets"
+  else
+    [[ "$mode" == aot-nossl ]] || die "$archive defines no dart::bin::SSLFilter::Init: built without secure sockets"
+  fi
+  rm -f "$defined"
+
+  # The C runtime, as the objects ask the linker for it: link.txt and
+  # fl-dart-sys tell consumers to link the static one (+crt-static), so the
+  # archive is held to it. /MT writes /DEFAULTLIB:libcmt into every object;
+  # the dynamic (msvcrt) and debug (libcmtd, msvcrtd) ones must not appear.
+  readobj="$(dirname "$nm")/llvm-readobj.exe"
+  [[ -x "$readobj" ]] || readobj="$(dirname "$nm")/llvm-readobj"
+  [[ -x "$readobj" ]] || die "no llvm-readobj beside $nm to check $archive's C runtime"
+  directives="$("$readobj" --coff-directives "$archive" | tr -d '\r' | tr '[:upper:]' '[:lower:]')" \
+    || die "llvm-readobj failed on $archive"
+  grep -E '/defaultlib:"?libcmt(\.lib)?"?( |$)' <<<"$directives" >/dev/null \
+    || die "$archive asks for no libcmt: not built with the static C runtime (/MT)"
+  if grep -E '/defaultlib:"?(msvcrt|msvcrtd|libcmtd)(\.lib)?"?( |$)' <<<"$directives" >/dev/null; then
+    die "$archive asks for the dynamic or debug C runtime, not only the static one (/MT)"
+  fi
+
+  stage="$(mktemp -d)"
+  trap 'rm -rf "$stage"' EXIT
+  dest="$stage/$version"
+  lib="$dest/lib/$target/$mode"
+  mkdir -p "$lib" "$dest/include"
+  cp "$archive" "$lib/fl_dart_$base.lib"
+  cp "$sdk"/runtime/include/{dart_api.h,dart_native_api.h,dart_tools_api.h,dart_version.h} "$dest/include/"
+  cp "$here/fl_dart/fl_dart_io.h" "$dest/include/"
+  cp "$pinned_dir/VERSION" "$dest/VERSION"
+
+  # The system libraries this target links, as gn reports them: dart:io's on
+  # Windows (ws2_32, iphlpapi, and the rest). gn lists each as `name.lib`;
+  # fl-dart-sys's link.txt wants the bare stem, as `system=`.
+  gn_libs="$(gn_desc libs)" || die_gn "gn desc libs failed for //fl_dart:fl_dart_$base: $gn_libs"
+  libs=""
+  while IFS= read -r line; do
+    line="$(echo "$line" | tr -d '[:space:]')"
+    [[ -n "$line" ]] || continue
+    line="${line%.lib}"
+    [[ "$line" =~ ^[A-Za-z0-9_.+-]+$ ]] \
+      || die "gn lists a library link.txt cannot name as system=: '$line'"
+    libs+="system=$line"$'\n'
+  done <<<"$gn_libs"
+  libs="$(printf '%s' "$libs" | LC_ALL=C sort -u)"
+  # As the Apple path requires CoreFoundation, a Windows build must link
+  # Winsock: an empty or ws2_32-less list is gn not propagating dart:io's
+  # libraries to the static_library, which would link short downstream.
+  [[ -n "$libs" ]] || die "gn lists no system libraries for //fl_dart:fl_dart_$base"
+  grep -qx 'system=ws2_32' <<<"$libs" \
+    || die "gn's libraries for //fl_dart:fl_dart_$base, as read, have no ws2_32: $libs"
+  sanitizer_line=""
+  [[ "$mode" == aot-nossl ]] && sanitizer_line=$'# dart:io without secure sockets: no BoringSSL is referred to.\n'
+  cat > "$lib/link.txt" <<LINK
+# Written by tools/dart-prebuilt/build.sh from $conf at $revision.
+static=fl_dart_$base
+${sanitizer_line}# No cxx= line: the archive links the static MSVC C runtime (/MT); link with +crt-static.
+# Built with Visual Studio ${FL_DART_MSVC:-(not recorded)}; link with that toolset or a newer one.
+$libs
+LINK
+
+  # NOTICES: the license of everything the archive carries, as on Unix. The
+  # list is gn's, of what this target links; no libc++ is merged on Windows,
+  # so none is added.
+  # Read into a variable first, so that gn's failure stops the build: inside
+  # a process substitution it would end only the subshell.
+  gn_deps="$(gn_desc deps --all)" || die_gn "gn desc deps failed for //fl_dart:fl_dart_$base: $gn_deps"
+  deps=()
+  while IFS= read -r d; do deps+=("$d"); done < <(printf '%s\n' "$gn_deps" \
+    | sed -n 's#^ *//\(\([^:]*/\)\{0,1\}third_party/[^/:]*\).*#\1#p' | LC_ALL=C sort -u)
+  [[ ${#deps[@]} -gt 0 ]] || die "gn lists no third_party dependencies of //fl_dart:fl_dart_$base"
+  license_of() {
+    local d
+    for d in "$sdk/$1" "$sdk/$1/src"; do
+      for f in LICENSE LICENSE.TXT LICENSE.txt LICENSE.md COPYING; do
+        [[ -f "$d/$f" ]] && { echo "$d/$f"; return; }
+      done
+    done
+    return 0
+  }
+  {
+    echo "The licenses of what lib/$target/$mode/fl_dart_$base.lib carries,"
+    echo "built from dart-lang/sdk at $revision."
+    for dep in . "${deps[@]}"; do
+      file="$(license_of "$dep")"
+      [[ -n "$file" ]] || die "no license file in $dep or $dep/src"
+      name="Dart SDK"
+      [[ "$dep" == . ]] || name="$dep"
+      printf '\n================================================================\n'
+      file_in_sdk="${file#"$sdk"/}"
+      printf '%s (%s)\n\n' "$name" "${file_in_sdk#./}"
+      cat "$file"
+    done
+  } > "$lib/NOTICES"
+  grep -qx 'third_party/icu' < <(printf '%s\n' "${deps[@]}") \
+    || die "gn's dependencies of //fl_dart:fl_dart_$base, as read, have no ICU: ${deps[*]}"
+  echo "build.sh: NOTICES for: Dart SDK ${deps[*]}"
+
+  name="fl-dart-prebuilt-$version-$target-$mode"
+  # Deterministic tarball, as on Unix. Git Bash's tar is MSYS2's GNU tar; make
+  # sure of it, since Windows' own System32\tar.exe is bsdtar and has none of
+  # these flags, and that xz is there for the .xz.
+  command -v tar >/dev/null || die "no tar on PATH"
+  tar --version 2>/dev/null | grep -qi 'GNU tar' \
+    || die "tar on PATH is not GNU tar; Git Bash's /usr/bin/tar is needed for --sort/--mtime"
+  command -v xz >/dev/null || die "no xz on PATH, needed for the .tar.xz"
+  tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+    -C "$stage" -cJf "$out/$name.tar.xz" "$version"
+  # Written as `<hash>  <name>`, as on Unix: MSYS's sha256sum writes
+  # `<hash> *<name>`, which the publish job's match on " <name>" misses.
+  sum="$(sha256sum < "$out/$name.tar.xz")" || die "sha256sum failed on $name.tar.xz"
+  printf '%s  %s\n' "${sum%% *}" "$name.tar.xz" > "$out/$name.tar.xz.sha256"
+  echo "wrote $out/$name.tar.xz"
+  exit 0
+fi
 
 # The SDK's toolchain is clang with libc++, linked statically into every SDK
 # binary (`-static-libstdc++` in build/config/linux/BUILD.gn): dartaotruntime
