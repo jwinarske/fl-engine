@@ -113,19 +113,52 @@ jobs:
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
           EOF
           sudo apt-get update -qq
+          deb=${{ matrix.deb }}
           packages="pkg-config libseat-dev:${{ matrix.deb }} libinput-dev:${{ matrix.deb }} libudev-dev:${{ matrix.deb }} libxkbcommon-dev:${{ matrix.deb }}"
           # Quiet when it works; when it does not, why: the resolver's own
           # account of which package it could not place. On 2026-12-02 this
           # failed on the runners for some two hours, for both targets, with
           # "you have held broken packages" and nothing more, and then
-          # installed again with no change here. The same step in a container
-          # on Ubuntu's own archives installed when it was tried in between,
-          # which points at the runners; which package it was, nothing
-          # recorded.
-          sudo apt-get install -y -qq $packages || {
-            sudo apt-get install -s -o Debug::pkgProblemResolver=yes $packages || true
-            exit 1
-          }
+          # installed again with no change here.
+          #
+          # The ports archive can trail the runner's: on 2026-12-13 the
+          # security pocket carried libgcc-s1 14.2.0-4ubuntu2~24.04.2 for
+          # amd64 and ~24.04.1 for riscv64. Multi-Arch: same packages must
+          # match across architectures, so the resolver names the target's
+          # package and the version it has. Every installed amd64 package
+          # built from the same source then goes to that version, and the
+          # install is tried again, never removing a package. This works
+          # while amd64 noble-updates still carries the older version;
+          # otherwise nothing is pinned and the step fails with each
+          # attempt's account. A no-op once the archives agree.
+          pins=""
+          for attempt in 1 2 3; do
+            downgrade=""
+            [[ -n "$pins" ]] && downgrade="--allow-downgrades"
+            sudo apt-get install -y -qq --no-remove $downgrade $packages $pins && break
+            log="$(sudo apt-get install -s --no-remove $downgrade -o Debug::pkgProblemResolver=yes $packages $pins 2>&1 || true)"
+            echo "::group::apt attempt $attempt"
+            echo "$log"
+            echo "::endgroup::"
+            fresh=""
+            while read -r pkg ver; do
+              src="$(apt-cache show "$pkg:$deb=$ver" 2>/dev/null | sed -n 's/^Source: \([^ ]*\).*/\1/p' | head -1)"
+              want=" $pkg:$deb=$ver"
+              for host in $(dpkg-query -W -f '${db:Status-Abbrev}|${Package}:${Architecture}|${source:Package}\n' \
+                  | awk -F'|' -v s="${src:-$pkg}" '$1 == "ii " && $3 == s && $2 ~ /:amd64$/ {print $2}'); do
+                apt-cache show "$host=$ver" >/dev/null 2>&1 && want+=" $host=$ver"
+              done
+              for w in $want; do
+                [[ " $pins $fresh " == *" $w "* ]] || fresh+=" $w"
+              done
+            done < <(sed -nE "s/.*Depends on ([^ :]+):$deb < none \| ([^ ]+) .*/\1 \2/p" <<<"$log" | sort -u)
+            if [[ -z "$fresh" || $attempt == 3 ]]; then
+              echo "::error::the $deb libraries did not install; see the apt attempts above"
+              exit 1
+            fi
+            echo "::warning::the $deb archive trails amd64; installing$fresh"
+            pins+="$fresh"
+          done
       # The apps the kit shows on a board's display, compiled by the pinned
       # Flutter release.
       - uses: actions/cache@v4
