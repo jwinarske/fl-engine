@@ -72,6 +72,13 @@ fl_dart("fl_dart_aot") {
     "//runtime:libdart_aotruntime_product",
     "//runtime/bin:common_embedder_dart_io_product",
   ]
+  # A Windows snapshot is ELF, which LoadLibrary cannot open. The Flutter
+  # engine and dartaotruntime load it there with the SDK's own ELF loader
+  # (Dart_LoadELF), so the archive carries it: dartaotruntime's target, not
+  # the older elf_loader_product the SDK keeps only for Flutter.
+  if (is_win) {
+    extra_deps += [ "//runtime/bin:shared_object_loaders_product" ]
+  }
 }
 
 group("all") {
