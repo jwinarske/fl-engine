@@ -210,8 +210,12 @@ if [[ -n "$windows" ]]; then
   defined="$(mktemp)"
   "$nm" --defined-only "$archive" | tr -d '\r' > "$defined" || die "llvm-nm failed on $archive"
   # Undecorated on x64 and arm64 COFF; the leading-underscore form is tolerated.
-  for sym in fl_dart_io_bootstrap fl_dart_io_cleanup fl_dart_io_setup_isolate \
-    fl_dart_io_set_max_concurrency fl_dart_io_max_concurrency; do
+  # Dart_LoadELF and Dart_UnloadELF are the ELF loader BUILD.gn adds to the
+  # aot archive on Windows, which loads a snapshot there in place of dlopen.
+  syms="fl_dart_io_bootstrap fl_dart_io_cleanup fl_dart_io_setup_isolate"
+  syms+=" fl_dart_io_set_max_concurrency fl_dart_io_max_concurrency"
+  [[ "$base" == aot ]] && syms+=" Dart_LoadELF Dart_UnloadELF"
+  for sym in $syms; do
     grep -E " [Tt] _?${sym}\$" "$defined" >/dev/null || die "$archive does not define $sym"
   done
   # dart::bin::SSLFilter::Init is MSVC-mangled as `?Init@SSLFilter@bin@dart@@`;

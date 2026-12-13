@@ -106,7 +106,11 @@ version each was built with is in its `link.txt`. `system=` names the Windows im
 GN reports for the target (`ws2_32`, `iphlpapi` and the rest dart:io uses),
 each without its `.lib` suffix. The Windows archives are built on a Windows
 runner (`x86_64-pc-windows-msvc` on `windows-2022`, `aarch64-pc-windows-msvc`
-on `windows-11-arm`), under Git Bash.
+on `windows-11-arm`), under Git Bash. They also carry the SDK's ELF loader
+(`Dart_LoadELF`, `Dart_UnloadELF`): a Windows AOT snapshot is an ELF file,
+which `LoadLibrary` cannot open, and the Flutter engine loads it the same way.
+Their header, `runtime/bin/elf_loader.h`, is not in `include/`: a caller
+declares the two functions itself.
 
 ```
 static=fl_dart_aot   # aarch64-pc-windows-msvc: fl_dart_aot.lib
