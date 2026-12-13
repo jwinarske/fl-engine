@@ -35,8 +35,46 @@
 //! is `@executable_path/lib`, dyld's `$ORIGIN`. Checked with a debug and a
 //! fat-LTO stripped release build on macOS: the patterns' symbols resolve
 //! through `dlsym(RTLD_DEFAULT)`, and other `#[no_mangle]` functions do not.
+//!
+//! MSVC's linker takes no patterns: each export is an `/EXPORT:<name>`. The
+//! names are read from the sources that define them, fl-dart-cli's and
+//! fl-ui's, as each `#[no_mangle]` `extern "C" fn` whose name matches a
+//! pattern, so a new one is exported without a list to keep. So such a
+//! function must be defined in every Windows build, not only under a feature
+//! or `cfg(test)`: a name that is not defined fails the link, and a scan that
+//! finds none fails the build. On Windows `DynamicLibrary.process()` looks
+//! names up with `GetProcAddress` in each module's export table, which these
+//! are then in.
+
+// A build script is not a library: a failed scan should stop the build, and
+// does, with the message the panic carries.
+#![allow(clippy::panic)]
+
+use std::path::{Path, PathBuf};
+
 fn main() {
     const EXPORTS: [&str; 3] = ["fl_dart_*", "FlutterDesktop*", "InternalFlutterGpu_*"];
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        let crates =
+            PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("set by cargo")).join("..");
+        let prefixes: Vec<&str> = EXPORTS.iter().map(|p| p.trim_end_matches('*')).collect();
+        let mut names = Vec::new();
+        for dir in ["fl-dart-cli/src", "fl-ui/src"] {
+            let dir = crates.join(dir);
+            println!("cargo:rerun-if-changed={}", dir.display());
+            exported_fns(&dir, &prefixes, &mut names);
+        }
+        names.sort();
+        names.dedup();
+        assert!(
+            !names.is_empty(),
+            "fl-dart-cli build.rs: no extern \"C\" fn named {EXPORTS:?} under fl-dart-cli/src or fl-ui/src"
+        );
+        for name in names {
+            println!("cargo:rustc-link-arg-bins=/EXPORT:{name}");
+        }
+        return;
+    }
     if std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple") {
         println!("cargo:rustc-link-arg-bins=-Wl,-rpath,@executable_path/lib");
         for pattern in EXPORTS {
@@ -50,5 +88,52 @@ fn main() {
     }
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("riscv64") {
         println!("cargo:rustc-link-arg-bins=-Wl,--no-relax");
+    }
+}
+
+/// Every `#[no_mangle]` `extern "C" fn <name>` under `dir` whose name starts
+/// with one of `prefixes`, appended to `names`. The attribute is looked for
+/// among the lines of attributes and comments just above the `fn`, which
+/// also leaves out a match inside a comment.
+fn exported_fns(dir: &Path, prefixes: &[&str], names: &mut Vec<String>) {
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("fl-dart-cli build.rs: {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|e| panic!("fl-dart-cli build.rs: {}: {e}", dir.display()))
+            .path();
+        if path.is_dir() {
+            exported_fns(&path, prefixes, names);
+            continue;
+        }
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("fl-dart-cli build.rs: {}: {e}", path.display()));
+        let lines: Vec<&str> = src.lines().map(str::trim_start).collect();
+        for (i, line) in lines.iter().enumerate() {
+            if line.starts_with("//") {
+                continue;
+            }
+            let Some((_, rest)) = line.split_once("extern \"C\" fn ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !prefixes.iter().any(|p| name.starts_with(p)) {
+                continue;
+            }
+            let no_mangle = lines[..i]
+                .iter()
+                .rev()
+                .take_while(|l| l.starts_with("#[") || l.starts_with("//"))
+                .any(|l| l.starts_with("#[") && l.contains("no_mangle"));
+            if no_mangle {
+                names.push(name);
+            }
+        }
     }
 }

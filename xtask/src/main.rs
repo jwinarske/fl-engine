@@ -236,8 +236,12 @@ fn fetch_prebuilt(args: &[String]) -> Result<(), String> {
         return Err(format!("{curl:?} failed: {}", fetched.status));
     }
 
+    // From stdin, not by name: given a name with a backslash (any Windows
+    // path), sha256sum escapes it and starts its line with `\`, which is
+    // then read as part of the hash.
+    let file = std::fs::File::open(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let out = Command::new("sha256sum")
-        .arg(&tmp)
+        .stdin(file)
         .output()
         .map_err(|e| format!("cannot run sha256sum: {e}"))?;
     let got = String::from_utf8_lossy(&out.stdout)
@@ -251,12 +255,9 @@ fn fetch_prebuilt(args: &[String]) -> Result<(), String> {
             "{name}: sha256 is {got}, SHA256SUMS says {want}; not unpacked"
         ));
     }
-    run(Command::new("tar")
-        .arg("-xJf")
-        .arg(&tmp)
-        .arg("-C")
-        .arg(&dir))?;
+    let unpacked = unpack(&tmp, &dir);
     let _ = std::fs::remove_file(&tmp);
+    unpacked?;
     println!("unpacked {name} into {}", dir.display());
     Ok(())
 }
@@ -307,10 +308,59 @@ fn with_config(cmd: &mut Command, config: &str) -> Result<Output, String> {
         .map_err(|e| format!("cannot run {cmd:?}: {e}"))
 }
 
+/// Unpacks the `.tar.xz` at `archive` into `dir`.
+///
+/// On Windows the `tar` a program finds first is System32's bsdtar, which on
+/// Windows Server 2022 reads no xz, and Git's GNU tar takes the `C:` of a
+/// `-f` path for a remote host. So there Git for Windows' `xz` decompresses
+/// into bsdtar's stdin, with `xz` found on the PATH Git Bash sets.
+fn unpack(archive: &Path, dir: &Path) -> Result<(), String> {
+    if !cfg!(windows) {
+        return run(Command::new("tar")
+            .arg("-xJf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dir));
+    }
+    let mut xz = Command::new("xz")
+        .arg("-dc")
+        .arg(archive)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run xz (Git for Windows' usr/bin on PATH?): {e}"))?;
+    let tar_in = xz.stdout.take().ok_or("xz has no stdout")?;
+    // The command is a temporary, so the pipe's read end it holds is closed
+    // when tar has exited: were it kept, xz writing to a tar that stopped
+    // early would block on a full pipe, and the wait below with it.
+    let tar = Command::new("tar")
+        .args(["-xf", "-", "-C"])
+        .arg(dir)
+        .stdin(tar_in)
+        .status();
+    if tar.is_err() {
+        // Nothing reads xz's output: stop it rather than wait on it.
+        let _ = xz.kill();
+    }
+    let xz_status = xz.wait().map_err(|e| format!("xz: {e}"))?;
+    let tar = tar.map_err(|e| format!("cannot run tar: {e}"))?;
+    // xz first: a tar that failed because its input ended early is the
+    // symptom, xz's failure the cause.
+    if !xz_status.success() {
+        return Err(format!("xz -dc {} failed: {xz_status}", archive.display()));
+    }
+    if tar.success() {
+        Ok(())
+    } else {
+        Err(format!("tar -xf - -C {} failed: {tar}", dir.display()))
+    }
+}
+
 fn host_target() -> &'static str {
-    match std::env::consts::ARCH {
-        "aarch64" => "aarch64-unknown-linux-gnu",
-        "riscv64" => "riscv64gc-unknown-linux-gnu",
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "aarch64") => "aarch64-pc-windows-msvc",
+        ("windows", _) => "x86_64-pc-windows-msvc",
+        (_, "aarch64") => "aarch64-unknown-linux-gnu",
+        (_, "riscv64") => "riscv64gc-unknown-linux-gnu",
         _ => "x86_64-unknown-linux-gnu",
     }
 }
