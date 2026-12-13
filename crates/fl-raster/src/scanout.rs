@@ -9,7 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use emblema::drm::{DrmScanoutTarget, DEFAULT_RING_DEPTH};
 use emblema::present::PresentTarget;
@@ -38,10 +38,58 @@ struct Shared {
     /// guard cannot lend the output's.
     card: Option<std::os::fd::OwnedFd>,
     reconfigured: Arc<AtomicBool>,
+    /// The ring's flip, as the raster loop waits for it ([`Flip`]).
+    flip: Arc<Mutex<Flip>>,
+}
+
+/// A ring's committed flip, which the raster loop waits for before it draws
+/// the next frame (#202), rather than emblema's present after it: the events
+/// read meanwhile are kept, and handed to the ring when it next asks, so it
+/// sees each one as if it had read it itself.
+#[derive(Default)]
+struct Flip {
+    /// A commit has gone out and its flip not yet been seen done.
+    pending: bool,
+    /// Events read by the raster loop that the ring has not had.
+    held: Vec<OutputEvent>,
+}
+
+impl Flip {
+    /// Keeps `events` for the ring, and notes a flip done among them.
+    fn hold(&mut self, events: Vec<OutputEvent>) {
+        if events
+            .iter()
+            .any(|e| matches!(e, OutputEvent::FlipComplete { .. }))
+        {
+            self.pending = false;
+        }
+        self.held.extend(events);
+    }
+
+    /// What the ring asks for: the events kept for it, then `more`.
+    fn hand_over(&mut self, more: Vec<OutputEvent>) -> Vec<OutputEvent> {
+        let mut events = std::mem::take(&mut self.held);
+        events.extend(more);
+        if events
+            .iter()
+            .any(|e| matches!(e, OutputEvent::FlipComplete { .. }))
+        {
+            self.pending = false;
+        }
+        events
+    }
+}
+
+fn lock_flip(flip: &Mutex<Flip>) -> MutexGuard<'_, Flip> {
+    flip.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Shared {
-    fn new(output: &Arc<Mutex<Output>>, reconfigured: &Arc<AtomicBool>) -> Shared {
+    fn new(
+        output: &Arc<Mutex<Output>>,
+        reconfigured: &Arc<AtomicBool>,
+        flip: &Arc<Mutex<Flip>>,
+    ) -> Shared {
         let (formats, card) = {
             let output = lock(output);
             let card = output
@@ -54,6 +102,7 @@ impl Shared {
             formats,
             card,
             reconfigured: Arc::clone(reconfigured),
+            flip: Arc::clone(flip),
         }
     }
 
@@ -103,21 +152,33 @@ impl ScanoutOutput for Shared {
         if done.is_err() {
             // Refused for being of a card since rebuilt, perhaps: what it
             // has to say is heard before the error is acted on.
-            self.note(&output.poll_events());
+            let events = output.poll_events();
+            self.note(&events);
+            lock_flip(&self.flip).hold(events);
+        } else {
+            lock_flip(&self.flip).pending = true;
         }
         done
     }
 
     fn poll_events(&mut self) -> Vec<OutputEvent> {
-        let events = lock(&self.output).poll_events();
-        self.note(&events);
-        events
+        let more = lock(&self.output).poll_events();
+        self.note(&more);
+        lock_flip(&self.flip).hand_over(more)
     }
 
     fn wait_for_event(&mut self, timeout_nanos: u64) -> emblema::Result<Vec<OutputEvent>> {
-        let events = lock(&self.output).wait_for_event(timeout_nanos)?;
-        self.note(&events);
-        Ok(events)
+        // What the raster loop read already is what the ring waits for:
+        // handed over at once, not after a wait for more.
+        {
+            let mut flip = lock_flip(&self.flip);
+            if !flip.held.is_empty() {
+                return Ok(flip.hand_over(Vec::new()));
+            }
+        }
+        let more = lock(&self.output).wait_for_event(timeout_nanos)?;
+        self.note(&more);
+        Ok(lock_flip(&self.flip).hand_over(more))
     }
 }
 
@@ -127,6 +188,8 @@ pub(crate) struct Scanout {
     target: Option<DrmScanoutTarget<VulkanHal, Shared>>,
     output: Arc<Mutex<Output>>,
     reconfigured: Arc<AtomicBool>,
+    /// The current ring's flip, made again with the ring.
+    flip: Arc<Mutex<Flip>>,
 }
 
 impl Scanout {
@@ -146,6 +209,7 @@ impl Scanout {
             target: None,
             output: Arc::new(Mutex::new(output)),
             reconfigured: Arc::default(),
+            flip: Arc::default(),
         };
         scanout.build()?;
         Ok(scanout)
@@ -178,15 +242,18 @@ impl Scanout {
             _ => return Err(RasterError::Unsupported("scanout without Vulkan".into())),
         };
         self.reconfigured.store(false, Ordering::Release);
+        // A new ring has committed nothing, and the old one's events are
+        // not its own.
+        self.flip = Arc::default();
         // The renderer's own buffers, handed to the display; and where the
         // display takes none of those (a display controller apart from the
         // GPU, which imports nothing it did not allocate), the display's,
         // allocated by GBM on its card and drawn into by the renderer.
-        let shared = Shared::new(&self.output, &self.reconfigured);
+        let shared = Shared::new(&self.output, &self.reconfigured, &self.flip);
         let target = match DrmScanoutTarget::new(vk, shared, DEFAULT_RING_DEPTH) {
             Ok(target) => target,
             Err(own) => {
-                let shared = Shared::new(&self.output, &self.reconfigured);
+                let shared = Shared::new(&self.output, &self.reconfigured, &self.flip);
                 DrmScanoutTarget::with_gbm(vk, shared, DEFAULT_RING_DEPTH).map_err(|gbm| {
                     RasterError::Unsupported(format!(
                         "no buffers for the display: the renderer's ({own}), nor the card's through GBM ({gbm})"
@@ -201,10 +268,9 @@ impl Scanout {
         Ok(())
     }
 
-    /// Draws `scene` into a free buffer of the ring and commits it. Waits
-    /// for the flip before, if one is pending: the display takes one
-    /// commit at a time, and that wait is what paces the thread.
-    fn present(&mut self, scene: &Scene) -> Result<(), RasterError> {
+    /// Draws `scene` into a free buffer of the ring, to be committed by
+    /// [`Scanout::commit`].
+    fn prepare(&mut self, scene: &Scene) -> Result<(), RasterError> {
         let Device {
             ctx,
             images,
@@ -279,23 +345,67 @@ impl Scanout {
         // What the cache holds now, this frame may draw.
         images.submitted(target.last_serial().get());
         stages.draw.add(begun);
+        Ok(())
+    }
+
+    /// Commits the frame [`Scanout::prepare`] drew. Waits for the flip
+    /// before, if one is pending: the display takes one commit at a time,
+    /// and that wait is what paces the thread. The raster loop waits for it
+    /// first ([`Target::wait_flip`]), so here it is pending only when that
+    /// gave up.
+    fn commit(&mut self) -> Result<(), RasterError> {
+        let Device { ctx, stages, .. } = &mut self.device;
+        let target = self
+            .target
+            .as_mut()
+            .ok_or_else(|| RasterError::Unsupported("a destroyed target".into()))?;
+        let vk = match ctx {
+            Context::Vulkan(vk) => vk,
+            #[allow(unreachable_patterns)]
+            _ => return Err(RasterError::Unsupported("scanout without Vulkan".into())),
+        };
         let begun = Instant::now();
         target.present(vk)?;
         stages.show.add(begun);
         Ok(())
     }
+
+    /// Draws `scene`, or with `commits` commits what was drawn of it; and
+    /// where that failed because the output's buffers went, with the card,
+    /// while the session was switched away, does it again over a ring made
+    /// again, into which the frame is drawn again first.
+    fn rebuilt_if_need_be(&mut self, scene: &Scene, commits: bool) -> Result<(), RasterError> {
+        let done = if commits {
+            self.commit()
+        } else {
+            self.prepare(scene)
+        };
+        if done.is_err() && self.reconfigured.load(Ordering::Acquire) {
+            self.build()?;
+            self.prepare(scene)?;
+            if commits {
+                self.commit()?;
+            }
+            return Ok(());
+        }
+        done
+    }
 }
 
 impl Target for Scanout {
     fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
-        let mut drawn = self.present(scene);
-        // The output's buffers went, with the card, while the session was
-        // switched away: the ring is made again and the frame drawn into it.
-        if drawn.is_err() && self.reconfigured.load(Ordering::Acquire) {
-            self.build()?;
-            drawn = self.present(scene);
-        }
-        drawn.map(|()| None)
+        self.draw_unshown(scene)?;
+        self.show(scene)?;
+        Ok(None)
+    }
+
+    fn draw_unshown(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
+        self.rebuilt_if_need_be(scene, false)?;
+        Ok(None)
+    }
+
+    fn show(&mut self, scene: &Scene) -> Result<(), RasterError> {
+        self.rebuilt_if_need_be(scene, true)
     }
 
     fn device(&mut self) -> &mut Device {
@@ -314,6 +424,30 @@ impl Target for Scanout {
 
     fn fence_waits(&self) -> u64 {
         self.target.as_ref().map_or(0, DrmScanoutTarget::cpu_waits)
+    }
+
+    fn flip_pending(&mut self) -> bool {
+        if !lock_flip(&self.flip).pending {
+            return false;
+        }
+        let events = lock(&self.output).poll_events();
+        self.read(events)
+    }
+
+    fn wait_flip(&mut self, timeout: Duration) {
+        if !lock_flip(&self.flip).pending {
+            return;
+        }
+        let nanos = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX).max(1);
+        let waited = lock(&self.output).wait_for_event(nanos);
+        match waited {
+            Ok(events) => {
+                self.read(events);
+            }
+            // The frame's commit meets it in a wait of its own; until then,
+            // a wait that fails at once is not let spin the loop.
+            Err(_) => std::thread::sleep(timeout),
+        }
     }
 
     fn settle(&mut self) -> bool {
@@ -337,6 +471,20 @@ impl Target for Scanout {
     }
 }
 
+impl Scanout {
+    /// Keeps `events`, read for the raster loop, for the ring; whether its
+    /// flip is still pending. Not once the output says it is to be rebuilt:
+    /// the frame that rebuilds it is drawn at once.
+    fn read(&self, events: Vec<OutputEvent>) -> bool {
+        if events.contains(&OutputEvent::Reconfigured) {
+            self.reconfigured.store(true, Ordering::Release);
+        }
+        let mut flip = lock_flip(&self.flip);
+        flip.hold(events);
+        flip.pending && !self.reconfigured.load(Ordering::Acquire)
+    }
+}
+
 impl Drop for Scanout {
     /// The ring goes before the images, and both before their context.
     fn drop(&mut self) {
@@ -349,5 +497,37 @@ impl Drop for Scanout {
             _ => {}
         }
         self.device.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Flip, OutputEvent};
+    use emblema::drm::FbHandle;
+
+    /// What the raster loop reads reaches the ring, in order and once, and a
+    /// flip done among it ends the wait, whichever of the two read it.
+    #[test]
+    fn events_read_for_the_loop_are_handed_to_the_ring() {
+        let mut flip = Flip {
+            pending: true,
+            ..Flip::default()
+        };
+        flip.hold(vec![OutputEvent::Reconfigured]);
+        assert!(flip.pending);
+        flip.hold(vec![OutputEvent::FlipComplete { fb: FbHandle(1) }]);
+        assert!(!flip.pending);
+        flip.pending = true;
+        let events = flip.hand_over(vec![OutputEvent::FlipComplete { fb: FbHandle(2) }]);
+        assert_eq!(
+            events,
+            vec![
+                OutputEvent::Reconfigured,
+                OutputEvent::FlipComplete { fb: FbHandle(1) },
+                OutputEvent::FlipComplete { fb: FbHandle(2) },
+            ]
+        );
+        assert!(!flip.pending);
+        assert!(flip.hand_over(Vec::new()).is_empty());
     }
 }
