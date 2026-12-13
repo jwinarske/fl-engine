@@ -272,6 +272,7 @@ fn network_images_load_over_https() {
 /// yes to the six schemes and no to a custom one; `launchUrl` answers when
 /// the opener has exited, with its status where it failed.
 #[test]
+#[cfg(unix)]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn urls_are_opened_by_xdg_open_when_asked() {
     use std::os::unix::fs::PermissionsExt;

@@ -1,8 +1,9 @@
-# The engine workspace's own lanes (brief §11). Three jobs: `no-vm` runs
+# The engine workspace's own lanes (brief §11). `no-vm` runs
 # everything that FL_DART_SDK_OUT=none admits -- format, clippy in both modes,
 # the unit and compile-fail suites, docs under -D warnings -- `l2` links a
-# published VM artifact and runs real programs through the real binary, and
-# `no-cxx` does the same in a container with no C++ compiler (exit criterion 8).
+# published VM artifact and runs real programs through the real binary,
+# `no-cxx` does the same in a container with no C++ compiler (exit criterion 8),
+# and `windows` runs the L2 suite on Windows x86_64 and Arm64.
 #
 # The L2 lane downloads the pinned stock SDK from dart-archive for `dart
 # compile`. Hosted runners reach it directly; the download is checked against
@@ -127,6 +128,63 @@ jobs:
           FL_DART_SDK_BIN: ${{ github.workspace }}/dart-sdk/bin/dart
           GITHUB_TOKEN: ${{ github.token }}
         run: ci/annotate-on-fail.sh cargo test -p fl-dart-cli ${{ matrix.flags }}
+
+  # The L2 suite on Windows (#191): the Windows aot archive linked with the
+  # static C runtime (+crt-static, .cargo/config.toml), snapshots mapped with
+  # the SDK's ELF loader, and the stock Windows SDK compiling the programs.
+  # Headless: no window or input yet. Git Bash runs the steps, and puts the
+  # xz and sha256sum fetch-prebuilt uses on PATH.
+  windows:
+    name: L2 ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, os: windows-2022, sdk: x64 }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm, sdk: arm64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      # The Arm64 image may come without rustup; the toolchain itself is
+      # rust-toolchain.toml's either way, installed from it by name.
+      - name: rustup
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL --retry 3 -o rustup-init.exe "https://static.rust-lang.org/rustup/dist/${{ matrix.target }}/rustup-init.exe"
+            ./rustup-init.exe -y --default-toolchain none --profile minimal
+            rm rustup-init.exe
+            echo "${CARGO_HOME:-$USERPROFILE/.cargo}/bin" >> "$GITHUB_PATH"
+          fi
+      - run: rustup toolchain install && rustup show
+      - name: Fetch the prebuilt VM
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/annotate-on-fail.sh cargo xtask fetch-prebuilt --target ${{ matrix.target }} --mode aot
+      - name: Fetch the pinned stock SDK
+        run: |
+          zip="dartsdk-windows-${{ matrix.sdk }}-release.zip"
+          base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk"
+          curl -fsSL --retry 3 -O "$base/$zip"
+          curl -fsSL --retry 3 -O "$base/$zip.sha256sum"
+          sha256sum -c "$zip.sha256sum"
+          # Git Bash's unzip where the image has it, else System32's bsdtar,
+          # which reads zip (Git's GNU tar does not).
+          if command -v unzip >/dev/null; then
+            unzip -q "$zip"
+          else
+            /c/Windows/System32/tar.exe -xf "$zip"
+          fi
+          ./dart-sdk/bin/dart.exe --version 2>&1 | grep -F "3.14.2" \
+            || { echo "SDK is not the pinned 3.14.2"; exit 1; }
+      - name: L2 suite
+        env:
+          FL_DART_SDK_BIN: ${{ github.workspace }}/dart-sdk/bin/dart.exe
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/annotate-on-fail.sh cargo test -p fl-dart-cli
 
   # Exit criterion 8: fl-dart-sys builds, and fl-dart links and runs, with no
   # C++ toolchain present. A bare ubuntu:24.04, not the runner image, which

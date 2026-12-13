@@ -1,7 +1,6 @@
 //! The process-wide VM.
 
 use std::ffi::CString;
-use std::io::Read;
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -204,11 +203,49 @@ extern "C" fn entropy_source(buffer: *mut u8, length: isize) -> bool {
         }
         // SAFETY: the VM passes a writable buffer of `length` bytes.
         let out = unsafe { std::slice::from_raw_parts_mut(buffer, len) };
-        std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(out))
-            .is_ok()
+        fill_random(out)
     })
     .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn fill_random(out: &mut [u8]) -> bool {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(out))
+        .is_ok()
+}
+
+/// The system's preferred generator, `BCryptGenRandom` with no algorithm
+/// handle, which takes at most `u32::MAX` bytes a call.
+#[cfg(windows)]
+fn fill_random(out: &mut [u8]) -> bool {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x2;
+    out.chunks_mut(u32::MAX as usize).all(|chunk| {
+        let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+        // SAFETY: chunk is writable for len bytes; a null algorithm handle is
+        // what the flag asks for.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status == 0
+    })
+}
+
+#[cfg(windows)]
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(
+        algorithm: *mut std::ffi::c_void,
+        buffer: *mut u8,
+        length: u32,
+        flags: u32,
+    ) -> i32;
 }
 
 #[cfg(test)]

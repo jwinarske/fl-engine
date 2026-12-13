@@ -8,9 +8,13 @@
 //! [`DartError::SnapshotVersionMismatch`] naming both sides.
 
 #[cfg(feature = "aot")]
-use std::ffi::{c_void, CStr, CString};
+use std::ffi::c_void;
+#[cfg(all(feature = "aot", not(windows)))]
+use std::ffi::{CStr, CString};
 #[cfg(feature = "aot")]
-use std::os::raw::{c_char, c_int};
+use std::os::raw::c_char;
+#[cfg(all(feature = "aot", not(windows)))]
+use std::os::raw::c_int;
 #[cfg(feature = "aot")]
 use std::path::Path;
 
@@ -115,7 +119,12 @@ pub(crate) fn mismatch_from_message(msg: &str) -> Option<DartError> {
 /// `Vm::init` passes in AOT builds; without it the VM treats AOT code as JIT
 /// code and crashes at the first native call.)
 ///
-/// The text section is executable code mapped by the dynamic loader; it has to
+/// On Windows the snapshot is ELF too (the SDK writes ELF for every target but
+/// macOS), and `LoadLibrary` cannot open it. There the SDK's own ELF loader
+/// maps it and finds both sections, as it does for the Flutter engine's
+/// Windows embedder and `dartaotruntime`; the Windows archives carry it.
+///
+/// The text section is executable code mapped by the loader; it has to
 /// stay mapped for as long as anything created from it can run, so the isolate
 /// group holds an `Arc` of this and the library is closed only after the
 /// group's cleanup.
@@ -128,14 +137,15 @@ pub struct AotSnapshot {
 }
 
 #[cfg(feature = "aot")]
-// SAFETY: the handle is only dlclose'd in Drop and the two pointers are
-// read-only mapped sections; nothing here is tied to a thread.
+// SAFETY: the handle is only closed (dlclose, or Dart_UnloadELF on Windows)
+// in Drop and the two pointers are read-only mapped sections; nothing here is
+// tied to a thread.
 unsafe impl Send for AotSnapshot {}
 #[cfg(feature = "aot")]
 // SAFETY: as above -- no interior mutation.
 unsafe impl Sync for AotSnapshot {}
 
-#[cfg(feature = "aot")]
+#[cfg(all(feature = "aot", not(windows)))]
 impl AotSnapshot {
     /// `dlopen`s an AOT snapshot -- a `libapp.so` from Flutter's tooling, or
     /// `dart compile aot-snapshot` output, ELF on Linux and a Mach-O dylib on
@@ -190,7 +200,66 @@ impl AotSnapshot {
         check_aot_header(header)?;
         Ok(snap)
     }
+}
 
+#[cfg(all(feature = "aot", windows))]
+impl AotSnapshot {
+    /// Maps an AOT snapshot, the ELF `dart compile aot-snapshot` writes, with
+    /// the SDK's ELF loader, and checks its version.
+    ///
+    /// The file is read here and handed to `Dart_LoadELF_Memory`, which
+    /// copies what it maps and borrows the bytes for the call only. Not
+    /// `Dart_LoadELF` with the path: its file layer wraps a file it could not
+    /// open (a directory, a file it may not read) and then crashes using it.
+    ///
+    /// The loader runs nothing as it maps the file, but the text it maps is
+    /// machine code the VM then runs: only open snapshots from a source you
+    /// would run a binary from. The version check protects against
+    /// mismatched builds, not hostile files, and comes after the load: an ELF
+    /// written for another OS (`--target-os linux`) stops the process in the
+    /// loader on x86_64, whose unwinding records it asserts are Windows'.
+    pub fn open(path: &Path) -> Result<AotSnapshot, DartError> {
+        let bytes =
+            std::fs::read(path).map_err(|e| DartError::Api(format!("{}: {e}", path.display())))?;
+        let len = u64::try_from(bytes.len())
+            .map_err(|_| DartError::Api(format!("{} is too large", path.display())))?;
+        let mut error: *const c_char = std::ptr::null();
+        let mut data: *const u8 = std::ptr::null();
+        let mut text: *const u8 = std::ptr::null();
+        // SAFETY: bytes is live and len long for the call, which copies what
+        // it keeps; the out-pointers are live locals, and on success the
+        // loader sets both section pointers into memory it owns.
+        let handle =
+            unsafe { Dart_LoadELF_Memory(bytes.as_ptr(), len, &mut error, &mut data, &mut text) };
+        drop(bytes);
+        if handle.is_null() {
+            // SAFETY: on failure error is null or a static C string the
+            // loader owns (elf_loader.h: not to be freed).
+            let why = unsafe { crate::error::cstr(error) };
+            return Err(DartError::Api(format!(
+                "Dart_LoadELF_Memory {}: {why}",
+                path.display()
+            )));
+        }
+        let snap = AotSnapshot { handle, data, text };
+        if data.is_null() || text.is_null() {
+            return Err(DartError::Api(format!(
+                "{} has no snapshot data or text section",
+                path.display()
+            )));
+        }
+        // SAFETY: as on Unix: data points at a mapped snapshot section, and
+        // the magic check fails first on anything that is not one.
+        let header = unsafe {
+            std::slice::from_raw_parts(snap.data, SNAPSHOT_HASH_OFFSET + SNAPSHOT_HASH_LEN)
+        };
+        check_aot_header(header)?;
+        Ok(snap)
+    }
+}
+
+#[cfg(feature = "aot")]
+impl AotSnapshot {
     pub(crate) fn data(&self) -> *const u8 {
         self.data
     }
@@ -200,7 +269,7 @@ impl AotSnapshot {
     }
 }
 
-#[cfg(feature = "aot")]
+#[cfg(all(feature = "aot", not(windows)))]
 impl Drop for AotSnapshot {
     fn drop(&mut self) {
         // SAFETY: handle came from dlopen and is closed exactly once.
@@ -208,9 +277,32 @@ impl Drop for AotSnapshot {
     }
 }
 
+#[cfg(all(feature = "aot", windows))]
+impl Drop for AotSnapshot {
+    fn drop(&mut self) {
+        // SAFETY: handle came from Dart_LoadELF_Memory and is unloaded
+        // exactly once.
+        unsafe { Dart_UnloadELF(self.handle) };
+    }
+}
+
+// `runtime/bin/elf_loader.h`, which the archives do not ship as a header.
+// `Dart_LoadedElf` is an empty struct there, held here as an opaque pointer.
+#[cfg(all(feature = "aot", windows))]
+extern "C" {
+    fn Dart_LoadELF_Memory(
+        snapshot: *const u8,
+        snapshot_size: u64,
+        error: *mut *const c_char,
+        snapshot_data: *mut *const u8,
+        snapshot_text: *mut *const u8,
+    ) -> *mut c_void;
+    fn Dart_UnloadELF(loaded: *mut c_void);
+}
+
 /// `dlsym` on `handle`. A free function rather than a method, so it needs no
 /// `AotSnapshot` to exist yet (see `open`).
-#[cfg(feature = "aot")]
+#[cfg(all(feature = "aot", not(windows)))]
 fn symbol(handle: *mut c_void, name: &CStr) -> Result<*const u8, DartError> {
     // SAFETY: handle is a live dlopen handle; name is NUL-terminated.
     let p = unsafe { dlsym(handle, name.as_ptr()) };
@@ -229,15 +321,15 @@ fn symbol(handle: *mut c_void, name: &CStr) -> Result<*const u8, DartError> {
 /// `kDartSnapshotData` on Darwin, whose `dlsym` adds the underscore Mach-O
 /// symbols carry. Checked at compile time, so `open` has no error path between
 /// `dlopen` and the lookups that close the handle on failure.
-#[cfg(feature = "aot")]
+#[cfg(all(feature = "aot", not(windows)))]
 const SNAPSHOT_DATA: &CStr = c_symbol(sys::kSnapshotDataCSymbol);
-#[cfg(feature = "aot")]
+#[cfg(all(feature = "aot", not(windows)))]
 const SNAPSHOT_TEXT: &CStr = c_symbol(sys::kSnapshotTextCSymbol);
 
 /// One of the header's `kSnapshot*CSymbol` names, which bindgen carries as
 /// NUL-terminated bytes, as the `CStr` `dlsym` takes. Called only to
 /// initialize the consts above, so a bad binding fails the build, not a run.
-#[cfg(feature = "aot")]
+#[cfg(all(feature = "aot", not(windows)))]
 #[allow(clippy::panic)]
 const fn c_symbol(name: &'static [u8]) -> &'static CStr {
     match CStr::from_bytes_with_nul(name) {
@@ -246,22 +338,22 @@ const fn c_symbol(name: &'static [u8]) -> &'static CStr {
     }
 }
 
-#[cfg(feature = "aot")]
+#[cfg(all(feature = "aot", not(windows)))]
 fn dl_error() -> String {
     // SAFETY: dlerror returns null or a thread-local C string.
     unsafe { crate::error::cstr(dlerror()) }
 }
 
-#[cfg(feature = "aot")]
+#[cfg(all(feature = "aot", not(windows)))]
 const RTLD_NOW: c_int = 2;
 /// glibc's and musl's value; Darwin's is 4, and there a mode naming neither
 /// `RTLD_LOCAL` nor `RTLD_GLOBAL` is global.
-#[cfg(all(feature = "aot", not(target_vendor = "apple")))]
+#[cfg(all(feature = "aot", not(windows), not(target_vendor = "apple")))]
 const RTLD_LOCAL: c_int = 0;
-#[cfg(all(feature = "aot", target_vendor = "apple"))]
+#[cfg(all(feature = "aot", not(windows), target_vendor = "apple"))]
 const RTLD_LOCAL: c_int = 4;
 
-#[cfg(feature = "aot")]
+#[cfg(all(feature = "aot", not(windows)))]
 #[link(name = "dl")]
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;

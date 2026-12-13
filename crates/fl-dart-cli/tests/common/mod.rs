@@ -34,9 +34,12 @@ pub const DART_TARGET_ARCH: Option<&str> = if cfg!(target_arch = "aarch64") {
 /// `dart compile --target-os` for the OS under test, beside the architecture
 /// above. On macOS the SDK writes a Mach-O dylib, which dyld opens; for Linux
 /// an ELF shared object. Naming Linux on a Mac asked for ELF, which dyld
-/// refuses ("slice is not valid mach-o file").
+/// refuses ("slice is not valid mach-o file"). On Windows it writes ELF,
+/// which fl-dart maps with the SDK's ELF loader.
 pub const DART_TARGET_OS: &str = if cfg!(target_os = "macos") {
     "macos"
+} else if cfg!(windows) {
+    "windows"
 } else {
     "linux"
 };
