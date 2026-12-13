@@ -368,6 +368,17 @@ const PASS_BUFFERS_IDLE: Duration = Duration::from_millis(100);
 /// How many of the last frames a [`Stage`] remembers.
 const STAGE_FRAMES: usize = 256;
 
+/// How long the raster thread waits on a display's flip at a time, while it
+/// waits for one before a frame ([`await_flip`]): between waits it carries
+/// out Flutter GPU's commands sent meanwhile, so this is the longest one
+/// waits for its turn.
+const FLIP_SLICE: Duration = Duration::from_millis(1);
+
+/// How long [`await_flip`] waits for a flip in all. Past this the frame is
+/// drawn, and its present waits as it always has, and says so if the
+/// display has stopped.
+const FLIP_WAIT_LIMIT: Duration = Duration::from_millis(250);
+
 /// One part of a frame's time on the raster thread, over the last
 /// 256 frames: a run's first frames, where the driver compiles
 /// its shaders, are out of a long run's figures.
@@ -429,6 +440,10 @@ pub struct Stages {
     /// for here; a display's frame is drawn while the thread goes on, and
     /// this is the handing over alone.
     pub draw: Stage,
+    /// With a display, waiting for the frame before to reach the screen,
+    /// between this one's drawing and its commit (#202): Flutter GPU's
+    /// commands are carried out meanwhile. None offscreen.
+    pub flip: Stage,
     /// The frame handed on: committed to the display, or read back. A
     /// display that takes no fence with its commit has the drawing waited
     /// for here.
@@ -616,6 +631,25 @@ trait Target {
     fn fence_waits(&self) -> u64 {
         0
     }
+    /// Draws `scene` as [`Target::draw`] does, and leaves it to
+    /// [`Target::show`] to show, where showing waits on the frame before: a
+    /// display's commit, which waits for the flip before it. The raster
+    /// thread waits for that itself in between ([`draw_frame`]).
+    fn draw_unshown(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
+        self.draw(scene)
+    }
+    /// Shows the frame [`Target::draw_unshown`] drew of `scene`, which it
+    /// draws again if it has to.
+    fn show(&mut self, _scene: &Scene) -> Result<(), RasterError> {
+        Ok(())
+    }
+    /// Whether the last frame it showed is still on its way to the screen:
+    /// a display's flip, committed and not yet done. Asked without waiting.
+    fn flip_pending(&mut self) -> bool {
+        false
+    }
+    /// Waits up to `timeout` for that flip.
+    fn wait_flip(&mut self, _timeout: Duration) {}
 }
 
 /// An offscreen target of one size, on Vulkan (decision D4).
@@ -1750,6 +1784,65 @@ fn passing_commands(backlog: &mut VecDeque<Work>) -> Vec<fl_ui::gpu::Command> {
     passing
 }
 
+/// Draws `scene` and shows it, with the wait for the frame before to reach
+/// the screen between the two (#202): the frame is recorded and handed to
+/// the GPU while the flip before is still pending, as it always was, and
+/// committed once that is done, by when it may well be drawn. Meanwhile
+/// Flutter GPU's commands sent since are carried out as they come, and the
+/// submissions it waits on asked after, rather than held up behind the flip;
+/// other work stays in `backlog`, in its turn. A command carried out here
+/// comes after the scene, and the next frame draws what it does.
+fn draw_frame<T: Target>(
+    target: &mut T,
+    r: &Rastered,
+    rx: &Receiver<Work>,
+    backlog: &mut VecDeque<Work>,
+    scene: &Scene,
+) -> Result<Option<Vec<u8>>, RasterError> {
+    let pixels = target.draw_unshown(scene)?;
+    if target.flip_pending() {
+        let begun = Instant::now();
+        await_flip(target, r, rx, backlog);
+        target.device().stages.flip.add(begun);
+    }
+    target.show(scene)?;
+    Ok(pixels)
+}
+
+/// The wait in [`draw_frame`]. Given up on past [`FLIP_WAIT_LIMIT`], or once
+/// the device is lost, which the frame's commit then meets.
+fn await_flip<T: Target>(
+    target: &mut T,
+    r: &Rastered,
+    rx: &Receiver<Work>,
+    backlog: &mut VecDeque<Work>,
+) {
+    let deadline = Instant::now() + FLIP_WAIT_LIMIT;
+    while target.flip_pending() && Instant::now() < deadline && !target.device().ctx.is_lost() {
+        while let Ok(next) = rx.try_recv() {
+            backlog.push_back(next);
+        }
+        // The flip is looked at again between commands, so the commit is
+        // not held up by a batch that arrived as it landed: what is left of
+        // it goes back to the front, in order, to pass the next frame.
+        let mut passing = passing_commands(backlog).into_iter();
+        while let Some(command) = passing.next() {
+            carry_out_gpu(target, r, command);
+            if !target.flip_pending() {
+                for command in passing.rev() {
+                    backlog.push_front(Work::Gpu(command));
+                }
+                return;
+            }
+        }
+        if target.device().gpu.pending() {
+            let Device { ctx, gpu, .. } = target.device();
+            gpu.poll(ctx);
+        }
+        target.wait_flip(FLIP_SLICE);
+    }
+}
+
 /// Makes the thread's target with `make`, says on `ready` whether it was
 /// made and at what size, and draws what arrives on `rx` into it.
 fn raster_main<T: Target>(
@@ -1967,7 +2060,7 @@ fn raster_main<T: Target>(
                 if let (None, Some(scene)) = (&r.error, &last_scene) {
                     // A loss it meets is the context's, and found above.
                     if let Err(RasterError::Emblema(emblema::Error::DeviceLost)) =
-                        target.draw(scene)
+                        draw_frame(&mut target, &r, rx, &mut backlog, scene)
                     {
                         target.device().ctx.mark_lost();
                     }
@@ -2002,7 +2095,7 @@ fn raster_main<T: Target>(
         let drawn = if r.error.is_some() {
             None
         } else {
-            Some(target.draw(&scene))
+            Some(draw_frame(&mut target, &r, rx, &mut backlog, &scene))
         };
         drop(scene);
         let Some(drawn) = drawn else {
