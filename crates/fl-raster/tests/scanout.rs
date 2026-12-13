@@ -15,6 +15,7 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use fl_raster::scanout::{
     CommitRequest, DmaBufPlanes, Error, Extent2D, FbHandle, FormatModifierSet, Fourcc, Mode,
@@ -45,6 +46,39 @@ struct Fake {
     /// gone, the commit refused.
     rebuild_at: Option<usize>,
     next: u64,
+    /// How long after its commit a flip is done, as a card's is at the next
+    /// vblank; done at once where none.
+    flip_after: Option<Duration>,
+    /// Flips committed and not yet done, with when they will be.
+    flips: Vec<(Instant, OutputEvent)>,
+}
+
+impl Fake {
+    fn new(log: &Arc<Mutex<Log>>, rebuild_at: Option<usize>, flip_after: Option<Duration>) -> Fake {
+        Fake {
+            log: Arc::clone(log),
+            // What a primary plane commonly takes, and emblema renders to.
+            formats: vec![FormatModifierSet::new(
+                Fourcc::ARGB8888,
+                vec![Modifier::LINEAR],
+            )],
+            pending: Vec::new(),
+            rebuild_at,
+            next: 0,
+            flip_after,
+            flips: Vec::new(),
+        }
+    }
+
+    /// The flips done by now, among the events.
+    fn land(&mut self) {
+        let now = Instant::now();
+        let (done, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.flips)
+            .into_iter()
+            .partition(|(at, _)| *at <= now);
+        self.flips = later;
+        self.pending.extend(done.into_iter().map(|(_, e)| e));
+    }
 }
 
 impl ScanoutOutput for Fake {
@@ -94,16 +128,27 @@ impl ScanoutOutput for Fake {
             log.fenced += 1;
             log.fenced_modesets += usize::from(request.allow_modeset);
         }
-        self.pending
-            .push(OutputEvent::FlipComplete { fb: request.fb });
+        let done = OutputEvent::FlipComplete { fb: request.fb };
+        match self.flip_after {
+            Some(after) => self.flips.push((Instant::now() + after, done)),
+            None => self.pending.push(done),
+        }
         Ok(())
     }
 
     fn poll_events(&mut self) -> Vec<OutputEvent> {
+        self.land();
         std::mem::take(&mut self.pending)
     }
 
-    fn wait_for_event(&mut self, _timeout_nanos: u64) -> Result<Vec<OutputEvent>, Error> {
+    fn wait_for_event(&mut self, timeout_nanos: u64) -> Result<Vec<OutputEvent>, Error> {
+        self.land();
+        if self.pending.is_empty() {
+            let until = Instant::now() + Duration::from_nanos(timeout_nanos);
+            let next = self.flips.iter().map(|(at, _)| *at).min();
+            std::thread::sleep(next.map_or(until, |at| at.min(until)) - Instant::now().min(until));
+            self.land();
+        }
         Ok(std::mem::take(&mut self.pending))
     }
 }
@@ -129,17 +174,7 @@ fn scene(shade: f32) -> Arc<Scene> {
 #[ignore = "needs a Vulkan driver that exports dma-bufs"]
 fn frames_go_to_the_output_and_the_ring_is_rebuilt_when_it_says_so() {
     let log = Arc::new(Mutex::new(Log::default()));
-    let fake = Fake {
-        log: Arc::clone(&log),
-        // What a primary plane commonly takes, and emblema renders to.
-        formats: vec![FormatModifierSet::new(
-            Fourcc::ARGB8888,
-            vec![Modifier::LINEAR],
-        )],
-        pending: Vec::new(),
-        rebuild_at: Some(3),
-        next: 0,
-    };
+    let fake = Fake::new(&log, Some(3), None);
     // Where the run keeps its pipelines: nothing there at the start.
     let kept = std::env::temp_dir().join(format!("fl-scanout-{}", std::process::id()));
     let pipelines = kept.join("pipelines");
@@ -229,4 +264,53 @@ fn frames_go_to_the_output_and_the_ring_is_rebuilt_when_it_says_so() {
     let _ = std::fs::remove_dir_all(&kept);
     // And every buffer given back by the end.
     assert!(log.live.is_empty(), "{:?}", log.live);
+}
+
+/// A flip that takes a while, as a card's does until the next vblank: the
+/// raster thread waits for it between drawing the next frame and committing
+/// it, not in that frame's present (#202), so presenting is the commit
+/// alone, and every frame still reaches the display one flip at a time.
+#[test]
+#[ignore = "needs a Vulkan driver that exports dma-bufs"]
+fn a_pending_flip_is_waited_for_by_the_raster_loop_not_in_the_present() {
+    const FLIP: Duration = Duration::from_millis(30);
+    let log = Arc::new(Mutex::new(Log::default()));
+    let fake = Fake::new(&log, None, Some(FLIP));
+    let raster = match RasterThread::spawn_scanout(Box::new(fake), None, None) {
+        Ok(r) => r,
+        Err(e)
+            if e.to_string()
+                .contains("cannot allocate its own scanout buffers") =>
+        {
+            println!("SKIPPED: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let begun = Instant::now();
+    for i in 0..6 {
+        assert!(raster.submit(scene(i as f32 / 6.0)));
+    }
+    let done = raster.finish();
+    let took = begun.elapsed();
+    assert_eq!(done.error, None);
+    assert_eq!(done.frames, 6);
+    assert_eq!(log.lock().unwrap().commits, 6);
+    // One flip at a time: each frame after the first waited for the one
+    // before.
+    assert!(took >= FLIP * 5, "6 frames in {took:?}");
+    // And not in its present, which before this waited out most of a flip.
+    // The median: the first frame's present, which sets the mode, waits for
+    // its drawing instead of handing its fence over.
+    let show = done.stages.show.median_us();
+    assert!(
+        u128::from(show) < FLIP.as_micros() / 3,
+        "a present took {show} us"
+    );
+    // The raster loop's wait, which is where that time went.
+    let flip = done.stages.flip.max_us();
+    assert!(
+        u128::from(flip) > FLIP.as_micros() / 3,
+        "the longest flip wait was {flip} us"
+    );
 }
