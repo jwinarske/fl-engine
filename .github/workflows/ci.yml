@@ -283,6 +283,8 @@ jobs:
           # And what it answers as pipelines are made, passes recorded and
           # a command buffer submitted, test/passes.txt.
           (cd apps/gpu_passes && "$FLUTTER_ROOT/bin/flutter" test --enable-impeller --enable-flutter-gpu)
+          # flutter_scene's scenes, drawn through Flutter GPU, test/goldens.
+          (cd apps/scenes && "$FLUTTER_ROOT/bin/flutter" test --enable-impeller --enable-flutter-gpu)
       - name: Apps
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -302,7 +304,7 @@ jobs:
           out=target/tmp/dart/captures
           mkdir -p "$out"
           cp target/tmp/dart/apps/*.png "$out/" || true
-          for app in shapes material natives images shadows text counter gif gradients fragment_shader fragment_images fragment_wide to_image shader_filters matrix_filters; do
+          for app in shapes material natives images shadows text counter gif gradients fragment_shader fragment_images fragment_wide to_image shader_filters matrix_filters scenes; do
             cp "apps/$app/test/goldens/$app.png" "$out/$app-golden.png"
           done
           cp apps/counter/test/goldens/counter_tapped.png "$out/counter_tapped-golden.png"

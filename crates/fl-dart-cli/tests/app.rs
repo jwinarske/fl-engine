@@ -1837,31 +1837,35 @@ fn compare_with_golden(name: &str, png: &std::path::Path, size: (u32, u32)) {
     compare_with_golden_named(name, name, png, size);
 }
 
+/// `apps/<app>`'s golden file `name.ext`. On macOS, `goldens/macos/`'s
+/// where it has one: a golden with macOS's conventions (the app's golden
+/// test with FL_GOLDEN_PLATFORM=macos), or a tolerance for KosmicKrisp
+/// against the shared golden.
+fn golden_file(app: &str, name: &str, ext: &str) -> PathBuf {
+    let shared = repo().join(format!("apps/{app}/test/goldens"));
+    let mac = shared.join("macos").join(format!("{name}.{ext}"));
+    if cfg!(target_os = "macos") && mac.is_file() {
+        mac
+    } else {
+        shared.join(format!("{name}.{ext}"))
+    }
+}
+
+/// The limit `key` in a golden's tolerance file, `text`, named `name`.
+fn tolerance_limit(text: &str, name: &str, key: &str) -> f64 {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("{name}.tolerance: no {key}"))
+}
+
 /// As [`compare_with_golden`], against `apps/<app>`'s golden `name`: an
 /// app with more than one.
 fn compare_with_golden_named(app: &str, name: &str, png: &std::path::Path, (w, h): (u32, u32)) {
-    // On macOS, `goldens/macos/`'s where it has one: a golden with macOS's
-    // conventions (the app's golden test with FL_GOLDEN_PLATFORM=macos), or
-    // a tolerance for KosmicKrisp against the shared golden.
-    let shared = repo().join(format!("apps/{app}/test/goldens"));
-    let file = |ext: &str| {
-        let mac = shared.join("macos").join(format!("{name}.{ext}"));
-        if cfg!(target_os = "macos") && mac.is_file() {
-            mac
-        } else {
-            shared.join(format!("{name}.{ext}"))
-        }
-    };
     let ours = read_png(png, (w, h));
-    let theirs = read_png(&file("png"), (w, h));
-    let tolerance = std::fs::read_to_string(file("tolerance")).unwrap();
-    let limit = |key: &str| -> f64 {
-        tolerance
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok())
-            .unwrap_or_else(|| panic!("{name}.tolerance: no {key}"))
-    };
+    let theirs = read_png(&golden_file(app, name, "png"), (w, h));
+    let tolerance = std::fs::read_to_string(golden_file(app, name, "tolerance")).unwrap();
+    let limit = |key: &str| tolerance_limit(&tolerance, name, key);
     let (mut differ, mut over_32) = (0usize, 0usize);
     // Beside the frame, for the artifact: the golden faded to a tenth, and
     // in red, as bright as the difference, every pixel that differs.
@@ -1898,6 +1902,103 @@ fn compare_with_golden_named(app: &str, name: &str, png: &std::path::Path, (w, h
     assert!(pct(differ) <= limit("differ"), "{name}: {report}");
     assert!(pct(over_32) <= limit("differ_over_32"), "{name}: {report}");
     println!("{name}: {report}");
+}
+
+/// flutter_scene's scenes, drawn through Flutter GPU, against flutter_tester's
+/// golden with Impeller and Flutter GPU: physically based materials under
+/// the default image-based light, fully prefiltered, a directional and a
+/// spot light's shadows, fog, point and spot lights, a roughness ramp,
+/// instancing with a color each, bloom, and a fence of thin bars under
+/// MSAA, FXAA and SMAA. flutter_scene comes from pub.dev at a pinned
+/// version. The app asks for one frame; fl-engine draws it again once the
+/// device has finished the scenes' commands, which a frame drawn before
+/// then shows as they were (#133), so the last frame is the one compared:
+/// cell by cell, so a wrong draw in one cell is not lost in the others and
+/// a cell that drew nothing on both engines does not pass, then as a whole.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn flutter_scene_scenes_match_their_golden() {
+    // apps/scenes' grid: 4x3 cells of 300x300, on a ground of 0x202428.
+    const CELL: usize = 300;
+    const COLUMNS: usize = 4;
+    const ROWS: usize = 3;
+    const GROUND: [u8; 4] = [0x20, 0x24, 0x28, 0xff];
+    let (w, h) = (CELL * COLUMNS, CELL * ROWS);
+    let size = (w as u32, h as u32);
+    let app = build_app("scenes");
+    let png = common::out_dir().join("apps/scenes.png");
+    let _ = std::fs::remove_file(&png);
+    let view = format!("{w}x{h}@1");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        view.as_ref(),
+        "--png".as_ref(),
+        png.as_os_str(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+
+    // Each cell against its group's limits, `<group>_differ`, `_differ_over_8`
+    // and `_differ_over_32`, and as much of it drawn on both engines as
+    // `<group>_drawn` asks: `bloom_cell` for the bloom cell, `fence_cell`
+    // for the three anti-aliased fences, `cell` for the rest. Every cell is
+    // reported, and the whole frame compared, before any fails.
+    let tolerance = std::fs::read_to_string(golden_file("scenes", "scenes", "tolerance")).unwrap();
+    let limit = |key: &str| tolerance_limit(&tolerance, "scenes", key);
+    let ours = read_png(&png, size);
+    let theirs = read_png(&golden_file("scenes", "scenes", "png"), size);
+    let pct = |n: usize| 100.0 * n as f64 / (CELL * CELL) as f64;
+    let mut failed = Vec::new();
+    for cell in 0..COLUMNS * ROWS {
+        let (x0, y0) = ((cell % COLUMNS) * CELL, (cell / COLUMNS) * CELL);
+        let (mut differ, mut over_8, mut over_32) = (0usize, 0usize, 0usize);
+        let (mut drawn_ours, mut drawn_theirs) = (0usize, 0usize);
+        for y in y0..y0 + CELL {
+            for x in x0..x0 + CELL {
+                let i = (y * w + x) * 4;
+                let (a, b) = (&ours[i..i + 4], &theirs[i..i + 4]);
+                let d = a
+                    .iter()
+                    .zip(b)
+                    .map(|(p, q)| p.abs_diff(*q))
+                    .max()
+                    .unwrap_or(0);
+                differ += usize::from(d > 0);
+                over_8 += usize::from(d > 8);
+                over_32 += usize::from(d > 32);
+                drawn_ours += usize::from(a != GROUND);
+                drawn_theirs += usize::from(b != GROUND);
+            }
+        }
+        let group = match cell {
+            8 => "bloom_cell",
+            9..=11 => "fence_cell",
+            _ => "cell",
+        };
+        let checks = [
+            ("differ", pct(differ), true),
+            ("differ_over_8", pct(over_8), true),
+            ("differ_over_32", pct(over_32), true),
+            ("drawn", pct(drawn_ours.min(drawn_theirs)), false),
+        ];
+        let report = format!(
+            "cell {cell}: {:.3}% differ, {:.3}% by more than 8, {:.3}% by more than 32, {:.1}% drawn",
+            pct(differ),
+            pct(over_8),
+            pct(over_32),
+            pct(drawn_ours.min(drawn_theirs))
+        );
+        println!("scenes {report}");
+        for (key, value, at_most) in checks {
+            let key = format!("{group}_{key}");
+            let l = limit(&key);
+            if (at_most && value > l) || (!at_most && value < l) {
+                failed.push(format!("{report}: {key} {value:.3} against {l}"));
+            }
+        }
+    }
+    compare_with_golden("scenes", &png, size);
+    assert!(failed.is_empty(), "scenes:\n{}", failed.join("\n"));
 }
 
 /// dart:ui's gradients, every kind, tile mode and matrix, and image

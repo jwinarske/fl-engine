@@ -1,0 +1,43 @@
+# scenes.png, rendered by the stock engine's flutter_tester with Impeller and
+# Flutter GPU, against fl-engine's frame through emblema's gpu module, both
+# at 1200x900, DPR 1. Percent of pixels allowed to differ in any channel,
+# and by more than 32, over the whole frame; then in each 300x300 cell, also
+# by more than 8, and at least as much of each cell drawn on both engines.
+# Cells are in groups: bloom_cell (cell 8), fence_cell (9 to 11, the fence
+# under MSAA, FXAA and SMAA) and cell (the rest).
+#
+# Every scene draws as the stock engine draws it. What differs:
+# - a level or two inside lit, reflecting and fogged surfaces, and across
+#   bloom's glow, a third of whose pixels differ but none by more than 8; a
+#   hardware GPU rounds more of them a level apart;
+# - edges under MSAA, FXAA and SMAA, where the two resolve a pixel's
+#   coverage a little differently.
+#
+# Measured 2026-12-13 at flutter_scene 0.24.6, the same on every run:
+#                differ           over 8           over 32          drawn
+#   lavapipe
+#     frame      5.889%                            0.072%
+#     cell       6.896% at most   0.141% at most   0.068% at most   7.7% at least
+#     bloom      34.038%          0.000%           0.000%           100%
+#     fence      8.528% at most   0.379% at most   0.276% at most   23.5% at least
+#   RADV
+#     frame      8.262%                            0.070%
+#     cell       17.039% at most  0.141% at most   0.068% at most   7.7% at least
+#     bloom      34.192%          0.000%           0.000%           100%
+#     fence      8.601% at most   0.354% at most   0.267% at most   23.5% at least
+# The differ limits cover RADV, so the test passes on a hardware GPU; the
+# limits over 8 and over 32 are the ones a wrong draw moves.
+differ 12.0
+differ_over_32 0.1
+cell_differ 20.0
+cell_differ_over_8 0.2
+cell_differ_over_32 0.1
+cell_drawn 5.0
+bloom_cell_differ 40.0
+bloom_cell_differ_over_8 0.01
+bloom_cell_differ_over_32 0.01
+bloom_cell_drawn 90.0
+fence_cell_differ 10.0
+fence_cell_differ_over_8 0.5
+fence_cell_differ_over_32 0.4
+fence_cell_drawn 20.0
