@@ -1260,6 +1260,43 @@ struct InFlight {
     n: Mutex<usize>,
     changed: Condvar,
     atlas: Mutex<AtlasCounts>,
+    /// The device memory as of the last frame, and the least and the most
+    /// of each kind at any frame since [`RasterThread::take_memory_range`].
+    memory: Mutex<MemorySpan>,
+}
+
+/// The device memory of the last frame drawn, and the least and most of
+/// it over the frames since the span began.
+#[derive(Debug, Default, Clone, Copy)]
+struct MemorySpan {
+    last: MemoryUsed,
+    range: Option<(MemoryUsed, MemoryUsed)>,
+}
+
+/// The device memory allocated from emblema's blocks as of the last frame
+/// drawn, in bytes: `device` what only the device reads, textures and
+/// Flutter GPU's private buffers among it, and `host` what the host writes
+/// through. Zero where the backend places memory itself.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryUsed {
+    pub device: u64,
+    pub host: u64,
+}
+
+impl MemoryUsed {
+    fn of(ctx: &Context) -> Self {
+        #[allow(unreachable_patterns)]
+        match ctx {
+            Context::Vulkan(vulkan) => {
+                let used = vulkan.memory_used();
+                Self {
+                    device: used.device,
+                    host: used.host,
+                }
+            }
+            _ => Self::default(),
+        }
+    }
 }
 
 /// The glyph atlas's counters as of the last frame drawn: its repacks,
@@ -1437,6 +1474,11 @@ pub struct Rastered {
     /// The most that was allocated at once from the device's blocks, in
     /// bytes: what only the device reads, and what the host writes through.
     pub memory_peak: (u64, u64),
+    /// What is still allocated once the application is done: the 2D
+    /// renderer's own, which a leak adds to. Where the frames could not be
+    /// waited for, what they may draw from is counted too, as it stays
+    /// until the device goes.
+    pub memory_end: MemoryUsed,
 }
 
 impl RasterThread {
@@ -1571,6 +1613,30 @@ impl RasterThread {
     /// [`RasterThread::wait_drawn`], as of every frame submitted.
     pub fn atlas_counts(&self) -> AtlasCounts {
         *self.scenes.atlas.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The device memory allocated as of the last frame drawn.
+    pub fn memory_used(&self) -> MemoryUsed {
+        self.scenes
+            .memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last
+    }
+
+    /// The least and the most device memory of each kind allocated as any
+    /// frame was drawn since this was last asked, `None` if none was, and
+    /// starts a new span. Where the most at once ([`Rastered::memory_peak`])
+    /// says how high a run went, this says when. What the application drops
+    /// waits for the collector, so the most moves with it; the least is
+    /// what stays, and a leak raises it span after span.
+    pub fn take_memory_range(&self) -> Option<(MemoryUsed, MemoryUsed)> {
+        self.scenes
+            .memory
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .range
+            .take()
     }
 
     /// What uploads a decoded image ahead of the frame that draws it: for
@@ -2119,6 +2185,16 @@ fn raster_main<T: Target>(
                     growths: glyphs.atlas().growths(),
                     overflow_pages: glyphs.overflow_alive(),
                 };
+                let now = MemoryUsed::of(&target.device().ctx);
+                {
+                    let mut span = in_flight.memory.lock().unwrap_or_else(|e| e.into_inner());
+                    span.last = now;
+                    let (low, high) = span.range.get_or_insert((now, now));
+                    low.device = low.device.min(now.device);
+                    low.host = low.host.min(now.host);
+                    high.device = high.device.max(now.device);
+                    high.host = high.host.max(now.host);
+                }
                 in_flight.done();
                 if let (Some(dir), Some(pixels)) = (capture, r.last.as_ref()) {
                     let file = dir.join(format!("frame-{:04}.png", r.frames));
@@ -2222,6 +2298,7 @@ fn raster_main<T: Target>(
     if let Some(peak) = d.ctx.memory_peak() {
         r.memory_peak = (peak.device, peak.host);
     }
+    r.memory_end = MemoryUsed::of(&d.ctx);
     r.fence_waits = target.fence_waits();
     r
 }

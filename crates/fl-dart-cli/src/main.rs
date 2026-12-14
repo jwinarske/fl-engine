@@ -329,6 +329,12 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     let mut threads = Vec::with_capacity(10);
     let mut faces = Vec::with_capacity(10);
     let mut atlas = Vec::with_capacity(10);
+    let (mut device_low_kb, mut device_kb, mut host_kb) = (
+        Vec::with_capacity(10),
+        Vec::with_capacity(10),
+        Vec::with_capacity(10),
+    );
+    let mut gpu_live = Vec::with_capacity(10);
     // Sampled with every frame drawn: one in flight holds its pixels and
     // the last frame's, a whole frame more (1,875 kB at 800x600).
     let usage = || {
@@ -375,6 +381,13 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
                     .map(|r| r.atlas_counts())
                     .unwrap_or_default(),
             );
+            gpu_live.push(fl_ui::gpu::live_resources() as u64);
+            // A tenth with no frame drawn has no memory to say.
+            if let Some((low, high)) = raster.as_ref().and_then(|r| r.take_memory_range()) {
+                device_low_kb.push(low.device / 1024);
+                device_kb.push(high.device / 1024);
+                host_kb.push(high.host / 1024);
+            }
         }
     }
     let end = usage();
@@ -382,7 +395,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     let mid = mid.unwrap_or(end);
     let gpu = finish_raster(raster, &app)?;
     println!(
-        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_pipelines={} gpu_unsubmitted={} gpu_queued_kb={} gpu_live={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} {}",
+        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_pipelines={} gpu_unsubmitted={} gpu_queued_kb={} gpu_live={} gpu_live_tenths={} device_memory_low_tenths_kb={} device_memory_high_tenths_kb={} host_memory_high_tenths_kb={} device_memory_peak_kb={} host_memory_peak_kb={} device_memory_end_kb={} host_memory_end_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} {}",
         warm.0,
         mid.0,
         end.0,
@@ -405,6 +418,14 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         fl_ui::gpu::unsubmitted_draws(),
         fl_ui::gpu::queued_bytes() / 1024,
         fl_ui::gpu::live_resources(),
+        joined(&gpu_live),
+        joined(&device_low_kb),
+        joined(&device_kb),
+        joined(&host_kb),
+        gpu.memory_peak.0 / 1024,
+        gpu.memory_peak.1 / 1024,
+        gpu.memory_end.device / 1024,
+        gpu.memory_end.host / 1024,
         gpu.atlas_side,
         gpu.atlas_glyphs,
         gpu.atlas_placements,

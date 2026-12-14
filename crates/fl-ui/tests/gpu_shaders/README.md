@@ -13,8 +13,8 @@
 `CubeFragment`, `InstancedVertex`, `TwoFragment` and `OpaqueFragment`, which
 it does not have.
 `apps/gpu_shaders/assets` has a copy of each, which that app loads, the
-second into the library made of the first, and `apps/gpu_passes/assets` a
-copy of the first.
+second into the library made of the first, and `apps/gpu_passes/assets` and
+`apps/gpu_churn/assets` a copy of the first.
 
 It is the pinned SDK's impellerc (3.50.2). `tools/flutter-app/build.sh` puts
 fl-shader in the release's cache as `impellerc`, keeping the stock one as
@@ -29,6 +29,7 @@ for b in fixture reloaded; do
   cp $b.shaderbundle ../../../../apps/gpu_shaders/assets/
 done
 cp fixture.shaderbundle ../../../../apps/gpu_passes/assets/
+cp fixture.shaderbundle ../../../../apps/gpu_churn/assets/
 ```
 
 Then `apps/gpu_shaders/test/reflection.txt` and

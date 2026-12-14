@@ -1,0 +1,13 @@
+name: gpu_churn
+description: fl-engine test program. Flutter GPU's render targets and buffers made and dropped every frame.
+publish_to: none
+environment:
+  sdk: ^3.14.0
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_gpu:
+    sdk: flutter
+flutter:
+  assets:
+    - assets/
