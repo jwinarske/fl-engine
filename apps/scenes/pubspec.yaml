@@ -1,0 +1,13 @@
+name: scenes
+description: fl-engine test program. flutter_scene's scenes, drawn through Flutter GPU, against the stock engine's.
+publish_to: none
+environment:
+  sdk: ^3.14.0
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_scene: 0.24.6
+  vector_math: ^2.1.4
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
