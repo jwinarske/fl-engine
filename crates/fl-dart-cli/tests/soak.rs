@@ -141,6 +141,51 @@ fn growth_apart_from_dart(r: &Report) -> (u64, u64) {
     )
 }
 
+/// How far scenes' RSS, its memfd pages apart, may grow over the last
+/// eight tenths, in kB: its anonymous pages swing 1.4 MB between tenths,
+/// and 60 cycles at 35 kB a cycle still cross it.
+#[cfg(feature = "aot")]
+const SCENES_RSS_GROWTH_LIMIT_KB: u64 = 2048;
+
+/// How far lavapipe's memfd pages may end above the second tenth's for an
+/// app whose passes take and give back whole blocks of device memory, in
+/// kB: scenes' wander 145 to 162 MB over 60 cycles with no trend, by
+/// blocks of 15 MB and less, and are flat over 200.
+#[cfg(feature = "aot")]
+const MEMFD_STEP_LIMIT_KB: u64 = 16 << 10;
+
+/// How far the least device memory over the second half of a run's frames
+/// may be above the least over its first, in kB. What the application
+/// drops waits for its collector, so the most at any frame moves by tens of
+/// megabytes from one tenth to the next; the least is what stays: the same
+/// to 128 kB over gpu_churn's 50 cycles on lavapipe and RADV. A Flutter GPU
+/// texture kept on the device past its app raised it 4 MB a cycle.
+#[cfg(feature = "aot")]
+const DEVICE_MEMORY_FLOOR_LIMIT_KB: u64 = 1024;
+
+/// Holds the run's device memory flat: the least of any frame over the
+/// second half of its tenths no more than [`DEVICE_MEMORY_FLOOR_LIMIT_KB`]
+/// above the least over the first half after its first tenth, which is a
+/// warm-up as RSS's is; and at the end, the application gone, no more than
+/// that over the second half's. What the renderer makes once and keeps, an
+/// atlas grown or the zeros an unbound slot is given, is in both.
+#[cfg(feature = "aot")]
+fn assert_device_memory_flat(name: &str, r: &Report) {
+    let low = r.list("device_memory_low_tenths_kb");
+    assert!(low.len() >= 4, "{name}: too few tenths drew a frame: {r:?}");
+    let half = low.len() / 2;
+    let least = |s: &[u64]| s.iter().copied().min().unwrap_or(0);
+    let (first, second) = (least(&low[1..half]), least(&low[half..]));
+    assert!(
+        second <= first + DEVICE_MEMORY_FLOOR_LIMIT_KB,
+        "{name}: device memory's floor rose from {first} kB to {second} kB: {r:?}"
+    );
+    assert!(
+        r["device_memory_end_kb"] <= second + DEVICE_MEMORY_FLOOR_LIMIT_KB,
+        "{name}: device memory left at the end: {r:?}"
+    );
+}
+
 /// Two frames at 60 Hz (brief M4 §15, latency): from an input event to
 /// the end of the frame that shows it.
 #[cfg(feature = "aot")]
@@ -319,12 +364,22 @@ fn material_fonts() -> [String; 4] {
 struct Soak {
     name: &'static str,
     cycles: u32,
-    per_cycle: u64,
+    per_cycle: Frames,
     opts: Vec<String>,
 }
 
+/// The frames an app renders a cycle.
 #[cfg(feature = "aot")]
-fn soak(name: &'static str, cycles: u32, per_cycle: u64, opts: &[&str], draw: bool) -> Soak {
+#[derive(Clone, Copy)]
+enum Frames {
+    Exactly(u64),
+    /// As many as the app asks for before it is idle, which varies: the
+    /// run's total is held to at least one a cycle.
+    AtLeastOne,
+}
+
+#[cfg(feature = "aot")]
+fn soak(name: &'static str, cycles: u32, per_cycle: Frames, opts: &[&str], draw: bool) -> Soak {
     let mut opts: Vec<String> = opts.iter().map(|o| (*o).to_owned()).collect();
     if draw {
         let png = common::out_dir().join(format!("apps/{name}-soak.png"));
@@ -362,6 +417,10 @@ fn soak(name: &'static str, cycles: u32, per_cycle: u64, opts: &[&str], draw: bo
 /// * text_churn: 100 frames a cycle of text never the same, 10,000 in all;
 ///   the atlas evicts, stays within its limit, and so do the placements
 ///   kept beside it
+/// * scenes: flutter_scene's twelve scenes through Flutter GPU (exit
+///   criterion 4 of Flutter GPU's plan), their shaders, pipelines, render
+///   targets and buffers made each cycle; none outlives its app, and the
+///   device's memory stays flat
 ///
 /// RSS is held from the second of the ten samples, not the first. text's
 /// malloc heap steps up once between them, in some runs and not others,
@@ -378,29 +437,42 @@ fn app_cycles_stay_flat() {
         base.iter().copied().chain(fonts.iter().copied()).collect()
     };
     let runs = [
-        soak("colored_box", 1000, 2, &[], false),
-        soak("material", 1000, 2, &[], false),
-        soak("shapes", 300, 2, &[], false),
+        soak("colored_box", 1000, Frames::Exactly(2), &[], false),
+        soak("material", 1000, Frames::Exactly(2), &[], false),
+        soak("shapes", 300, Frames::Exactly(2), &[], false),
         soak(
             "ticker",
             100,
-            100,
+            Frames::Exactly(100),
             &["200x100", "--frames", "100", "--hz", "1000"],
             true,
         ),
-        soak("images", 300, 2, &["800x800@2"], true),
-        soak("text", 300, 2, &["1600x1200@2"], true),
-        soak("counter", 300, 2, &with_fonts(&["1200x900@3"]), true),
-        soak("gif", 20, 16, &["400x300", "--frames", "16"], true),
-        soak("fragment_wide", 300, 2, &["800x600"], true),
-        soak("to_image", 300, 2, &["800x600"], true),
+        soak("images", 300, Frames::Exactly(2), &["800x800@2"], true),
+        soak("text", 300, Frames::Exactly(2), &["1600x1200@2"], true),
+        soak(
+            "counter",
+            300,
+            Frames::Exactly(2),
+            &with_fonts(&["1200x900@3"]),
+            true,
+        ),
+        soak(
+            "gif",
+            20,
+            Frames::Exactly(16),
+            &["400x300", "--frames", "16"],
+            true,
+        ),
+        soak("fragment_wide", 300, Frames::Exactly(2), &["800x600"], true),
+        soak("to_image", 300, Frames::Exactly(2), &["800x600"], true),
         soak(
             "text_churn",
             100,
-            100,
+            Frames::Exactly(100),
             &with_fonts(&["400x300", "--frames", "100", "--hz", "1000"]),
             true,
         ),
+        soak("scenes", 60, Frames::AtLeastOne, &["1200x900@1"], true),
     ];
     for Soak {
         name,
@@ -415,15 +487,39 @@ fn app_cycles_stay_flat() {
             vec!["app-cycle".as_ref(), app.as_os_str(), n_str.as_ref()];
         args.extend(opts.iter().map(std::ffi::OsStr::new));
         let r = report(&args);
-        assert_eq!(r["frames"], u64::from(n) * per_cycle, "{name}: {r:?}");
+        match per_cycle {
+            Frames::Exactly(f) => assert_eq!(r["frames"], u64::from(n) * f, "{name}: {r:?}"),
+            Frames::AtLeastOne => assert!(r["frames"] >= u64::from(n), "{name}: {r:?}"),
+        }
         // From the second sample, a fifth of the way in: see the note on
         // this test. A leak grows with the cycles, and over the last eight
         // tenths 512 kB is still about 2 kB a cycle at 300.
         let tenths = r.list("rss_tenths_kb");
         let from = tenths.get(1).copied().unwrap_or(r["rss_tenth_kb"]);
-        let growth = r["rss_end_kb"].saturating_sub(from);
+        let mut growth = r["rss_end_kb"].saturating_sub(from);
+        // lavapipe's device memory is memfd pages, and flutter_scene's
+        // passes take and give back whole blocks of it: held apart, to a
+        // step of its own. emblema's count of what is allocated from the
+        // blocks is held flat below. The rest swings with lavapipe's
+        // threads, 1.4 MB from one tenth to the next and flat over 200
+        // cycles, and is held to a limit of its own.
+        let mut limit = RSS_GROWTH_LIMIT_KB;
+        if name == "scenes" {
+            limit = SCENES_RSS_GROWTH_LIMIT_KB;
+            let memfd = r.list("rss_memfd_tenths_kb");
+            let (second, last) = (
+                memfd.get(1).copied().unwrap_or(0),
+                memfd.last().copied().unwrap_or(0),
+            );
+            growth = growth.saturating_sub(last.saturating_sub(second));
+            assert!(
+                last.saturating_sub(second) <= MEMFD_STEP_LIMIT_KB,
+                "{name}: the device's memfd pages grew {} kB: {r:?}",
+                last.saturating_sub(second)
+            );
+        }
         assert!(
-            growth <= RSS_GROWTH_LIMIT_KB,
+            growth <= limit,
             "{name}: RSS grew {growth} kB over the last eight tenths of {n} cycles: {r:?}"
         );
         assert_eq!(
@@ -431,8 +527,16 @@ fn app_cycles_stay_flat() {
             "{name}: descriptors leaked: {r:?}"
         );
         assert_eq!(r["persistent_handles"], 0, "{name}: {r:?}");
-        // Every image freed with its isolate is gone from the device too.
+        // Every image freed with its isolate is gone from the device too,
+        // and so is everything made through Flutter GPU.
         assert_eq!(r["gpu_images"], 0, "{name}: GPU images leaked: {r:?}");
+        for key in ["gpu_buffers", "gpu_textures", "gpu_pipelines", "gpu_live"] {
+            assert_eq!(r[key], 0, "{name}: {key}: {r:?}");
+        }
+        // Drawn, on a device whose memory is measured.
+        if opts.iter().any(|o| o == "--png") {
+            assert_device_memory_flat(name, &r);
+        }
         // The atlas within its limit, and the placements beside it pruned
         // as it evicts (glyphs.rs).
         assert!(r["atlas_side"] <= 4096, "{name}: {r:?}");
@@ -457,6 +561,49 @@ fn app_cycles_stay_flat() {
         }
         println!("{name}: {r:?}");
     }
+}
+
+/// Flutter GPU's render targets and buffers made and dropped for minutes
+/// (exit criterion 7 of Flutter GPU's plan): gpu_churn, 18,000 frames
+/// asked for at 1 kHz, three minutes on lavapipe. Each frame makes a color
+/// target from 64 to 1024 texels a side, a transient multisampled one and
+/// a transient depth one, a vertex buffer of a new size and a uniform
+/// buffer, draws into them, shows the target as an image and lets go of it
+/// all; each cycle of 1,000 frames is a new app. Nothing outlives its app,
+/// no frame fails, and device memory stays flat and within a ceiling.
+#[cfg(feature = "aot")]
+#[test]
+#[ignore = "soak lane: needs FLUTTER_ROOT"]
+fn gpu_resources_stay_flat() {
+    let app = common::build_app("gpu_churn");
+    let png = common::out_dir().join("apps/gpu_churn-soak.png");
+    let r = report(&[
+        "app-cycle".as_ref(),
+        app.as_os_str(),
+        "18".as_ref(),
+        "800x600".as_ref(),
+        "--frames".as_ref(),
+        "1000".as_ref(),
+        "--hz".as_ref(),
+        "1000".as_ref(),
+        "--png".as_ref(),
+        png.as_os_str(),
+    ]);
+    // A frame that fails is the app's last: the count comes up short.
+    assert_eq!(r["frames"], 18_000, "{r:?}");
+    for key in ["gpu_buffers", "gpu_textures", "gpu_pipelines", "gpu_live"] {
+        assert_eq!(r[key], 0, "{key}: {r:?}");
+    }
+    assert_device_memory_flat("gpu_churn", &r);
+    // The most of the device's own at once: Flutter GPU's textures, held to
+    // 512 MiB, with the 2D renderer's besides, and room for the textures
+    // dropped and not yet destroyed. Measured 198 to 220 MiB. Its buffers
+    // are the host's to write, and counted apart.
+    assert!(
+        r["device_memory_peak_kb"] <= 768 << 10,
+        "the most at once: {r:?}"
+    );
+    println!("gpu_churn: {r:?}");
 }
 
 #[test]

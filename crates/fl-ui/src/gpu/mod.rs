@@ -633,9 +633,26 @@ static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 /// What was sent before is still counted as waiting until whoever took it
 /// says it is carried out ([`carried_out`]): one raster thread outlives the
 /// app it was named for, and takes what that app sent after this.
+///
+/// A sink named is first given the destroys sent while there was none: an
+/// object the application let go of after its app ended, its last holder
+/// a scene the raster thread kept to draw again. One raster thread can
+/// serve the apps that follow, and holds the object on the device until it
+/// is told; ids are never given twice, so a thread that never made it
+/// ignores it.
 pub fn set_sink(sink: Option<Sink>) {
-    *SINK.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+    let mut slot = SINK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(sink) = &sink {
+        let unheard = std::mem::take(&mut *UNHEARD.lock().unwrap_or_else(|e| e.into_inner()));
+        for command in unheard {
+            sink(command);
+        }
+    }
+    *slot = sink;
 }
+
+/// Destroys sent while no sink was named, for the next one ([`set_sink`]).
+static UNHEARD: Mutex<Vec<Command>> = Mutex::new(Vec::new());
 
 /// The most bytes that wait to be carried out at once. A command's bytes
 /// are a copy the application no longer holds, so nothing else counts them;
@@ -791,6 +808,13 @@ pub(crate) fn send_or_say(command: Command) -> Sent {
     }
     let sent = match &*SINK.lock().unwrap_or_else(|e| e.into_inner()) {
         Some(sink) => sink(command),
+        None if command.destroys() => {
+            UNHEARD
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(command);
+            false
+        }
         None => false,
     };
     if !sent {
@@ -1037,6 +1061,41 @@ mod tests {
         assert_eq!(
             (gone.id(), gone.bytes(), gone.destroys()),
             (Some(5), 0, true)
+        );
+    }
+
+    /// A destroy sent while no sink is named reaches the next one, before
+    /// anything that sink is sent; what makes something is not kept.
+    #[test]
+    fn a_destroy_with_no_one_to_hear_it_goes_to_the_next_sink() {
+        let (texture, buffer) = (TEST_IDS + 900, TEST_IDS + 901);
+        set_sink(None);
+        assert!(!send(Command::DestroyTexture { id: texture }));
+        assert!(!send(Command::CreateBuffer {
+            id: buffer,
+            size: 64,
+            host_visible: true,
+            bytes: None,
+        }));
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&heard);
+        // Other tests' commands are not taken, as with no sink: they are
+        // told no one carried them out.
+        set_sink(Some(Box::new(move |command: Command| {
+            let ours = command.id().is_some_and(|id| id == texture || id == buffer);
+            if ours {
+                into.lock()
+                    .unwrap()
+                    .push((command.id(), command.destroys()));
+            }
+            ours
+        })));
+        assert!(send(Command::DestroyBuffer { id: buffer }));
+        set_sink(None);
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [(Some(texture), true), (Some(buffer), true)],
+            "the texture's destroy first, and no buffer made"
         );
     }
 }
