@@ -16,6 +16,9 @@
 # patches/secure-socket-unsupported.patch, so that the socket a refused
 # connection had opened is closed.
 #
+# Every mode is built with patches/timeline-stream-off.patch, which changes
+# only a VM without Dart's timeline: Linux's aot and aot-nossl.
+#
 # Writes <out-dir>/fl-dart-prebuilt-<version>-<target>-<mode>.tar.xz and a
 # .sha256 beside it. The tarball unpacks over third_party/dart-prebuilt/, in
 # the layout third_party/dart-prebuilt/README.md describes, NOTICES (the
@@ -44,6 +47,15 @@ die() {
   # only reachable through a blob host some environments cannot see.
   [[ -n "${GITHUB_ACTIONS:-}" ]] && echo "::error::build.sh: $*"
   exit 1
+}
+
+# Applies patches/$1.patch to the checkout, unless an earlier mode's build
+# has. A pin the patch no longer fits fails here, not at run time.
+apply_patch() {
+  local patch="$here/patches/$1.patch"
+  if ! git -C "$sdk" apply --reverse --check "$patch" 2>/dev/null; then
+    git -C "$sdk" apply "$patch" || die "$patch does not apply to this SDK, or an older version of it is applied"
+  fi
 }
 
 # The pin is read from the checked-in VERSION, never restated here.
@@ -106,12 +118,8 @@ case "$mode" in
     # The SDK's stubs throw before dart:io's own error path, the one that
     # closes the socket SecureSocket.connect has connected by then; the patch
     # says which are quiet instead. The file is compiled for this switch
-    # alone, so the other modes of the same checkout build as before. A pin
-    # the patch no longer fits fails here, not at run time.
-    patch="$here/patches/secure-socket-unsupported.patch"
-    if ! git -C "$sdk" apply --reverse --check "$patch" 2>/dev/null; then
-      git -C "$sdk" apply "$patch" || die "$patch does not apply to this SDK"
-    fi
+    # alone, so the other modes of the same checkout build as before.
+    apply_patch secure-socket-unsupported
     ;;
 esac
 base="${mode%%-*}"
@@ -123,6 +131,10 @@ case "$base" in
   aot) [[ "$mode" == aot || "$mode" == aot-nossl ]] || die "mode must be jit, aot, aot-nossl, jit-asan or jit-tsan"; build_mode=product ;;
   *) die "mode must be jit, aot, aot-nossl, jit-asan or jit-tsan" ;;
 esac
+# A product VM on Linux has no timeline, and the SDK's gen_snapshot compiles
+# Timeline's calls for one that does: they read a null stream (#227). The
+# patch changes only a VM built without the timeline.
+apply_patch timeline-stream-off
 
 # Graft the shim into the checkout and make it reachable from the root, since
 # gn only evaluates files the default graph references.

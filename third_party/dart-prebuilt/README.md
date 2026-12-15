@@ -58,10 +58,17 @@ certificate into a `SecurityContext`; plain sockets are as they were.
 `SecureSocket.connect` has connected its plain socket by then. The SDK's
 stubs throw before dart:io's own error path, which is what closes that
 socket, so with them a program that tried was left with it open, and one
-that would otherwise end did not. `tools/dart-prebuilt/patches/` moves the
-throw to `SecureSocket_Connect`, inside that path: the socket is closed, and
+that would otherwise end did not.
+`tools/dart-prebuilt/patches/secure-socket-unsupported.patch` moves the throw
+to `SecureSocket_Connect`, inside that path: the socket is closed, and
 a `SecurityContext` can be made, though nothing can be put in it.
 fl-dart-sys links this build for the feature `no-secure-sockets`.
+
+Linux's `aot` and `aot-nossl` have no timeline, as a product build of the SDK
+there does not: `dart:developer`'s `Timeline` records nothing. Programs
+compiled by the Dart SDK's `gen_snapshot` still ask the VM whether it is on;
+`timeline-stream-off.patch` gives them a stream that is off, where upstream
+has null and they crash.
 
 `cxx` names a C++ runtime to link dynamically. The pipeline never writes it:
 its archives carry the toolchain's static libc++, the way every SDK binary
