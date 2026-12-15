@@ -17,6 +17,8 @@
 //! program cannot be loaded, 255 when it throws or the VM fails.
 
 mod ffi;
+#[cfg(windows)]
+mod process;
 mod stop;
 
 use std::process::ExitCode;
@@ -1577,7 +1579,8 @@ fn ends_a_tenth(i: u32, n: u32) -> bool {
 const RSS_KINDS: [&str; 5] = ["heap", "anon", "dart", "memfd", "file"];
 
 /// RSS in kB by [`RSS_KINDS`], for telling which one a step in a soak is
-/// in; zeros where procfs cannot be read.
+/// in; zeros where procfs cannot be read, as on Windows, whose mappings are
+/// not of these kinds.
 fn rss_by_kind() -> [u64; 5] {
     let mut kb = [0u64; 5];
     let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
@@ -1618,6 +1621,7 @@ fn rss_by_kind() -> [u64; 5] {
 
 /// `malloc_trim(0)`: glibc gives back the free pages anywhere in its heap,
 /// not only above the last block in use. Nothing elsewhere.
+#[cfg(not(windows))]
 fn trim_malloc() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
@@ -1632,8 +1636,15 @@ fn trim_malloc() {
     }
 }
 
+/// The process's threads, from a snapshot of the system's.
+#[cfg(windows)]
+fn thread_count() -> u64 {
+    process::thread_count()
+}
+
 /// The process's threads, from `/proc/self/status`; zero where it cannot
 /// be read. A thread pool that grows once keeps the stacks it started.
+#[cfg(not(windows))]
 fn thread_count() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -1722,6 +1733,15 @@ fn joined(v: &[u64]) -> String {
     v.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
 }
 
+/// (The working set in kB, open handles): Windows's nearest to RSS and to
+/// open descriptors. The handles are of every kernel object the process
+/// holds, threads and events among them, not of files alone, and nothing is
+/// given back first: there is no `malloc_trim` there.
+#[cfg(windows)]
+fn usage_now() -> (u64, usize) {
+    (process::resident_kb(), process::handle_count())
+}
+
 /// (VmRSS in kB, open descriptors), from procfs, with malloc's free pages
 /// given back first.
 ///
@@ -1733,6 +1753,7 @@ fn joined(v: &[u64]) -> String {
 /// of four or five, between cycle 30 and 60, leaving the hole behind. Read
 /// after `malloc_trim`, RSS is memory in use, not memory malloc keeps for
 /// reuse, as the VM's page cache is emptied for `cycle`'s samples.
+#[cfg(not(windows))]
 fn usage_now() -> (u64, usize) {
     trim_malloc();
     let rss = std::fs::read_to_string("/proc/self/status")
