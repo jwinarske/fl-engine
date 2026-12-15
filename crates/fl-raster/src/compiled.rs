@@ -11,6 +11,7 @@
 //! read only if it is a regular file of a size a cache could be, and written
 //! beside itself and renamed, so a run that is killed leaves the old one.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -21,15 +22,24 @@ use emblema::vulkan::PIPELINE_CACHE_LIMIT;
 use emblema::Context;
 
 /// Where a user's pipelines are kept: `fl-engine/pipelines` under
-/// `$XDG_CACHE_HOME`, or under `$HOME/.cache`. None with neither.
+/// `$XDG_CACHE_HOME` where that is set, on any system; else under
+/// `$HOME/.cache` on Unix and under `%LOCALAPPDATA%` on Windows, the part of
+/// a user's profile that stays on the machine. None with neither.
 pub fn default_path() -> Option<PathBuf> {
-    let absolute = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    let cache =
-        absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|h| h.join(".cache")))?;
+    path_from(|name| std::env::var_os(name))
+}
+
+/// [`default_path`] of an environment read through `var`. A value that is
+/// not an absolute path is as good as unset.
+fn path_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let absolute = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    // Windows has no `.cache` under a home directory, and a shell there may
+    // set HOME all the same (Git Bash does): it is not looked at.
+    #[cfg(not(windows))]
+    let fallback = || absolute("HOME").map(|h| h.join(".cache"));
+    #[cfg(windows)]
+    let fallback = || absolute("LOCALAPPDATA");
+    let cache = absolute("XDG_CACHE_HOME").or_else(fallback)?;
     Some(cache.join("fl-engine").join("pipelines"))
 }
 
@@ -112,8 +122,10 @@ pub(crate) fn write(path: &Path, data: &[u8], limit: usize) -> io::Result<()> {
         return Ok(());
     }
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    // The owner-only modes have no Windows equivalent; there the cache lives
-    // under the user's profile and takes the default permissions.
+    // The owner-only modes have no Windows equivalent: there the directory
+    // takes the permissions of the one it is made in, which under
+    // `%LOCALAPPDATA%` are the user's own. One named by `XDG_CACHE_HOME` is
+    // as open as whoever set that left it.
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -141,6 +153,58 @@ pub(crate) fn write(path: &Path, data: &[u8], limit: usize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn path_with(vars: &[(&str, &str)]) -> Option<PathBuf> {
+        path_from(|name| {
+            vars.iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| OsString::from(v))
+        })
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_cache_is_xdgs_or_under_home() {
+        let kept = |dir: &str| Some(PathBuf::from(dir).join("fl-engine").join("pipelines"));
+        assert_eq!(
+            path_with(&[("XDG_CACHE_HOME", "/x"), ("HOME", "/h")]),
+            kept("/x")
+        );
+        assert_eq!(path_with(&[("HOME", "/h")]), kept("/h/.cache"));
+        // A relative one is not one, and Windows's is not looked at.
+        assert_eq!(
+            path_with(&[("XDG_CACHE_HOME", "x"), ("HOME", "/h")]),
+            kept("/h/.cache")
+        );
+        assert_eq!(path_with(&[("HOME", "h")]), None);
+        assert_eq!(path_with(&[("LOCALAPPDATA", "/l")]), None);
+        assert_eq!(path_with(&[]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_cache_is_xdgs_or_the_local_profiles() {
+        let kept = |dir: &str| Some(PathBuf::from(dir).join("fl-engine").join("pipelines"));
+        let local = r"C:\Users\u\AppData\Local";
+        assert_eq!(
+            path_with(&[("XDG_CACHE_HOME", r"D:\x"), ("LOCALAPPDATA", local)]),
+            kept(r"D:\x")
+        );
+        assert_eq!(path_with(&[("LOCALAPPDATA", local)]), kept(local));
+        // HOME, which a shell may set, is not looked at; a relative path or
+        // one with no drive is not one.
+        assert_eq!(path_with(&[("HOME", r"C:\Users\u")]), None);
+        assert_eq!(
+            path_with(&[("HOME", r"C:\Users\u"), ("LOCALAPPDATA", local)]),
+            kept(local)
+        );
+        assert_eq!(
+            path_with(&[("XDG_CACHE_HOME", "x"), ("LOCALAPPDATA", local)]),
+            kept(local)
+        );
+        assert_eq!(path_with(&[("LOCALAPPDATA", r"\AppData\Local")]), None);
+        assert_eq!(path_with(&[]), None);
+    }
 
     #[test]
     fn a_file_is_written_whole_and_read_back() {
