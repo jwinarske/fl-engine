@@ -1627,9 +1627,10 @@ impl RasterThread {
     /// The least and the most device memory of each kind allocated as any
     /// frame was drawn since this was last asked, `None` if none was, and
     /// starts a new span. Where the most at once ([`Rastered::memory_peak`])
-    /// says how high a run went, this says when. What the application drops
-    /// waits for the collector, so the most moves with it; the least is
-    /// what stays, and a leak raises it span after span.
+    /// says how high a run went, this says when. A leak raises both, span
+    /// after span. Without one, the most moves with what the application
+    /// has dropped and the collector has not found, and the least with
+    /// whether a frame was drawn while commands were held (#133).
     pub fn take_memory_range(&self) -> Option<(MemoryUsed, MemoryUsed)> {
         self.scenes
             .memory

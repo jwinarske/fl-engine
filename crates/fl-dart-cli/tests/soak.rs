@@ -154,34 +154,55 @@ const SCENES_RSS_GROWTH_LIMIT_KB: u64 = 2048;
 #[cfg(feature = "aot")]
 const MEMFD_STEP_LIMIT_KB: u64 = 16 << 10;
 
-/// How far the least device memory over the second half of a run's frames
-/// may be above the least over its first, in kB. What the application
-/// drops waits for its collector, so the most at any frame moves by tens of
-/// megabytes from one tenth to the next; the least is what stays: the same
-/// to 128 kB over gpu_churn's 50 cycles on lavapipe and RADV. A Flutter GPU
+/// How far a run's device memory may rise from the first half of its tenths
+/// to the second, in kB: see [`assert_device_memory_flat`]. A Flutter GPU
 /// texture kept on the device past its app raised it 4 MB a cycle.
 #[cfg(feature = "aot")]
-const DEVICE_MEMORY_FLOOR_LIMIT_KB: u64 = 1024;
+const DEVICE_MEMORY_RISE_LIMIT_KB: u64 = 1024;
 
-/// Holds the run's device memory flat: the least of any frame over the
-/// second half of its tenths no more than [`DEVICE_MEMORY_FLOOR_LIMIT_KB`]
-/// above the least over the first half after its first tenth, which is a
-/// warm-up as RSS's is; and at the end, the application gone, no more than
-/// that over the second half's. What the renderer makes once and keeps, an
-/// atlas grown or the zeros an unbound slot is given, is in both.
+/// The frames of each tenth whose device memory is compared: those that
+/// are alike from one tenth to the next.
 #[cfg(feature = "aot")]
-fn assert_device_memory_flat(name: &str, r: &Report) {
+#[derive(Clone, Copy)]
+enum Compared {
+    /// The frame with the most, where each cycle draws the same. The least
+    /// may come from a frame drawn while Flutter GPU's commands were held
+    /// (#133), which some tenths have and others do not: scenes' least is
+    /// 39 MB in some and 138 MB in others, and its most 138 MB in all.
+    Most,
+    /// The frame with the least, where what is dropped waits for Dart's
+    /// collector, and the most moves with it: gpu_churn's most is 183 to
+    /// 191 MB on lavapipe, and its least under 5 MB.
+    Least,
+}
+
+/// Holds the run's device memory flat: the least of the compared values
+/// over the second half's tenths no more than
+/// [`DEVICE_MEMORY_RISE_LIMIT_KB`] above the least over the first half's
+/// after its first tenth, which is a warm-up as RSS's is; and at the end,
+/// the application gone, no more than that above the least of any frame in
+/// the second half. What the renderer makes once and keeps, an atlas grown
+/// or the zeros an unbound slot is given, is in both.
+#[cfg(feature = "aot")]
+fn assert_device_memory_flat(name: &str, r: &Report, compared: Compared) {
     let low = r.list("device_memory_low_tenths_kb");
-    assert!(low.len() >= 4, "{name}: too few tenths drew a frame: {r:?}");
-    let half = low.len() / 2;
-    let least = |s: &[u64]| s.iter().copied().min().unwrap_or(0);
-    let (first, second) = (least(&low[1..half]), least(&low[half..]));
+    let tenths = match compared {
+        Compared::Most => r.list("device_memory_high_tenths_kb"),
+        Compared::Least => low.clone(),
+    };
     assert!(
-        second <= first + DEVICE_MEMORY_FLOOR_LIMIT_KB,
-        "{name}: device memory's floor rose from {first} kB to {second} kB: {r:?}"
+        tenths.len() >= 4,
+        "{name}: too few tenths drew a frame: {r:?}"
+    );
+    let half = tenths.len() / 2;
+    let least = |s: &[u64]| s.iter().copied().min().unwrap_or(0);
+    let (first, second) = (least(&tenths[1..half]), least(&tenths[half..]));
+    assert!(
+        second <= first + DEVICE_MEMORY_RISE_LIMIT_KB,
+        "{name}: device memory rose from {first} kB to {second} kB: {r:?}"
     );
     assert!(
-        r["device_memory_end_kb"] <= second + DEVICE_MEMORY_FLOOR_LIMIT_KB,
+        r["device_memory_end_kb"] <= least(&low[half..]) + DEVICE_MEMORY_RISE_LIMIT_KB,
         "{name}: device memory left at the end: {r:?}"
     );
 }
@@ -535,7 +556,7 @@ fn app_cycles_stay_flat() {
         }
         // Drawn, on a device whose memory is measured.
         if opts.iter().any(|o| o == "--png") {
-            assert_device_memory_flat(name, &r);
+            assert_device_memory_flat(name, &r, Compared::Most);
         }
         // The atlas within its limit, and the placements beside it pruned
         // as it evicts (glyphs.rs).
@@ -594,7 +615,7 @@ fn gpu_resources_stay_flat() {
     for key in ["gpu_buffers", "gpu_textures", "gpu_pipelines", "gpu_live"] {
         assert_eq!(r[key], 0, "{key}: {r:?}");
     }
-    assert_device_memory_flat("gpu_churn", &r);
+    assert_device_memory_flat("gpu_churn", &r, Compared::Least);
     // The most of the device's own at once: Flutter GPU's textures, held to
     // 512 MiB, with the 2D renderer's besides, and room for the textures
     // dropped and not yet destroyed. Measured 198 to 220 MiB. Its buffers
