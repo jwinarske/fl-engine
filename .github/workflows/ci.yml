@@ -3,7 +3,8 @@
 # the unit and compile-fail suites, docs under -D warnings -- `l2` links a
 # published VM artifact and runs real programs through the real binary,
 # `no-cxx` does the same in a container with no C++ compiler (exit criterion 8),
-# and `windows` runs the L2 suite on Windows x86_64 and Arm64.
+# `windows` runs the L2 suite on Windows x86_64 and Arm64, and `scene-smoke`
+# runs flutter_scene's own smoke test.
 #
 # The L2 lane downloads the pinned stock SDK from dart-archive for `dart
 # compile`. Hosted runners reach it directly; the download is checked against
@@ -202,6 +203,64 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash ci/no-cxx.sh
+
+  # flutter_scene's own smoke test on fl-engine: every scene its example
+  # smoke_render has, drawn through Flutter GPU on lavapipe and held to the
+  # test's checks (tools/flutter-scene-smoke). Fetches flutter_scene at a
+  # pinned commit. The Flutter release is the app lane's, in the same cache.
+  scene-smoke:
+    name: flutter_scene smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      FLUTTER_VERSION: 3.50.2
+      FLUTTER_COMMIT: 7ba05ddf9b7af365a5d690bd7c42718d74a17a75
+      FLUTTER_ROOT: ${{ github.workspace }}/.flutter
+    steps:
+      # flutter_scene's build hooks and its packages' run here: no token is
+      # left for them, in the checkout or in the step that runs them.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show
+      # Restored, not saved: the app lane saves what it precaches, and this
+      # lane's pub cache has packages that one does not use.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.FLUTTER_ROOT }}
+            ~/.pub-cache
+          key: flutter-${{ env.FLUTTER_VERSION }}-${{ env.FLUTTER_COMMIT }}
+      - name: Pinned Flutter release
+        run: |
+          if [[ ! -x "$FLUTTER_ROOT/bin/flutter" ]]; then
+            git clone -q --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$FLUTTER_ROOT"
+          fi
+          head="$(git -C "$FLUTTER_ROOT" rev-parse HEAD)"
+          [[ "$head" == "$FLUTTER_COMMIT" ]] || { echo "Flutter is at $head, not $FLUTTER_COMMIT"; exit 1; }
+          "$FLUTTER_ROOT/bin/flutter" --disable-analytics >/dev/null
+          "$FLUTTER_ROOT/bin/flutter" precache --linux --no-android --no-ios --no-web --no-macos --no-windows --no-fuchsia
+      - name: lavapipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mesa-vulkan-drivers
+      - name: Fetch the prebuilt VM
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/annotate-on-fail.sh cargo xtask fetch-prebuilt --target x86_64-unknown-linux-gnu --mode aot
+      - run: cargo build --release -p fl-dart-cli
+      - name: Smoke test
+        run: |
+          ci/annotate-on-fail.sh tools/flutter-scene-smoke/run.sh \
+            "$FLUTTER_ROOT" target/release/fl-dart target/flutter-scene-smoke
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flutter-scene-smoke
+          path: |
+            target/flutter-scene-smoke/frames
+            target/flutter-scene-smoke/smoke.log
+          if-no-files-found: ignore
 
   # Flutter framework apps through dart:ui (docs/m2-dart-ui.md §8). The app
   # is compiled by the pinned Flutter release's own frontend_server and

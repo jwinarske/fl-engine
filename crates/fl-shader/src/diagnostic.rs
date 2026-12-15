@@ -430,7 +430,12 @@ fn function(module: &Module, f: &naga::Function, e: &FunctionError) -> String {
         }
         FunctionError::InvalidIfType(_) => "'' : boolean expression expected".to_owned(),
         FunctionError::Expression { source, .. } => match source {
-            ExpressionError::InvalidBinaryOperandTypes(op, left, right) => {
+            ExpressionError::InvalidBinaryOperandTypes {
+                op,
+                lhs_expr: left,
+                rhs_expr: right,
+                ..
+            } => {
                 let t = types();
                 let op = binary(*op);
                 match (t.of(*left), t.of(*right)) {

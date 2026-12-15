@@ -16,9 +16,11 @@ name = "fl-shader"
 path = "src/main.rs"
 
 [dependencies]
-# naga's GLSL front end and SPIR-V writer; the workspace's version, which
-# fl-ui reads the result with.
-naga = { workspace = true, features = ["glsl-in", "spv-out"] }
+# naga's GLSL front end and SPIR-V writer. Not the workspace's 23, which
+# evaluates a call's arguments twice: `f(seed++)` added two. fl-shader is
+# a host tool, so nothing shipped has both, only fl-ui's and fl-dart-cli's
+# tests; fl-ui reads what this writes with 23.
+naga = { version = "24", default-features = false, features = ["glsl-in", "spv-out"] }
 # naga's own GLSL preprocessor, run first so the rewrite sees tokens with
 # macros expanded and inactive branches gone. BSD-3-Clause.
 pp-rs = "0.2"

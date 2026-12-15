@@ -8,23 +8,28 @@
 //! - naga wraps a uniform block's struct in another struct decorated
 //!   `Block`. The inner struct becomes the block, so its members are the
 //!   block's, as impellerc writes it and fl-ui reads it.
+//! - The output the rewrite writes `gl_SampleMask[0]` to is the built-in,
+//!   an array of one, as Vulkan has it ([`sample_mask`]).
 //! - A `sampler2D` nothing samples, which naga leaves out, gets its
 //!   variable back, so the images are numbered as the program declares them.
 
 use std::collections::{HashMap, HashSet};
 
-use crate::rewrite::SAMPLER_OFFSET;
+use crate::rewrite::{SAMPLER_OFFSET, SAMPLE_MASK_LOCATION};
 use crate::Error;
 
 const OP_TYPE_FLOAT: u32 = 22;
 const OP_TYPE_IMAGE: u32 = 25;
 const OP_TYPE_SAMPLER: u32 = 26;
 const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
+const OP_TYPE_ARRAY: u32 = 28;
 const OP_TYPE_STRUCT: u32 = 30;
 const OP_TYPE_POINTER: u32 = 32;
+const OP_CONSTANT: u32 = 43;
 const OP_FUNCTION: u32 = 54;
 const OP_VARIABLE: u32 = 59;
 const OP_LOAD: u32 = 61;
+const OP_STORE: u32 = 62;
 const OP_ACCESS_CHAIN: u32 = 65;
 const OP_DECORATE: u32 = 71;
 const OP_MEMBER_DECORATE: u32 = 72;
@@ -32,11 +37,16 @@ const OP_SAMPLED_IMAGE: u32 = 86;
 const OP_IMAGE: u32 = 100;
 
 const DECORATION_BLOCK: u32 = 2;
+const DECORATION_BUILT_IN: u32 = 11;
+const DECORATION_LOCATION: u32 = 30;
 const DECORATION_BINDING: u32 = 33;
 const DECORATION_DESCRIPTOR_SET: u32 = 34;
 
 const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 const STORAGE_UNIFORM: u32 = 2;
+const STORAGE_OUTPUT: u32 = 3;
+
+const BUILT_IN_SAMPLE_MASK: u32 = 20;
 
 struct Inst {
     op: u32,
@@ -47,10 +57,9 @@ fn malformed() -> Error {
     Error("naga wrote SPIR-V this pass cannot read".to_owned())
 }
 
-/// `words` with impellerc's interface; `wanted` is every sampler's binding,
-/// sampled or not.
-pub(crate) fn interface(words: &[u32], wanted: &[u32]) -> Result<Vec<u32>, Error> {
-    let mut header = words.get(..5).ok_or_else(malformed)?.to_vec();
+/// `words` as their header and instructions.
+fn read(words: &[u32]) -> Result<(Vec<u32>, Vec<Inst>), Error> {
+    let header = words.get(..5).ok_or_else(malformed)?.to_vec();
     let mut insts = Vec::new();
     let mut i = 5;
     while i < words.len() {
@@ -64,6 +73,85 @@ pub(crate) fn interface(words: &[u32], wanted: &[u32]) -> Result<Vec<u32>, Error
         });
         i += count;
     }
+    Ok((header, insts))
+}
+
+/// The words of `header` and `insts`.
+fn write(header: Vec<u32>, insts: Vec<Inst>) -> Vec<u32> {
+    let mut w = header;
+    for inst in insts {
+        w.push(((inst.a.len() as u32 + 1) << 16) | inst.op);
+        w.extend(inst.a);
+    }
+    w
+}
+
+/// `words` with the output at [`SAMPLE_MASK_LOCATION`], if there is one,
+/// the `SampleMask` built-in: an array of one `int`, its element what naga
+/// stores to.
+pub(crate) fn sample_mask(words: Vec<u32>) -> Result<Vec<u32>, Error> {
+    let (mut header, insts) = read(&words)?;
+    let at_location = [DECORATION_LOCATION, SAMPLE_MASK_LOCATION];
+    // The output, and its pointer type.
+    let Some((var, ptr)) = insts
+        .iter()
+        .filter(|i| i.op == OP_VARIABLE && i.a[2] == STORAGE_OUTPUT)
+        .map(|i| (i.a[1], i.a[0]))
+        .find(|(var, _)| {
+            insts
+                .iter()
+                .any(|i| i.op == OP_DECORATE && i.a[0] == *var && i.a[1..] == at_location)
+        })
+    else {
+        return Ok(words);
+    };
+    // The `int` it points to.
+    let int = insts
+        .iter()
+        .find(|i| i.op == OP_TYPE_POINTER && i.a[0] == ptr)
+        .map(|i| i.a[2])
+        .ok_or_else(malformed)?;
+    let mut fresh = || {
+        header[3] += 1;
+        header[3] - 1
+    };
+    let (zero, one, array, array_ptr) = (fresh(), fresh(), fresh(), fresh());
+    let mut out = Vec::with_capacity(insts.len() + 8);
+    for mut inst in insts {
+        match inst.op {
+            OP_DECORATE if inst.a[0] == var && inst.a[1..] == at_location => {
+                inst.a = vec![var, DECORATION_BUILT_IN, BUILT_IN_SAMPLE_MASK];
+            }
+            OP_VARIABLE if inst.a[1] == var => {
+                for (op, a) in [
+                    (OP_CONSTANT, vec![int, zero, 0]),
+                    (OP_CONSTANT, vec![int, one, 1]),
+                    (OP_TYPE_ARRAY, vec![array, int, one]),
+                    (OP_TYPE_POINTER, vec![array_ptr, STORAGE_OUTPUT, array]),
+                ] {
+                    out.push(Inst { op, a });
+                }
+                inst.a = vec![array_ptr, var, STORAGE_OUTPUT];
+            }
+            OP_STORE if inst.a[0] == var => {
+                let element = fresh();
+                out.push(Inst {
+                    op: OP_ACCESS_CHAIN,
+                    a: vec![ptr, element, var, zero],
+                });
+                inst.a[0] = element;
+            }
+            _ => {}
+        }
+        out.push(inst);
+    }
+    Ok(write(header, out))
+}
+
+/// `words` with impellerc's interface; `wanted` is every sampler's binding,
+/// sampled or not.
+pub(crate) fn interface(words: &[u32], wanted: &[u32]) -> Result<Vec<u32>, Error> {
+    let (mut header, insts) = read(words)?;
     let mut bound = header[3];
     let mut fresh = || {
         bound += 1;
@@ -350,10 +438,5 @@ pub(crate) fn interface(words: &[u32], wanted: &[u32]) -> Result<Vec<u32>, Error
         }
     }
     header[3] = bound;
-    let mut w = header;
-    for inst in out {
-        w.push(((inst.a.len() as u32 + 1) << 16) | inst.op);
-        w.extend(inst.a);
-    }
-    Ok(w)
+    Ok(write(header, out))
 }

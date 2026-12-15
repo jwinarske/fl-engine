@@ -347,6 +347,107 @@ void main() {
     assert_eq!(v.textures.len(), 1, "a vertex stage samples");
 }
 
+/// A call's arguments are evaluated once: one that changes a variable
+/// changes it once, wherever the call is. flutter_scene's noise steps its
+/// seed so.
+#[test]
+fn a_call_s_arguments_are_evaluated_once() {
+    let fragment = "
+uniform FragInfo { int seed; } info;
+out vec4 frag_color;
+int Same(int s) { return s; }
+int Step(inout int s) { s += 7; return s; }
+void main() {
+  int seed = info.seed;
+  int a = Same(seed++);
+  int b = abs(Same(Same(Step(seed))));
+  frag_color = vec4(float(a), float(b), float(seed), 1.0);
+}
+";
+    let src = Sources::new("once", &[("a.frag", fragment)]);
+    let stages = src.compile(&[("F", "fragment", "a.frag")]).unwrap();
+    assert_eq!(invalid(&stages), Vec::<String>::new());
+    let shader = one(&stages, "F").shader;
+    let words: Vec<u32> = shader
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    let mut counts = std::collections::HashMap::new();
+    let mut i = 5;
+    while i < words.len() {
+        *counts.entry(words[i] & 0xffff).or_insert(0) += 1;
+        i += (words[i] >> 16) as usize;
+    }
+    // OpIAdd: `seed++` and Step's own. OpFunctionCall: main's by the entry
+    // point, Same's three and Step's one.
+    assert_eq!((counts[&128], counts[&57]), (2, 5));
+}
+
+/// `gl_SampleMask[0]`, written, read back and added to as flutter_scene's
+/// alpha to coverage does, is Vulkan's `SampleMask`: an array, which
+/// spirv-val holds it to. Any other use is refused, and a vertex stage has
+/// none.
+#[test]
+fn a_fragment_stage_writes_its_sample_mask() {
+    let fragment = "
+in vec4 v_color;
+out vec4 frag_color;
+void Cover(float alpha) {
+  int mask = 1 << int(alpha * 3.0);
+  if (alpha <= 0.0) discard;
+  gl_SampleMask[0] = mask;
+  if (alpha > 0.5) gl_SampleMask[0] |= 1;
+  int back = gl_SampleMask[0];
+  if (back == 3) gl_SampleMask[0] = 15;
+}
+void main() {
+  Cover(v_color.a);
+  frag_color = v_color;
+}
+";
+    let src = Sources::new("mask", &[("a.frag", fragment)]);
+    let stages = src.compile(&[("F", "fragment", "a.frag")]).unwrap();
+    assert_eq!(invalid(&stages), Vec::<String>::new());
+    let words: Vec<u32> = one(&stages, "F")
+        .shader
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect();
+    // OpDecorate, 4 words: BuiltIn (11) SampleMask (20).
+    assert!(
+        words
+            .windows(4)
+            .any(|w| w[0] == (4 << 16 | 71) && w[2..] == [11, 20]),
+        "no SampleMask built-in"
+    );
+    // OpConstant -1: every sample, where the shader does not say.
+    assert!(
+        words
+            .windows(4)
+            .any(|w| w[0] == (4 << 16 | 43) && w[3] == u32::MAX),
+        "the mask does not start as every sample"
+    );
+
+    for (file, stage, source, says) in [
+        (
+            "b.frag",
+            "fragment",
+            "out vec4 c;\nvoid main() { gl_SampleMask[1] = 1; c = vec4(1.0); }\n",
+            "only as gl_SampleMask[0]",
+        ),
+        (
+            "c.vert",
+            "vertex",
+            "in vec4 p;\nvoid main() { gl_SampleMask[0] = 1; gl_Position = p; }\n",
+            "'gl_SampleMask' : undeclared identifier",
+        ),
+    ] {
+        let src = Sources::new("mask_refused", &[(file, source)]);
+        let e = src.compile(&[("S", stage, file)]).err().unwrap();
+        assert!(e.contains(says), "{file}: {e}");
+    }
+}
+
 /// A texture only fetched from has no sampler left in naga's output, and
 /// is bound all the same.
 #[test]

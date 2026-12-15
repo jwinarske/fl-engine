@@ -55,6 +55,9 @@
 //!   wraps it where naga's constant folding refuses; and `texture()` in a
 //!   vertex stage is `textureLod(.., 0.0)`, the level it reads there, where
 //!   naga takes it for a sample that needs derivatives.
+//! - `gl_SampleMask[0]`, which naga does not know, is an `int` output of a
+//!   fragment stage at [`SAMPLE_MASK_LOCATION`], which [`crate::spirv`]
+//!   makes the built-in.
 //!
 //! Every token is written back on the line it came from, one line down for
 //! the `#version` written first, so naga's errors name the right line.
@@ -74,6 +77,12 @@ pub(crate) const BINDING_BASE: u32 = 64;
 /// A split sampler's sampler binds this far above its texture, out of the
 /// way of every real binding; [`crate::spirv`] removes it.
 pub(crate) const SAMPLER_OFFSET: u32 = 1000;
+
+/// Where the output `gl_SampleMask[0]` is written to is declared: past any
+/// location a device has, so past any the shader gives.
+pub(crate) const SAMPLE_MASK_LOCATION: u32 = 1 << 16;
+/// That output's name.
+const SAMPLE_MASK: &str = "sampleMask_flOut";
 
 /// Lines written before the source's first.
 pub(crate) const LINE_OFFSET: usize = 1;
@@ -1001,6 +1010,35 @@ fn bundle_expressions(t: Vec<Tok>, vertex: bool) -> Vec<Tok> {
     expressions(&t, vertex, &consts)
 }
 
+/// Each `gl_SampleMask[0]` made the output it is written to; whether there
+/// was one. The array has one element for a device's up to 32 samples, so
+/// anything else done with it is refused.
+fn sample_mask(t: &mut Vec<Tok>, src: &Resolved) -> Result<bool, Error> {
+    let mut found = false;
+    let mut i = 0;
+    while i < t.len() {
+        if t[i].ident() != Some("gl_SampleMask") {
+            i += 1;
+            continue;
+        }
+        let first = ["[", "0", "]"]
+            .iter()
+            .enumerate()
+            .all(|(k, want)| t.get(i + 1 + k).is_some_and(|x| x.text == *want));
+        if !first {
+            return Err(Error(format!(
+                "{}: error: 'gl_SampleMask' is read and written only as gl_SampleMask[0]",
+                src.locate(t[i].line)
+            )));
+        }
+        t[i].text = SAMPLE_MASK.to_owned();
+        t.drain(i + 1..i + 4);
+        found = true;
+        i += 1;
+    }
+    Ok(found)
+}
+
 /// GLSL's scalar and vector types, which a shadowing declaration names.
 fn builtin_type(s: &str) -> bool {
     matches!(s, "int" | "uint" | "float" | "double" | "bool")
@@ -1147,6 +1185,7 @@ pub(crate) fn rewrite_as(
         }
         t = bundle_expressions(t, matches!(mode, Mode::Bundle { vertex: true }));
     }
+    let masked = mode == Mode::Bundle { vertex: false } && sample_mask(&mut t, src)?;
     let stmts = statements(&t, src)?;
 
     let at = |i: usize| src.locate(t[i].line);
@@ -1488,6 +1527,11 @@ pub(crate) fn rewrite_as(
         }
         decl.push_str("}; ");
     }
+    if masked {
+        decl.push_str(&format!(
+            "layout(location = {SAMPLE_MASK_LOCATION}) out int {SAMPLE_MASK}; "
+        ));
+    }
     let mut samplers = Vec::new();
     for (name, location) in &sampler_decls {
         let binding = binding_of(Some(name));
@@ -1517,7 +1561,9 @@ pub(crate) fn rewrite_as(
     // declaration: its helpers, in included files, are written before the
     // shader declares the samplers they are copied for.
     let insert_at = match (uniforms.first(), uniforms.last()) {
-        (Some(_), Some(_)) if bundle => t.iter().position(|x| x.kind != Kind::Directive),
+        (first, _) if bundle && (first.is_some() || masked) => {
+            t.iter().position(|x| x.kind != Kind::Directive)
+        }
         (Some(first), Some(last)) => {
             let function_between = stmts[first.stmt..=last.stmt]
                 .iter()
@@ -1556,6 +1602,11 @@ pub(crate) fn rewrite_as(
         }
         i = write_use(&t, i, &mut w, &sampler_names, &mat2s, &members, src)?;
         if Some(i - 1) == main_body {
+            if masked {
+                // Every sample, until the shader says: GLSL leaves a mask
+                // not written undefined, and naga's starts as none.
+                w.text(&format!("{SAMPLE_MASK} = -1;"));
+            }
             for (name, a, b) in &assigned {
                 w.text(name);
                 w.text("=");
