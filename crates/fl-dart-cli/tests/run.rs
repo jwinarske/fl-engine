@@ -46,6 +46,16 @@ fn run_loop_drains_microtasks_timers_and_futures() {
     assert_eq!(stdout(&o), "main\nmicrotask\nfuture\nargs=a,b\ntimer\n");
 }
 
+/// The SDK's `gen_snapshot` compiles `Timeline` for a VM with a timeline.
+/// Linux's release VM has none, and its stream reads as off (#227);
+/// elsewhere nothing records.
+#[test]
+fn timeline_calls_do_nothing() {
+    let o = run("timeline", &[]);
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(stdout(&o), "timeline=42\n");
+}
+
 /// `Isolate.run` and `Isolate.spawn` make isolates in the program's group,
 /// set up as its root is; `Uri.base` is the working directory, given to
 /// dart:core as the engine gives it. A new group (`spawnUri`) is refused.
