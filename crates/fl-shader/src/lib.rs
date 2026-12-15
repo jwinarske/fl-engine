@@ -344,8 +344,9 @@ fn write_spirv(
     let words = naga::back::spv::write_vec(module, info, &spv_options, Some(&pipeline))
         .map_err(|e| Error(diagnostic::failed(input, &format!("writing SPIR-V: {e}"))))?;
     let wanted: Vec<u32> = rw.samplers.iter().map(|s| s.binding).collect();
-    let words =
-        spirv::interface(&words, &wanted).map_err(|e| Error(diagnostic::failed(input, &e.0)))?;
+    let words = spirv::interface(&words, &wanted)
+        .and_then(spirv::sample_mask)
+        .map_err(|e| Error(diagnostic::failed(input, &e.0)))?;
     Ok(words.iter().flat_map(|w| w.to_le_bytes()).collect())
 }
 
