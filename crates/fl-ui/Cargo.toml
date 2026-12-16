@@ -29,7 +29,11 @@ i_overlay = { workspace = true }
 # Image.toByteData's ImageByteFormat.png.
 png = "0.18"
 naga = { workspace = true, features = ["spv-in", "spv-out", "glsl-out", "compact"] }
-# A dma-buf texture's descriptors: duplicated, identified and waited on.
+
+# A dma-buf texture's descriptors: duplicated, identified and waited on. The
+# texture path that has them is Unix's (src/texture.rs), so the crate is
+# wanted only there: Windows builds without it.
+[target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 
 [dev-dependencies]
