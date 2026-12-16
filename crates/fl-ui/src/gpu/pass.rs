@@ -15,7 +15,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fl_dart_ffi::{args, guard, peer, sys};
@@ -58,6 +58,7 @@ const STORE_AND_MULTISAMPLE_RESOLVE: u32 = 3;
 const ALWAYS: u32 = 1;
 const SOURCE_ALPHA: u32 = 4;
 const ONE_MINUS_SOURCE_ALPHA: u32 = 5;
+const NEAREST: u32 = 0;
 const LINEAR: u32 = 1;
 const LINE: u32 = 1;
 
@@ -576,12 +577,75 @@ fn sampler(
     (max_anisotropy == 1 || linear).then_some(sampler)
 }
 
-/// The anisotropy a sampler asking for `asked` filters with on `device`: no
-/// more than the device has, as the engine holds it, where a draw asking
-/// for more would be refused on the raster thread; and 1, which is none,
-/// on a device with none (#121).
-fn held_anisotropy(device: &GpuDevice, asked: u32) -> u32 {
-    asked.min(device.max_sampler_anisotropy.max(1))
+/// `asked` as `device` can filter a texture of `format` with it.
+///
+/// A format the device does not filter linearly is read by the nearest
+/// texel. The stock engine asks the driver for the linear filter all the
+/// same, which Vulkan leaves undefined, and an application has no way to
+/// know: V3D filters no 32-bit float format, and flutter_scene 0.24.6's
+/// depth of field asks for it (#229). Said once for each format.
+///
+/// Anisotropy is no more than the device has, as the engine holds it, where
+/// a draw asking for more would be refused on the raster thread; and 1,
+/// which is none, on a device with none (#121) or without a linear filter.
+fn held(device: &GpuDevice, format: u32, asked: Sampler) -> Sampler {
+    let linear = device
+        .formats
+        .get(format as usize)
+        .is_some_and(|uses| uses.linear);
+    if !linear {
+        if [asked.min_filter, asked.mag_filter, asked.mip_filter].contains(&LINEAR) {
+            say_unfiltered(format);
+        }
+        return Sampler {
+            min_filter: NEAREST,
+            mag_filter: NEAREST,
+            mip_filter: NEAREST,
+            max_anisotropy: 1,
+            ..asked
+        };
+    }
+    Sampler {
+        max_anisotropy: asked
+            .max_anisotropy
+            .min(device.max_sampler_anisotropy.max(1)),
+        ..asked
+    }
+}
+
+/// Says that a linear filter was asked of a format the device does not
+/// filter: once for each, as a bind is made every frame.
+fn say_unfiltered(format: u32) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    const _: () = assert!(super::PIXEL_FORMATS <= 32, "a bit for each format");
+    let bit = 1u32.checked_shl(format).unwrap_or(0);
+    if bit == 0 || SAID.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    let name = match format {
+        8 => "r32g32b32a32Float",
+        10 => "r32Float",
+        11 => "s8UInt",
+        12 => "d24UnormS8Uint",
+        13 => "d32FloatS8UInt",
+        _ => "",
+    };
+    eprintln!(
+        "fl-ui: Flutter GPU: this device does not filter pixel format {format} {name} \
+         linearly: its nearest texel is read"
+    );
+}
+
+/// `texture` bound with the sampler `asked`, held to what `device` has, if
+/// the texture is one a shader reads as `view`.
+fn bound(
+    device: &GpuDevice,
+    view: SamplerView,
+    texture: Arc<Texture>,
+    asked: Sampler,
+) -> Option<BoundTexture> {
+    let sampler = held(device, texture.spec.format, asked);
+    samples(&texture, view).then_some(BoundTexture { texture, sampler })
 }
 
 /// A texture bound to `shader`'s `index`th, if the shader has one there
@@ -611,7 +675,7 @@ pub(super) unsafe fn texture(
         )
     };
     let sampled = stage.textures.get(usize::try_from(index).ok()?)?;
-    let mut sampler = sampler(
+    let sampler = sampler(
         min_filter,
         mag_filter,
         mip_filter,
@@ -619,27 +683,18 @@ pub(super) unsafe fn texture(
         height_address_mode,
         max_anisotropy,
     )?;
-    sampler.max_anisotropy = held_anisotropy(device, sampler.max_anisotropy);
-    samples(device, &texture, sampler, sampled.view).then_some((
-        (stage.stage == Kind::Fragment, sampled.binding),
-        BoundTexture { texture, sampler },
-    ))
+    let bound = bound(device, sampled.view, texture, sampler)?;
+    Some(((stage.stage == Kind::Fragment, sampled.binding), bound))
 }
 
-/// Whether `texture` is one a shader reads through `sampler`, as `view`:
-/// a 2D texture as a `sampler2D`, a cube as a `samplerCube`, each of floats,
-/// and a stencil texture (`s8UInt`, read as unsigned integers) as a
-/// `usampler2D`. A cube read as a 2D image, or the reverse, is a view the
-/// device may not make; integers read as floats, or the reverse, are
-/// undefined (#161).
-fn samples(device: &GpuDevice, texture: &Texture, sampler: Sampler, view: SamplerView) -> bool {
+/// Whether `texture` is one a shader reads as `view`: a 2D texture as a
+/// `sampler2D`, a cube as a `samplerCube`, each of floats, and a stencil
+/// texture (`s8UInt`, read as unsigned integers) as a `usampler2D`. A cube
+/// read as a 2D image, or the reverse, is a view the device may not make;
+/// integers read as floats, or the reverse, are undefined (#161).
+fn samples(texture: &Texture, view: SamplerView) -> bool {
     use super::texture::Kind as TextureKind;
     let spec = &texture.spec;
-    let linear = [sampler.min_filter, sampler.mag_filter, sampler.mip_filter].contains(&LINEAR);
-    let filters = device
-        .formats
-        .get(spec.format as usize)
-        .is_some_and(|uses| uses.linear);
     let stencil = spec.format as usize == super::context::S8_UINT;
     let kind = match (spec.kind, view) {
         (TextureKind::Texture2D, SamplerView::Texture2D)
@@ -648,11 +703,7 @@ fn samples(device: &GpuDevice, texture: &Texture, sampler: Sampler, view: Sample
         (TextureKind::Texture2DArray(_), SamplerView::Texture2DArray) => !stencil,
         _ => false,
     };
-    spec.shader_read
-        && spec.samples == 1
-        && kind
-        && (!linear || filters)
-        && !super::has_failed(texture.id)
+    spec.shader_read && spec.samples == 1 && kind && !super::has_failed(texture.id)
 }
 
 fn one_of(index: c_int, count: u32) -> Option<u32> {
@@ -3997,20 +4048,12 @@ mod tests {
     }
 
     /// A texture is sampled if it was made to be, with one sample, by a
-    /// sampler of its kind, and linearly only in a format the device
-    /// filters.
+    /// sampler of its kind.
     #[test]
     fn a_texture_is_sampled_as_it_was_made_to_be() {
-        let device = device();
-        let nearest = sampler(0, 0, 0, 0, 0, 1).unwrap();
-        let linear = sampler(1, 1, 1, 1, 2, 16).unwrap();
         let flat = SamplerView::Texture2D;
-        assert!(samples(&device, &color(1), nearest, flat));
-        assert!(samples(&device, &color(1), linear, flat));
-        assert!(
-            !samples(&device, &depth(2), nearest, flat),
-            "not shader read"
-        );
+        assert!(samples(&color(1), flat));
+        assert!(!samples(&depth(2), flat), "not shader read");
         let cube = Texture::of_spec(
             4,
             TextureSpec {
@@ -4019,19 +4062,13 @@ mod tests {
                 ..texture_spec(RGBA)
             },
         );
-        assert!(samples(&device, &cube, linear, SamplerView::Cube));
+        assert!(samples(&cube, SamplerView::Cube));
+        assert!(!samples(&cube, flat), "a cube as a 2D image");
         assert!(
-            !samples(&device, &cube, nearest, flat),
-            "a cube as a 2D image"
-        );
-        assert!(
-            !samples(&device, &color(1), nearest, SamplerView::Cube),
+            !samples(&color(1), SamplerView::Cube),
             "a 2D image as a cube"
         );
-        assert!(
-            !samples(&device, &color(1), nearest, SamplerView::Other),
-            "an array"
-        );
+        assert!(!samples(&color(1), SamplerView::Other), "an array");
         // A stencil texture reads as unsigned integers: through a
         // usampler2D, and nothing else through one (#161).
         let stencil = Texture::of_spec(
@@ -4043,19 +4080,9 @@ mod tests {
             },
         );
         let integers = SamplerView::Stencil2D;
-        assert!(samples(&device, &stencil, nearest, integers));
-        assert!(
-            !samples(&device, &stencil, nearest, flat),
-            "integers read as floats"
-        );
-        assert!(
-            !samples(&device, &color(1), nearest, integers),
-            "floats read as integers"
-        );
-        assert!(
-            !samples(&device, &stencil, linear, integers),
-            "integers are not filtered"
-        );
+        assert!(samples(&stencil, integers));
+        assert!(!samples(&stencil, flat), "integers read as floats");
+        assert!(!samples(&color(1), integers), "floats read as integers");
         // A depth and stencil texture is sampled through its depth: floats.
         let depth_read = Texture::of_spec(
             6,
@@ -4065,9 +4092,9 @@ mod tests {
                 ..texture_spec(RGBA)
             },
         );
-        assert!(samples(&device, &depth_read, nearest, flat));
+        assert!(samples(&depth_read, flat));
         assert!(
-            !samples(&device, &depth_read, nearest, integers),
+            !samples(&depth_read, integers),
             "its stencil is no view here"
         );
         // An array through a sampler2DArray, and only so (#121).
@@ -4080,44 +4107,68 @@ mod tests {
             },
         );
         let layers = SamplerView::Texture2DArray;
-        assert!(samples(&device, &array, linear, layers));
-        assert!(!samples(&device, &array, nearest, flat), "an array as 2D");
-        assert!(
-            !samples(&device, &color(1), nearest, layers),
-            "a 2D texture as an array"
-        );
-        assert!(
-            !samples(&device, &cube, nearest, layers),
-            "a cube as an array"
-        );
-        let unfiltered = Texture::of_spec(
-            3,
-            TextureSpec {
-                format: 10,
-                ..texture_spec(RGBA)
-            },
-        );
-        assert!(!samples(&device, &unfiltered, linear, flat));
+        assert!(samples(&array, layers));
+        assert!(!samples(&array, flat), "an array as 2D");
+        assert!(!samples(&color(1), layers), "a 2D texture as an array");
+        assert!(!samples(&cube, layers), "a cube as an array");
         assert_eq!(sampler(2, 0, 0, 0, 0, 1), None);
         assert_eq!(sampler(0, 0, 2, 0, 0, 1), None);
         assert_eq!(sampler(0, 0, 0, 3, 0, 1), None);
         assert_eq!(sampler(0, 0, 0, 0, -1, 1), None);
         assert_eq!(sampler(0, 0, 0, 0, 0, 0), None, "no anisotropy below one");
-        // Anisotropy is carried, with every filter linear, and held to
-        // what the device has (#121).
+        // Anisotropy is carried, with every filter linear (#121).
         assert_eq!(sampler(1, 1, 1, 0, 0, 16).unwrap().max_anisotropy, 16);
         assert_eq!(sampler(1, 1, 1, 0, 0, 1).unwrap().max_anisotropy, 1);
         assert_eq!(sampler(0, 1, 1, 0, 0, 2), None, "a nearest filter");
         assert_eq!(sampler(1, 1, 0, 0, 0, 2), None, "a nearest mip filter");
         assert_eq!(sampler(1, 1, 1, 0, 0, -1), None);
-        let mut limited = device.clone();
-        assert_eq!(held_anisotropy(&limited, 16), 1, "a device with none");
-        limited.max_sampler_anisotropy = 0;
-        assert_eq!(held_anisotropy(&limited, 16), 1);
-        limited.max_sampler_anisotropy = 8;
-        assert_eq!(held_anisotropy(&limited, 16), 8);
-        assert_eq!(held_anisotropy(&limited, 4), 4);
-        assert_eq!(held_anisotropy(&limited, 1), 1);
+    }
+
+    /// A sampler is held to what the device has: its anisotropy (#121), and
+    /// the nearest texel of a format it does not filter (#229).
+    #[test]
+    fn a_sampler_is_held_to_what_the_device_filters() {
+        const R32_FLOAT: u32 = 10;
+        const S8_UINT: u32 = super::super::context::S8_UINT as u32;
+        let mut device = device();
+        let nearest = sampler(0, 0, 0, 0, 0, 1).unwrap();
+        let linear = sampler(1, 1, 1, 1, 2, 16).unwrap();
+        for (has, held_to) in [(0, 1), (1, 1), (8, 8), (64, 16)] {
+            device.max_sampler_anisotropy = has;
+            let want = Sampler {
+                max_anisotropy: held_to,
+                ..linear
+            };
+            assert_eq!(held(&device, RGBA, linear), want);
+            assert_eq!(held(&device, RGBA, nearest), nearest);
+            // Every filter, and not how it addresses the texture.
+            let want = Sampler {
+                width_address_mode: 1,
+                height_address_mode: 2,
+                ..nearest
+            };
+            for format in [R32_FLOAT, S8_UINT, D32S8, u32::MAX] {
+                assert_eq!(held(&device, format, linear), want);
+            }
+            let one = sampler(0, 1, 0, 1, 2, 1).unwrap();
+            assert_eq!(held(&device, RGBA, one), one);
+            assert_eq!(held(&device, R32_FLOAT, one), want);
+        }
+
+        // As a bind makes it, by the texture's own format.
+        let bind = |format, view| {
+            let spec = TextureSpec {
+                format,
+                ..texture_spec(RGBA)
+            };
+            let texture = Texture::of_spec(8, spec);
+            bound(&device, view, texture, linear).map(|b| b.sampler.min_filter)
+        };
+        let flat = SamplerView::Texture2D;
+        assert_eq!(bind(RGBA, flat), Some(LINEAR));
+        assert_eq!(bind(R32_FLOAT, flat), Some(NEAREST));
+        assert_eq!(bind(S8_UINT, SamplerView::Stencil2D), Some(NEAREST));
+        assert!(bind(S8_UINT, flat).is_none(), "integers read as floats");
     }
 
     /// On a device that does not bound an indexed draw's vertex reads, the
