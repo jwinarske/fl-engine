@@ -253,7 +253,78 @@ struct System {
     fallback: Mutex<FallbackCache>,
 }
 
+/// The default families on Windows, in order (platform_windows.cc).
+#[cfg(windows)]
+pub const DEFAULT_FAMILIES: &[&str] = &["Segoe UI", "Arial"];
+
+/// The families Windows itself falls back to for `c`, after the default
+/// ones, when none of the text's fonts has it. The engine asks DirectWrite,
+/// which answers by script and by the text's locale from a table of the
+/// system's; these are that table's families for the scripts named here,
+/// with no locale to go by. So a Han character is set in the Simplified
+/// Chinese font, whatever language it was written in.
+///
+/// Without them the first family that has `c`, in the order the files are
+/// listed, would answer: for Han and kana that is Malgun Gothic, the Korean
+/// font. A family is read whole to be asked, and the Chinese, Japanese and
+/// Korean ones are tens of megabytes each: so each script names its own, and
+/// a script with none here is left to that order as before, symbols and the
+/// emoji below U+1F000 among them.
+#[cfg(windows)]
+fn script_families(c: char) -> &'static [&'static str] {
+    match u32::from(c) {
+        // Kana, which the Chinese fonts have too, drawn to match their Han.
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => {
+            &["Yu Gothic UI", "Meiryo UI", "Microsoft YaHei UI"]
+        }
+        // Hangul.
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => &["Malgun Gothic"],
+        // Han, and the punctuation and full-width forms set with it.
+        0x2E80..=0x303F
+        | 0x3100..=0x312F
+        | 0x3190..=0x31EF
+        | 0x3200..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF65
+        | 0xFFA0..=0xFFEF
+        | 0x20000..=0x3FFFF => &[
+            "Microsoft YaHei UI",
+            "Microsoft JhengHei UI",
+            "Yu Gothic UI",
+            "Malgun Gothic",
+        ],
+        // Devanagari to Sinhala.
+        0x0900..=0x0DFF => &["Nirmala UI"],
+        // Thai, Lao and Khmer.
+        0x0E00..=0x0EFF | 0x1780..=0x17FF | 0x19E0..=0x19FF => &["Leelawadee UI"],
+        // Ethiopic.
+        0x1200..=0x139F | 0x2D80..=0x2DDF => &["Ebrima"],
+        // Cherokee and the Canadian syllabics.
+        0x13A0..=0x167F | 0x18B0..=0x18FF => &["Gadugi"],
+        // The planes that are emoji, in color.
+        0x1F000..=0x1FAFF => &["Segoe UI Emoji"],
+        _ => &[],
+    }
+}
+
+/// The families asked for `c` before every other, in order.
+#[cfg(windows)]
+fn fallback_order(c: char) -> Vec<&'static str> {
+    let mut order = DEFAULT_FAMILIES.to_vec();
+    order.extend(script_families(c));
+    order
+}
+
+/// The families asked for `c` before every other, in order: the default
+/// ones, as fontconfig's configuration would put them.
+#[cfg(not(windows))]
+fn fallback_order(_c: char) -> Vec<&'static str> {
+    DEFAULT_FAMILIES.to_vec()
+}
+
 /// The default families on Linux, in order (platform_linux.cc).
+#[cfg(not(windows))]
 pub const DEFAULT_FAMILIES: &[&str] = &[
     "Ubuntu",
     "Adwaita Sans",
@@ -497,9 +568,15 @@ impl FontCollection {
         {
             return f.clone();
         }
-        // The default families first, as fontconfig's configuration would
-        // put them, then every family in database order.
-        let mut names: Vec<String> = DEFAULT_FAMILIES.iter().map(|s| lower(s)).collect();
+        // The families the system would ask first, then every family in
+        // database order.
+        let mut names: Vec<String> = Vec::new();
+        for n in fallback_order(c) {
+            let n = lower(n);
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
         for info in sys.db.faces() {
             if let Some((n, _)) = info.families.first() {
                 let n = lower(n);
@@ -535,6 +612,57 @@ mod tests {
                 italic: *italic,
             })
             .collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_asks_each_script_s_own_font_first() {
+        let after_defaults = |c: char| fallback_order(c)[DEFAULT_FAMILIES.len()..].to_vec();
+        let first = |c: char| after_defaults(c).first().copied();
+        // Han: the Chinese font, not the Korean one the files' order gives.
+        assert_eq!(first('\u{4E2D}'), Some("Microsoft YaHei UI"));
+        assert_eq!(first('\u{3001}'), Some("Microsoft YaHei UI"));
+        assert_eq!(first('\u{20000}'), Some("Microsoft YaHei UI"));
+        // Kana and Hangul, which the Chinese fonts have too.
+        assert_eq!(first('\u{3042}'), Some("Yu Gothic UI"));
+        assert_eq!(first('\u{30A2}'), Some("Yu Gothic UI"));
+        assert_eq!(first('\u{D55C}'), Some("Malgun Gothic"));
+        assert_eq!(first('\u{0E01}'), Some("Leelawadee UI"));
+        assert_eq!(first('\u{0915}'), Some("Nirmala UI"));
+        assert_eq!(first('\u{1F600}'), Some("Segoe UI Emoji"));
+        // No script is asked of another's fonts: each is read whole to be
+        // asked, and the Chinese, Japanese and Korean ones are large.
+        let cjk = [
+            "Microsoft YaHei UI",
+            "Microsoft JhengHei UI",
+            "Yu Gothic UI",
+            "Malgun Gothic",
+        ];
+        for c in [
+            '\u{0E01}',
+            '\u{0915}',
+            '\u{1200}',
+            '\u{13A0}',
+            '\u{1F600}',
+            '\u{0416}',
+        ] {
+            assert!(after_defaults(c).iter().all(|f| !cjk.contains(f)), "{c:?}");
+        }
+        // Symbols, and the emoji among them, are left to the files' order,
+        // which reaches the emoji font before the symbol one.
+        for c in [
+            'a', '\u{2192}', '\u{25B6}', '\u{2705}', '\u{2764}', '\u{E700}',
+        ] {
+            assert!(after_defaults(c).is_empty(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_families_are_asked_first_for_any_character() {
+        for c in ['a', '\u{4E2D}', '\u{1F600}'] {
+            let order = fallback_order(c);
+            assert_eq!(&order[..DEFAULT_FAMILIES.len()], DEFAULT_FAMILIES, "{c:?}");
+        }
     }
 
     #[test]
