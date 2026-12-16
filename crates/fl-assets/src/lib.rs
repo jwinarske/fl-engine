@@ -448,12 +448,18 @@ mod tests {
         ] {
             assert!(matches!(b.load(key), Err(AssetError::BadKey(_))), "{key:?}");
         }
-        // A symlink inside that points outside.
-        let outside = d.with_extension("outside");
-        std::fs::write(&outside, b"secret").unwrap();
-        std::os::unix::fs::symlink(&outside, d.join("link")).unwrap();
-        assert!(matches!(b.load("link"), Err(AssetError::BadKey(_))));
-        let _ = std::fs::remove_file(outside);
+        // A symlink inside that points outside. On Unix: Windows makes one
+        // only for a user with the privilege to, which a test cannot count on.
+        #[cfg(unix)]
+        {
+            let outside = d.with_extension("outside");
+            std::fs::write(&outside, b"secret").unwrap();
+            std::os::unix::fs::symlink(&outside, d.join("link")).unwrap();
+            assert!(matches!(b.load("link"), Err(AssetError::BadKey(_))));
+            let _ = std::fs::remove_file(outside);
+        }
+        #[cfg(not(unix))]
+        let _ = d;
     }
 
     #[test]
@@ -472,6 +478,7 @@ mod tests {
         ));
         assert_eq!(b.load("big").unwrap().len(), 100);
         // A device is not read, however small its claimed size.
+        #[cfg(unix)]
         assert!(matches!(
             read_file(Path::new("/dev/zero"), 1 << 20),
             Err(AssetError::NotRegular(_))
