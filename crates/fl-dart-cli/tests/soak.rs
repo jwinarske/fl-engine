@@ -141,18 +141,54 @@ fn growth_apart_from_dart(r: &Report) -> (u64, u64) {
     )
 }
 
-/// How far scenes' RSS, its memfd pages apart, may grow over the last
-/// eight tenths, in kB: its anonymous pages swing 1.4 MB between tenths,
-/// and 60 cycles at 35 kB a cycle still cross it.
+/// How far scenes' RSS, its memfd pages apart, may grow in 120 cycles, in
+/// kB, by [`scenes_growth`]: about 26 kB a cycle. On a desktop ten runs grew
+/// 946 at most, and five with 35 kB leaked each cycle 1,730 at least.
 #[cfg(feature = "aot")]
-const SCENES_RSS_GROWTH_LIMIT_KB: u64 = 2048;
+const SCENES_RSS_GROWTH_LIMIT_KB: u64 = 1536;
 
-/// How far lavapipe's memfd pages may end above the second tenth's for an
-/// app whose passes take and give back whole blocks of device memory, in
-/// kB: scenes' wander 145 to 162 MB over 60 cycles with no trend, by
-/// blocks of 15 MB and less, and are flat over 200.
+/// How far lavapipe's memfd pages may rise in a run whose passes take and
+/// give back whole blocks of device memory, in kB, by [`scenes_growth`]:
+/// scenes' rise in steps to 160 to 166 MB, then level off, 9.7 MB at most
+/// between the two halves.
 #[cfg(feature = "aot")]
 const MEMFD_STEP_LIMIT_KB: u64 = 16 << 10;
+
+/// How far RSS apart from its memfd pages, and the memfd pages, grew from
+/// the second to fifth tenths of a run to its last four, in kB: half the
+/// run's cycles.
+///
+/// Each tenth is one reading of smaps. The RSS at the end, less memfd pages
+/// read at the last tenth, failed runs with nothing leaked: it moves by up
+/// to 3.8 MB between the two, with no cycle run (#234).
+///
+/// One tenth alone may be off: RSS by 3.9 MB in CI, so the medians are
+/// compared, and memfd pages by 100 MB, always low, so the most are.
+#[cfg(feature = "aot")]
+fn scenes_growth(r: &Report) -> (u64, u64) {
+    let kind = |k: &str| {
+        let tenths = r.list(&format!("rss_{k}_tenths_kb"));
+        assert_eq!(tenths.len(), 10, "{k}: {r:?}");
+        tenths
+    };
+    let mut rest = [0; 10];
+    for k in ["heap", "anon", "dart", "file"] {
+        for (sum, kb) in rest.iter_mut().zip(kind(k)) {
+            *sum += kb;
+        }
+    }
+    let median = |tenths: &[u64]| {
+        let mut four = tenths.to_vec();
+        four.sort_unstable();
+        (four[1] + four[2]) / 2
+    };
+    let most = |tenths: &[u64]| tenths.iter().copied().max().unwrap_or(0);
+    let memfd = kind("memfd");
+    (
+        median(&rest[6..]).saturating_sub(median(&rest[1..5])),
+        most(&memfd[6..]).saturating_sub(most(&memfd[1..5])),
+    )
+}
 
 /// How far a run's device memory may rise from the first half of its tenths
 /// to the second, in kB: see [`assert_device_memory_flat`]. A Flutter GPU
@@ -448,6 +484,7 @@ fn soak(name: &'static str, cycles: u32, per_cycle: Frames, opts: &[&str], draw:
 /// and is flat after it: in CI 3.3 MB at the second tenth, then within
 /// 200 kB to the end, with descriptors, threads and GPU images unchanged.
 /// Measured from the first, that step failed CI now and then, last on #84.
+/// scenes' is measured in its own way: see [`scenes_growth`].
 #[cfg(feature = "aot")]
 #[test]
 #[ignore = "soak lane: needs FLUTTER_ROOT"]
@@ -493,7 +530,7 @@ fn app_cycles_stay_flat() {
             &with_fonts(&["400x300", "--frames", "100", "--hz", "1000"]),
             true,
         ),
-        soak("scenes", 60, Frames::AtLeastOne, &["1200x900@1"], true),
+        soak("scenes", 120, Frames::AtLeastOne, &["1200x900@1"], true),
     ];
     for Soak {
         name,
@@ -512,37 +549,32 @@ fn app_cycles_stay_flat() {
             Frames::Exactly(f) => assert_eq!(r["frames"], u64::from(n) * f, "{name}: {r:?}"),
             Frames::AtLeastOne => assert!(r["frames"] >= u64::from(n), "{name}: {r:?}"),
         }
-        // From the second sample, a fifth of the way in: see the note on
-        // this test. A leak grows with the cycles, and over the last eight
-        // tenths 512 kB is still about 2 kB a cycle at 300.
-        let tenths = r.list("rss_tenths_kb");
-        let from = tenths.get(1).copied().unwrap_or(r["rss_tenth_kb"]);
-        let mut growth = r["rss_end_kb"].saturating_sub(from);
-        // lavapipe's device memory is memfd pages, and flutter_scene's
-        // passes take and give back whole blocks of it: held apart, to a
-        // step of its own. emblema's count of what is allocated from the
-        // blocks is held flat below. The rest swings with lavapipe's
-        // threads, 1.4 MB from one tenth to the next and flat over 200
-        // cycles, and is held to a limit of its own.
-        let mut limit = RSS_GROWTH_LIMIT_KB;
         if name == "scenes" {
-            limit = SCENES_RSS_GROWTH_LIMIT_KB;
-            let memfd = r.list("rss_memfd_tenths_kb");
-            let (second, last) = (
-                memfd.get(1).copied().unwrap_or(0),
-                memfd.last().copied().unwrap_or(0),
-            );
-            growth = growth.saturating_sub(last.saturating_sub(second));
+            // lavapipe's device memory is memfd pages, and flutter_scene's
+            // passes take and give back whole blocks of it: held apart, to
+            // a step of its own. emblema's count of what is allocated from
+            // the blocks is held flat below.
+            let (rest, memfd) = scenes_growth(&r);
             assert!(
-                last.saturating_sub(second) <= MEMFD_STEP_LIMIT_KB,
-                "{name}: the device's memfd pages grew {} kB: {r:?}",
-                last.saturating_sub(second)
+                memfd <= MEMFD_STEP_LIMIT_KB,
+                "{name}: the device's memfd pages grew {memfd} kB over half of {n} cycles: {r:?}"
+            );
+            assert!(
+                rest <= SCENES_RSS_GROWTH_LIMIT_KB,
+                "{name}: RSS apart from memfd grew {rest} kB over half of {n} cycles: {r:?}"
+            );
+        } else {
+            // From the second sample, a fifth of the way in: see the note
+            // on this test. A leak grows with the cycles, and over the last
+            // eight tenths 512 kB is still about 2 kB a cycle at 300.
+            let tenths = r.list("rss_tenths_kb");
+            let from = tenths.get(1).copied().unwrap_or(r["rss_tenth_kb"]);
+            let growth = r["rss_end_kb"].saturating_sub(from);
+            assert!(
+                growth <= RSS_GROWTH_LIMIT_KB,
+                "{name}: RSS grew {growth} kB over the last eight tenths of {n} cycles: {r:?}"
             );
         }
-        assert!(
-            growth <= limit,
-            "{name}: RSS grew {growth} kB over the last eight tenths of {n} cycles: {r:?}"
-        );
         assert_eq!(
             r["fds_end"], r["fds_warm"],
             "{name}: descriptors leaked: {r:?}"
