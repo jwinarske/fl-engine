@@ -1522,6 +1522,77 @@ fn prepare_builds_a_bundle_s_fragment_programs() {
     );
 }
 
+/// The Flutter GPU pipelines a run draws with are written to the file
+/// `--record-gpu-pipelines` names, added to what it has, and `prepare`
+/// builds every one of them from that file and the app's bundle. A file
+/// that is something else stops the run before the app does anything, and
+/// is left as it was.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn prepare_builds_the_gpu_pipelines_a_run_recorded() {
+    let app = build_app("scenes");
+    let cache = common::out_dir().join("prepare-gpu-cache");
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(&cache).unwrap();
+    let file = cache.join("pipelines.txt");
+    let run = || {
+        common::fl_dart_cmd()
+            .env("XDG_CACHE_HOME", &cache)
+            .arg("run-app")
+            .arg(&app)
+            .arg("--record-gpu-pipelines")
+            .arg(&file)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&file, "something else\n").unwrap();
+    let o = run();
+    assert!(!o.status.success(), "{o:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"something else\n");
+    std::fs::remove_file(&file).unwrap();
+
+    let o = run();
+    common::assert_natives_resolved(&o);
+    assert!(o.status.success(), "{o:?}");
+    let first = std::fs::read_to_string(&file).unwrap();
+    let count = first.lines().count() - 1;
+    assert!(count > 10, "{first}");
+    // Again, with nothing new to add: each is there once.
+    let o = run();
+    assert!(o.status.success(), "{o:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), first);
+
+    let o = common::fl_dart_cmd()
+        .env("XDG_CACHE_HOME", &cache)
+        .arg("prepare")
+        .arg("--assets")
+        .arg(app.with_extension("assets"))
+        .arg("--gpu-pipelines")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let all = format!(", {count} of {count} Flutter GPU pipeline(s)");
+    assert!(out.contains(&all), "{o:?}");
+
+    // Another app's bundle has none of the shaders: each is said, and
+    // nothing built is a failure.
+    let o = common::fl_dart_cmd()
+        .env("XDG_CACHE_HOME", &cache)
+        .arg("prepare")
+        .arg("--assets")
+        .arg(build_app("fragment_shader").with_extension("assets"))
+        .arg("--gpu-pipelines")
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    let unfound = err.matches("its shaders are not in the bundle").count();
+    assert_eq!(unfound, count, "{err}");
+}
+
 /// The natives no other app reaches, one cell each, against their golden.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]

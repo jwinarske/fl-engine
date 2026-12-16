@@ -41,6 +41,7 @@ pub mod memory;
 pub mod scanout;
 
 pub use glyphs::Glyphs;
+pub use gpu::note_pipelines as note_gpu_pipelines;
 pub use images::GpuImages;
 use images::{GlyphPass, Slots, Use};
 
@@ -831,6 +832,28 @@ impl Offscreen {
         Ok(drawn)
     }
 
+    /// Has the driver build the Flutter GPU pipelines of `recipes`, of the
+    /// shaders in `shaders`, for `fl-dart prepare`: how many were built.
+    /// What stopped each of the others is given to `said`. Only a driver
+    /// that keeps what it compiles itself is helped by it: emblema does not
+    /// build these through the cache of [`Offscreen::keep_pipelines`].
+    pub fn prepare_gpu(
+        &mut self,
+        recipes: &[fl_ui::gpu::recipe::Recipe],
+        shaders: &fl_ui::gpu::recipe::Shaders,
+        said: &mut dyn FnMut(String),
+    ) -> usize {
+        let Device { ctx, gpu, .. } = &mut self.device;
+        match ctx {
+            Context::Vulkan(vulkan) => gpu.prepare(vulkan, recipes, shaders, said),
+            #[allow(unreachable_patterns)]
+            _ => {
+                said("Flutter GPU needs a Vulkan device".to_owned());
+                0
+            }
+        }
+    }
+
     /// Takes the pipelines a run before kept in `path`
     /// ([`compiled::default_path`]) and keeps there what this one builds,
     /// written by [`Offscreen::prepare`]: for a driver that keeps nothing it
@@ -1450,6 +1473,9 @@ pub struct Rastered {
     pub gpu_textures: usize,
     /// And its pipelines.
     pub gpu_pipelines: usize,
+    /// Every Flutter GPU pipeline drawn with, each a
+    /// [`fl_ui::gpu::recipe::Recipe::line`], after [`note_gpu_pipelines`].
+    pub gpu_recipes: Vec<String>,
     /// The glyph atlas at the end: its side, glyphs, the placements kept
     /// for them, and its writes to the device.
     pub atlas_side: u32,
@@ -2289,6 +2315,7 @@ fn raster_main<T: Target>(
     r.gpu_buffers = d.gpu.buffers();
     r.gpu_textures = d.gpu.textures();
     r.gpu_pipelines = d.gpu.pipelines();
+    r.gpu_recipes = d.gpu.take_recipes();
     r.atlas_side = d.glyphs.atlas().size();
     r.atlas_glyphs = d.glyphs.atlas().len();
     r.atlas_placements = d.glyphs.placements();
@@ -5407,6 +5434,103 @@ mod tests {
         }
         // The zeros are none of the application's.
         assert_eq!(gpu.textures(), 1);
+    }
+
+    /// A Flutter GPU pipeline is prepared from its recipe alone, with a
+    /// depth attachment, at four samples, blended, and of a cube, and
+    /// nothing is left on the device. One whose shaders are not given, or
+    /// that the device has not got what it takes for, is said, and those
+    /// after it are built.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn flutter_gpu_pipelines_are_prepared_from_their_recipes() {
+        use fl_ui::gpu::recipe::{add_bundle, Recipe, Shaders, Target, DEFAULT_DEPTH_STENCIL};
+        use fl_ui::gpu::{Blend, DrawState, PipelineSpec};
+
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fl-ui/tests/gpu_shaders/fixture.shaderbundle"
+        ));
+        let bundle = fl_ui::gpu::bundle::parse(bytes).unwrap();
+        let stage = |name: &str| {
+            let (_, stage) = bundle.iter().find(|(n, _)| n == name).unwrap();
+            Arc::new(stage.clone())
+        };
+        let recipe = |fragment: &str, state: &DrawState, target: &Target| {
+            let spec = PipelineSpec::of(stage("TexturedVertex"), stage(fragment)).unwrap();
+            Recipe::of(&spec, state, target.clone())
+        };
+        let plain = Target {
+            // r8g8b8a8UNormInt
+            colors: vec![4],
+            depth_stencil: None,
+            samples: 1,
+        };
+        let deep = Target {
+            depth_stencil: Some(DEFAULT_DEPTH_STENCIL),
+            samples: 4,
+            ..plain.clone()
+        };
+        let state = DrawState {
+            blend: vec![Blend {
+                enabled: true,
+                ..Blend::default()
+            }],
+            cull_mode: 2,
+            depth_write: true,
+            ..DrawState::default()
+        };
+        // An instanced buffer, of the second half of the first's bytes.
+        let mut instanced = recipe("TexturedFragment", &state, &plain);
+        instanced.strides.push(64);
+        instanced.instanced.push(true);
+        let moved = instanced.attributes.last_mut().unwrap();
+        (moved.buffer, moved.offset) = (1, 0);
+        let good = [
+            recipe("TexturedFragment", &DrawState::default(), &plain),
+            recipe("CubeFragment", &state, &plain),
+            recipe("TexturedFragment", &state, &deep),
+            instanced,
+        ];
+        let mut shaders = Shaders::new();
+        add_bundle(&mut shaders, &good[..1], bytes).unwrap();
+        assert_eq!(shaders.len(), 2, "the shaders named, and no others");
+        add_bundle(&mut shaders, &good, bytes).unwrap();
+        assert_eq!(shaders.len(), 3);
+
+        // A stencil alone, as a device that has the format records it.
+        let mut stencil = good[0].clone();
+        stencil.target.depth_stencil = Some(11);
+
+        let mut target = Offscreen::new(1, 1).unwrap();
+        let mut said = Vec::new();
+        let mut prepare = |recipes: &[Recipe], shaders: &Shaders| {
+            let built = target.prepare_gpu(recipes, shaders, &mut |why| said.push(why));
+            let gpu = &target.device.gpu;
+            assert_eq!((gpu.textures(), gpu.buffers(), gpu.pipelines()), (0, 0, 0));
+            (built, std::mem::take(&mut said))
+        };
+        assert_eq!(prepare(&good, &shaders), (4, Vec::new()));
+        assert_eq!(prepare(&[stencil], &shaders), (1, Vec::new()));
+
+        let (built, why) = prepare(&good[..1], &Shaders::new());
+        assert_eq!((built, why.len()), (0, 1));
+        assert!(
+            why[0].ends_with("its shaders are not in the bundle"),
+            "{why:?}"
+        );
+        // No pixel format 9999, no comparison 99, and a second attachment
+        // the shader does not write.
+        let mut no_format = good[0].clone();
+        no_format.target.colors[0] = 9999;
+        let mut no_compare = good[0].clone();
+        no_compare.state.depth_compare = 99;
+        let mut unwritten = good[0].clone();
+        unwritten.target.colors.push(4);
+        let bad = [no_format, no_compare, unwritten, good[0].clone()];
+        let (built, why) = prepare(&bad, &shaders);
+        assert_eq!((built, why.len()), (1, 3), "{why:?}");
+        assert!(why[2].ends_with("color attachment 1"), "{why:?}");
     }
 
     /// The color attachments of one Flutter GPU pass each blend their own

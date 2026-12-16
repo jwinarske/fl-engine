@@ -96,6 +96,15 @@ pub struct GpuDevice {
     pub max_uniform_range: u32,
 }
 
+/// The depth and stencil format a device that draws into what `target`
+/// says gives an application that names none, or 0.
+pub fn default_depth_stencil(target: impl Fn(usize) -> bool) -> usize {
+    [D24_UNORM_S8_UINT, D32_FLOAT_S8_UINT]
+        .into_iter()
+        .find(|&f| target(f))
+        .unwrap_or(0)
+}
+
 impl GpuDevice {
     /// The format an offscreen color target is given unless one is named:
     /// eight-bit RGBA, as Impeller's Vulkan backend answers, or `unknown`
@@ -111,10 +120,7 @@ impl GpuDevice {
     /// Impeller's order: 24-bit depth with stencil where the device draws
     /// into it, 32-bit float depth with stencil otherwise.
     fn default_depth_stencil_format(&self) -> usize {
-        [D24_UNORM_S8_UINT, D32_FLOAT_S8_UINT]
-            .into_iter()
-            .find(|&f| self.formats[f].render_target)
-            .unwrap_or(0)
+        default_depth_stencil(|f| self.formats[f].render_target)
     }
 
     /// Stencil alone where the device draws into it, and the depth and
@@ -511,10 +517,10 @@ mod tests {
         assert_eq!(all.default_depth_stencil_format(), 12);
         assert_eq!(all.default_stencil_format(), 11);
 
-        // A Raspberry Pi's V3D: no stencil alone, and no 24-bit depth with it.
-        let v3d = device(&[4, 13], &[4]);
-        assert_eq!(v3d.default_depth_stencil_format(), 13);
-        assert_eq!(v3d.default_stencil_format(), 13);
+        // No stencil alone, and no 24-bit depth with it, as on AMD's.
+        let no_d24 = device(&[4, 13], &[4]);
+        assert_eq!(no_d24.default_depth_stencil_format(), 13);
+        assert_eq!(no_d24.default_stencil_format(), 13);
 
         let none = device(&[], &[]);
         assert_eq!(none.default_color_format(), 0);

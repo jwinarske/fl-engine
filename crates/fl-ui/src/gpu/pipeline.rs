@@ -314,6 +314,48 @@ fn default_layout(vertex: &Stage) -> Result<(Vec<u32>, Vec<Attribute>), String> 
     Ok((vec![stride], attributes))
 }
 
+/// Whether `vertex` can be read through this layout, of a file's numbers
+/// and not an application's calls: what [`custom_layout`] holds one to.
+pub(super) fn check_layout(
+    vertex: &Stage,
+    strides: &[u32],
+    attributes: &[Attribute],
+) -> Result<(), String> {
+    if strides.len() > VERTEX_BUFFER_SLOTS || attributes.len() > MAX_ATTRIBUTES {
+        return Err("more vertex buffers or attributes than a pipeline takes".to_owned());
+    }
+    if strides.iter().any(|s| !(1..=MAX_STRIDE).contains(s)) {
+        return Err(format!("a vertex stride not of 1 to {MAX_STRIDE} bytes"));
+    }
+    let end = |a: &Attribute| a.offset.checked_add(4 * a.components);
+    for (index, a) in attributes.iter().enumerate() {
+        let stride = strides.get(a.buffer as usize);
+        let fits = (1..=4).contains(&a.components)
+            && end(a).is_some_and(|end| stride.is_some_and(|stride| end <= *stride));
+        if !fits {
+            return Err(format!("attribute {} is outside its buffer", a.location));
+        }
+        let overlaps = attributes[..index]
+            .iter()
+            .any(|b| b.buffer == a.buffer && Some(a.offset) < end(b) && Some(b.offset) < end(a));
+        if overlaps {
+            return Err(format!("attribute {} overlaps another", a.location));
+        }
+        let input = vertex.inputs.iter().find(|i| i.location == a.location);
+        if input.and_then(scalar_of) != Some(a.scalar) {
+            return Err(format!(
+                "attribute {} is not an input of the vertex shader",
+                a.location
+            ));
+        }
+    }
+    distinct_locations(attributes)?;
+    if attributes.len() != vertex.inputs.len() {
+        return Err("a vertex shader input with no attribute".to_owned());
+    }
+    Ok(())
+}
+
 fn distinct_locations(attributes: &[Attribute]) -> Result<(), String> {
     for (index, attribute) in attributes.iter().enumerate() {
         if attributes[..index]
