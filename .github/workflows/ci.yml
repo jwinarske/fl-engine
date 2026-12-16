@@ -50,7 +50,7 @@ jobs:
       # writes; its tests pass over the check where there is none.
       - name: libseat, libinput, libudev and spirv-val
         run: |
-          sudo apt-get update -qq
+          ci/apt-update.sh
           sudo apt-get install -y -qq libseat-dev libinput-dev libudev-dev spirv-tools
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p fl-dart-cli --no-default-features --features jit --all-targets -- -D warnings
@@ -242,7 +242,7 @@ jobs:
           "$FLUTTER_ROOT/bin/flutter" precache --linux --no-android --no-ios --no-web --no-macos --no-windows --no-fuchsia
       - name: lavapipe
         run: |
-          sudo apt-get update -qq
+          ci/apt-update.sh
           sudo apt-get install -y -qq mesa-vulkan-drivers
       - name: Fetch the prebuilt VM
         env:
@@ -304,7 +304,7 @@ jobs:
       # libseat is what the KMS platform holds its devices through.
       - name: lavapipe, libxkbcommon and libseat
         run: |
-          sudo apt-get update -qq
+          ci/apt-update.sh
           sudo apt-get install -y -qq mesa-vulkan-drivers libxkbcommon-dev xkb-data libx11-data libseat-dev libinput-dev libudev-dev
       - name: Fetch the prebuilt VM
         env:

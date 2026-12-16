@@ -48,7 +48,7 @@ jobs:
       - run: rustup target add ${{ matrix.target }}
       - name: Cross toolchain and qemu
         run: |
-          sudo apt-get update -qq
+          ci/apt-update.sh
           sudo apt-get install -y -qq qemu-user gcc-${{ matrix.sys }} libc6-dev-${{ matrix.deb }}-cross
       - name: Runner and linker for the target
         run: |
@@ -112,7 +112,7 @@ jobs:
           Architectures: ${{ matrix.deb }}
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
           EOF
-          sudo apt-get update -qq
+          ci/apt-update.sh
           deb=${{ matrix.deb }}
           packages="pkg-config libseat-dev:${{ matrix.deb }} libinput-dev:${{ matrix.deb }} libudev-dev:${{ matrix.deb }} libxkbcommon-dev:${{ matrix.deb }}"
           # Quiet when it works; when it does not, why: the resolver's own

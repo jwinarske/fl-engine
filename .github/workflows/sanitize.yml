@@ -62,7 +62,7 @@ jobs:
         run: rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
       - name: llvm-symbolizer
         run: |
-          sudo apt-get update -qq
+          ci/apt-update.sh
           sudo apt-get install -y -qq llvm
           command -v llvm-symbolizer
       # What a script's keys are resolved against and composed by (brief M4
