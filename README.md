@@ -30,6 +30,15 @@ A Flutter engine in Rust, for embedded Linux. It runs the `libapp.so` the Flutte
 
 The first-frame rows are `apps/fragment_shader` at 1600x1200, DPR 2, with Mesa's and fl-engine's caches emptied before each run.
 
+A 3D app's Flutter GPU pipelines are prepared from a list of them, which a run of the app writes, on a board or on a workstation:
+
+```console
+$ fl-dart run-app app.so --record-gpu-pipelines pipelines.txt
+$ fl-dart prepare --assets app.assets --gpu-pipelines pipelines.txt
+```
+
+The list has the pipelines that run drew with; another run with the same file adds its own. It is for one build of the app's shaders. On a Pi 5, flutter_scene's Dice Shadows stops for about five minutes on its first run, while the driver compiles two shaders. After a `prepare` there, from a list written on a workstation, its longest stop was 1.1 s. The `prepare` itself took eight minutes, for the 35 pipelines of three examples. It helps where the driver keeps what it compiles, as Mesa's do.
+
 ## On a Pi 5
 
 `apps/filter_showcase`: four fragment shaders as `ImageFilter.shader`, animated over one scene, on a Raspberry Pi 5's HDMI display over KMS (v3dv), captured by `fl-dart run-app --kms --capture`.

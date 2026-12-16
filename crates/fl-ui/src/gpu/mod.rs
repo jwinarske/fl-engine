@@ -42,6 +42,7 @@ mod format;
 mod indices;
 mod pass;
 mod pipeline;
+pub mod recipe;
 mod shader;
 mod surface;
 mod texture;
@@ -49,7 +50,8 @@ mod texture;
 pub use command_buffer::submitted;
 pub(crate) use command_buffer::{awaited as awaited_submissions, end_generation};
 pub use context::{
-    FormatUses, GpuDevice, Masks, StencilMasks, COMPRESSION_FAMILIES, PIXEL_FORMATS,
+    default_depth_stencil, FormatUses, GpuDevice, Masks, StencilMasks, COMPRESSION_FAMILIES,
+    PIXEL_FORMATS,
 };
 pub use copy::{GpuCopy, Region};
 pub use pass::unsubmitted_draws;

@@ -2,7 +2,8 @@
 //! there: each command the UI thread sends is carried out here, in the
 //! order it was sent.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,8 @@ use emblema::vulkan::gpu::{
 };
 use emblema::vulkan::VulkanContext;
 use emblema::Context;
+use fl_ui::gpu::bundle::View;
+use fl_ui::gpu::recipe::{Recipe, ShaderId, Shaders, Target, DEFAULT_DEPTH_STENCIL};
 use fl_ui::gpu::{
     Command, FormatUses, GpuCopy, GpuDevice, Masks, PipelineSpec, Region, Scalar, StencilMasks,
     Step, TextureKind, TextureSpec, TextureStorage, COMPRESSION_FAMILIES, PIXEL_FORMATS, ZERO_CUBE,
@@ -46,6 +49,16 @@ const GIVEN_UP_AFTER: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(2);
 const SLOW_POLL: Duration = Duration::from_millis(20);
 const SLOW_AFTER: Duration = Duration::from_secs(1);
+
+/// Whether the pipelines drawn with are noted ([`note_pipelines`]).
+static NOTED: AtomicBool = AtomicBool::new(false);
+
+/// Has every device made from now on note the Flutter GPU pipelines it
+/// draws with, for `Rastered::gpu_recipes`. Off unless asked for: it keeps
+/// each pipeline's shaders, and looks at every draw again.
+pub fn note_pipelines() {
+    NOTED.store(true, Ordering::Relaxed);
+}
 
 /// How many different refusals of the device's are said, each once.
 const SAID: usize = 16;
@@ -247,6 +260,9 @@ struct Made {
     program: Program,
     vertex: Shader,
     fragment: Shader,
+    /// What it was made of and its two shaders' ids, where the pipelines
+    /// drawn with are noted.
+    noted: Option<(Arc<PipelineSpec>, [ShaderId; 2])>,
 }
 
 /// A sixteen-bit float as the thirty-two-bit one of the same value.
@@ -296,6 +312,7 @@ struct Zeros {
 
 impl Zeros {
     fn make(vulkan: &mut VulkanContext) -> Result<Self, String> {
+        const RGBA: PixelFormat = PixelFormat::R8G8B8A8Unorm;
         let mut uniforms = vulkan
             .gpu_create_buffer(StorageMode::HostVisible, u64::from(ZERO_UNIFORM_BYTES))
             .map_err(|e| format!("zeros for unbound uniforms: {e}"))?;
@@ -304,14 +321,14 @@ impl Zeros {
             vulkan.gpu_destroy_buffer(uniforms);
             return Err(format!("zeros for unbound uniforms: {e}"));
         }
-        let texture = match Self::texture(vulkan, TextureType::Texture2D, 1) {
+        let texture = match Self::texture(vulkan, TextureType::Texture2D, RGBA, 1) {
             Ok(texture) => texture,
             Err(e) => {
                 vulkan.gpu_destroy_buffer(uniforms);
                 return Err(e);
             }
         };
-        let cube = match Self::texture(vulkan, TextureType::Cube, 6) {
+        let cube = match Self::texture(vulkan, TextureType::Cube, RGBA, 6) {
             Ok(cube) => cube,
             Err(e) => {
                 vulkan.gpu_destroy_buffer(uniforms);
@@ -326,19 +343,25 @@ impl Zeros {
         })
     }
 
-    /// A 1x1 texture of zeros, each of its `slices` written.
+    /// A 1x1 texture of zeros, each of its `slices` written: of four bytes
+    /// a texel, or of a stencil's one.
     fn texture(
         vulkan: &mut VulkanContext,
         ty: TextureType,
+        format: PixelFormat,
         slices: u32,
     ) -> Result<Texture, String> {
-        let mut desc = TextureDescriptor::sampled(PixelFormat::R8G8B8A8Unorm, 1, 1);
+        let bytes: &[u8] = match format {
+            PixelFormat::S8Uint => &[0],
+            _ => &[0; 4],
+        };
+        let mut desc = TextureDescriptor::sampled(format, 1, 1);
         desc.ty = ty;
         let texture = vulkan
             .gpu_create_texture(&desc)
             .map_err(|e| format!("zeros for an unbound texture: {e}"))?;
         for slice in 0..slices {
-            if let Err(e) = vulkan.gpu_write_texture(&texture, 0, slice, &[0; 4]) {
+            if let Err(e) = vulkan.gpu_write_texture(&texture, 0, slice, bytes) {
                 vulkan.gpu_destroy_texture(texture);
                 return Err(format!("zeros for an unbound texture: {e}"));
             }
@@ -379,6 +402,9 @@ pub(crate) struct Resources {
     said: Vec<String>,
     /// How many times it has refused anything.
     refusals: u64,
+    /// The pipelines drawn with, each a [`Recipe::line`], where they are
+    /// noted.
+    recipes: BTreeSet<String>,
 }
 
 impl Resources {
@@ -717,7 +743,7 @@ impl Resources {
         &mut self,
         vulkan: &mut VulkanContext,
         id: u64,
-        spec: &PipelineSpec,
+        spec: &Arc<PipelineSpec>,
     ) -> Result<(), String> {
         let shader = |vulkan: &mut VulkanContext, stage, bytes: &[u8], what: &str| {
             let words = words(bytes).ok_or_else(|| format!("{what}: not whole words"))?;
@@ -801,6 +827,10 @@ impl Resources {
             program,
             vertex,
             fragment,
+            noted: NOTED.load(Ordering::Relaxed).then(|| {
+                let ids = [&spec.vertex, &spec.fragment].map(|s| ShaderId::of(&s.spirv));
+                (Arc::clone(spec), ids)
+            }),
         };
         if let Some(old) = self.pipelines.insert(id, made) {
             destroy_pipeline(vulkan, old);
@@ -833,6 +863,9 @@ impl Resources {
         let submission = vulkan
             .gpu_submit_deferred(encoder)
             .map_err(|e| format!("a submission: {e}"))?;
+        if NOTED.load(Ordering::Relaxed) {
+            self.note(steps, default_depth_stencil(vulkan));
+        }
         let fills = steps
             .iter()
             .filter_map(|step| match step {
@@ -1151,6 +1184,195 @@ impl Resources {
         Ok(())
     }
 
+    /// Notes what each draw of `steps`, which the device took, was drawn
+    /// with, on a device whose depth and stencil format is `default`.
+    fn note(&mut self, steps: &[Step], default: u32) {
+        for step in steps {
+            let Step::Pass(pass) = step else {
+                continue;
+            };
+            let Some(target) = self.target(pass, default) else {
+                continue;
+            };
+            let mut last = None;
+            for draw in &pass.draws {
+                // Draws that follow one another mostly share both.
+                let this = (draw.pipeline, &draw.state);
+                if last == Some(this) {
+                    continue;
+                }
+                last = Some(this);
+                let made = self.pipelines.get(&draw.pipeline);
+                if let Some((spec, ids)) = made.and_then(|made| made.noted.as_ref()) {
+                    let line = Recipe::with(*ids, spec, &draw.state, target.clone()).line();
+                    self.recipes.insert(line);
+                }
+            }
+        }
+    }
+
+    /// What kind of pass `pass` is, if its attachments are the device's.
+    fn target(&self, pass: &fl_ui::gpu::Pass, default: u32) -> Option<Target> {
+        let of = |id: u64| self.textures.get(&id).map(Texture::descriptor);
+        let index = |format: PixelFormat| {
+            (1..PIXEL_FORMATS as u32).find(|i| PixelFormat::from_index(*i) == Some(format))
+        };
+        let mut samples = 1;
+        let mut colors = Vec::with_capacity(pass.colors.len());
+        for color in &pass.colors {
+            let desc = of(color.texture)?;
+            samples = desc.sample_count;
+            colors.push(index(desc.format)?);
+        }
+        let depth_stencil = match &pass.depth_stencil {
+            Some(depth) => {
+                let desc = of(depth.texture)?;
+                samples = desc.sample_count;
+                let format = index(desc.format)?;
+                // An application that takes the device's own is given
+                // another's elsewhere.
+                Some(if format == default {
+                    DEFAULT_DEPTH_STENCIL
+                } else {
+                    format
+                })
+            }
+            None => None,
+        };
+        Some(Target {
+            colors,
+            depth_stencil,
+            samples,
+        })
+    }
+
+    /// The pipelines drawn with since the last call, where they are noted.
+    pub(crate) fn take_recipes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.recipes).into_iter().collect()
+    }
+
+    /// Has the driver build the pipeline of each of `recipes`, of the
+    /// shaders in `shaders`, for `fl-dart prepare`: each is recorded in a
+    /// draw that is dropped, so the device runs nothing. How many were
+    /// built; what stopped each of the others is given to `said`.
+    ///
+    /// These resources are otherwise unused: the ids are this function's.
+    pub(crate) fn prepare(
+        &mut self,
+        vulkan: &mut VulkanContext,
+        recipes: &[Recipe],
+        shaders: &Shaders,
+        said: &mut dyn FnMut(String),
+    ) -> usize {
+        let mut built = 0;
+        for recipe in recipes {
+            let done = match recipe.spec(shaders) {
+                Ok(Some(spec)) => self.build(vulkan, &Arc::new(spec), recipe),
+                Ok(None) => Err("its shaders are not in the bundle".to_owned()),
+                Err(why) => Err(why),
+            };
+            match done {
+                Ok(()) => built += 1,
+                Err(why) => said(format!(
+                    "a Flutter GPU pipeline of {} and {}: {why}",
+                    recipe.vertex, recipe.fragment
+                )),
+            }
+        }
+        built
+    }
+
+    fn build(
+        &mut self,
+        vulkan: &mut VulkanContext,
+        spec: &Arc<PipelineSpec>,
+        recipe: &Recipe,
+    ) -> Result<(), String> {
+        let colors = &recipe.target.colors;
+        let depth_stencil = recipe.target.depth_stencil.map(|format| match format {
+            DEFAULT_DEPTH_STENCIL => default_depth_stencil(vulkan),
+            // An application that takes the device's stencil format is given
+            // the depth and stencil one where there is no stencil alone.
+            S8_UINT if !draws_depth_stencil(vulkan, S8_UINT) => default_depth_stencil(vulkan),
+            format => format,
+        });
+        let mut made = Vec::new();
+        let done = (|| {
+            for (id, format) in (ATTACHMENTS..).zip(colors.iter().copied().chain(depth_stencil)) {
+                let samples = recipe.target.samples;
+                self.create_texture(
+                    vulkan,
+                    id,
+                    &TextureSpec {
+                        storage: TextureStorage::DevicePrivate,
+                        format,
+                        width: PREPARED_SIDE,
+                        height: PREPARED_SIDE,
+                        samples,
+                        kind: if samples == 1 {
+                            TextureKind::Texture2D
+                        } else {
+                            TextureKind::Texture2DMultisample
+                        },
+                        render_target: true,
+                        shader_read: false,
+                        mip_levels: 1,
+                        zeroed: false,
+                    },
+                )?;
+                made.push(id);
+            }
+            for (view, id, ty, format) in [
+                (
+                    View::Texture2DArray,
+                    ARRAY,
+                    TextureType::Texture2DArray,
+                    PixelFormat::R8G8B8A8Unorm,
+                ),
+                (
+                    View::Stencil2D,
+                    STENCIL,
+                    TextureType::Texture2D,
+                    PixelFormat::S8Uint,
+                ),
+            ] {
+                if spec.bindings.iter().any(|b| b.view == view) {
+                    let texture = Zeros::texture(vulkan, ty, format, 1)?;
+                    self.textures.insert(id, texture);
+                    made.push(id);
+                }
+            }
+            self.create_buffer(
+                vulkan,
+                ID,
+                u64::from(ZERO_UNIFORM_BYTES),
+                true,
+                Some(vec![0; ZERO_UNIFORM_BYTES as usize]),
+            )?;
+            self.create_pipeline(vulkan, ID, spec)?;
+            let pass = prepared_pass(spec, recipe)?;
+            if self.zeros.is_none() {
+                self.zeros = Some(Zeros::make(vulkan)?);
+            }
+            let mut encoder = vulkan.gpu_begin().map_err(|e| e.to_string())?;
+            let recorded = self.record(vulkan, &mut encoder, &[Step::Pass(pass)]);
+            vulkan.gpu_discard(encoder);
+            recorded
+        })();
+        for id in made {
+            if let Some(texture) = self.textures.remove(&id) {
+                vulkan.gpu_destroy_texture(texture);
+            }
+        }
+        if let Some(buffer) = self.buffers.remove(&ID) {
+            vulkan.gpu_destroy_buffer(buffer);
+        }
+        if let Some(made) = self.pipelines.remove(&ID) {
+            destroy_pipeline(vulkan, made);
+        }
+        done
+    }
+
     /// How many pipelines there are.
     pub(crate) fn pipelines(&self) -> usize {
         self.pipelines.len()
@@ -1339,6 +1561,132 @@ impl Resources {
     }
 }
 
+/// The depth and stencil format the device gives an application that names
+/// none, as the UI thread answers it.
+fn default_depth_stencil(vulkan: &VulkanContext) -> u32 {
+    fl_ui::gpu::default_depth_stencil(|f| draws_depth_stencil(vulkan, f as u32)) as u32
+}
+
+/// `s8UInt`'s index, which is one past emblema's: `unknown` is the first.
+const S8_UINT: u32 = PixelFormat::S8Uint as u32 + 1;
+
+/// Whether the device draws into the depth or stencil format of this index.
+fn draws_depth_stencil(vulkan: &VulkanContext, format: u32) -> bool {
+    PixelFormat::from_index(format)
+        .is_some_and(|f| vulkan.gpu_format_support(f).depth_stencil_target)
+}
+
+/// The side of what a pipeline is prepared in, and the ids of what it is
+/// prepared with: the pipeline and its vertices, an array texture, a
+/// stencil, and the first attachment.
+const PREPARED_SIDE: u32 = 4;
+const ID: u64 = 1;
+const ARRAY: u64 = 2;
+const STENCIL: u64 = 3;
+const ATTACHMENTS: u64 = 4;
+
+/// A pass of `recipe`'s kind with one triangle drawn by `spec`'s pipeline,
+/// everything it reads zeros.
+fn prepared_pass(spec: &PipelineSpec, recipe: &Recipe) -> Result<fl_ui::gpu::Pass, String> {
+    use fl_ui::gpu::{
+        ColorTarget, DepthTarget, Draw, Pass, Sampler, TextureBinding, UniformBinding,
+        VertexBinding, Viewport,
+    };
+    const CLEAR: u32 = device::LoadAction::Clear as u32;
+    const DROP: u32 = device::StoreAction::DontCare as u32;
+    let colors: Vec<_> = (ATTACHMENTS..)
+        .zip(&recipe.target.colors)
+        .map(|(texture, _)| ColorTarget {
+            texture,
+            level: 0,
+            slice: 0,
+            resolve: None,
+            load: CLEAR,
+            store: DROP,
+            clear: [0.0; 4],
+        })
+        .collect();
+    let depth_stencil = recipe.target.depth_stencil.map(|_| DepthTarget {
+        texture: ATTACHMENTS + colors.len() as u64,
+        level: 0,
+        slice: 0,
+        depth_load: CLEAR,
+        depth_store: DROP,
+        depth_clear: 1.0,
+        stencil_load: CLEAR,
+        stencil_store: DROP,
+        stencil_clear: 0,
+    });
+    let (mut uniforms, mut textures) = (Vec::new(), Vec::new());
+    for binding in &spec.bindings {
+        if binding.texture {
+            textures.push(TextureBinding {
+                binding: binding.binding,
+                texture: match binding.view {
+                    View::Texture2D => ZERO_TEXTURE,
+                    View::Cube => ZERO_CUBE,
+                    View::Texture2DArray => ARRAY,
+                    View::Stencil2D => STENCIL,
+                    // Nothing is ever bound to it, so nothing draws with it.
+                    View::Other => return Err("a texture of no kind known".to_owned()),
+                },
+                sampler: Sampler {
+                    min_filter: 0,
+                    mag_filter: 0,
+                    mip_filter: 0,
+                    width_address_mode: 0,
+                    height_address_mode: 0,
+                    max_anisotropy: 1,
+                },
+            });
+        } else {
+            // Nothing runs to read past it: a larger block is given as much
+            // as there is.
+            if binding.bytes == 0 {
+                return Err("a uniform block of no bytes".to_owned());
+            }
+            uniforms.push(UniformBinding {
+                binding: binding.binding,
+                buffer: ZERO_UNIFORMS,
+                offset: 0,
+                length: u64::from(binding.bytes.min(ZERO_UNIFORM_BYTES)),
+            });
+        }
+    }
+    let side = PREPARED_SIDE as f32;
+    Ok(Pass {
+        colors,
+        depth_stencil,
+        draws: vec![Draw {
+            pipeline: ID,
+            state: Arc::new(recipe.state.clone()),
+            vertex_buffers: (0u32..)
+                .zip(&spec.strides)
+                .map(|(slot, _)| VertexBinding {
+                    slot,
+                    buffer: ID,
+                    offset: 0,
+                })
+                .collect(),
+            indices: None,
+            uniforms,
+            textures,
+            viewport: Viewport {
+                x: 0.0,
+                y: side,
+                width: side,
+                height: -side,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            scissor: None,
+            stencil_reference: 0,
+            count: 3,
+            instances: 1,
+        }],
+    })
+}
+
 /// A submission is over: the device finished it, or it was never given to
 /// the device. The UI thread counts one fewer unfinished, and its callback,
 /// if it has one, is told whether everything in it was carried out.
@@ -1453,6 +1801,13 @@ fn sampler(sampler: &fl_ui::gpu::Sampler) -> Option<device::SamplerDescriptor> {
 
 #[cfg(test)]
 mod tests {
+    /// The stencil format's index is Flutter GPU's.
+    #[test]
+    fn the_stencil_format_s_index_is_flutter_gpu_s() {
+        use super::{PixelFormat, S8_UINT};
+        assert_eq!(PixelFormat::from_index(S8_UINT), Some(PixelFormat::S8Uint));
+    }
+
     /// A quarter of the device's own memory, and never less than 256 MiB.
     #[test]
     fn an_app_s_buffers_may_hold_a_quarter_of_the_device_s_memory() {

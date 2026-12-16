@@ -3,13 +3,13 @@
 //! ```text
 //! fl-dart run hello.dill [args...]       # JIT, dev hosts (--features jit)
 //! fl-dart run-aot hello.aot [args...]    # precompiled runtime, every target
-//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]
+//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]
 //!                                       # a Flutter app, through dart:ui (M2);
 //!                                       # JIT takes the app's kernel instead
 //! fl-dart app-cycle libapp.so <n> [run-app options]
 //!                                       # leak harness: n app lifecycles
 //! fl-dart cycle <program> <n>            # leak harness: n isolate lifecycles
-//! fl-dart prepare [--assets DIR]          # build pipelines ahead of any app,
+//! fl-dart prepare [--assets DIR [--gpu-pipelines FILE]] # build pipelines ahead of any app,
 //!                                       # and a bundle's fragment programs'
 //! ```
 //!
@@ -35,8 +35,12 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("prepare") {
         return match args.as_slice() {
-            [_] => prepare(None),
-            [_, flag, dir] if flag == "--assets" => prepare(Some(std::path::Path::new(dir))),
+            [_] => prepare(None, None),
+            [_, flag, dir] if flag == "--assets" => prepare(Some(std::path::Path::new(dir)), None),
+            [_, flag, dir, gpu, file] if flag == "--assets" && gpu == "--gpu-pipelines" => prepare(
+                Some(std::path::Path::new(dir)),
+                Some(std::path::Path::new(file)),
+            ),
             _ => usage(),
         };
     }
@@ -93,11 +97,40 @@ fn main() -> ExitCode {
 /// and drawn once, so the pipeline its first draw would build is built here
 /// (the FragmentProgram plan's step 5). A program that does not load is
 /// named and left for the app to report.
-fn prepare(assets: Option<&std::path::Path>) -> ExitCode {
+///
+/// With `--gpu-pipelines` too, a file `run-app --record-gpu-pipelines`
+/// wrote: each Flutter GPU pipeline in it is built, of the bundle's shaders.
+/// The shaders alone do not say what to build, since an app pairs them, and
+/// sets what they are drawn with, as it runs; so a run says it, on any
+/// machine that draws the app, and this builds it on the one that is slow
+/// to. On a Pi 5 flutter_scene's larger materials are a minute to two and a
+/// half each, in the app's first frames otherwise. One that cannot be built
+/// here is named and left; none that can is a failure.
+fn prepare(assets: Option<&std::path::Path>, recipes: Option<&std::path::Path>) -> ExitCode {
     let started = std::time::Instant::now();
+    let listed = recipes.is_some();
+    let recipes = match recipes.map(read_recipes).transpose() {
+        Ok(recipes) => recipes.unwrap_or_default(),
+        Err(e) => {
+            eprintln!("fl-dart: prepare: {e}");
+            return ExitCode::from(EXIT_ERROR);
+        }
+    };
+    let mut shaders = fl_ui::gpu::recipe::Shaders::new();
     let programs = match assets.map(fl_assets::Bundle::open).transpose() {
         Ok(Some(bundle)) => {
             let keys = bundle.runtime_stages();
+            if !recipes.is_empty() {
+                for key in bundle.shader_bundles() {
+                    let added = bundle
+                        .load(&key)
+                        .map_err(|e| e.to_string())
+                        .and_then(|b| fl_ui::gpu::recipe::add_bundle(&mut shaders, &recipes, &b));
+                    if let Err(e) = added {
+                        eprintln!("fl-dart: prepare: {key}: {e}");
+                    }
+                }
+            }
             fl_ui::set_asset_bundle(Some(std::sync::Arc::new(bundle)));
             let loaded: Vec<_> = keys
                 .iter()
@@ -123,17 +156,32 @@ fn prepare(assets: Option<&std::path::Path>) -> ExitCode {
             t.keep_pipelines(path);
         }
         t.prepare()?;
-        t.prepare_programs(&programs)
+        let drawn = t.prepare_programs(&programs)?;
+        let built = t.prepare_gpu(&recipes, &shaders, &mut |why| {
+            eprintln!("fl-dart: prepare: {why}");
+        });
+        Ok((drawn, built))
     });
     match made {
-        Ok(drawn) => {
+        Ok((drawn, built)) => {
             if assets.is_some() {
+                let gpu = if listed {
+                    format!(", {built} of {} Flutter GPU pipeline(s)", recipes.len())
+                } else {
+                    String::new()
+                };
                 println!(
-                    "prepared in {} ms, {drawn} fragment program(s)",
+                    "prepared in {} ms, {drawn} fragment program(s){gpu}",
                     started.elapsed().as_millis()
                 );
             } else {
                 println!("prepared in {} ms", started.elapsed().as_millis());
+            }
+            // Some may be for what this device has not got. None is a file
+            // of another app's or another build's, or of a run that drew
+            // nothing with Flutter GPU.
+            if listed && built == 0 {
+                return ExitCode::from(EXIT_ERROR);
             }
             ExitCode::SUCCESS
         }
@@ -142,6 +190,57 @@ fn prepare(assets: Option<&std::path::Path>) -> ExitCode {
             ExitCode::from(EXIT_ERROR)
         }
     }
+}
+
+/// The Flutter GPU pipelines in the file at `path`, which is of a size
+/// such a file could be.
+fn read_recipes(path: &std::path::Path) -> Result<Vec<fl_ui::gpu::recipe::Recipe>, String> {
+    const LIMIT: u64 = 16 << 20;
+    let bytes = fl_assets::read_file(path, LIMIT).map_err(|e| e.to_string())?;
+    std::str::from_utf8(&bytes)
+        .map_err(|_| "it is not text".to_owned())
+        .and_then(fl_ui::gpu::recipe::parse)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `--record-gpu-pipelines`: what the file at `path` has already, if there
+/// is one, and nothing where there is none. Read before the app runs, so a
+/// file that is something else stops the run and is not written over.
+fn recorded_recipes(path: &std::path::Path) -> Result<Vec<String>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let recipes = read_recipes(path)?;
+    Ok(recipes.iter().map(|r| r.line()).collect())
+}
+
+/// Writes `known` and `drawn` to `path`, each pipeline once and in order, by
+/// a file beside it renamed over it. How many it has.
+fn write_recipes(
+    path: &std::path::Path,
+    known: &[String],
+    drawn: &[String],
+) -> std::io::Result<usize> {
+    let all: std::collections::BTreeSet<&str> =
+        known.iter().chain(drawn).map(String::as_str).collect();
+    let count = all.len();
+    if count > fl_ui::gpu::recipe::MAX_RECIPES {
+        return Err(std::io::Error::other(format!(
+            "{count} pipelines, and such a file has {} at most",
+            fl_ui::gpu::recipe::MAX_RECIPES
+        )));
+    }
+    // A link to a file is written through, and not over.
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(format!(".{}.new", std::process::id()));
+    let beside = std::path::PathBuf::from(beside);
+    std::fs::write(&beside, fl_ui::gpu::recipe::file(all))
+        .and_then(|()| std::fs::rename(&beside, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&beside);
+        })?;
+    Ok(count)
 }
 
 fn usage() -> ExitCode {
@@ -162,7 +261,7 @@ fn usage() -> ExitCode {
         "libapp.so"
     };
     eprintln!(
-        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR]"
+        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
     );
     ExitCode::from(64)
 }
@@ -248,7 +347,7 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
     // Dropped before `vm`: no poster is in the VM when it is cleaned up.
     let _posters = ffi::Posters;
     let (raster, screen) = raster_for(path, &mut app)?;
-    let run = app_once(
+    let run = match app_once(
         &vm,
         &program,
         path,
@@ -256,7 +355,10 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
         &app,
         raster.as_ref(),
         true,
-    )?;
+    ) {
+        Ok(run) => run,
+        Err(e) => return Err(finish_failed(raster, &app, e)),
+    };
     if let Some(line) = vsync_line(&run.report.frame_times_us) {
         println!("{line}");
     }
@@ -349,7 +451,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         // Each lifecycle an engine's: the bundle and fonts afresh, so the
         // fonts an app loaded go with it, as with the engine.
         let native_assets = set_assets(path, &app)?;
-        let run = app_once(
+        let run = match app_once(
             &vm,
             &program,
             path,
@@ -357,7 +459,10 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
             &app,
             raster.as_ref(),
             false,
-        )?;
+        ) {
+            Ok(run) => run,
+            Err(e) => return Err(finish_failed(raster, &app, e)),
+        };
         frames += run.rendered;
         builds.extend(run.builds_us);
         latency.extend(run.report.input_latency_us);
@@ -916,10 +1021,20 @@ type Raster = (
     Option<Screen>,
 );
 
-/// A raster thread at the view's size if `--png` asks for pixels, or with
+/// A raster thread at the view's size if `--png` asks for pixels or
+/// `--record-gpu-pipelines` for what draws them, or with
 /// `--kms` one that draws to a display: the view is then the display's size
 /// and its frames are begun at the display's rate.
 fn raster_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
+    if let Some((path, known)) = &mut app.gpu_pipelines {
+        *known = recorded_recipes(path)
+            .map_err(|e| Failure::Other(format!("--record-gpu-pipelines: {e}")))?;
+        // As it is, so that one that cannot be written is found before the
+        // app has run.
+        write_recipes(path, known, &[])
+            .map_err(|e| Failure::Other(format!("{}: {e}", path.display())))?;
+        fl_raster::note_gpu_pipelines();
+    }
     if app.kms {
         if app.png.is_some() || app.frames_dir.is_some() {
             return Err(Failure::Other(
@@ -928,7 +1043,7 @@ fn raster_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
         }
         return screen_for(app_path, app);
     }
-    if app.png.is_none() && app.frames_dir.is_none() {
+    if app.png.is_none() && app.frames_dir.is_none() && app.gpu_pipelines.is_none() {
         return Ok((None, None));
     }
     if let Some(dir) = &app.frames_dir {
@@ -1166,6 +1281,21 @@ fn screen_for(_: &str, _: &mut AppArgs) -> Result<Raster, Failure> {
     ))
 }
 
+/// A run the app failed, `e`, which is still the run's failure: the
+/// Flutter GPU pipelines drawn with before that are written, if asked for.
+fn finish_failed(
+    raster: Option<std::sync::Arc<fl_raster::RasterThread>>,
+    app: &AppArgs,
+    e: Failure,
+) -> Failure {
+    if app.gpu_pipelines.is_some() {
+        if let Err(also) = finish_raster(raster, app) {
+            eprintln!("fl-dart: {also}");
+        }
+    }
+    e
+}
+
 /// Stops the raster thread and writes its last frame to `--png`. Its first
 /// failure is the run's. What it did: the images still on the device, and
 /// the glyph atlas.
@@ -1179,9 +1309,21 @@ fn finish_raster(
     let r = std::sync::Arc::try_unwrap(raster)
         .map_err(|_| Failure::Other("the raster thread is still shared".into()))?
         .finish();
+    // Before the run's failure is told: what it drew with until then is
+    // as good.
+    let written = match &app.gpu_pipelines {
+        Some((path, known)) => write_recipes(path, known, &r.gpu_recipes)
+            .map(|count| println!("gpu pipelines: {count} in {}", path.display()))
+            .map_err(|e| format!("{}: {e}", path.display())),
+        None => Ok(()),
+    };
     if let Some(e) = r.error {
+        if let Err(unwritten) = written {
+            eprintln!("fl-dart: {unwritten}");
+        }
         return Err(Failure::Other(e));
     }
+    written.map_err(Failure::Other)?;
     if let (Some(png), Some(pixels)) = (app.png.as_ref(), r.last.as_ref()) {
         fl_raster::write_png(png, r.width, r.height, pixels)
             .map_err(|e| Failure::Other(e.to_string()))?;
@@ -1356,6 +1498,9 @@ struct AppArgs {
     capture: Option<std::path::PathBuf>,
     /// `--times`: where the frames' time went, at the end.
     times: bool,
+    /// `--record-gpu-pipelines`: the Flutter GPU pipelines the run draws
+    /// with are added to this file, which has these already.
+    gpu_pipelines: Option<(std::path::PathBuf, Vec<String>)>,
     /// `--open-urls`: an app's `url_launcher` opens URLs with `xdg-open`;
     /// without it none is opened, and the plugin says so.
     open_urls: bool,
@@ -1364,7 +1509,7 @@ struct AppArgs {
     io_concurrency: Option<usize>,
 }
 
-/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]`,
+/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]`,
 /// in any order; no size is the default view. Sizes are physical pixels.
 /// `--assets` names the app's asset bundle; without it, `<app>.assets` beside
 /// the program is used if it is there, as `tools/flutter-app/build.sh` puts
@@ -1390,7 +1535,9 @@ struct AppArgs {
 /// variant of it, that the script's keys are resolved against (`us` by default; needs the `kms`
 /// feature); `--frames` stops after N frames rendered;
 /// `--hz` sets the vsync rate (60 by default); `--times` prints, at the end, where the frames'
-/// time went: the UI thread's builds and the raster thread's stages. `--kms` draws to a display, held through the seat,
+/// time went: the UI thread's builds and the raster thread's stages.
+/// `--record-gpu-pipelines` adds the Flutter GPU pipelines the run draws with to a file, for
+/// `prepare --gpu-pipelines` to build on another machine. `--kms` draws to a display, held through the seat,
 /// at its mode's size and rate, a size given being ignored but for its `@dpr`, which may stand
 /// alone; `--connector` names the display (`HDMI-A-1`), the first with one if not given, and
 /// `--mode` one of its modes by size, at the rate nearest the one said or its fastest, where its
@@ -1435,6 +1582,9 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
             "--hz" => app.view.refresh_rate = it.next()?.parse().ok().filter(|v: &f64| *v > 0.0)?,
             "--kms" => app.kms = true,
             "--times" => app.times = true,
+            "--record-gpu-pipelines" => {
+                app.gpu_pipelines = Some((std::path::PathBuf::from(it.next()?), Vec::new()));
+            }
             "--open-urls" => app.open_urls = true,
             "--io-concurrency" => {
                 app.io_concurrency = Some(it.next()?.parse().ok().filter(|n| *n > 0)?)

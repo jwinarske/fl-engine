@@ -143,6 +143,23 @@ impl Bundle {
     /// so the walk stays inside the bundle, and a bundle deeper than 32
     /// directories or larger than 100,000 entries is walked no further.
     pub fn runtime_stages(&self) -> Vec<String> {
+        self.files(|path| {
+            path.extension().is_some_and(|e| e == "frag") && identified(path, b"IPLR")
+        })
+    }
+
+    /// The keys of the bundle's Flutter GPU shader bundles, sorted, found as
+    /// [`Bundle::runtime_stages`] are: every `.shaderbundle` file with
+    /// impellerc's `IPSB` identifier. One an application keeps under another
+    /// name is not found.
+    pub fn shader_bundles(&self) -> Vec<String> {
+        self.files(|path| {
+            path.extension().is_some_and(|e| e == "shaderbundle") && identified(path, b"IPSB")
+        })
+    }
+
+    /// The keys of the bundle's regular files that `wanted` takes, sorted.
+    fn files(&self, wanted: impl Fn(&Path) -> bool) -> Vec<String> {
         const MAX_DEPTH: usize = 32;
         const MAX_ENTRIES: usize = 100_000;
         let mut found = Vec::new();
@@ -166,10 +183,7 @@ impl Bundle {
                     if depth < MAX_DEPTH {
                         dirs.push((path, depth + 1));
                     }
-                } else if meta.is_file()
-                    && path.extension().is_some_and(|e| e == "frag")
-                    && is_runtime_stage(&path)
-                {
+                } else if meta.is_file() && wanted(&path) {
                     if let Some(key) = path.strip_prefix(&self.root).ok().and_then(|k| k.to_str()) {
                         found.push(key.replace(std::path::MAIN_SEPARATOR, "/"));
                     }
@@ -379,14 +393,14 @@ pub fn parse_font_manifest(bytes: &[u8]) -> Result<Vec<FontFamily>, AssetError> 
 }
 
 /// Whether the file at `path` starts as an impellerc flatbuffer does: a
-/// root offset, then `IPLR`.
-fn is_runtime_stage(path: &Path) -> bool {
+/// root offset, then `identifier`.
+fn identified(path: &Path, identifier: &[u8; 4]) -> bool {
     use std::io::Read;
     let mut head = [0u8; 8];
     std::fs::File::open(path)
         .and_then(|mut f| f.read_exact(&mut head))
         .is_ok()
-        && &head[4..] == b"IPLR"
+        && &head[4..] == identifier
 }
 
 #[cfg(test)]
