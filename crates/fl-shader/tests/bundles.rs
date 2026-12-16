@@ -75,9 +75,16 @@ fn describe(stages: &[(String, Stage)]) -> String {
     out
 }
 
+/// `path` as a manifest's JSON can hold it: with `/` between its parts. A
+/// Windows path's `\` would begin an escape in a JSON string, and Windows
+/// takes `/` as well.
+fn in_json(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
 /// `manifest` with each file made absolute, under `root`.
 fn rooted(manifest: &str, root: &Path) -> String {
-    manifest.replace("\"file\": \"", &format!("\"file\": \"{}/", root.display()))
+    manifest.replace("\"file\": \"", &format!("\"file\": \"{}/", in_json(root)))
 }
 
 /// A manifest's JSON, as a build hook passes it: on one line.
@@ -219,7 +226,7 @@ impl Sources {
             .map(|(name, ty, file)| {
                 format!(
                     "\"{name}\": {{\"type\": \"{ty}\", \"file\": \"{}/{file}\"}}",
-                    self.0.display()
+                    in_json(&self.0)
                 )
             })
             .collect();
@@ -530,9 +537,12 @@ fn the_command_line_writes_a_bundle_and_its_depfile() {
     );
     let out = src.0.join("a.shaderbundle");
     let dep = src.0.join("a.d");
+    // The file as a build hook's JSON encoder writes a Windows path, each
+    // `\` escaped, where the other tests write `/`: the same path elsewhere.
+    let file = src.0.join("a.frag").display().to_string();
     let manifest = format!(
-        "--shader-bundle={}",
-        src.manifest(&[("F", "fragment", "a.frag")])
+        "--shader-bundle={{\"F\": {{\"type\": \"fragment\", \"file\": \"{}\"}}}}",
+        file.replace('\\', "\\\\")
     );
     let run = std::process::Command::new(env!("CARGO_BIN_EXE_fl-shader"))
         .arg(format!("--sl={}", out.display()))
@@ -645,7 +655,7 @@ fn a_manifest_s_other_keys_are_passed_over() {
     let json = format!(
         "{{\"F\": {{\"priority\": 2, \"tags\": [\"a\", {{\"b\": null}}], \"type\": \"fragment\", \
          \"file\": \"{}/a.frag\", \"debug\": true}}}}",
-        src.0.display()
+        in_json(&src.0)
     );
     assert!(fl_shader::compile_bundle(&json, &[]).is_ok());
     assert!(fl_shader::compile_bundle(&format!("{json} trailing"), &[]).is_err());

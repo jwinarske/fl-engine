@@ -47,7 +47,9 @@ impl Dir {
             .map_err(|e| e.0);
         let manifest = format!(
             "{{\"F\": {{\"type\": \"fragment\", \"file\": \"{}\"}}}}",
-            self.0.join(file).display()
+            // With `/` between its parts: a Windows path's `\` would begin
+            // an escape in a JSON string, and Windows takes `/` as well.
+            self.0.join(file).display().to_string().replace('\\', "/")
         );
         let bundle = fl_shader::compile_bundle_with(&manifest, &includes, &defines)
             .map(|c| names(c.included))
