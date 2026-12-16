@@ -1018,9 +1018,12 @@ fn draw_snapshots(
 
 /// The emblema format a snapshot of `format` is drawn in: the target's for
 /// color, which the frame's pipelines are built for, and the float formats
-/// as themselves.
+/// as themselves. A ten-bit target has two bits of alpha, so color is drawn
+/// in eight bits there, with pipelines of its own, which `fl-dart prepare`
+/// builds.
 fn snapshot_format(format: TexelFormat, target: PixelFormat) -> PixelFormat {
     match format {
+        TexelFormat::Rgba8 if target == PixelFormat::Rgb10A2Unorm => PixelFormat::Rgba8Unorm,
         TexelFormat::Rgba8 => target,
         TexelFormat::Rgba32Float => PixelFormat::Rgba32Float,
         TexelFormat::R32Float => PixelFormat::R32Float,
@@ -6353,6 +6356,37 @@ mod tests {
         images.submitted(101);
         images.sweep(ctx);
         assert_eq!((images.len(), images.bytes()), (0, 0));
+    }
+
+    /// A snapshot for a ten-bit display is drawn in eight bits, which
+    /// `toByteData` reads, and keeps its alpha, which two bits would round
+    /// to a third or two thirds (#228).
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_snapshot_for_a_ten_bit_display_keeps_its_alpha() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let snapshot = Arc::new(ImageData::snapshot(
+            16,
+            16,
+            TexelFormat::Rgba8,
+            Snapshot::Scene(scene_of(picture(vec![Draw::Rect {
+                ltrb: [0.0, 0.0, 8.0, 16.0],
+                paint: Paint {
+                    color: [1.0, 0.0, 0.0, 0.5],
+                    anti_alias: false,
+                    ..Paint::default()
+                },
+            }]))),
+        ));
+        let (read, layout) = target
+            .device
+            .read_back(&snapshot, PixelFormat::Rgb10A2Unorm, true)
+            .unwrap();
+        assert_eq!(layout, fl_ui::Texels::Rgba8);
+        let [r, g, b, a] = pixel(&read, 16, 4, 8);
+        assert!((127..=128).contains(&a) && r == a, "{:?}", [r, g, b, a]);
+        assert_eq!([g, b], [0, 0]);
+        assert_eq!(pixel(&read, 16, 12, 8), [0, 0, 0, 0]);
     }
 
     /// `Image.toByteData`'s read: a decoded image comes back as the pixels
