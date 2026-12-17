@@ -648,10 +648,11 @@ fn gpu_resources_stay_flat() {
         assert_eq!(r[key], 0, "{key}: {r:?}");
     }
     assert_device_memory_flat("gpu_churn", &r, Compared::Least);
-    // The most of the device's own at once: Flutter GPU's textures, held to
-    // 512 MiB, with the 2D renderer's besides, and room for the textures
-    // dropped and not yet destroyed. Measured 198 to 220 MiB. Its buffers
-    // are the host's to write, and counted apart.
+    // The most of the device's own at once: Flutter GPU's textures, with the
+    // 2D renderer's besides, and room for the textures dropped and not yet
+    // destroyed. Measured 198 to 220 MiB, far under the 512 MiB the textures
+    // may hold on any device. Its buffers are the host's to write, and
+    // counted apart.
     assert!(
         r["device_memory_peak_kb"] <= 768 << 10,
         "the most at once: {r:?}"
