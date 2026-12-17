@@ -1,0 +1,9 @@
+# counter_tapped.png: the counter app after three taps on its button, as
+# ../counter_tapped.tolerance has it, with the platform macOS as
+# counter.tolerance beside this. Percent of pixels allowed to differ in any
+# channel, and by more than 32.
+#
+# The same frame but for the digit. Measured 2026-12-17, KosmicKrisp on an
+# Apple M5 Pro: 0.943% differ, none by more than 32.
+differ 1.5
+differ_over_32 0.05
