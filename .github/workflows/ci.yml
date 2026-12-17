@@ -4,7 +4,7 @@
 # published VM artifact and runs real programs through the real binary,
 # `no-cxx` does the same in a container with no C++ compiler (exit criterion 8),
 # `windows` runs the L2 suite and the crates' own tests on Windows x86_64 and
-# Arm64, and `scene-smoke` runs flutter_scene's own smoke test.
+# Arm64, `macos` does on Apple silicon, and `scene-smoke` runs flutter_scene's own smoke test.
 #
 # The L2 lane downloads the pinned stock SDK from dart-archive for `dart
 # compile`. Hosted runners reach it directly; the download is checked against
@@ -199,6 +199,57 @@ jobs:
       # the tests that draw are marked ignored, and there is no Vulkan here.
       - name: dart:ui and shell unit tests
         run: ci/annotate-on-fail.sh cargo test -p fl-dart-ffi -p fl-ui -p fl-raster -p fl-shell --features aot --lib
+
+  # The L2 suite and the crates' own tests on Apple silicon (#192): the
+  # macOS aot archive linked with Apple's linker, and snapshots the stock
+  # macOS SDK writes, Mach-O dylibs opened by dyld. Nothing here draws:
+  # KosmicKrisp, the Vulkan driver on a Mac, makes no device on a hosted
+  # runner, so the app lane's tests need a Mac of our own.
+  macos:
+    name: L2 aarch64-apple-darwin
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install && rustup show
+      # What is compiled for macOS alone is linted only here. Without a VM,
+      # as `no-vm` lints.
+      - name: Clippy
+        env:
+          FL_DART_SDK_OUT: none
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # The host's own, which is how a developer on a Mac runs it.
+      - name: Fetch the prebuilt VM
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/annotate-on-fail.sh cargo xtask fetch-prebuilt
+      - name: Fetch the pinned stock SDK
+        run: |
+          zip="dartsdk-macos-arm64-release.zip"
+          base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk"
+          curl -fsSL --retry 3 -O "$base/$zip"
+          curl -fsSL --retry 3 -O "$base/$zip.sha256sum"
+          shasum -a 256 -c "$zip.sha256sum"
+          unzip -q "$zip"
+          ./dart-sdk/bin/dart --version 2>&1 | grep -F "3.14.2" \
+            || { echo "SDK is not the pinned 3.14.2"; exit 1; }
+      - name: L2 suite
+        env:
+          FL_DART_SDK_BIN: ${{ github.workspace }}/dart-sdk/bin/dart
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/annotate-on-fail.sh cargo test -p fl-dart-cli
+      # As on Windows, what each crate does of its own on macOS is tested
+      # only here; xtask's fetch too. No spirv-val on the image either.
+      - name: Crate tests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/annotate-on-fail.sh cargo test -p fl-text -p fl-image -p fl-assets -p fl-input -p fl-input-script -p fl-shader -p xtask
+      # They link the VM and make no device; the tests that draw are marked
+      # ignored.
+      - name: VM, dart:ui and shell unit tests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/annotate-on-fail.sh cargo test -p fl-dart-vm -p fl-dart-ffi -p fl-ui -p fl-raster -p fl-shell --features aot --lib
 
   # Exit criterion 8: fl-dart-sys builds, and fl-dart links and runs, with no
   # C++ toolchain present. A bare ubuntu:24.04, not the runner image, which
