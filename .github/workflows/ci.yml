@@ -3,8 +3,8 @@
 # the unit and compile-fail suites, docs under -D warnings -- `l2` links a
 # published VM artifact and runs real programs through the real binary,
 # `no-cxx` does the same in a container with no C++ compiler (exit criterion 8),
-# `windows` runs the L2 suite on Windows x86_64 and Arm64, and `scene-smoke`
-# runs flutter_scene's own smoke test.
+# `windows` runs the L2 suite and the crates' own tests on Windows x86_64 and
+# Arm64, and `scene-smoke` runs flutter_scene's own smoke test.
 #
 # The L2 lane downloads the pinned stock SDK from dart-archive for `dart
 # compile`. Hosted runners reach it directly; the download is checked against
@@ -186,6 +186,17 @@ jobs:
           FL_DART_SDK_BIN: ${{ github.workspace }}/dart-sdk/bin/dart.exe
           GITHUB_TOKEN: ${{ github.token }}
         run: ci/annotate-on-fail.sh cargo test -p fl-dart-cli
+      # The crates that link no VM, as `no-vm` runs them on Linux: what each
+      # does of its own on Windows (a path in a manifest, the system's fonts'
+      # order, a named pipe refused) is tested only here. No spirv-val on the
+      # image: fl-shader's tests pass over that check, as they say.
+      - name: Crate tests
+        run: ci/annotate-on-fail.sh cargo test -p fl-text -p fl-image -p fl-assets -p fl-input -p fl-input-script -p fl-shader
+      # dart:ui's, the raster thread's and the shell's unit tests, as the
+      # `app` lane runs them on Linux. They link the VM and make no device:
+      # the tests that draw are marked ignored, and there is no Vulkan here.
+      - name: dart:ui and shell unit tests
+        run: ci/annotate-on-fail.sh cargo test -p fl-dart-ffi -p fl-ui -p fl-raster -p fl-shell --features aot --lib
 
   # Exit criterion 8: fl-dart-sys builds, and fl-dart links and runs, with no
   # C++ toolchain present. A bare ubuntu:24.04, not the runner image, which
