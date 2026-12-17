@@ -193,6 +193,18 @@ pub fn descriptor_count() -> usize {
 mod tests {
     use super::*;
 
+    /// Held by each test that measures the process's memory, as another's
+    /// blocks are the process's too: one freed between two readings of
+    /// another test read 65,644 kB before and 16,496 kB after 16 MiB was
+    /// allocated.
+    static MEMORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn measuring() -> std::sync::MutexGuard<'static, ()> {
+        MEMORY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Other tests run beside this one, with threads and files of their
     /// own, so the counts are compared with room.
     #[test]
@@ -219,6 +231,7 @@ mod tests {
     /// many pages malloc keeps. Compared with room, as above.
     #[test]
     fn malloc_s_blocks_in_use_are_counted() {
+        let _alone = measuring();
         let (before, heap_before) = in_use_kb();
         assert!(before > 0 && heap_before > 0);
         let blocks: Vec<Vec<u8>> = (0..256)
@@ -255,6 +268,7 @@ mod tests {
     /// Memory written to is resident. Compared with room, as above.
     #[test]
     fn memory_in_use_is_counted() {
+        let _alone = measuring();
         const MIB: usize = 1 << 20;
         let before = resident_kb();
         assert!(before > 0);
