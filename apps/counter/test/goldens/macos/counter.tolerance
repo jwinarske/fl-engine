@@ -1,0 +1,11 @@
+# counter.png, rendered by the stock engine's flutter_tester with Impeller
+# and the platform macOS (FL_GOLDEN_PLATFORM=macos), on lavapipe, against
+# fl-engine's frame on macOS, through emblema on KosmicKrisp: both at DPR 3
+# with Roboto, for .AppleSystemUIFont too, and MaterialIcons from the Flutter
+# cache. Percent of pixels allowed to differ in any channel, and by more
+# than 32.
+#
+# At glyph edges, as ../counter.tolerance. Measured 2026-12-17, KosmicKrisp
+# on an Apple M5 Pro: 0.942% differ, none by more than 32.
+differ 1.5
+differ_over_32 0.05
