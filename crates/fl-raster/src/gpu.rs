@@ -30,7 +30,8 @@ const ENTRY_POINT: &str = "main";
 /// few submissions; an application that submits faster than the device
 /// draws is held to the device's pace, and what its submissions hold on the
 /// device with it. Held back, and not waited for: the commands wait, and
-/// the raster thread goes on drawing frames (#133).
+/// the raster thread goes on drawing the frames that show nothing they
+/// write (#133).
 pub(crate) const MAX_UNFINISHED: usize = 8;
 
 /// How long the device may go on with a submission, since it last finished
@@ -398,9 +399,14 @@ pub(crate) struct Resources {
     /// something the device has not finished, and every command after it,
     /// since they are carried out in the order they were sent.
     held: VecDeque<Command>,
+    /// How many submissions were given up on.
+    given_up: u64,
     /// A test's: the device is not asked what it has finished.
     #[cfg(test)]
     frozen: bool,
+    /// A test's: the least a submission is seen to take.
+    #[cfg(test)]
+    takes: Duration,
     #[cfg(test)]
     gives_up_after: Option<Duration>,
     /// The textures given to the 2D renderer to draw since its frames were
@@ -455,6 +461,17 @@ impl Resources {
         !self.held.is_empty()
     }
 
+    /// Whether a held command writes a texture `shown` is true of.
+    pub(crate) fn holds_write(&self, shown: impl Fn(u64) -> bool) -> bool {
+        self.held.iter().any(|c| c.writes_texture(&shown))
+    }
+
+    /// How many submissions were given up on, the device not having
+    /// finished them, or were not known to finish.
+    pub(crate) fn given_up(&self) -> u64 {
+        self.given_up
+    }
+
     /// How long to sleep before [`Self::poll`] is next worth calling.
     pub(crate) fn poll_interval(&self) -> Duration {
         match self.unfinished.front() {
@@ -500,7 +517,7 @@ impl Resources {
                 let finished = match &oldest.submission {
                     // A test's device that is never seen to finish.
                     #[cfg(test)]
-                    Some(_) if self.frozen => Ok(false),
+                    Some(_) if self.frozen || oldest.since.elapsed() < self.takes => Ok(false),
                     Some(submission) => vulkan
                         .gpu_wait(submission, Duration::ZERO)
                         .map_err(|e| e.to_string()),
@@ -525,6 +542,8 @@ impl Resources {
                 self.finished += 1;
                 if finished.is_ok() {
                     self.progressed = Some(Instant::now());
+                } else {
+                    self.given_up += 1;
                 }
                 // Finished, so let go of at once. One the device could not
                 // say so of, or has not finished in time, is dropped, and
@@ -565,6 +584,12 @@ impl Resources {
     #[cfg(test)]
     pub(crate) fn freeze(&mut self, frozen: bool) {
         self.frozen = frozen;
+    }
+
+    /// From here each submission is seen to take the device `time` or more.
+    #[cfg(test)]
+    pub(crate) fn take_at_least(&mut self, time: Duration) {
+        self.takes = time;
     }
 
     /// How many commands are held behind what the device has not finished.
