@@ -29,6 +29,8 @@ use crate::Error;
 const IDENTIFIER: &[u8; 4] = b"IPSB";
 /// `ShaderBundleFormatVersion.kVersion`.
 const FORMAT_VERSION: u32 = 2;
+/// `Shader.metal_desktop`.
+const METAL_DESKTOP: u16 = 2;
 /// `Shader.vulkan`.
 const VULKAN: u16 = 5;
 /// `ShaderStage.kFragment`.
@@ -582,87 +584,19 @@ fn field(module: &naga::Module, gctx: &naga::proc::GlobalCtx, m: &naga::StructMe
     }
 }
 
-/// A bundle of `stages`, each its name's Vulkan stage.
-pub(crate) fn write(stages: &[(String, Stage)]) -> Vec<u8> {
-    // Defaults left out, as a flatbuffer builder leaves them.
-    let u64s = |fields: &[(u16, u64)]| -> Vec<(u16, F)> {
-        fields
-            .iter()
-            .filter(|(_, v)| *v != 0)
-            .map(|&(i, v)| (i, F::U64(v)))
-            .collect()
-    };
+/// A bundle of `stages`, each its name's Vulkan stage, and with `macos` its
+/// Metal desktop one as well: the same SPIR-V, for a bundle trimmed to what
+/// macOS is known to use.
+pub(crate) fn write(stages: &[(String, Stage)], macos: bool) -> Vec<u8> {
     let shaders = stages
         .iter()
         .map(|(name, s)| {
-            let inputs = s
-                .inputs
-                .iter()
-                .map(|i| {
-                    let mut t = vec![(0, F::Str(i.name.clone()))];
-                    t.extend(u64s(&[
-                        (1, i.location),
-                        (5, i.bit_width),
-                        (6, i.vec_size),
-                        (7, i.columns),
-                        (8, i.offset),
-                    ]));
-                    if i.ty != 0 {
-                        t.push((4, F::U32(i.ty)));
-                    }
-                    T(t)
-                })
-                .collect();
-            let blocks = s
-                .blocks
-                .iter()
-                .map(|b| {
-                    let fields = b
-                        .fields
-                        .iter()
-                        .map(|f| {
-                            let mut t = vec![(0, F::Str(f.name.clone()))];
-                            if f.ty != 0 {
-                                t.push((1, F::U32(f.ty)));
-                            }
-                            t.extend(u64s(&[
-                                (2, f.offset),
-                                (3, f.element_size),
-                                (4, f.total_size),
-                                (5, f.array_elements),
-                                (6, f.vec_size),
-                                (7, f.columns),
-                            ]));
-                            T(t)
-                        })
-                        .collect();
-                    let mut t = vec![(0, F::Str(b.name.clone()))];
-                    t.extend(u64s(&[(2, b.set), (3, b.binding), (4, b.size)]));
-                    t.push((5, F::Tables(fields)));
-                    T(t)
-                })
-                .collect();
-            let textures = s
-                .textures
-                .iter()
-                .map(|x| {
-                    let mut t = vec![(0, F::Str(x.name.clone()))];
-                    t.extend(u64s(&[(2, x.set), (3, x.binding)]));
-                    T(t)
-                })
-                .collect();
-            let mut backend = vec![(1, F::Str(s.entrypoint.clone()))];
-            if !s.vertex {
-                backend.push((0, F::U8(STAGE_FRAGMENT)));
+            let mut shader = vec![(0, F::Str(name.clone()))];
+            if macos {
+                shader.push((METAL_DESKTOP, F::Table(backend(s))));
             }
-            backend.push((2, F::Tables(inputs)));
-            backend.push((3, F::Tables(blocks)));
-            backend.push((4, F::Tables(textures)));
-            backend.push((5, F::Bytes(s.shader.clone())));
-            T(vec![
-                (0, F::Str(name.clone())),
-                (VULKAN, F::Table(T(backend))),
-            ])
+            shader.push((VULKAN, F::Table(backend(s))));
+            T(shader)
         })
         .collect();
     let root = T(vec![(0, F::Tables(shaders)), (1, F::U32(FORMAT_VERSION))]);
@@ -671,6 +605,83 @@ pub(crate) fn write(stages: &[(String, Stage)]) -> Vec<u8> {
     let at = write_table(&mut buf, &root);
     buf[0..4].copy_from_slice(&(at as u32).to_le_bytes());
     buf
+}
+
+/// `BackendShader`, of `s`.
+fn backend(s: &Stage) -> T {
+    // Defaults left out, as a flatbuffer builder leaves them.
+    let u64s = |fields: &[(u16, u64)]| -> Vec<(u16, F)> {
+        fields
+            .iter()
+            .filter(|(_, v)| *v != 0)
+            .map(|&(i, v)| (i, F::U64(v)))
+            .collect()
+    };
+    let inputs = s
+        .inputs
+        .iter()
+        .map(|i| {
+            let mut t = vec![(0, F::Str(i.name.clone()))];
+            t.extend(u64s(&[
+                (1, i.location),
+                (5, i.bit_width),
+                (6, i.vec_size),
+                (7, i.columns),
+                (8, i.offset),
+            ]));
+            if i.ty != 0 {
+                t.push((4, F::U32(i.ty)));
+            }
+            T(t)
+        })
+        .collect();
+    let blocks = s
+        .blocks
+        .iter()
+        .map(|b| {
+            let fields = b
+                .fields
+                .iter()
+                .map(|f| {
+                    let mut t = vec![(0, F::Str(f.name.clone()))];
+                    if f.ty != 0 {
+                        t.push((1, F::U32(f.ty)));
+                    }
+                    t.extend(u64s(&[
+                        (2, f.offset),
+                        (3, f.element_size),
+                        (4, f.total_size),
+                        (5, f.array_elements),
+                        (6, f.vec_size),
+                        (7, f.columns),
+                    ]));
+                    T(t)
+                })
+                .collect();
+            let mut t = vec![(0, F::Str(b.name.clone()))];
+            t.extend(u64s(&[(2, b.set), (3, b.binding), (4, b.size)]));
+            t.push((5, F::Tables(fields)));
+            T(t)
+        })
+        .collect();
+    let textures = s
+        .textures
+        .iter()
+        .map(|x| {
+            let mut t = vec![(0, F::Str(x.name.clone()))];
+            t.extend(u64s(&[(2, x.set), (3, x.binding)]));
+            T(t)
+        })
+        .collect();
+    let mut backend = vec![(1, F::Str(s.entrypoint.clone()))];
+    if !s.vertex {
+        backend.push((0, F::U8(STAGE_FRAGMENT)));
+    }
+    backend.push((2, F::Tables(inputs)));
+    backend.push((3, F::Tables(blocks)));
+    backend.push((4, F::Tables(textures)));
+    backend.push((5, F::Bytes(s.shader.clone())));
+    T(backend)
 }
 
 /// Each shader of a bundle that has a Vulkan stage, by name, or `None` if
@@ -746,4 +757,41 @@ pub fn read(bytes: &[u8]) -> Option<Vec<(String, Stage)>> {
         })
         .collect();
     Some(shaders)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// For macOS each stage is in the Metal place as well, the same one, so
+    /// a bundle trimmed to Metal has it; elsewhere that place is empty.
+    #[test]
+    fn a_macos_bundle_holds_the_stage_in_the_metal_place_too() {
+        let stage = Stage {
+            vertex: false,
+            entrypoint: "main".into(),
+            inputs: Vec::new(),
+            blocks: Vec::new(),
+            textures: Vec::new(),
+            shader: vec![3, 2, 35, 7],
+        };
+        let of = |macos: bool, slot: u16| {
+            let bytes = write(&[("S".into(), stage.clone())], macos);
+            let root = Table {
+                buf: &bytes,
+                pos: u32_at(&bytes, 0).unwrap() as usize,
+            };
+            let shader = root.tables(0).remove(0);
+            shader
+                .table(slot as usize)
+                .map(|t| (t.u8(0), t.string(1), t.bytes(5).unwrap().to_vec()))
+        };
+        let vulkan = of(false, VULKAN).unwrap();
+        assert_eq!(vulkan.1, "main");
+        assert!(of(false, METAL_DESKTOP).is_none());
+        assert_eq!(of(true, VULKAN).unwrap(), vulkan);
+        assert_eq!(of(true, METAL_DESKTOP).unwrap(), vulkan);
+    }
 }

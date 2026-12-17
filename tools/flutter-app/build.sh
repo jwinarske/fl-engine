@@ -26,7 +26,7 @@
 # Either way the app's asset bundle goes to <out-dir>/<app>.assets: what a
 # Linux bundle keeps in data/flutter_assets (FontManifest.json, fonts, the
 # app's own assets, the code assets its packages' build hooks make), from
-# `flutter build bundle`. fl-dart run-app finds it
+# `flutter build bundle`, run by bundle.dart. fl-dart run-app finds it
 # beside the program.
 #
 # And <out-dir>/<app>/ is the two laid out as `flutter build linux` lays out
@@ -153,6 +153,29 @@ if [[ -f "$workspace_ref" ]]; then
 fi
 [[ -f "$packages" ]] || { echo "build.sh: no package config at $packages after pub get" >&2; exit 1; }
 
+# `flutter build bundle`, through bundle.dart beside this: the stock one
+# picks the assets a pubspec lists for some platforms alone as for Android,
+# whatever the target, which leaves a Mac without flutter_scene's shaders.
+# Compiled once for this Flutter and kept, put in place by rename as
+# fl-shader is, since builds run side by side.
+flutter_bundle() {
+  local tools="$flutter_root/packages/flutter_tools/.dart_tool/package_config.json"
+  local source="$repo/tools/flutter-app/bundle.dart" key snapshot
+  # The revision the tool itself was last built at, which names its Dart too.
+  [[ -f "$tools" && -f "$cache/flutter_tools.stamp" ]] \
+    || { echo "build.sh: the Flutter tool at $flutter_root is not built; run 'flutter --version' there" >&2; return 1; }
+  key="$(cat "$cache/flutter_tools.stamp" "$source" | cksum | tr ' ' -)"
+  snapshot="$repo/target/flutter-app/bundle-$key.dill"
+  if [[ ! -f "$snapshot" ]]; then
+    mkdir -p "$repo/target/flutter-app"
+    "$cache/dart-sdk/bin/dart" --packages="$tools" --snapshot="$snapshot.part.$$" \
+      --snapshot-kind=kernel "$source" || { rm -f "$snapshot.part.$$"; return 1; }
+    mv -f "$snapshot.part.$$" "$snapshot"
+  fi
+  FLUTTER_ROOT="$flutter_root" "$cache/dart-sdk/bin/dart" --packages="$tools" "$snapshot" \
+    build bundle "$@"
+}
+
 # The asset bundle, both modes. Release, so no kernel_blob.bin rides along.
 # For the target's platform: the build hooks make its code assets, which go
 # to native_assets/linux/ under the target's key in NativeAssetsManifest.json
@@ -160,7 +183,7 @@ fi
 # framework, native_assets/<name>.framework, which the manifest names by
 # @rpath.
 rm -rf "$out/$name.assets"
-(cd "$app" && "$flutter_root/bin/flutter" build bundle --release --no-pub \
+(cd "$app" && flutter_bundle --release --no-pub \
   --target-platform "$platform" --asset-dir "$out/$name.assets" >/dev/null)
 # version.json, as flutter_tools' getVersionInfo writes it for a Linux
 # build: the app's name, and its version and build number where the

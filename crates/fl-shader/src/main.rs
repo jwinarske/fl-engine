@@ -19,7 +19,10 @@
 //! one.
 //!
 //! Only the Vulkan stage is written. The other targets are accepted and left
-//! out, since fl-engine reads the Vulkan stage on every backend. A flag it
+//! out, since fl-engine reads the Vulkan stage on every backend. A build for
+//! macOS asks for `--runtime-stage-metal` alone: fl-engine draws with Vulkan
+//! there too, so it is given the Vulkan stage, and a bundle made on a Mac
+//! has it as its Metal stage as well ([`fl_shader::compile_bundle`]). A flag it
 //! does not know is an error naming it, so a flutter tool that starts
 //! passing another fails here rather than compiling something different.
 //! stderr stays empty unless there is a warning: the flutter tool shows
@@ -60,7 +63,9 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
                 .ok_or_else(|| format!("{flag} needs a value: {flag}=<path>"))
         };
         match flag {
-            "--runtime-stage-vulkan" => a.vulkan = true,
+            // Metal is what a build for macOS asks for, where fl-engine draws
+            // with Vulkan as everywhere.
+            "--runtime-stage-vulkan" | "--runtime-stage-metal" => a.vulkan = true,
             // Stages fl-engine does not read.
             "--sksl" | "--runtime-stage-gles" | "--runtime-stage-gles3" => {}
             "--iplr" => a.iplr = true,
@@ -74,7 +79,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Args, String> {
             _ => {
                 return Err(format!(
                     "unknown flag {flag}; fl-shader takes the flags `flutter build` passes \
-                     impellerc for Linux"
+                     impellerc for Linux and macOS"
                 ))
             }
         }
@@ -272,6 +277,17 @@ mod tests {
         .unwrap();
         assert_eq!(a.includes.len(), 2);
         assert_eq!(a.depfile.as_deref(), Some(Path::new("out/a.d")));
+    }
+
+    /// As `flutter build` runs it for macOS, which names no Vulkan stage.
+    #[test]
+    fn a_build_for_macos_is_given_the_vulkan_stage() {
+        let a = args(
+            "--sksl --runtime-stage-metal --iplr --sl=out/a.frag --spirv=out/a.frag.spirv \
+             --input=shaders/a.frag --input-type=frag --include=shaders",
+        )
+        .unwrap();
+        assert!(a.vulkan);
     }
 
     #[test]
