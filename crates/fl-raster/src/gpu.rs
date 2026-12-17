@@ -33,13 +33,12 @@ const ENTRY_POINT: &str = "main";
 /// the raster thread goes on drawing frames (#133).
 pub(crate) const MAX_UNFINISHED: usize = 8;
 
-/// How long a submission may be unfinished before it is given up on: its
-/// callback is told false, and what waits behind it goes on. The device
-/// has stopped, or a shader of the application's does not end; the context
-/// lets go of what the submission holds if the device ever finishes it.
-/// As long as emblema waits to retire one, which this thread waited before
-/// it stopped waiting at all (#133).
-const GIVEN_UP_AFTER: Duration = Duration::from_secs(10);
+/// How long the device may go on with a submission, since it last finished
+/// one, before it is given up on, and with it what was submitted as long
+/// ago: the callback is told false, and what waits behind goes on. The device has stopped, or a shader of the
+/// application's does not end; the context lets go of what a submission
+/// holds if the device ever finishes it.
+const GIVEN_UP_AFTER: Duration = fl_ui::gpu::STOPPED_AFTER;
 
 /// How long the raster thread sleeps between asking the device what it
 /// has finished while anything is unfinished and nothing else arrives:
@@ -49,6 +48,9 @@ const GIVEN_UP_AFTER: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(2);
 const SLOW_POLL: Duration = Duration::from_millis(20);
 const SLOW_AFTER: Duration = Duration::from_secs(1);
+
+/// How long a frame waits for the device before that is said.
+pub(crate) const SAID_SLOW_AFTER: Duration = Duration::from_secs(5);
 
 /// Whether the pipelines drawn with are noted ([`note_pipelines`]).
 static NOTED: AtomicBool = AtomicBool::new(false);
@@ -386,6 +388,12 @@ pub(crate) struct Resources {
     pipelines: HashMap<u64, Made>,
     /// Submissions the device has not been seen to finish, oldest first.
     unfinished: VecDeque<Unfinished>,
+    /// How many are over, finished or given up on, and when the device was
+    /// last seen to finish one.
+    finished: u64,
+    progressed: Option<Instant>,
+    /// Whether a frame's long wait for the device has been said.
+    slow_said: bool,
     /// Commands not yet carried out, oldest first: one that must follow
     /// something the device has not finished, and every command after it,
     /// since they are carried out in the order they were sent.
@@ -498,8 +506,13 @@ impl Resources {
                         .map_err(|e| e.to_string()),
                     None => Ok(true),
                 };
+                // Counted from when it was next, and not from when it was
+                // queued behind others.
+                let since = self
+                    .progressed
+                    .map_or(oldest.since, |p| p.max(oldest.since));
                 let finished = match finished {
-                    Ok(false) if oldest.since.elapsed() < self.given_up_after() => break,
+                    Ok(false) if since.elapsed() < self.given_up_after() => break,
                     Ok(false) => Err(format!(
                         "the device has not finished it in {:?}",
                         self.given_up_after()
@@ -509,6 +522,10 @@ impl Resources {
                 let Some(oldest) = self.unfinished.pop_front() else {
                     break;
                 };
+                self.finished += 1;
+                if finished.is_ok() {
+                    self.progressed = Some(Instant::now());
+                }
                 // Finished, so let go of at once. One the device could not
                 // say so of, or has not finished in time, is dropped, and
                 // is the context's from here.
@@ -589,8 +606,31 @@ impl Resources {
         }
     }
 
-    /// How long a submission may be unfinished before it is given up on.
-    fn given_up_after(&self) -> Duration {
+    /// The count of submissions over that there will be once the device has
+    /// finished all it has now, for [`Self::progressed`].
+    pub(crate) fn given(&self) -> u64 {
+        self.finished + self.unfinished.len() as u64
+    }
+
+    /// When the device was last seen to finish a submission, if it has, and
+    /// that was one of the first `given`.
+    pub(crate) fn progressed(&self, given: u64) -> Option<Instant> {
+        self.progressed.filter(|_| self.finished <= given)
+    }
+
+    /// Says, once, that a frame waits for a device that is behind.
+    pub(crate) fn say_slow(&mut self) {
+        if !std::mem::replace(&mut self.slow_said, true) {
+            eprintln!(
+                "fl-raster: a frame has waited {} s for the device or the display; frames go on when \
+                 it does",
+                SAID_SLOW_AFTER.as_secs()
+            );
+        }
+    }
+
+    /// How long the device may finish nothing before it is given up on.
+    pub(crate) fn given_up_after(&self) -> Duration {
         #[cfg(test)]
         if let Some(after) = self.gives_up_after {
             return after;
@@ -606,7 +646,7 @@ impl Resources {
         assert!(self.settle(ctx, Duration::from_secs(60)));
     }
 
-    /// A test's: how long a submission may be unfinished before it is given
+    /// A test's: how long the device may finish nothing before it is given
     /// up on, in place of [`GIVEN_UP_AFTER`].
     #[cfg(test)]
     pub(crate) fn give_up_after(&mut self, after: Duration) {
@@ -1448,7 +1488,7 @@ impl Resources {
     }
 
     /// How many submissions the device has not been seen to finish.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "scanout"))]
     pub(crate) fn unfinished(&self) -> usize {
         self.unfinished.len()
     }

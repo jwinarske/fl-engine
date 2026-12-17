@@ -83,8 +83,8 @@ fn install() {
     }
 }
 
-/// Watches for an interrupt until it is dropped, asking `wake`'s loop to exit
-/// when one comes.
+/// Watches for an interrupt until it is dropped, and ends the run when one
+/// comes.
 pub(crate) struct Stop {
     done: Arc<AtomicBool>,
     watcher: Option<std::thread::JoinHandle<()>>,
@@ -93,19 +93,36 @@ pub(crate) struct Stop {
 /// Installs the handler and starts the watcher for this run's loop.
 pub(crate) fn on_signal(wake: &fl_shell::Wake) -> Stop {
     install();
+    watch(Some(wake.clone()))
+}
+
+/// Watches for an interrupt once the loop is over, for the frames still to be
+/// drawn: they are not waited for after one.
+pub(crate) fn while_finishing() -> Stop {
+    watch(None)
+}
+
+fn watch(wake: Option<fl_shell::Wake>) -> Stop {
     let done = Arc::new(AtomicBool::new(false));
     let watcher = {
-        let (done, wake) = (Arc::clone(&done), wake.clone());
+        let done = Arc::clone(&done);
         std::thread::Builder::new()
             .name("fl-stop".into())
             .spawn(move || {
                 while !done.load(Ordering::Acquire) {
                     if SIGNALED.load(Ordering::SeqCst) {
-                        eprintln!("fl-dart: signaled; ending the run");
-                        wake.request_exit();
+                        // Said by the loop's watcher, if it was there.
+                        if !fl_ui::gpu::ending() {
+                            eprintln!("fl-dart: signaled; ending the run");
+                        }
+                        // The loop may be waiting for a slow device.
+                        fl_ui::gpu::end_soon(true);
+                        if let Some(wake) = wake {
+                            wake.request_exit();
+                        }
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::park_timeout(Duration::from_millis(100));
                 }
             })
             .ok()
@@ -117,6 +134,7 @@ impl Drop for Stop {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Release);
         if let Some(w) = self.watcher.take() {
+            w.thread().unpark();
             let _ = w.join();
         }
     }

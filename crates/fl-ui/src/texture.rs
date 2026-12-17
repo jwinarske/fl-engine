@@ -460,6 +460,13 @@ fn signaled(fence: rustix::fd::BorrowedFd<'_>) -> bool {
     }
 }
 
+/// Whether [`take_unregistered`] has any to give.
+pub fn any_unregistered() -> bool {
+    registry()
+        .as_ref()
+        .is_some_and(|r| !r.unregistered.is_empty())
+}
+
 /// The textures unregistered since the last call, with their completions,
 /// for the raster thread to destroy and then run [`Unregistered::complete`] on.
 pub fn take_unregistered() -> Vec<Unregistered> {

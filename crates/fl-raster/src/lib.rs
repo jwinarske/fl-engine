@@ -375,10 +375,9 @@ const STAGE_FRAMES: usize = 256;
 /// waits for its turn.
 const FLIP_SLICE: Duration = Duration::from_millis(1);
 
-/// How long [`await_flip`] waits for a flip in all. Past this the frame is
-/// drawn, and its present waits as it always has, and says so if the
-/// display has stopped.
-const FLIP_WAIT_LIMIT: Duration = Duration::from_millis(250);
+/// The same once the wait has been a second, the device being that far
+/// behind.
+const LONG_FLIP_SLICE: Duration = Duration::from_millis(10);
 
 /// One part of a frame's time on the raster thread, over the last
 /// 256 frames: a run's first frames, where the driver compiles
@@ -463,10 +462,10 @@ fn textures(
     scene: &Scene,
     settle: &mut dyn FnMut() -> Result<(), RasterError>,
 ) -> Result<(), RasterError> {
-    let gone = fl_ui::texture::take_unregistered();
-    if !gone.is_empty() {
+    if fl_ui::texture::any_unregistered() {
+        // Before they are taken: they are still to be told if this fails.
         settle()?;
-        for g in gone {
+        for g in fl_ui::texture::take_unregistered() {
             images.remove_texture(ctx, g.id);
             g.complete();
         }
@@ -1831,7 +1830,9 @@ fn carry_out_gpu<T: Target>(target: &mut T, r: &Rastered, command: fl_ui::gpu::C
     let mut kept = false;
     if let fl_ui::gpu::Command::DestroyTexture { id } = &command {
         if target.device().gpu.shown(*id) {
-            if target.settle() {
+            // Not waited for once the run has failed: the device may have
+            // stopped, and each would wait as long again.
+            if r.error.is_none() && target.settle() {
                 target.device().gpu.settled();
             } else {
                 kept = true;
@@ -1888,6 +1889,11 @@ fn passing_commands(backlog: &mut VecDeque<Work>) -> Vec<fl_ui::gpu::Command> {
 /// submissions it waits on asked after, rather than held up behind the flip;
 /// other work stays in `backlog`, in its turn. A command carried out here
 /// comes after the scene, and the next frame draws what it does.
+///
+/// A device that is behind is waited for as long as it goes on, the flip
+/// being behind all it was given before: the app waits for the raster
+/// thread in turn, and so is held to the device's pace. A run that is to end
+/// ([`fl_ui::gpu::end_soon`]) does not wait, and leaves the frame unshown.
 fn draw_frame<T: Target>(
     target: &mut T,
     r: &Rastered,
@@ -1895,28 +1901,62 @@ fn draw_frame<T: Target>(
     backlog: &mut VecDeque<Work>,
     scene: &Scene,
 ) -> Result<Option<Vec<u8>>, RasterError> {
+    if fl_ui::gpu::ending() && target.flip_pending() {
+        return Ok(None);
+    }
     let pixels = target.draw_unshown(scene)?;
     if target.flip_pending() {
         let begun = Instant::now();
         await_flip(target, r, rx, backlog);
         target.device().stages.flip.add(begun);
+        if fl_ui::gpu::ending() && target.flip_pending() {
+            return Ok(pixels);
+        }
     }
     target.show(scene)?;
     Ok(pixels)
 }
 
-/// The wait in [`draw_frame`]. Given up on past [`FLIP_WAIT_LIMIT`], or once
-/// the device is lost, which the frame's commit then meets.
+/// Puts `work` behind the rest, but an external texture's new frame that one
+/// already there will draw: a long wait would gather one for each the
+/// producer made.
+fn queue(backlog: &mut VecDeque<Work>, work: Work) {
+    let drawn = matches!(work, Work::Textures)
+        && backlog
+            .iter()
+            .rev()
+            .take_while(|w| !matches!(w, Work::Scene(_)))
+            .any(|w| matches!(w, Work::Textures));
+    if !drawn {
+        backlog.push_back(work);
+    }
+}
+
+/// The wait in [`draw_frame`]. Given up on once the device has finished
+/// nothing for as long as one that has stopped, or is lost, which the
+/// frame's commit then meets; or once the run is to end. Only what the
+/// device had before the wait counts: the flip is behind no more than that,
+/// and an application may give it more meanwhile.
 fn await_flip<T: Target>(
     target: &mut T,
     r: &Rastered,
     rx: &Receiver<Work>,
     backlog: &mut VecDeque<Work>,
 ) {
-    let deadline = Instant::now() + FLIP_WAIT_LIMIT;
-    while target.flip_pending() && Instant::now() < deadline && !target.device().ctx.is_lost() {
+    let begun = Instant::now();
+    let given = target.device().gpu.given();
+    let mut since = begun;
+    while target.flip_pending() && !target.device().ctx.is_lost() && !fl_ui::gpu::ending() {
+        let gpu = &mut target.device().gpu;
+        since = gpu.progressed(given).map_or(since, |p| p.max(since));
+        if since.elapsed() >= gpu.given_up_after() {
+            break;
+        }
+        if begun.elapsed() >= gpu::SAID_SLOW_AFTER {
+            gpu.say_slow();
+        }
         while let Ok(next) = rx.try_recv() {
-            backlog.push_back(next);
+            queue(backlog, next);
         }
         // The flip is looked at again between commands, so the commit is
         // not held up by a batch that arrived as it landed: what is left of
@@ -1935,7 +1975,8 @@ fn await_flip<T: Target>(
             let Device { ctx, gpu, .. } = target.device();
             gpu.poll(ctx);
         }
-        target.wait_flip(FLIP_SLICE);
+        let long = begun.elapsed() >= Duration::from_secs(1);
+        target.wait_flip(if long { LONG_FLIP_SLICE } else { FLIP_SLICE });
     }
 }
 
@@ -2099,7 +2140,7 @@ fn raster_main<T: Target>(
         // frames queued ahead of it (#201).
         if matches!(work, Work::Scene(_) | Work::Again | Work::Textures) {
             while let Ok(next) = rx.try_recv() {
-                backlog.push_back(next);
+                queue(&mut backlog, next);
             }
             for command in passing_commands(&mut backlog) {
                 carry_out_gpu(&mut target, &r, command);
@@ -2131,8 +2172,11 @@ fn raster_main<T: Target>(
                     None => {
                         // Nothing shows a texture: only the unregistered
                         // are let go of.
-                        target.settle();
-                        target.device().release_textures();
+                        // A frame that could not be waited for may draw
+                        // them still: the next of these tries again.
+                        if target.settle() {
+                            target.device().release_textures();
+                        }
                         continue;
                     }
                 }
@@ -2233,6 +2277,11 @@ fn raster_main<T: Target>(
                     }
                 }
             }
+            // Interrupted in a wait: the frame is not shown, and the run
+            // ends as it would have.
+            Err(RasterError::Emblema(emblema::Error::Timeout { .. })) if fl_ui::gpu::ending() => {
+                in_flight.done();
+            }
             Err(e) => {
                 in_flight.done();
                 let device_lost = matches!(e, RasterError::Emblema(emblema::Error::DeviceLost));
@@ -2300,8 +2349,11 @@ fn raster_main<T: Target>(
     if settled {
         d.gpu.sweep(&mut d.ctx);
     }
-    // Producers whose textures went in the last frames are told.
-    d.release_textures();
+    // Producers whose textures went in the last frames are told, here or,
+    // where a frame may draw from one still, once the target has gone.
+    if settled {
+        d.release_textures();
+    }
     // What frames may still be drawing from goes with the device, after its
     // target, if they could not be waited for.
     let finished = if settled {
@@ -2331,6 +2383,12 @@ fn raster_main<T: Target>(
     }
     r.memory_end = MemoryUsed::of(&d.ctx);
     r.fence_waits = target.fence_waits();
+    if !settled {
+        drop(target);
+        for texture in fl_ui::texture::take_unregistered() {
+            texture.complete();
+        }
+    }
     r
 }
 
@@ -5434,6 +5492,116 @@ mod tests {
         }
         // The zeros are none of the application's.
         assert_eq!(gpu.textures(), 1);
+    }
+
+    /// New frames of external textures that come while a frame waits are
+    /// drawn as one, and not across a scene, which may show others.
+    #[test]
+    fn a_wait_gathers_one_redraw_for_external_textures() {
+        let scene = || Work::Scene(Arc::new(Scene { ops: Vec::new() }));
+        let mut backlog = VecDeque::new();
+        for work in [
+            Work::Textures,
+            Work::Textures,
+            scene(),
+            Work::Textures,
+            Work::Finish,
+            Work::Textures,
+        ] {
+            queue(&mut backlog, work);
+        }
+        let kinds: Vec<_> = backlog
+            .iter()
+            .map(|w| match w {
+                Work::Textures => 't',
+                Work::Scene(_) => 's',
+                _ => 'f',
+            })
+            .collect();
+        assert_eq!(kinds, ['t', 's', 't', 'f']);
+    }
+
+    /// A display whose last flip lands when it is told to, drawn into as an
+    /// offscreen target is.
+    struct LateDisplay {
+        target: Offscreen,
+        lands: Option<Instant>,
+        shown: u32,
+    }
+
+    impl Target for LateDisplay {
+        fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
+            Target::draw(&mut self.target, scene)
+        }
+        fn device(&mut self) -> &mut Device {
+            &mut self.target.device
+        }
+        fn format(&self) -> PixelFormat {
+            PixelFormat::Rgba8Unorm
+        }
+        fn show(&mut self, _scene: &Scene) -> Result<(), RasterError> {
+            self.shown += 1;
+            Ok(())
+        }
+        fn flip_pending(&mut self) -> bool {
+            self.lands.is_none_or(|at| Instant::now() < at)
+        }
+        fn wait_flip(&mut self, timeout: Duration) {
+            std::thread::sleep(timeout);
+        }
+    }
+
+    /// A frame waits for a display that is late, and Flutter GPU's commands
+    /// are carried out meanwhile; it is shown once the flip before it has
+    /// landed. One whose flip never lands is given up on, and the commit
+    /// left to say so. A run that is to end does not wait, nor show it.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_late_display_is_waited_for_and_a_stopped_one_is_not() {
+        let mut display = LateDisplay {
+            target: Offscreen::new(4, 4).unwrap(),
+            lands: Some(Instant::now() + Duration::from_millis(600)),
+            shown: 0,
+        };
+        let scene = Scene { ops: Vec::new() };
+        let (tx, rx) = mpsc::channel();
+        let r = Rastered::default();
+        let mut backlog = VecDeque::new();
+        tx.send(Work::Gpu(fl_ui::gpu::Command::CreateBuffer {
+            id: 1,
+            size: 64,
+            host_visible: true,
+            bytes: None,
+        }))
+        .unwrap();
+        let begun = Instant::now();
+        draw_frame(&mut display, &r, &rx, &mut backlog, &scene).unwrap();
+        assert!(begun.elapsed() >= Duration::from_millis(500));
+        assert_eq!(display.shown, 1);
+        assert_eq!(display.device().gpu.buffers(), 1, "carried out meanwhile");
+
+        display.lands = None;
+        let gpu = &mut display.device().gpu;
+        gpu.give_up_after(Duration::from_millis(50));
+        let begun = Instant::now();
+        draw_frame(&mut display, &r, &rx, &mut backlog, &scene).unwrap();
+        assert!(begun.elapsed() >= Duration::from_millis(50));
+        assert_eq!(display.shown, 2, "the commit says what is wrong");
+
+        let gpu = &mut display.device().gpu;
+        gpu.give_up_after(Duration::from_secs(60));
+        // While it waits, and then before it draws.
+        let interrupt = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            fl_ui::gpu::end_soon(true);
+        });
+        let waited = draw_frame(&mut display, &r, &rx, &mut backlog, &scene);
+        let after = draw_frame(&mut display, &r, &rx, &mut backlog, &scene);
+        interrupt.join().unwrap();
+        fl_ui::gpu::end_soon(false);
+        waited.unwrap();
+        after.unwrap();
+        assert_eq!(display.shown, 2, "neither is shown");
     }
 
     /// A Flutter GPU pipeline is prepared from its recipe alone, with a
