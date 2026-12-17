@@ -303,6 +303,7 @@ impl Scanout {
             _ => 0,
         };
         let format = target.format();
+        let behind = gpu.unfinished();
         let (recording, slots) = record(
             ctx,
             images,
@@ -312,7 +313,7 @@ impl Scanout {
             format,
             scene,
             finished,
-            &mut || Ok(target.wait_for_rendering()?),
+            &mut || Ok(patiently(behind, || target.wait_for_rendering())?),
         )?;
         stages.record.add(begun);
         let vk = match ctx {
@@ -336,7 +337,7 @@ impl Scanout {
         // next frame is recorded while this one is drawn. Where the card or
         // the driver takes no fence, emblema waits before it commits.
         let begun = Instant::now();
-        target.acquire(vk)?;
+        patiently(behind, || target.acquire(vk).map(drop))?;
         stages.wait.add(begun);
         let begun = Instant::now();
         target.submit_recording(vk, &recording, &textures)?;
@@ -354,7 +355,9 @@ impl Scanout {
     /// first ([`Target::wait_flip`]), so here it is pending only when that
     /// gave up.
     fn commit(&mut self) -> Result<(), RasterError> {
-        let Device { ctx, stages, .. } = &mut self.device;
+        let Device {
+            ctx, stages, gpu, ..
+        } = &mut self.device;
         let target = self
             .target
             .as_mut()
@@ -365,7 +368,13 @@ impl Scanout {
             _ => return Err(RasterError::Unsupported("scanout without Vulkan".into())),
         };
         let begun = Instant::now();
-        target.present(vk)?;
+        // The first commit waits for the frame's drawing itself. A frame
+        // that could not be presented stays acquired, to be presented again.
+        if lock_flip(&self.flip).pending {
+            target.present(vk)?;
+        } else {
+            patiently(gpu.unfinished(), || target.present(vk))?;
+        }
         stages.show.add(begun);
         Ok(())
     }
@@ -389,6 +398,25 @@ impl Scanout {
             return Ok(());
         }
         done
+    }
+}
+
+/// Does `wait` again for as long as it runs out of time and the device may
+/// only be slow: emblema's own waits are for five seconds, and a pass of an
+/// application's can keep the device longer (#243). What is waited for may
+/// be behind each of the application's `behind` submissions, which are not
+/// asked after meanwhile, so each has as long as one that has stopped. Not
+/// done again once the run is to end.
+fn patiently(behind: usize, mut wait: impl FnMut() -> emblema::Result<()>) -> emblema::Result<()> {
+    let begun = Instant::now();
+    let behind = u32::try_from(behind).unwrap_or(u32::MAX);
+    let limit = fl_ui::gpu::STOPPED_AFTER.saturating_mul(behind.saturating_add(1));
+    loop {
+        match wait() {
+            Err(emblema::Error::Timeout { .. })
+                if begun.elapsed() < limit && !fl_ui::gpu::ending() => {}
+            done => return done,
+        }
     }
 }
 
@@ -455,17 +483,19 @@ impl Target for Scanout {
         // same ring. Whoever asked is told that the frames may be drawing
         // still.
         match &self.target {
-            Some(target) => match target.wait_for_rendering() {
-                Ok(()) => true,
-                Err(e) => {
-                    // A loss met here is the context's too, where it is
-                    // looked for: this wait does not say so itself.
-                    if matches!(e, emblema::Error::DeviceLost) {
-                        self.device.ctx.mark_lost();
+            Some(target) => {
+                match patiently(self.device.gpu.unfinished(), || target.wait_for_rendering()) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        // A loss met here is the context's too, where it is
+                        // looked for: this wait does not say so itself.
+                        if matches!(e, emblema::Error::DeviceLost) {
+                            self.device.ctx.mark_lost();
+                        }
+                        false
                     }
-                    false
                 }
-            },
+            }
             None => true,
         }
     }
@@ -529,5 +559,30 @@ mod tests {
         );
         assert!(!flip.pending);
         assert!(flip.hand_over(Vec::new()).is_empty());
+    }
+
+    /// A wait that runs out of time is done again; one that fails otherwise,
+    /// or once the run is to end, is not.
+    #[test]
+    fn a_wait_for_a_slow_device_is_done_again() {
+        let timeout = || Err(emblema::Error::Timeout { what: "a test" });
+        let mut waits = 0;
+        let done = patiently(0, || {
+            waits += 1;
+            if waits < 3 {
+                timeout()
+            } else {
+                Ok(())
+            }
+        });
+        assert!(done.is_ok());
+        assert_eq!(waits, 3);
+        let mut waits = 0;
+        let lost = patiently(0, || {
+            waits += 1;
+            Err(emblema::Error::DeviceLost)
+        });
+        assert!(matches!(lost, Err(emblema::Error::DeviceLost)));
+        assert_eq!(waits, 1);
     }
 }

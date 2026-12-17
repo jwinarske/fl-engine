@@ -661,11 +661,28 @@ static UNHEARD: Mutex<Vec<Command>> = Mutex::new(Vec::new());
 /// a frame's worth of uniforms and vertices is a megabyte or two.
 const QUEUE_LIMIT: u64 = 64 << 20;
 
-/// How long a native waits for the bytes ahead of its own to be carried
-/// out before it is refused. The thread that carries them out waits for a
-/// display's flip at most, sixteen milliseconds; past this it is not coming
-/// back.
-const QUEUE_WAIT: Duration = Duration::from_secs(2);
+/// How long the device may finish nothing before it is taken to have
+/// stopped: what waits for it, on whichever thread, gives up then, and not
+/// while it is only slow. One pass of flutter_scene's Particles keeps a
+/// Pi 5 for 19 s (#243).
+pub const STOPPED_AFTER: Duration = Duration::from_secs(30);
+
+/// How often a wait looks whether the run is to end.
+const ENDING_LOOK: Duration = Duration::from_millis(100);
+
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Says the run is to end, or no longer is: nothing waits for a slow device
+/// any more than for one that has stopped. From any thread, for an
+/// interrupt, which the UI thread does not see while it waits.
+pub fn end_soon(ending: bool) {
+    ENDING.store(ending, Ordering::Relaxed);
+}
+
+/// Whether the run is to end ([`end_soon`]).
+pub fn ending() -> bool {
+    ENDING.load(Ordering::Relaxed)
+}
 
 /// The bytes sent and not yet carried out.
 struct Queued {
@@ -681,23 +698,29 @@ impl Queued {
         }
     }
 
-    /// Counts `n` more, waiting up to `wait` for there to be room under
-    /// `limit`. Something larger than the limit goes when nothing is ahead
-    /// of it. False if there was no room in time, and nothing is counted.
+    /// Counts `n` more, waiting for there to be room under `limit`: up to
+    /// `wait` since any was last given. Something larger than the limit
+    /// goes when nothing is ahead of it. False if there was no room in
+    /// time, or there is none and the run is to end; nothing is counted.
     fn take(&self, n: u64, limit: u64, wait: Duration) -> bool {
         if n == 0 {
             return true;
         }
-        let deadline = Instant::now() + wait;
+        let mut since = Instant::now();
         let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = *bytes;
         while *bytes != 0 && bytes.saturating_add(n) > limit {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if *bytes < seen {
+                since = Instant::now();
+            }
+            seen = *bytes;
+            let left = wait.saturating_sub(since.elapsed());
+            if left.is_zero() || ending() {
                 return false;
             }
             bytes = self
                 .less
-                .wait_timeout(bytes, left)
+                .wait_timeout(bytes, left.min(ENDING_LOOK))
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -743,10 +766,9 @@ static UNFINISHED: Queued = Queued::new();
 
 /// Counts one more submission about to be sent, waiting as long as a
 /// write waits for the device to finish one where as many as may be are
-/// unfinished. False if none was in time: the device has stopped, or is
-/// far behind.
+/// unfinished. False if none was in time: the device has stopped.
 pub(crate) fn submits() -> bool {
-    UNFINISHED.take(1, SUBMISSION_LIMIT, QUEUE_WAIT)
+    UNFINISHED.take(1, SUBMISSION_LIMIT, STOPPED_AFTER)
 }
 
 /// Says a submission is over: the device finished it, or it was not given
@@ -800,7 +822,7 @@ pub(crate) fn send_or_say(command: Command) -> Sent {
     let bytes = command.bytes();
     // Before the sink is looked at: a command with no bytes, a destroy
     // among them, from whatever thread, is not kept waiting behind this.
-    if !QUEUED.take(bytes, QUEUE_LIMIT, QUEUE_WAIT) {
+    if !QUEUED.take(bytes, QUEUE_LIMIT, STOPPED_AFTER) {
         eprintln!(
             "fl-ui: Flutter GPU: {bytes} bytes were not sent; {} sent before them are still \
              waiting for the device",
@@ -1013,6 +1035,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         t.join().unwrap();
         assert_eq!(q.now(), 50);
+    }
+
+    /// One that waits behind a slow device is not refused while some room
+    /// is given, however long it takes to be enough.
+    #[test]
+    fn a_slow_device_is_waited_for_while_it_gives_room() {
+        let q = Arc::new(Queued::new());
+        assert!(q.take(100, 100, Duration::ZERO));
+        let started = Instant::now();
+        let giver = Arc::clone(&q);
+        let t = std::thread::spawn(move || {
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(400));
+                giver.give(20);
+            }
+        });
+        assert!(q.take(100, 100, Duration::from_millis(1800)));
+        assert!(started.elapsed() >= Duration::from_millis(1900));
+        t.join().unwrap();
     }
 
     /// What the device refuses is kept for a resource that is still

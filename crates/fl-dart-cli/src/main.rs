@@ -366,6 +366,7 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
     if run.report.exited && !fl_ui::gpu::is_lost() {
         println!("exited: the app asked to leave");
     }
+    let _stop = stop::while_finishing();
     if let Some(screen) = &screen {
         if let Some(r) = raster.as_ref() {
             r.wait_drawn();
@@ -497,6 +498,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
             }
         }
     }
+    let _stop = stop::while_finishing();
     let end = usage();
     let warm = warm.unwrap_or(end);
     let mid = mid.unwrap_or(end);
@@ -1288,10 +1290,14 @@ fn finish_failed(
     app: &AppArgs,
     e: Failure,
 ) -> Failure {
+    let _stop = stop::while_finishing();
     if app.gpu_pipelines.is_some() {
         if let Err(also) = finish_raster(raster, app) {
             eprintln!("fl-dart: {also}");
         }
+    } else {
+        // While an interrupt is watched for.
+        drop(raster);
     }
     e
 }
