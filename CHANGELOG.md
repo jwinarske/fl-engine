@@ -136,6 +136,7 @@ Not published, no versions yet.
 * `fl-assets` and `build.sh` bundles: `flutter/assets`, `ImmutableBuffer`, asset keys confined to the bundle. `flutter create`'s counter app renders with no Dart error, text drawn as nothing
 * `fl-image`: PNG, JPEG, GIF, WebP on one decode thread, behind a pixel limit; 22 image natives; GPU image cache in fl-raster. `images` matches its golden
 * Impeller parity: goldens rendered with `--enable-impeller`; `drawShadow` as Impeller draws it; `FilterQuality.high` as mipmapped linear. `shadows` matches its golden
+* On a Mac, text is set in SF, the system font: `.AppleSystemUIFont`, which Material asks for, and `CupertinoSystemText` and `CupertinoSystemDisplay` find it, and it is the default family, where Linux's list gave Arial. A character the text's fonts lack falls back as Core Text's cascade list does, by script (Hiragino, Apple SD Gothic Neo, SF's script fonts, Thonburi and others), then to Arial Unicode MS, Apple Symbols and Last Resort, whose placeholder glyph covers every code point. The walk over every family no longer starts there: for one emoji it read about 1.3 GB of fonts and kept them. Apple Color Emoji is never asked, as its glyphs are bitmaps and glyphs are drawn as outlines
 
 ### Milestone 2: dart:ui (in progress)
 

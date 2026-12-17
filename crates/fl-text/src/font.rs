@@ -316,15 +316,107 @@ fn fallback_order(c: char) -> Vec<&'static str> {
     order
 }
 
+/// The default family on macOS (platform_mac.mm): the system font's name,
+/// `[NSFont systemFontOfSize:].familyName`, which Material's typography
+/// asks for too.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_FAMILIES: &[&str] = &[".AppleSystemUIFont"];
+
+/// The family a name asked for is looked up as among the system's. Core
+/// Text answers `.AppleSystemUIFont` with SF, whose files name it "System
+/// Font", and the engine registers SF as `CupertinoSystemDisplay`. Core
+/// Text knows no `CupertinoSystemText`, so the engine falls back to the
+/// default family for it: SF again.
+#[cfg(target_os = "macos")]
+fn system_name(key: &str) -> &str {
+    match key {
+        ".applesystemuifont" | "cupertinosystemtext" | "cupertinosystemdisplay" => "system font",
+        _ => key,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn system_name(key: &str) -> &str {
+    key
+}
+
+/// The families macOS itself falls back to for `c`, after the default one:
+/// those of the system font's cascade list for the scripts named here, as
+/// Core Text gives it with no locale to go by. PingFang is left out, as it
+/// is not among the fonts the system's folders hold.
+///
+/// Apple Color Emoji is left out too: its glyphs are bitmaps alone, and
+/// glyphs are drawn here as outlines, so it would draw nothing for its 192
+/// MB read.
+#[cfg(target_os = "macos")]
+fn script_families(c: char) -> &'static [&'static str] {
+    match u32::from(c) {
+        // Kana, which the Chinese fonts have too, drawn to match their Han.
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => &["Hiragino Sans"],
+        // Hangul.
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => {
+            &["Apple SD Gothic Neo"]
+        }
+        // Han, and the punctuation and full-width forms set with it.
+        0x2E80..=0x303F
+        | 0x3100..=0x312F
+        | 0x3190..=0x31EF
+        | 0x3200..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF65
+        | 0xFFA0..=0xFFEF
+        | 0x20000..=0x3FFFF => &["Hiragino Sans GB", "Hiragino Sans"],
+        0x0530..=0x058F => &[".SF Armenian", "Mshtakan"],
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => &[".SF Hebrew"],
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            &[".SF Arabic", "Geeza Pro"]
+        }
+        0x0900..=0x097F => &[".SF Devanagari", "Kohinoor Devanagari"],
+        0x0980..=0x09FF => &[".SF Bangla", "Kohinoor Bangla"],
+        0x0A00..=0x0A7F => &[".SF Gurmukhi"],
+        0x0A80..=0x0AFF => &[".SF Gujarati", "Kohinoor Gujarati"],
+        0x0B00..=0x0B7F => &[".SF Odia"],
+        0x0B80..=0x0BFF => &[".SF Tamil"],
+        0x0C00..=0x0C7F => &[".SF Telugu", "Kohinoor Telugu"],
+        0x0C80..=0x0CFF => &[".SF Kannada"],
+        0x0D00..=0x0D7F => &[".SF Malayalam"],
+        0x0D80..=0x0DFF => &["Sinhala Sangam MN"],
+        0x0E00..=0x0E7F => &["Thonburi"],
+        0x0E80..=0x0EFF => &["Lao Sangam MN"],
+        0x0F00..=0x0FFF => &["Kailasa"],
+        0x1000..=0x109F => &["Noto Sans Myanmar"],
+        0x10A0..=0x10FF | 0x2D00..=0x2D2F => &[".SF Georgian"],
+        0x13A0..=0x13FF => &["Plantagenet Cherokee"],
+        0x1400..=0x167F | 0x18B0..=0x18FF => &["Euphemia UCAS"],
+        0x1780..=0x17FF | 0x19E0..=0x19FF => &["Khmer Sangam MN"],
+        0x1800..=0x18AF => &["Noto Sans Mongolian"],
+        _ => &[],
+    }
+}
+
+/// The families asked for `c` on macOS, in order: the default one, the
+/// script's, then the wide ones the cascade list ends with. The last is
+/// Last Resort, which has a glyph for every code point, so the walk over
+/// every family never starts: on a Mac it would read hundreds of
+/// megabytes of fonts for one character no font has.
+#[cfg(target_os = "macos")]
+fn fallback_order(c: char) -> Vec<&'static str> {
+    let mut order = DEFAULT_FAMILIES.to_vec();
+    order.extend(script_families(c));
+    order.extend(["Arial Unicode MS", "Apple Symbols", ".LastResort"]);
+    order
+}
+
 /// The families asked for `c` before every other, in order: the default
 /// ones, as fontconfig's configuration would put them.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn fallback_order(_c: char) -> Vec<&'static str> {
     DEFAULT_FAMILIES.to_vec()
 }
 
 /// The default families on Linux, in order (platform_linux.cc).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub const DEFAULT_FAMILIES: &[&str] = &[
     "Ubuntu",
     "Adwaita Sans",
@@ -493,6 +585,7 @@ impl FontCollection {
         let Some(sys) = self.system() else {
             return Vec::new();
         };
+        let key = system_name(key);
         let ids: Vec<fontdb::ID> = sys
             .db
             .faces()
@@ -655,6 +748,60 @@ mod tests {
         ] {
             assert!(after_defaults(c).is_empty(), "{c:?}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_asks_each_script_s_own_font_then_last_resort() {
+        let after_defaults = |c: char| fallback_order(c)[DEFAULT_FAMILIES.len()..].to_vec();
+        let first = |c: char| after_defaults(c).first().copied();
+        assert_eq!(first('\u{4E2D}'), Some("Hiragino Sans GB"));
+        assert_eq!(first('\u{20000}'), Some("Hiragino Sans GB"));
+        assert_eq!(first('\u{3042}'), Some("Hiragino Sans"));
+        assert_eq!(first('\u{D55C}'), Some("Apple SD Gothic Neo"));
+        assert_eq!(first('\u{0E01}'), Some("Thonburi"));
+        assert_eq!(first('\u{0915}'), Some(".SF Devanagari"));
+        assert_eq!(first('\u{05D0}'), Some(".SF Hebrew"));
+        assert_eq!(first('\u{0627}'), Some(".SF Arabic"));
+        // Emoji and symbols go to the wide fonts alone, never to Apple
+        // Color Emoji, which has no outlines.
+        for c in ['a', '\u{2192}', '\u{2705}', '\u{1F600}', '\u{E700}'] {
+            assert_eq!(
+                after_defaults(c),
+                ["Arial Unicode MS", "Apple Symbols", ".LastResort"],
+                "{c:?}"
+            );
+        }
+        for c in ['a', '\u{4E2D}', '\u{1F600}', '\u{10FFFD}'] {
+            assert_eq!(fallback_order(c).last(), Some(&".LastResort"), "{c:?}");
+        }
+    }
+
+    /// On a Mac's own fonts: the names Flutter asks for find SF, and a
+    /// character no other font has ends at Last Resort.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_finds_sf_and_falls_back_to_last_resort() {
+        let c = FontCollection::new();
+        let style = FontStyle {
+            weight: 400,
+            italic: false,
+        };
+        for name in [
+            ".AppleSystemUIFont",
+            "CupertinoSystemText",
+            "CupertinoSystemDisplay",
+        ] {
+            let found = c.find(&[name.to_owned()], style);
+            assert_eq!(found.len(), 1, "{name}");
+            assert_eq!(found[0].family, "System Font", "{name}");
+        }
+        // No family named: the default one.
+        assert_eq!(c.find(&[], style)[0].family, "System Font");
+        let family = |ch| c.fallback(ch, style).map(|f| f.family.clone());
+        assert_eq!(family('\u{4E2D}').as_deref(), Some("Hiragino Sans GB"));
+        assert_eq!(family('\u{1F600}').as_deref(), Some(".LastResort"));
+        assert_eq!(family('\u{10FFFD}').as_deref(), Some(".LastResort"));
     }
 
     #[test]
