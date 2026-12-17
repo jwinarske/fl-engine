@@ -181,7 +181,7 @@ flutter_bundle() {
 # to native_assets/linux/ under the target's key in NativeAssetsManifest.json
 # (the kernel is run on the host). For a Mac the tool wraps each in a
 # framework, native_assets/<name>.framework, which the manifest names by
-# @rpath.
+# @rpath, and bundle.dart has them made for Apple silicon alone.
 rm -rf "$out/$name.assets"
 (cd "$app" && flutter_bundle --release --no-pub \
   --target-platform "$platform" --asset-dir "$out/$name.assets" >/dev/null)
