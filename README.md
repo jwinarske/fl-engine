@@ -182,6 +182,9 @@ MiB instead, for a board that must keep Flutter GPU to less:
 
     FL_GPU_BUFFER_MIB=128 fl-dart run-app out/scene.so --kms
 
+Its textures have a budget of their own, a quarter of the same heap and never
+less than 512 MiB, which `FL_GPU_TEXTURE_MIB` sets in the same way.
+
 On a device without `VK_EXT_pipeline_robustness`, which does not bound what an
 indexed draw reads of its vertex buffers, each indexed draw's largest index is
 checked when its command buffer is submitted, and the submit is refused with a

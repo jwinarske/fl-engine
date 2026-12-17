@@ -85,20 +85,49 @@ fn buffer_budget(device_local: u64) -> u64 {
     (device_local / 4).max(BUFFER_BUDGET)
 }
 
+/// The fewest bytes an application's textures may hold at once, whatever
+/// the device. A 1920x1080 target of eight-bit color is 8 MiB, and with
+/// four samples and a depth and stencil attachment beside it 100 MiB, so
+/// this is a few passes' worth of full-screen targets with a scene's
+/// textures: what a board with a gigabyte for everything can give.
+const TEXTURE_BUDGET: u64 = 512 << 20;
+
+/// The same for its textures: a quarter of that heap too, and never less
+/// than [`TEXTURE_BUDGET`], so that with the buffers' quarter half is left
+/// to the rest. The boards above keep the 512 MiB. What a pass draws into
+/// grows with the screen: flutter_scene's Car holds 828 MiB at 2400x1600, a
+/// Retina window's size, and 1.6 GiB at 3840x2160.
+fn texture_budget(device_local: u64) -> u64 {
+    (device_local / 4).max(TEXTURE_BUDGET)
+}
+
 /// `FL_GPU_BUFFER_MIB` as read once: the bytes an application's buffers may
 /// hold at once, in place of [`buffer_budget`]'s, for a board that must
 /// keep Flutter GPU to less, or a test that must reach the end of it.
-fn requested_budget() -> Option<u64> {
+fn requested_buffer_budget() -> Option<u64> {
     static REQUESTED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *REQUESTED.get_or_init(|| {
-        let value = std::env::var("FL_GPU_BUFFER_MIB").ok();
-        parse_budget(value.as_deref()).unwrap_or_else(|value| {
-            eprintln!(
-                "fl-raster: FL_GPU_BUFFER_MIB={value:?} is not a number of MiB above 0; \
-                 taking a quarter of the device's memory, and never less than 256 MiB"
-            );
-            None
-        })
+    *REQUESTED.get_or_init(|| read_budget("FL_GPU_BUFFER_MIB", BUFFER_BUDGET))
+}
+
+/// `FL_GPU_TEXTURE_MIB` as read once: the same for its textures, in place
+/// of [`texture_budget`]'s.
+fn requested_texture_budget() -> Option<u64> {
+    static REQUESTED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *REQUESTED.get_or_init(|| read_budget("FL_GPU_TEXTURE_MIB", TEXTURE_BUDGET))
+}
+
+/// The budget the environment variable `name` asks for, in bytes. One that
+/// names no size is said so, with what is taken instead: a quarter of the
+/// device's memory, and never less than `least`.
+fn read_budget(name: &str, least: u64) -> Option<u64> {
+    let value = std::env::var(name).ok();
+    parse_budget(value.as_deref()).unwrap_or_else(|value| {
+        eprintln!(
+            "fl-raster: {name}={value:?} is not a number of MiB above 0; taking a quarter of \
+             the device's memory, and never less than {} MiB",
+            least >> 20
+        );
+        None
     })
 }
 
@@ -133,7 +162,7 @@ pub(crate) fn measures_stencil_masks() -> bool {
     })
 }
 
-/// A budget as `FL_GPU_BUFFER_MIB` names it, in bytes: `None` where it is
+/// A budget as `FL_GPU_BUFFER_MIB` and `FL_GPU_TEXTURE_MIB` name it, in bytes: `None` where it is
 /// unset or empty, and the value back where it names no size.
 fn parse_budget(value: Option<&str>) -> Result<Option<u64>, &str> {
     match value.map(str::trim) {
@@ -147,12 +176,6 @@ fn parse_budget(value: Option<&str>) -> Result<Option<u64>, &str> {
             .ok_or(v),
     }
 }
-
-/// The same for its textures. A 1920x1080 target of eight-bit color is
-/// 8 MiB, and with four samples and a depth and stencil attachment beside
-/// it 100 MiB, so this is a few passes' worth of full-screen targets with a
-/// scene's textures: what a board with a gigabyte for everything can give.
-const TEXTURE_BUDGET: u64 = 512 << 20;
 
 /// `flutter_gpu`'s compression families as ranges of its format indices, in
 /// `TextureCompressionFamily`'s order: BC, ETC2, ASTC, HDR ASTC.
@@ -207,9 +230,10 @@ pub(crate) fn describe(ctx: &Context, measure: bool) -> Option<GpuDevice> {
         texture_arrays: caps.gpu.texture_arrays,
         // 0 where the device has no such feature: 1, which is none.
         max_sampler_anisotropy: caps.gpu.max_sampler_anisotropy.max(1),
-        buffer_budget: requested_budget()
+        buffer_budget: requested_buffer_budget()
             .unwrap_or_else(|| buffer_budget(caps.gpu.device_local_memory)),
-        texture_budget: TEXTURE_BUDGET,
+        texture_budget: requested_texture_budget()
+            .unwrap_or_else(|| texture_budget(caps.gpu.device_local_memory)),
         max_texture_size: caps.max_texture_size,
         polygon_lines: caps.gpu.fill_mode_non_solid,
         subresource_load: caps.gpu.subresource_load,
@@ -1886,6 +1910,20 @@ mod tests {
         assert_eq!(buffer_budget(u64::MAX), u64::MAX / 4);
     }
 
+    /// A quarter of the device's own memory, and never less than 512 MiB,
+    /// which is what the small boards keep.
+    #[test]
+    fn an_app_s_textures_may_hold_a_quarter_of_the_device_s_memory() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(texture_budget(0), 512 * MIB, "a device that reports none");
+        assert_eq!(texture_budget(948_032_512), 512 * MIB);
+        assert_eq!(texture_budget(1_073_741_824), 512 * MIB);
+        assert_eq!(texture_budget(2_056_257_536), 512 * MIB);
+        // An M5 Pro with 64 GiB, as KosmicKrisp reports it.
+        assert_eq!(texture_budget(55_662_788_608), 13_915_697_152);
+        assert_eq!(texture_budget(u64::MAX), u64::MAX / 4);
+    }
+
     /// `FL_GPU_CHECK_INDICES` asks for the check with anything but nothing
     /// or `0`.
     #[test]
@@ -1897,10 +1935,10 @@ mod tests {
         assert!(asks_for_the_check(Some("yes")));
     }
 
-    /// `FL_GPU_BUFFER_MIB` names a budget in MiB; anything else is no
-    /// budget, and is said so.
+    /// `FL_GPU_BUFFER_MIB` and `FL_GPU_TEXTURE_MIB` name a budget in MiB;
+    /// anything else is no budget, and is said so.
     #[test]
-    fn a_buffer_budget_is_named_in_mib() {
+    fn a_budget_is_named_in_mib() {
         assert_eq!(parse_budget(None), Ok(None));
         assert_eq!(parse_budget(Some(" ")), Ok(None));
         assert_eq!(parse_budget(Some("64")), Ok(Some(64 << 20)));
