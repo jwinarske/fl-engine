@@ -1,0 +1,24 @@
+//! fl-engine's Windows platform (#191): a Win32 window for the raster
+//! thread to show frames in, through a Vulkan swapchain on it.
+//!
+//! The window lives on a thread of its own, which is the only one that
+//! reads its messages: a window belongs to the thread that made it, and
+//! while a user drags its edge that thread is inside the system's own
+//! loop. So the engine's threads are never held by it, and what the window
+//! has to say reaches them as `Event`s.
+//!
+//! What a swapchain needs of the window is its two handles
+//! (`Window::hwnd`, `Window::hinstance`), which name it to
+//! `VK_KHR_win32_surface`; this crate does not name Vulkan or emblema.
+//!
+//! user32 and kernel32 alone, declared here. Nothing above `fl-input` names
+//! this crate.
+//!
+//! Windows only: elsewhere the crate is empty, so the workspace still
+//! checks there.
+
+#![cfg(windows)]
+
+mod window;
+
+pub use window::{Event, Options, Window, WindowError};
