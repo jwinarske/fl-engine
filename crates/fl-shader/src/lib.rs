@@ -172,6 +172,11 @@ pub struct CompiledBundle {
 /// `--shader-bundle` JSON: `{"Name": {"type": "vertex", "file": "a.vert"}}`.
 /// Files and `#include` are resolved as [`compile`] resolves them. A
 /// compute shader is left out: fl-engine reads no compute stage.
+///
+/// On a Mac each stage is written twice, as the shader's Vulkan stage and as
+/// its Metal desktop one. A package may trim a bundle to the stages its
+/// target is known to use (flutter_scene does), which for macOS is Metal's
+/// alone, and fl-engine draws with the Vulkan one there too.
 pub fn compile_bundle(manifest: &str, includes: &[PathBuf]) -> Result<CompiledBundle, Error> {
     compile_bundle_with(manifest, includes, &Defines::default())
 }
@@ -211,7 +216,7 @@ pub fn compile_bundle_with(
     included.sort();
     included.dedup();
     Ok(CompiledBundle {
-        bundle: bundle::write(&stages),
+        bundle: bundle::write(&stages, cfg!(target_os = "macos")),
         included,
     })
 }

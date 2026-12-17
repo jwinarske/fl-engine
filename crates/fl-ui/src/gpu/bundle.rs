@@ -18,6 +18,10 @@
 //! have room for, and no more bytes copied out of it than twice its own.
 //!
 //! Only the Vulkan stage of each shader is read. It is the one drawn with.
+//! On macOS a package may have trimmed the bundle to its Metal stages,
+//! knowing no engine that draws with another there; fl-shader writes the
+//! Vulkan stage in the Metal one's place as well on a Mac, so of a shader
+//! with no Vulkan stage, a Metal desktop one that holds SPIR-V is read.
 
 use std::cell::Cell;
 
@@ -26,6 +30,8 @@ use crate::flatbuffer::{Buf, Table};
 const IDENTIFIER: &[u8; 4] = b"IPSB";
 /// `ShaderBundleFormatVersion.kVersion`.
 const FORMAT_VERSION: u32 = 2;
+/// `Shader.metal_desktop`.
+const METAL_DESKTOP: usize = 2;
 /// `Shader.vulkan`.
 const VULKAN: usize = 5;
 /// `kOptimizedOutBinding`: a uniform the compiler dropped from the stage,
@@ -514,8 +520,13 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<(String, Shader)>, String> {
                 .string(table, 0)
                 .ok_or_else(malformed)?
                 .unwrap_or_default();
-            let Some(backend) = table.table(VULKAN).ok_or_else(malformed)? else {
-                continue;
+            let backend = match table.table(VULKAN).ok_or_else(malformed)? {
+                Some(vulkan) => vulkan,
+                // Metal's own, MSL or a library, is another engine's.
+                None => match table.table(METAL_DESKTOP).ok_or_else(malformed)? {
+                    Some(metal) if holds_spirv(metal).ok_or_else(malformed)? => metal,
+                    _ => continue,
+                },
             };
             match shader(backend, &budget) {
                 Some(Some(shader)) => shaders.push((name, shader)),
@@ -564,6 +575,14 @@ fn entries<'a, T>(
 fn distinct<'a>(names: impl Iterator<Item = &'a str>) -> bool {
     let mut seen = std::collections::HashSet::new();
     names.into_iter().all(|name| seen.insert(name))
+}
+
+/// Whether `t`'s module starts as SPIR-V does; `None` if it is malformed.
+fn holds_spirv(t: Table<'_>) -> Option<bool> {
+    Some(
+        t.bytes(5)?
+            .is_some_and(|m| m.starts_with(&SPIRV_MAGIC.to_le_bytes())),
+    )
 }
 
 /// The stage `t` holds; `Some(None)` for a compute stage, which is left
@@ -1511,6 +1530,44 @@ mod tests {
             parse(&b.finish()).unwrap_err(),
             "it has no shader for Vulkan"
         );
+    }
+
+    /// A bundle trimmed to what macOS is known to use keeps fl-shader's
+    /// stage where the Metal one goes. Metal's own there is not drawn with,
+    /// and where there is a Vulkan stage it is the one read.
+    #[test]
+    fn spirv_in_the_metal_stage_is_read_where_there_is_no_vulkan_one() {
+        let mut spirv = SPIRV_MAGIC.to_le_bytes().to_vec();
+        spirv.extend_from_slice(&[0; 16]);
+        let bundle = |metal: &[u8], vulkan: bool| {
+            let mut b = Built::new();
+            b.table("root", &[Ref("shaders"), U32(FORMAT_VERSION)]);
+            b.vector("shaders", &["shader"]);
+            let last = if vulkan { Ref("vulkan") } else { Absent };
+            b.table(
+                "shader",
+                &[Ref("name"), Absent, Ref("metal"), Absent, Absent, last],
+            );
+            b.blob("name", b"Shader");
+            let stage = |name, module| [U8(1), Ref(name), Absent, Absent, Absent, Ref(module)];
+            b.table("metal", &stage("metal_entry", "metal_module"));
+            b.blob("metal_entry", b"metal");
+            b.blob("metal_module", metal);
+            b.table("vulkan", &stage("vulkan_entry", "vulkan_module"));
+            b.blob("vulkan_entry", b"vulkan");
+            b.blob("vulkan_module", &spirv);
+            parse(&b.finish())
+        };
+        let entrypoint =
+            |r: Result<Vec<(String, Shader)>, String>| r.unwrap().remove(0).1.entrypoint;
+        assert_eq!(entrypoint(bundle(&spirv, false)), "metal");
+        assert_eq!(entrypoint(bundle(&spirv, true)), "vulkan");
+        let msl = b"#include <metal_stdlib>\n";
+        assert_eq!(entrypoint(bundle(msl, true)), "vulkan");
+        let why = bundle(msl, false).unwrap_err();
+        assert!(why.contains("no shader for Vulkan"), "{why}");
+        // SPIR-V cut short is malformed, as in the Vulkan stage.
+        assert!(bundle(&spirv[..16], false).is_err());
     }
 
     /// A compute stage is left out and the bundle read without it; a stage
