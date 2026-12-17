@@ -74,7 +74,9 @@ Fetching needs no token. If `GITHUB_TOKEN` (or `GH_TOKEN`) is set it is sent, wh
     cargo xtask fetch-prebuilt --target x86_64-unknown-linux-gnu --mode aot
     cargo build -p fl-dart-cli
 
-JIT (x86_64 dev hosts only):
+Without `--target` the host's own is fetched: on Apple silicon `aarch64-apple-darwin`, aot and aot-nossl. There is none for an Intel Mac.
+
+JIT (x86_64 Linux dev hosts only):
 
     cargo xtask fetch-prebuilt --target x86_64-unknown-linux-gnu --mode jit
     cargo build -p fl-dart-cli --no-default-features --features jit

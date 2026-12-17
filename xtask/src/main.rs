@@ -356,7 +356,16 @@ fn unpack(archive: &Path, dir: &Path) -> Result<(), String> {
 }
 
 fn host_target() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    target_of(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// The target whose archives a host of `os` and `arch` takes. An Intel Mac's
+/// is named though none is built for it, so that the fetch says there is no
+/// entry for it rather than unpacking Linux's.
+fn target_of(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", _) => "x86_64-apple-darwin",
         ("windows", "aarch64") => "aarch64-pc-windows-msvc",
         ("windows", _) => "x86_64-pc-windows-msvc",
         (_, "aarch64") => "aarch64-unknown-linux-gnu",
@@ -430,6 +439,37 @@ fn value_after(rest: &str, key: &str) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    /// Each host the archives are built for finds its own in SHA256SUMS,
+    /// and an Intel Mac, which has none, is not given another's.
+    #[test]
+    fn a_host_takes_its_own_archives() {
+        let version = super::PINNED_VERSION;
+        let path = super::root()
+            .join("third_party/dart-prebuilt")
+            .join(version)
+            .join("SHA256SUMS");
+        let sums = std::fs::read_to_string(path).unwrap();
+        let listed = |target: &str, mode: &str| {
+            let name = format!("  fl-dart-prebuilt-{version}-{target}-{mode}.tar.xz");
+            sums.lines().any(|l| l.ends_with(&name))
+        };
+        for (os, arch, target) in [
+            ("macos", "aarch64", "aarch64-apple-darwin"),
+            ("windows", "aarch64", "aarch64-pc-windows-msvc"),
+            ("windows", "x86_64", "x86_64-pc-windows-msvc"),
+            ("linux", "aarch64", "aarch64-unknown-linux-gnu"),
+            ("linux", "riscv64", "riscv64gc-unknown-linux-gnu"),
+            ("linux", "x86_64", "x86_64-unknown-linux-gnu"),
+        ] {
+            assert_eq!(super::target_of(os, arch), target);
+            assert!(listed(target, "aot"), "{target} aot");
+            assert!(listed(target, "aot-nossl"), "{target} aot-nossl");
+        }
+        let intel = super::target_of("macos", "x86_64");
+        assert_eq!(intel, "x86_64-apple-darwin");
+        assert!(!listed(intel, "aot"));
+    }
+
     /// The shape GitHub actually serves: each asset's `id` precedes its
     /// `name`, other `id` keys (uploader, release) surround them.
     #[test]
