@@ -1,0 +1,21 @@
+[package]
+name = "fl-platform-win32"
+description = "fl-engine on Windows: a Win32 window, and what it says of its size, its scale and its close"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No dependencies: user32 and kernel32 are declared by hand, as fl-dart-cli's
+# and fl-dart-vm's Windows calls are, and a window is named to Vulkan by its
+# two handles.
+
+# The test that a swapchain is made on the window and shows frames: emblema's
+# Vulkan WSI presentation, which fl-raster's window target will draw through.
+[target.'cfg(windows)'.dev-dependencies]
+emblema = { workspace = true, features = ["vulkan", "present-wsi"] }
+raw-window-handle = "0.6"
+
+[lints]
+workspace = true

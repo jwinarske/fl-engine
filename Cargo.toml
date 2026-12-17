@@ -142,6 +142,7 @@ fl-image = { path = "crates/fl-image", version = "0.1.0", default-features = fal
 fl-input = { path = "crates/fl-input", version = "0.1.0" }
 fl-input-script = { path = "crates/fl-input-script", version = "0.1.0" }
 fl-platform-kms = { path = "crates/fl-platform-kms", version = "0.1.0" }
+fl-platform-win32 = { path = "crates/fl-platform-win32", version = "0.1.0" }
 fl-text = { path = "crates/fl-text", version = "0.1.0", default-features = false }
 fl-shader = { path = "crates/fl-shader", version = "0.1.0" }
 

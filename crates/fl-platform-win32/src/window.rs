@@ -1,0 +1,765 @@
+//! The window: made, sized and ended on its own thread, which reads its
+//! messages and says what they mean to whoever holds the [`Window`].
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+/// What the window was told, in the order it was told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Its client area is now this many physical pixels: the user's drag,
+    /// a maximize or a restore, [`Window::resize`], or a move to a display
+    /// of another scale. Never with a width or a height of zero: a window
+    /// with no client area is [`Event::Minimized`].
+    Resized { width: u32, height: u32 },
+    /// It has no client area to draw to: minimized, or its edge dragged
+    /// until nothing is left. [`Window::size`] stays what it last was.
+    Minimized,
+    /// It has a client area again, after [`Event::Minimized`]. A
+    /// [`Event::Resized`] follows if it is not the size it was.
+    Restored,
+    /// It is now on a display of this many dots to the inch
+    /// ([`Window::dpi`]), and has been resized as the system suggests, which
+    /// a [`Event::Resized`] after this says.
+    ScaleChanged { dpi: u32 },
+    /// The user asked it to close: its close button, Alt+F4, or the
+    /// system's menu. It stays open until the [`Window`] is dropped; whether
+    /// to close is the holder's to decide.
+    CloseRequested,
+}
+
+/// What a window is opened as.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// The text of its title bar.
+    pub title: String,
+    /// Its client area, in physical pixels, each of 1 to 32767. The system
+    /// may give less: a window is no larger than its display allows.
+    pub width: u32,
+    pub height: u32,
+    /// Shown, and activated as a window the user opened is. Without it the
+    /// window exists and is drawn to, and is not on the screen.
+    pub visible: bool,
+}
+
+/// A window could not be made, and why.
+#[derive(Debug)]
+pub struct WindowError(String);
+
+impl std::fmt::Display for WindowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WindowError {}
+
+/// What the window's thread keeps current and any thread reads.
+struct Shared {
+    /// The client area, its width in the high half and its height in the
+    /// low: one value, so that no reader sees one of a size and the other
+    /// of the next.
+    size: AtomicU64,
+    dpi: AtomicU32,
+    minimized: AtomicBool,
+}
+
+/// A top-level window, open until this is dropped.
+///
+/// Its messages are read on a thread of its own, so nothing here waits on
+/// the user: what they did arrives as [`Event`]s, and the size and scale
+/// read here are the latest that thread saw.
+pub struct Window {
+    hwnd: isize,
+    hinstance: isize,
+    shared: Arc<Shared>,
+    events: Receiver<Event>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Window {
+    /// Opens a window, at the scale of the display the system puts it on.
+    ///
+    /// The process is made aware of each display's own scale, if nothing
+    /// has said what it is aware of yet: its manifest, or a host that
+    /// embeds the engine. The window's own thread is made so whatever the
+    /// process is, but that is not enough alone: a Vulkan driver asks the
+    /// system for the window's size on the thread that makes the swapchain,
+    /// and a thread that is not aware is told a size divided by the scale,
+    /// 426 pixels of a window that has 640 at 150%.
+    pub fn open(options: Options) -> Result<Window, WindowError> {
+        // Refused when it is set already, which is then what it stays.
+        if let Some(set) = scaling().set_process {
+            // SAFETY: the context is one of the system's constants.
+            unsafe { set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        }
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            size: AtomicU64::new(0),
+            dpi: AtomicU32::new(DEFAULT_DPI),
+            minimized: AtomicBool::new(false),
+        });
+        let on_thread = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("fl-window".into())
+            .spawn(move || run(&options, on_thread, tx, &ready_tx))
+            .map_err(|e| WindowError(format!("window thread: {e}")))?;
+        match ready_rx.recv() {
+            Ok(Ok((hwnd, hinstance))) => Ok(Window {
+                hwnd,
+                hinstance,
+                shared,
+                events,
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(WindowError(
+                    "the window's thread ended before it was made".into(),
+                ))
+            }
+        }
+    }
+
+    /// The window's handle, an `HWND`: with [`Window::hinstance`], what
+    /// names it to `VK_KHR_win32_surface`. Never zero.
+    pub fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+
+    /// The module the window's class belongs to, an `HINSTANCE`: the
+    /// executable or the library this crate is linked into.
+    pub fn hinstance(&self) -> isize {
+        self.hinstance
+    }
+
+    /// The client area in physical pixels, as last seen: the two of one
+    /// moment. While the window is minimized, what it was before.
+    pub fn size(&self) -> (u32, u32) {
+        unpack(self.shared.size.load(Ordering::Acquire))
+    }
+
+    /// Whether the window has no client area to draw to
+    /// ([`Event::Minimized`]), as last seen.
+    pub fn minimized(&self) -> bool {
+        self.shared.minimized.load(Ordering::Acquire)
+    }
+
+    /// The dots to the inch of the display the window is on, as last seen:
+    /// 96 at a scale of one.
+    pub fn dpi(&self) -> u32 {
+        self.shared.dpi.load(Ordering::Acquire)
+    }
+
+    /// The device pixel ratio: [`Window::dpi`] over 96.
+    pub fn scale(&self) -> f64 {
+        f64::from(self.dpi()) / f64::from(DEFAULT_DPI)
+    }
+
+    /// What the window has been told since it was last asked. The sender is
+    /// the window's thread, so this ends only when the window does.
+    pub fn events(&self) -> &Receiver<Event> {
+        &self.events
+    }
+
+    /// Asks for a client area of `width` by `height` physical pixels, each
+    /// taken as 1 to 32767. The window's thread does it, and an
+    /// [`Event::Resized`] says what it came to, if it changed. A maximized
+    /// window is restored first. A minimized one stays so, and is that size
+    /// when it is restored.
+    pub fn resize(&self, width: u32, height: u32) {
+        // SAFETY: a message posted to a window that may have gone is refused,
+        // not undefined.
+        unsafe {
+            PostMessageW(
+                self.hwnd,
+                WM_FL_RESIZE,
+                width as usize,
+                isize::try_from(height).unwrap_or(isize::MAX),
+            );
+        }
+    }
+
+    /// Asks the window to close as its close button does: an
+    /// [`Event::CloseRequested`] follows.
+    pub fn request_close(&self) {
+        // SAFETY: as in `resize`.
+        unsafe {
+            PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: as in `resize`. The thread destroys the window, which
+        // ends its loop.
+        unsafe {
+            PostMessageW(self.hwnd, WM_FL_END, 0, 0);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// What the window procedure reads through the window's user data: owned
+/// by the window's thread, which outlives the window.
+struct Proc {
+    shared: Arc<Shared>,
+    events: Sender<Event>,
+    /// Set once the window is as it was asked for: what it is told while it
+    /// is made and first sized is not news to anyone.
+    live: AtomicBool,
+}
+
+impl Proc {
+    /// Keeps what a `WM_SIZE` said, and says what of it is new, if anyone
+    /// is told.
+    fn sized(&self, minimized: bool, width: u32, height: u32) {
+        let live = self.live.load(Ordering::Acquire);
+        if minimized || width == 0 || height == 0 {
+            if !self.shared.minimized.swap(true, Ordering::AcqRel) && live {
+                let _ = self.events.send(Event::Minimized);
+            }
+            return;
+        }
+        if self.shared.minimized.swap(false, Ordering::AcqRel) && live {
+            let _ = self.events.send(Event::Restored);
+        }
+        let now = pack(width, height);
+        if self.shared.size.swap(now, Ordering::AcqRel) != now && live {
+            let _ = self.events.send(Event::Resized { width, height });
+        }
+    }
+}
+
+fn pack(width: u32, height: u32) -> u64 {
+    u64::from(width) << 32 | u64::from(height)
+}
+
+fn unpack(size: u64) -> (u32, u32) {
+    ((size >> 32) as u32, size as u32)
+}
+
+/// The window's thread: makes it, says so, and reads its messages until it
+/// is destroyed.
+fn run(
+    options: &Options,
+    shared: Arc<Shared>,
+    events: Sender<Event>,
+    ready: &Sender<Result<(isize, isize), WindowError>>,
+) {
+    let proc = Proc {
+        shared,
+        events,
+        live: AtomicBool::new(false),
+    };
+    // SAFETY: `proc` is on this thread's stack until the loop below has
+    // ended, which is after the window that points to it is destroyed.
+    let made = unsafe { make(options, &proc) };
+    let hwnd = match made {
+        Ok((hwnd, hinstance)) => {
+            proc.live.store(true, Ordering::Release);
+            if ready.send(Ok((hwnd, hinstance))).is_err() {
+                // Nobody is left to hold it.
+                // SAFETY: the window is this thread's.
+                unsafe { DestroyWindow(hwnd) };
+            }
+            hwnd
+        }
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let mut msg = Msg::default();
+    // SAFETY: `msg` is a valid MSG to write to; the loop is this thread's
+    // own. Zero is WM_QUIT, which WM_DESTROY posts, and -1 an error.
+    unsafe {
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    let _ = hwnd;
+}
+
+/// Makes the window on this thread, with a client area of the size asked
+/// for at its display's scale.
+///
+/// # Safety
+///
+/// `proc` must outlive the window: the window procedure reads it for every
+/// message until `WM_NCDESTROY`.
+unsafe fn make(options: &Options, proc: &Proc) -> Result<(isize, isize), WindowError> {
+    // This thread's windows are told of every display's own scale and
+    // size themselves, whatever the process was made aware of before
+    // `Window::open` asked. Windows 10 1703 on.
+    if let Some(set) = scaling().set_thread {
+        // SAFETY: the context is one of the system's constants.
+        unsafe { set(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    }
+    // The module this code is in, not the executable: the class is looked
+    // up by its name and its module, so a second copy of this crate in the
+    // process, in a library of its own, has a class of its own and never
+    // another copy's procedure.
+    let mut hinstance = 0;
+    // SAFETY: the address is this crate's own function, and `hinstance`
+    // valid to write. The module's count of references is left as it is.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            window_proc as *const u16,
+            &mut hinstance,
+        )
+    };
+    if found == 0 || hinstance == 0 {
+        // SAFETY: reads this thread's last error.
+        let e = unsafe { GetLastError() };
+        return Err(WindowError(format!("GetModuleHandleExW: error {e}")));
+    }
+    let class: Vec<u16> = "fl-engine.window\0".encode_utf16().collect();
+    let wc = WndClassExW {
+        size: std::mem::size_of::<WndClassExW>() as u32,
+        style: 0,
+        wnd_proc: window_proc,
+        cls_extra: 0,
+        wnd_extra: 0,
+        instance: hinstance,
+        icon: 0,
+        // SAFETY: a null module and IDC_ARROW name the system's arrow.
+        cursor: unsafe { LoadCursorW(0, IDC_ARROW) },
+        // No brush: the swapchain draws all of the client area, and one
+        // erased first would flash between frames as it is resized.
+        background: 0,
+        menu_name: std::ptr::null(),
+        class_name: class.as_ptr(),
+        icon_small: 0,
+    };
+    // SAFETY: `wc` is whole and `class` is NUL-terminated and outlives the
+    // call. A second window finds the class registered already.
+    if unsafe { RegisterClassExW(&wc) } == 0 {
+        // SAFETY: reads this thread's last error.
+        let e = unsafe { GetLastError() };
+        if e != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(WindowError(format!("RegisterClassExW: error {e}")));
+        }
+    }
+    let title: Vec<u16> = options.title.encode_utf16().chain([0]).collect();
+    // SAFETY: the strings are NUL-terminated and outlive the call; `proc`
+    // is the caller's to keep alive, and is read from WM_NCCREATE on.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            0,
+            0,
+            hinstance,
+            std::ptr::from_ref(proc).cast_mut().cast(),
+        )
+    };
+    if hwnd == 0 {
+        // SAFETY: reads this thread's last error.
+        let e = unsafe { GetLastError() };
+        return Err(WindowError(format!("CreateWindowExW: error {e}")));
+    }
+    // SAFETY: `hwnd` is this thread's window, just made.
+    unsafe {
+        proc.shared.dpi.store(dpi_of(hwnd), Ordering::Release);
+        client_size(hwnd, options.width, options.height);
+        if options.visible {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+    }
+    Ok((hwnd, hinstance))
+}
+
+/// The scale of the display `hwnd` is on, or one where the system is too
+/// old to say.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window.
+unsafe fn dpi_of(hwnd: isize) -> u32 {
+    // SAFETY: the caller's.
+    match scaling().for_window.map(|of| unsafe { of(hwnd) }) {
+        Some(dpi) if dpi != 0 => dpi,
+        _ => DEFAULT_DPI,
+    }
+}
+
+/// Sizes `hwnd` so that its client area is `width` by `height` physical
+/// pixels at its display's scale, or what the system allows of that. What
+/// it came to is kept by `WM_SIZE`, sent from inside the call.
+///
+/// # Safety
+///
+/// `hwnd` must be a window of the calling thread.
+unsafe fn client_size(hwnd: isize, width: u32, height: u32) {
+    // No window is larger than the system's coordinates, sixteen bits of
+    // them, and with these the frame added below cannot overflow.
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: width.clamp(1, MAX_SIDE) as i32,
+        bottom: height.clamp(1, MAX_SIDE) as i32,
+    };
+    // SAFETY: `rect` is valid to read and write; the window is the caller's.
+    unsafe {
+        match scaling().adjust {
+            Some(adjust) => adjust(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, dpi_of(hwnd)),
+            None => AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0),
+        };
+    }
+    let (width, height) = (
+        rect.right.saturating_sub(rect.left),
+        rect.bottom.saturating_sub(rect.top),
+    );
+    // SAFETY: the window is the caller's, and the placement valid to read
+    // and write.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            // Minimized, it has no size to set: the one it is restored to
+            // is set, and it stays as it is, minimized or hidden.
+            let mut placement = WindowPlacement {
+                length: std::mem::size_of::<WindowPlacement>() as u32,
+                ..WindowPlacement::default()
+            };
+            if GetWindowPlacement(hwnd, &mut placement) != 0 {
+                placement.normal.right = placement.normal.left.saturating_add(width);
+                placement.normal.bottom = placement.normal.top.saturating_add(height);
+                // As it is, and not activated, which the placement read
+                // back would do.
+                placement.show = if IsWindowVisible(hwnd) == 0 {
+                    SW_HIDE
+                } else {
+                    SW_SHOWMINNOACTIVE
+                };
+                SetWindowPlacement(hwnd, &placement);
+            }
+            return;
+        }
+        if IsZoomed(hwnd) != 0 {
+            // A maximized window given a size is still called maximized,
+            // and cannot be dragged by its edges.
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            width,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// The window's procedure, on the window's thread.
+///
+/// # Safety
+///
+/// Called by the system alone, for a window [`make`] made.
+unsafe extern "system" fn window_proc(
+    hwnd: isize,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if msg == WM_NCCREATE {
+        // SAFETY: for WM_NCCREATE `lparam` is the CREATESTRUCTW, whose
+        // first field is the pointer CreateWindowExW was given.
+        unsafe {
+            let created = lparam as *const *mut c_void;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, *created as isize);
+        }
+    }
+    // SAFETY: the user data is null before WM_NCCREATE and after
+    // WM_NCDESTROY, and between them the `Proc` the window's thread keeps
+    // until its loop has ended.
+    let proc = unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Proc).as_ref() };
+    let Some(proc) = proc else {
+        // SAFETY: the system's own arguments, passed on.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    match msg {
+        WM_SIZE => {
+            // The low and high words of `lparam`.
+            let (width, height) = (lparam as u32 & 0xffff, (lparam as u32 >> 16) & 0xffff);
+            proc.sized(wparam == SIZE_MINIMIZED, width, height);
+            0
+        }
+        WM_DPICHANGED => {
+            // The low word of `wparam`: the x scale, which the y is equal to.
+            let dpi = wparam as u32 & 0xffff;
+            proc.shared.dpi.store(dpi, Ordering::Release);
+            if proc.live.load(Ordering::Acquire) {
+                let _ = proc.events.send(Event::ScaleChanged { dpi });
+            }
+            // SAFETY: for WM_DPICHANGED `lparam` is a RECT, the window the
+            // system suggests at the new scale: the same size to the eye.
+            unsafe {
+                if let Some(to) = (lparam as *const Rect).as_ref() {
+                    SetWindowPos(
+                        hwnd,
+                        0,
+                        to.left,
+                        to.top,
+                        to.right - to.left,
+                        to.bottom - to.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            0
+        }
+        // Painted by the swapchain, so there is nothing to erase.
+        WM_ERASEBKGND => 1,
+        WM_CLOSE => {
+            // Not destroyed, as the default would: the holder is told.
+            let _ = proc.events.send(Event::CloseRequested);
+            0
+        }
+        WM_FL_RESIZE => {
+            // SAFETY: the window is this thread's.
+            unsafe { client_size(hwnd, wparam as u32, lparam as u32) };
+            0
+        }
+        WM_FL_END => {
+            // SAFETY: the window is this thread's.
+            unsafe { DestroyWindow(hwnd) };
+            0
+        }
+        WM_DESTROY => {
+            // SAFETY: ends this thread's loop.
+            unsafe { PostQuitMessage(0) };
+            0
+        }
+        WM_NCDESTROY => {
+            // The last message: nothing reads `proc` after it.
+            // SAFETY: the system's own arguments, passed on.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        // SAFETY: the system's own arguments, passed on.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// A display at a scale of one.
+const DEFAULT_DPI: u32 = 96;
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_CLOSE: u32 = 0x0010;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_NCCREATE: u32 = 0x0081;
+const WM_NCDESTROY: u32 = 0x0082;
+const WM_DPICHANGED: u32 = 0x02E0;
+/// `WM_APP`, the first of the messages that are an application's own.
+const WM_APP: u32 = 0x8000;
+/// [`Window::resize`]: `wparam` wide, `lparam` high.
+const WM_FL_RESIZE: u32 = WM_APP + 1;
+/// The [`Window`] was dropped.
+const WM_FL_END: u32 = WM_APP + 2;
+
+const SIZE_MINIMIZED: usize = 1;
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+const CW_USEDEFAULT: i32 = i32::MIN;
+const SW_HIDE: u32 = 0;
+const SW_SHOWMINNOACTIVE: u32 = 7;
+const SW_SHOWNORMAL: i32 = 1;
+const SW_RESTORE: i32 = 9;
+/// The most a window's side is asked to be: the system's own limit.
+const MAX_SIDE: u32 = 32767;
+const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x2;
+const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const GWLP_USERDATA: i32 = -21;
+const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+/// `MAKEINTRESOURCE(32512)`.
+const IDC_ARROW: *const u16 = 32512 as *const u16;
+/// `((DPI_AWARENESS_CONTEXT)-4)`.
+const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+#[repr(C)]
+struct WndClassExW {
+    size: u32,
+    style: u32,
+    wnd_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+    cls_extra: i32,
+    wnd_extra: i32,
+    instance: isize,
+    icon: isize,
+    cursor: isize,
+    background: isize,
+    menu_name: *const u16,
+    class_name: *const u16,
+    icon_small: isize,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Msg {
+    hwnd: isize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    time: u32,
+    x: i32,
+    y: i32,
+}
+
+/// `WINDOWPLACEMENT`: where a window is when it is neither minimized nor
+/// maximized, and which of them it is.
+#[repr(C)]
+#[derive(Default)]
+struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show: u32,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    normal: Rect,
+}
+
+/// user32's functions for a display's scale, each where the system has it.
+/// They are looked up, not imported: an import the system lacks stops the
+/// process before `main`, whether or not it ever opens a window, and
+/// Windows 10 before 1703 and Windows Server 2016 lack some of these. There
+/// a window is made as at a scale of one, and the system stretches it.
+struct Scaling {
+    /// `SetProcessDpiAwarenessContext`, Windows 10 1703.
+    set_process: Option<unsafe extern "system" fn(isize) -> i32>,
+    /// `SetThreadDpiAwarenessContext`, Windows 10 1607.
+    set_thread: Option<unsafe extern "system" fn(isize) -> isize>,
+    /// `GetDpiForWindow`, Windows 10 1607.
+    for_window: Option<unsafe extern "system" fn(isize) -> u32>,
+    /// `AdjustWindowRectExForDpi`, Windows 10 1607.
+    adjust: Option<unsafe extern "system" fn(*mut Rect, u32, i32, u32, u32) -> i32>,
+}
+
+type Looked = Option<unsafe extern "system" fn() -> isize>;
+
+fn scaling() -> &'static Scaling {
+    static SCALING: std::sync::OnceLock<Scaling> = std::sync::OnceLock::new();
+    SCALING.get_or_init(|| {
+        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        // SAFETY: the name is NUL-terminated; user32 is loaded, this crate
+        // importing from it, and is never unloaded.
+        let module = unsafe { GetModuleHandleW(user32.as_ptr()) };
+        let look = |name: &std::ffi::CStr| -> Looked {
+            if module == 0 {
+                return None;
+            }
+            // SAFETY: the module is user32 and the name NUL-terminated.
+            unsafe { GetProcAddress(module, name.as_ptr()) }
+        };
+        // SAFETY: each is the function of that name, whose signature is
+        // the field's; only the type of the pointer changes.
+        unsafe {
+            Scaling {
+                set_process: std::mem::transmute::<
+                    Looked,
+                    Option<unsafe extern "system" fn(isize) -> i32>,
+                >(look(c"SetProcessDpiAwarenessContext")),
+                set_thread: std::mem::transmute::<
+                    Looked,
+                    Option<unsafe extern "system" fn(isize) -> isize>,
+                >(look(c"SetThreadDpiAwarenessContext")),
+                for_window: std::mem::transmute::<
+                    Looked,
+                    Option<unsafe extern "system" fn(isize) -> u32>,
+                >(look(c"GetDpiForWindow")),
+                adjust: std::mem::transmute::<
+                    Looked,
+                    Option<unsafe extern "system" fn(*mut Rect, u32, i32, u32, u32) -> i32>,
+                >(look(c"AdjustWindowRectExForDpi")),
+            }
+        }
+    })
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> isize;
+    fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut isize) -> i32;
+    fn GetProcAddress(module: isize, name: *const std::ffi::c_char) -> Looked;
+    fn GetLastError() -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(class: *const WndClassExW) -> u16;
+    fn LoadCursorW(instance: isize, name: *const u16) -> isize;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class: *const u16,
+        name: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: isize,
+        menu: isize,
+        instance: isize,
+        param: *mut c_void,
+    ) -> isize;
+    fn DestroyWindow(hwnd: isize) -> i32;
+    fn ShowWindow(hwnd: isize, show: i32) -> i32;
+    fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetMessageW(msg: *mut Msg, hwnd: isize, first: u32, last: u32) -> i32;
+    fn TranslateMessage(msg: *const Msg) -> i32;
+    fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn PostQuitMessage(code: i32);
+    fn SetWindowPos(
+        hwnd: isize,
+        after: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
+    fn AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: i32, ex_style: u32) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn IsZoomed(hwnd: isize) -> i32;
+    fn IsWindowVisible(hwnd: isize) -> i32;
+    fn GetWindowPlacement(hwnd: isize, placement: *mut WindowPlacement) -> i32;
+    fn SetWindowPlacement(hwnd: isize, placement: *const WindowPlacement) -> i32;
+    fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+}
