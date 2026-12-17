@@ -7,3 +7,8 @@ crates/fl-dart-sys/src/bindings/*.rs text eol=lf
 # checkout (Git for Windows' default) leaves the patch unable to apply to the
 # SDK's LF sources.
 tools/dart-prebuilt/** text eol=lf
+
+# fl-shader's test compares what it writes, with LF, against this file byte
+# for byte: a CRLF checkout (Git for Windows' default, and the Windows
+# runners') fails it on every line.
+crates/fl-shader/tests/bundles/flutter_scene.reflection.txt text eol=lf
