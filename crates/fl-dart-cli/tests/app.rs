@@ -100,6 +100,17 @@ fn a_code_asset_is_bound_through_the_bundles_manifest() {
         "lib/libnative_add.so"
     };
     assert!(bundle.join(library).is_file(), "{library}");
+    // For Apple silicon alone. The flutter tool writes a universal file
+    // whatever is in it, whose header is big-endian: the magic, how many
+    // architectures it holds, and the first one's CPU type.
+    if cfg!(target_os = "macos") {
+        let bytes = std::fs::read(bundle.join(library)).unwrap();
+        assert_eq!(
+            bytes.get(..12),
+            Some(&[0xca, 0xfe, 0xba, 0xbe, 0, 0, 0, 1, 1, 0, 0, 0x0c][..]),
+            "{library} is not for arm64 alone"
+        );
+    }
     // A copy, not a symlink: $ORIGIN is the directory of the file run.
     // On macOS not a hard link either: the kernel gives dyld one of a hard
     // linked file's names as the executable's path, either one, so the
