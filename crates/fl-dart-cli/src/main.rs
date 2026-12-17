@@ -1737,9 +1737,20 @@ fn ends_a_tenth(i: u32, n: u32) -> bool {
 /// driver's device memory) and mapped files.
 const RSS_KINDS: [&str; 5] = ["heap", "anon", "dart", "memfd", "file"];
 
+/// RSS in kB by [`RSS_KINDS`] on macOS, as `usage_now` reads it: the bytes
+/// malloc's blocks in use hold as the heap, and the rest as anonymous. The
+/// Dart VM's mappings are not told apart there, files' pages are not
+/// counted apart, and a GPU's memory is not in the resident size at all.
+#[cfg(target_os = "macos")]
+fn rss_by_kind() -> [u64; 5] {
+    let (total, heap) = process::in_use_kb();
+    [heap, total.saturating_sub(heap), 0, 0, 0]
+}
+
 /// RSS in kB by [`RSS_KINDS`], for telling which one a step in a soak is
-/// in; zeros where procfs cannot be read, as on Windows and macOS, whose
-/// mappings are not of these kinds.
+/// in; zeros where procfs cannot be read, as on Windows, whose mappings are
+/// not of these kinds.
+#[cfg(not(target_os = "macos"))]
 fn rss_by_kind() -> [u64; 5] {
     let mut kb = [0u64; 5];
     let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
@@ -1901,11 +1912,13 @@ fn usage_now() -> (u64, usize) {
     (process::resident_kb(), process::handle_count())
 }
 
-/// (The resident size in kB, open descriptors), as macOS counts them for
-/// the process.
+/// (The resident size in kB with malloc's free pages taken out, open
+/// descriptors), as macOS counts them for the process: what Linux's are
+/// after `malloc_trim`, which macOS has nothing like (see
+/// `process::in_use_kb`).
 #[cfg(target_os = "macos")]
 fn usage_now() -> (u64, usize) {
-    (process::resident_kb(), process::descriptor_count())
+    (process::in_use_kb().0, process::descriptor_count())
 }
 
 /// (VmRSS in kB, open descriptors), from procfs, with malloc's free pages

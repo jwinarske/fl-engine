@@ -141,11 +141,27 @@ fn growth_apart_from_dart(r: &Report) -> (u64, u64) {
     )
 }
 
-/// How far scenes' RSS, its memfd pages apart, may grow in 120 cycles, in
-/// kB, by [`scenes_growth`]: about 26 kB a cycle. On a desktop ten runs grew
-/// 946 at most, and five with 35 kB leaked each cycle 1,730 at least.
-#[cfg(feature = "aot")]
+/// How far scenes' RSS, its memfd pages apart, may grow in
+/// [`SCENES_CYCLES`], in kB, by [`scenes_growth`]: about 26 kB a cycle at
+/// 120. On a desktop ten runs grew 946 at most, and five with 35 kB leaked
+/// each cycle 1,730 at least.
+#[cfg(all(feature = "aot", not(target_os = "macos")))]
 const SCENES_RSS_GROWTH_LIMIT_KB: u64 = 1536;
+
+/// On a Mac, over 360 cycles: about 17 kB a cycle over the 180 between the
+/// halves compared, so 35 kB a cycle leaked would grow twice as much. Three
+/// runs grew 410 to 1,518 kB; in some the memory apart from malloc's
+/// blocks drifts up about 5 kB a cycle, and in others it is flat.
+#[cfg(all(feature = "aot", target_os = "macos"))]
+const SCENES_RSS_GROWTH_LIMIT_KB: u64 = 3072;
+
+/// scenes' cycles. On a Mac its RSS rises about 2 MB over the first 80
+/// cycles, as KosmicKrisp warms up: over 120 the two halves compared are
+/// still in the rise, and grew 1,671 and 3,137 kB in two of three runs.
+#[cfg(all(feature = "aot", target_os = "macos"))]
+const SCENES_CYCLES: u32 = 360;
+#[cfg(all(feature = "aot", not(target_os = "macos")))]
+const SCENES_CYCLES: u32 = 120;
 
 /// How far lavapipe's memfd pages may rise in a run whose passes take and
 /// give back whole blocks of device memory, in kB, by [`scenes_growth`]:
@@ -188,6 +204,27 @@ fn scenes_growth(r: &Report) -> (u64, u64) {
         median(&rest[6..]).saturating_sub(median(&rest[1..5])),
         most(&memfd[6..]).saturating_sub(most(&memfd[1..5])),
     )
+}
+
+/// How far an app's RSS grew from the second to fourth tenths of its run to
+/// the last three, in kB: the middle sample of each three against the
+/// other's, six tenths apart. A leak grows with the cycles, and over six
+/// tenths 512 kB is still about 3 kB a cycle at 300.
+///
+/// One sample alone may be off: text's malloc heap read 3 MB low at one
+/// tenth and was back at the next, and at the second tenth, the one the
+/// run was measured from, that failed CI twice, by 3,152 and 3,156 kB, on
+/// runs that ended within 200 kB of their first tenth.
+#[cfg(feature = "aot")]
+fn app_growth(r: &Report) -> u64 {
+    let tenths = r.list("rss_tenths_kb");
+    assert_eq!(tenths.len(), 10, "{r:?}");
+    let middle = |three: &[u64]| {
+        let mut three = three.to_vec();
+        three.sort_unstable();
+        three[1]
+    };
+    middle(&tenths[7..]).saturating_sub(middle(&tenths[1..4]))
 }
 
 /// How far a run's device memory may rise from the first half of its tenths
@@ -484,7 +521,8 @@ fn soak(name: &'static str, cycles: u32, per_cycle: Frames, opts: &[&str], draw:
 /// and is flat after it: in CI 3.3 MB at the second tenth, then within
 /// 200 kB to the end, with descriptors, threads and GPU images unchanged.
 /// Measured from the first, that step failed CI now and then, last on #84.
-/// scenes' is measured in its own way: see [`scenes_growth`].
+/// Each end is the middle of three samples: see [`app_growth`]. scenes' is
+/// measured in its own way: see [`scenes_growth`].
 #[cfg(feature = "aot")]
 #[test]
 #[ignore = "soak lane: needs FLUTTER_ROOT"]
@@ -530,7 +568,13 @@ fn app_cycles_stay_flat() {
             &with_fonts(&["400x300", "--frames", "100", "--hz", "1000"]),
             true,
         ),
-        soak("scenes", 120, Frames::AtLeastOne, &["1200x900@1"], true),
+        soak(
+            "scenes",
+            SCENES_CYCLES,
+            Frames::AtLeastOne,
+            &["1200x900@1"],
+            true,
+        ),
     ];
     for Soak {
         name,
@@ -564,15 +608,10 @@ fn app_cycles_stay_flat() {
                 "{name}: RSS apart from memfd grew {rest} kB over half of {n} cycles: {r:?}"
             );
         } else {
-            // From the second sample, a fifth of the way in: see the note
-            // on this test. A leak grows with the cycles, and over the last
-            // eight tenths 512 kB is still about 2 kB a cycle at 300.
-            let tenths = r.list("rss_tenths_kb");
-            let from = tenths.get(1).copied().unwrap_or(r["rss_tenth_kb"]);
-            let growth = r["rss_end_kb"].saturating_sub(from);
+            let growth = app_growth(&r);
             assert!(
                 growth <= RSS_GROWTH_LIMIT_KB,
-                "{name}: RSS grew {growth} kB over the last eight tenths of {n} cycles: {r:?}"
+                "{name}: RSS grew {growth} kB over six tenths of {n} cycles: {r:?}"
             );
         }
         assert_eq!(
