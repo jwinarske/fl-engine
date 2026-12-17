@@ -221,6 +221,7 @@ impl Bundle {
 /// `ImmutableBuffer.fromFilePath` reads. Any path, as `dart:io` already
 /// allows the app; the regular-file and size rules still hold, so a device
 /// or a FIFO is refused rather than read forever.
+#[cfg(not(windows))]
 pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, AssetError> {
     let shown = path.display().to_string();
     match std::fs::metadata(path) {
@@ -230,20 +231,93 @@ pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, AssetError> {
     }
 }
 
+/// A regular file at `path`, up to `limit` bytes: what
+/// `ImmutableBuffer.fromFilePath` reads. Any path, as `dart:io` already
+/// allows the app; the regular-file and size rules still hold, so a named
+/// pipe is refused rather than read forever. The path is opened once and
+/// not looked at before that, for the reason `open` gives.
+#[cfg(windows)]
+pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, AssetError> {
+    read_limited(path, &path.display().to_string(), limit)
+}
+
+/// Opens `path` to read. On Windows to look at a path is to open it, and to
+/// open a named pipe is to connect to its server as a client. Named through
+/// a host (`\\localhost\pipe\name`), that by default lets the server act
+/// as this process's user from the moment it is opened. So there the path is
+/// opened once, as an anonymous client, which a server can neither act as
+/// nor name, and what it is is asked of the handle: the metadata of a path
+/// would be a connection of its own, without that limit. A directory is
+/// opened too, to be refused as one rather than as a file that may not be
+/// read.
+#[cfg(windows)]
+fn open(path: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// The level a pipe's server may impersonate its client at: none.
+    const SECURITY_ANONYMOUS: u32 = 0;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .security_qos_flags(SECURITY_ANONYMOUS)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open(path: &Path) -> std::io::Result<File> {
+    File::open(path)
+}
+
+/// Whether an open file is one on a disk. Windows says a named pipe
+/// (`\\.\pipe\name`) is a file, by path and once open: it is not a
+/// directory or a link, which is all its file type tells apart. A read of
+/// one waits for whoever is at its other end, so the handle is asked what
+/// it is. The console and the null device are refused before this, their
+/// metadata being an error.
+#[cfg(windows)]
+fn on_disk(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    const FILE_TYPE_DISK: u32 = 0x1;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileType(file: *mut std::ffi::c_void) -> u32;
+    }
+    // SAFETY: the handle is the open file's, which outlives the call.
+    unsafe { GetFileType(file.as_raw_handle().cast()) == FILE_TYPE_DISK }
+}
+
+/// Elsewhere a file's type says so itself.
+#[cfg(not(windows))]
+fn on_disk(_file: &File) -> bool {
+    true
+}
+
 /// Reads a regular file of at most `limit` bytes. The type is checked
 /// before opening, so a FIFO is refused rather than blocking the open, and
 /// again on the open file, with the size, so a file swapped in between is
 /// not read unchecked. The size is enforced while reading too, so a file
 /// that grows is still cut off at the limit.
+///
+/// On Windows there is no check before opening: opening a named pipe does
+/// not wait, and looking at its path first would connect to it once more
+/// (`open`). The open handle's check refuses it, before anything is read.
 fn read_limited(path: &Path, what: &str, limit: u64) -> Result<Vec<u8>, AssetError> {
     let io = |e: std::io::Error| AssetError::Io(format!("{what:?}: {e}"));
     let not_regular = || AssetError::NotRegular(what.to_owned());
+    #[cfg(not(windows))]
     if !std::fs::metadata(path).map_err(io)?.is_file() {
         return Err(not_regular());
     }
-    let file = File::open(path).map_err(io)?;
+    let file = open(path).map_err(|e| {
+        // Windows's `read_file` has not looked for the file before this.
+        if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound {
+            AssetError::NotFound(what.to_owned())
+        } else {
+            io(e)
+        }
+    })?;
     let meta = file.metadata().map_err(io)?;
-    if !meta.is_file() {
+    if !meta.is_file() || !on_disk(&file) {
         return Err(not_regular());
     }
     let too_large = |size| AssetError::TooLarge {
@@ -497,6 +571,86 @@ mod tests {
             read_file(Path::new("/dev/zero"), 1 << 20),
             Err(AssetError::NotRegular(_))
         ));
+    }
+
+    /// `read_file` on Windows does not look at a path before opening it, so
+    /// what the look told it elsewhere it has to tell from the open.
+    #[cfg(windows)]
+    #[test]
+    fn read_file_tells_a_directory_and_no_file_from_the_open() {
+        let (d, _) = bundle("opened");
+        assert!(matches!(
+            read_file(&d, 1 << 20),
+            Err(AssetError::NotRegular(_))
+        ));
+        assert!(matches!(
+            read_file(&d.join("none"), 1 << 20),
+            Err(AssetError::NotFound(_))
+        ));
+        std::fs::write(d.join("some"), b"bytes").unwrap();
+        assert_eq!(read_file(&d.join("some"), 1 << 20).unwrap(), b"bytes");
+        // The null device is no file on a disk.
+        assert!(read_file(Path::new("NUL"), 1 << 20).is_err());
+    }
+
+    /// A named pipe with a server and nothing written to it: a read of it
+    /// would wait for as long as the server lives.
+    #[cfg(windows)]
+    #[test]
+    fn a_named_pipe_is_refused_not_waited_on() {
+        use std::os::windows::ffi::OsStrExt;
+        const PIPE_ACCESS_DUPLEX: u32 = 0x3;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open_mode: u32,
+                pipe_mode: u32,
+                max_instances: u32,
+                out_buffer: u32,
+                in_buffer: u32,
+                default_timeout: u32,
+                security: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        let path = format!(r"\\.\pipe\fl-assets-test-{}", std::process::id());
+        let wide: Vec<u16> = std::ffi::OsStr::new(&path)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        // One instance, which serves one client: a second look at the path
+        // would find the pipe busy, so this also holds `read_file` to
+        // opening it once.
+        // SAFETY: the name is NUL-terminated and outlives the call; no
+        // security attributes are passed.
+        let server = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                0,
+                1,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!server.is_null() && server as isize != -1, "no pipe made");
+        // Read on a thread of its own: a read that waits fails the test
+        // rather than hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_file(Path::new(&read), 1 << 20));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+        // SAFETY: server was opened above and is closed once. Closing it
+        // ends a read that was waiting.
+        unsafe {
+            CloseHandle(server);
+        }
+        assert!(matches!(got, Ok(Err(AssetError::NotRegular(_)))), "{got:?}");
     }
 
     #[test]
