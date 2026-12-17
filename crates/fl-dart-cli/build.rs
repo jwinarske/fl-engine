@@ -45,6 +45,15 @@
 //! finds none fails the build. On Windows `DynamicLibrary.process()` looks
 //! names up with `GetProcAddress` in each module's export table, which these
 //! are then in.
+//!
+//! Windows has no RUNPATH and needs none: its loader looks for a library
+//! named without a path beside the executable before anywhere else, and a
+//! stock Windows bundle keeps its libraries there, beside the runner and
+//! not in a `lib`. So fl-dart copied into a bundle's root finds them by a
+//! bare name (`DynamicLibrary.open('foo.dll')`) with nothing set here
+//! (tests/run.rs). After that it looks in the system's directories, the
+//! directory the process was started in and `PATH`, as it does for the
+//! stock runner.
 
 // A build script is not a library: a failed scan should stop the build, and
 // does, with the message the panic carries.

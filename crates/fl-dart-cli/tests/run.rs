@@ -175,6 +175,60 @@ fn racing_posts_all_arrive_in_order() {
     assert_eq!(stdout(&o), "burst=8000 ok\n");
 }
 
+/// `DynamicLibrary.open` by a bare name on Windows: the loader looks beside
+/// the executable first, which is where a stock Windows bundle keeps its
+/// plugins' and its code assets' libraries, beside the runner. So fl-dart
+/// copied into a directory opens a library there by its name alone, as
+/// Linux's RUNPATH finds one in a bundle's `lib` (build.rs), and the
+/// build's own fl-dart, run from elsewhere, does not. The library is a
+/// system one under a name nothing else has, so no compiler is needed and
+/// only its place can have found it.
+#[cfg(windows)]
+#[test]
+fn a_library_beside_the_executable_is_opened_by_a_bare_name() {
+    /// The directory, gone when the test ends, however it ends.
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let prog = compile("open", MODE.0);
+    // Under the build's own directory, not the system's for temporary
+    // files: a machine may refuse to run a program from there.
+    let dir = common::out_dir().join(format!("open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _gone = Gone(dir.clone());
+    let name = format!("fl_dart_open_{}.dll", std::process::id());
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32")
+        .join("version.dll");
+    std::fs::copy(&system, dir.join(&name)).unwrap();
+    let runner = dir.join("fl-dart.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_fl-dart"), &runner).unwrap();
+    let symbol = "GetFileVersionInfoSizeW";
+    let open = |exe: &std::path::Path, library: &std::ffi::OsStr| {
+        let o = std::process::Command::new(exe)
+            .arg(MODE.1)
+            .arg(&prog)
+            .arg(library)
+            .arg(symbol)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        stdout(&o)
+    };
+    let found = format!("found, {symbol}: true\n");
+    let built = std::path::Path::new(env!("CARGO_BIN_EXE_fl-dart"));
+    // Not beside the build's fl-dart, nor where the tests run.
+    assert_eq!(open(built, name.as_ref()), "not found\n");
+    // By its path it is opened from anywhere.
+    assert_eq!(open(built, dir.join(&name).as_os_str()), found);
+    // And by its name from beside it.
+    assert_eq!(open(&runner, name.as_ref()), found);
+}
+
 #[cfg(feature = "aot")]
 #[test]
 fn run_app_refuses_a_program_without_dart_ui() {
