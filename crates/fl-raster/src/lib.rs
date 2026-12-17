@@ -11,7 +11,8 @@
 //! here fails the frame and names what it was. Pixels that are quietly wrong
 //! are the failure goldens exist to catch, and they would catch it late.
 
-use std::collections::VecDeque;
+use std::cell::OnceCell;
+use std::collections::{HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -967,8 +968,6 @@ fn lend_textures(
     Ok(())
 }
 
-/// Every image `picture` draws, its nested pictures' and its shaders'
-/// included, into `out`.
 /// Draws each snapshot in `found` not drawn yet, and the snapshots its scene
 /// draws before it (the toImage plan's step 2), each into a surface its own
 /// size that becomes its image without a copy.
@@ -1128,6 +1127,27 @@ fn images_in_scene(scene: &Scene, out: &mut Vec<Arc<ImageData>>) {
     }
 }
 
+/// The Flutter GPU textures `scene` shows, those of the snapshots it is to
+/// draw among them.
+fn textures_in_scene(scene: &Scene) -> Vec<u64> {
+    let mut found = Vec::new();
+    images_in_scene(scene, &mut found);
+    let mut seen = HashSet::new();
+    let mut textures = Vec::new();
+    while let Some(image) = found.pop() {
+        if !seen.insert(Arc::as_ptr(&image)) {
+            continue;
+        }
+        if let Some(texture) = image.texture() {
+            textures.push(texture.id());
+        }
+        if let Some(scene) = image.snapshot_scene() {
+            images_in_scene(&scene, &mut found);
+        }
+    }
+    textures
+}
+
 /// The images `shader` samples, into `out`: a shader mask's, which is on
 /// no draw of a picture's. A decoded one is on the device by the time it
 /// is drawn whoever names it; a snapshot and a Flutter GPU texture are put
@@ -1140,6 +1160,8 @@ fn images_of_shader(shader: &Shader, out: &mut Vec<Arc<ImageData>>) {
     }
 }
 
+/// Every image `picture` draws, its nested pictures' and its shaders'
+/// included, into `out`.
 fn images_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
     for d in &picture.draws {
         match d {
@@ -1254,8 +1276,32 @@ struct Ready {
     gpu: Option<fl_ui::gpu::GpuDevice>,
 }
 
+/// A scene on its way to be drawn.
+struct Queued {
+    scene: Arc<Scene>,
+    /// The Flutter GPU textures it shows, found the first time it is asked.
+    shows: OnceCell<Vec<u64>>,
+}
+
+impl Queued {
+    fn new(scene: Arc<Scene>) -> Queued {
+        Queued {
+            scene,
+            shows: OnceCell::new(),
+        }
+    }
+
+    /// Whether it shows Flutter GPU texture `id`, in a snapshot it draws
+    /// for one.
+    fn shows(&self, id: u64) -> bool {
+        self.shows
+            .get_or_init(|| textures_in_scene(&self.scene))
+            .contains(&id)
+    }
+}
+
 enum Work {
-    Scene(Arc<Scene>),
+    Scene(Queued),
     Upload(Arc<ImageData>),
     /// `Image.toByteData`: the image put on the device if it is not, and
     /// read back.
@@ -1615,7 +1661,7 @@ impl RasterThread {
         }
         *n += 1;
         drop(n);
-        if tx.send(Work::Scene(scene)).is_ok() {
+        if tx.send(Work::Scene(Queued::new(scene))).is_ok() {
             true
         } else {
             self.scenes.done();
@@ -1858,23 +1904,36 @@ fn carry_out_gpu<T: Target>(target: &mut T, r: &Rastered, command: fl_ui::gpu::C
 
 /// Takes out of `backlog` Flutter GPU's commands that may be carried out
 /// before the work ahead of them: what is made, written or submitted, in
-/// the order sent, up to the first destroy, readback, end or loss. A scene
-/// queued before them then draws what they leave, as the stock engine's
-/// does: its Flutter GPU calls are carried out on the UI thread, ahead of
-/// the raster thread's frames (#201). A destroy keeps its turn, after the
+/// the order sent, up to the first destroy, readback, end or loss. The
+/// stock engine's are carried out on the UI thread, ahead of the raster
+/// thread's frames (#201). A destroy keeps its turn, after the
 /// scenes that may draw what it lets go of, and a readback reads what was
-/// sent before it.
-fn passing_commands(backlog: &mut VecDeque<Work>) -> Vec<fl_ui::gpu::Command> {
+/// sent before it. So does one that writes a texture a scene ahead shows,
+/// `next`, about to be drawn, or one queued, with all that follow it: an
+/// application that draws into two textures in turn would have a later
+/// picture shown in place of the scene's own, and then the one between them.
+fn passing_commands(
+    next: Option<&Queued>,
+    backlog: &mut VecDeque<Work>,
+) -> Vec<fl_ui::gpu::Command> {
     let mut passing = Vec::new();
     let mut i = 0;
     while i < backlog.len() {
         match &backlog[i] {
             Work::Gpu(command) if !command.destroys() => {
+                let ahead = backlog.iter().take(i).filter_map(|w| match w {
+                    Work::Scene(queued) => Some(queued),
+                    _ => None,
+                });
+                let ahead: Vec<&Queued> = next.into_iter().chain(ahead).collect();
+                if command.writes_texture(|id| ahead.iter().any(|q| q.shows(id))) {
+                    break;
+                }
                 if let Some(Work::Gpu(command)) = backlog.remove(i) {
                     passing.push(command);
                 }
             }
-            Work::Scene(_) | Work::Upload(_) | Work::Again | Work::Textures => i += 1,
+            Work::Scene(..) | Work::Upload(_) | Work::Again | Work::Textures => i += 1,
             Work::Gpu(_) | Work::Readback(_) | Work::IfLost(_) | Work::Finish => break,
         }
     }
@@ -1917,6 +1976,36 @@ fn draw_frame<T: Target>(
     Ok(pixels)
 }
 
+/// Waits, before `next` is drawn, for the commands that write a texture it
+/// shows and are held, the device being behind: whether none is left. All
+/// were sent before it, as none sent after passes it ([`passing_commands`]).
+/// Drawn before them, it would show the texture as it was: an application
+/// that draws into two in turn then had an older picture shown between two
+/// newer ones. The device is asked, and not waited for. No longer than it
+/// goes on: once it gives up on a submission the scene is drawn as things
+/// are, and is not drawn again for what is carried out later; nor longer
+/// than the run goes on.
+fn await_commands<T: Target>(target: &mut T, next: &Queued) -> bool {
+    let begun = Instant::now();
+    let given_up = target.device().gpu.given_up();
+    loop {
+        let Device { ctx, gpu, .. } = target.device();
+        if !gpu.holds_write(|id| next.shows(id)) {
+            return true;
+        }
+        if ctx.is_lost() || fl_ui::gpu::ending() || gpu.given_up() != given_up {
+            return false;
+        }
+        if begun.elapsed() >= gpu::SAID_SLOW_AFTER {
+            gpu.say_slow();
+        }
+        let long = begun.elapsed() >= Duration::from_secs(1);
+        std::thread::sleep(if long { LONG_FLIP_SLICE } else { FLIP_SLICE });
+        let Device { ctx, gpu, .. } = target.device();
+        gpu.poll(ctx);
+    }
+}
+
 /// Puts `work` behind the rest, but an external texture's new frame that one
 /// already there will draw: a long wait would gather one for each the
 /// producer made.
@@ -1925,7 +2014,7 @@ fn queue(backlog: &mut VecDeque<Work>, work: Work) {
         && backlog
             .iter()
             .rev()
-            .take_while(|w| !matches!(w, Work::Scene(_)))
+            .take_while(|w| !matches!(w, Work::Scene(..)))
             .any(|w| matches!(w, Work::Textures));
     if !drawn {
         backlog.push_back(work);
@@ -1961,7 +2050,7 @@ fn await_flip<T: Target>(
         // The flip is looked at again between commands, so the commit is
         // not held up by a batch that arrived as it landed: what is left of
         // it goes back to the front, in order, to pass the next frame.
-        let mut passing = passing_commands(backlog).into_iter();
+        let mut passing = passing_commands(None, backlog).into_iter();
         while let Some(command) = passing.next() {
             carry_out_gpu(target, r, command);
             if !target.flip_pending() {
@@ -2033,9 +2122,7 @@ fn raster_main<T: Target>(
     // The last scene that showed an external texture, while it is the last
     // scene: what a texture's new frame draws again.
     let mut textured: Option<Arc<Scene>> = None;
-    // A scene drawn while Flutter GPU's commands were held, to draw again
-    // once they are carried out; and the readbacks asked for meanwhile.
-    let mut stale: Option<Arc<Scene>> = None;
+    // The readbacks asked for while Flutter GPU's commands were held.
     let mut kept_back: Vec<fl_ui::Readback> = Vec::new();
     let mut idle_since = Instant::now();
     // What to call if the device is lost, and whether it has been.
@@ -2055,11 +2142,8 @@ fn raster_main<T: Target>(
             gpu.poll(ctx);
         }
         // What was kept back while commands were held, now that every
-        // command sent before it is carried out: a readback in its turn,
-        // and the last frame again, which drew a texture as it was before
-        // them and may be the last the application sends.
-        let holds = target.device().gpu.holds();
-        if !holds {
+        // command sent before it is carried out: a readback in its turn.
+        if !target.device().gpu.holds() {
             for readback in kept_back.drain(..) {
                 read_back(&mut target, readback);
             }
@@ -2071,14 +2155,7 @@ fn raster_main<T: Target>(
             lost = true;
             device_lost(&mut target, &mut r, if_lost.take());
         }
-        let again = if holds || r.error.is_some() {
-            None
-        } else {
-            stale.take()
-        };
-        let work = if let Some(scene) = again {
-            Work::Scene(scene)
-        } else if let Some(work) = backlog.pop_front() {
+        let work = if let Some(work) = backlog.pop_front() {
             work
         } else if target.device().gpu.pending() {
             let interval = target.device().gpu.poll_interval();
@@ -2138,20 +2215,42 @@ fn raster_main<T: Target>(
         // or more: Flutter GPU's commands sent since are carried out first,
         // so a submission reaches the device without waiting behind the
         // frames queued ahead of it (#201).
-        if matches!(work, Work::Scene(_) | Work::Again | Work::Textures) {
+        if matches!(work, Work::Scene(..) | Work::Again | Work::Textures) {
             while let Ok(next) = rx.try_recv() {
                 queue(&mut backlog, next);
             }
-            for command in passing_commands(&mut backlog) {
+            let next = match &work {
+                Work::Scene(queued) => Some(queued),
+                _ => None,
+            };
+            for command in passing_commands(next, &mut backlog) {
                 carry_out_gpu(&mut target, &r, command);
+            }
+            // The last scene drawn again, with a newer one queued, could
+            // show what a command that passed it wrote for a scene after
+            // that one: the newer is drawn first, and then again.
+            if matches!(work, Work::Again | Work::Textures) {
+                if let Some(at) = backlog.iter().position(|w| matches!(w, Work::Scene(_))) {
+                    let same =
+                        |w: &Work| std::mem::discriminant(w) == std::mem::discriminant(&work);
+                    if !backlog.get(at + 1).is_some_and(same) {
+                        backlog.insert(at + 1, work);
+                    }
+                    continue;
+                }
             }
         }
         let scene = match work {
-            Work::Scene(s) => {
-                // Drawn while commands are held, it draws Flutter GPU's
-                // textures as they were before those: drawn again once
-                // they are carried out.
-                stale = target.device().gpu.holds().then(|| Arc::clone(&s));
+            Work::Scene(queued) => {
+                if r.error.is_none()
+                    && !await_commands(&mut target, &queued)
+                    && fl_ui::gpu::ending()
+                {
+                    // Not drawn, as it would show an older picture.
+                    in_flight.done();
+                    continue;
+                }
+                let s = queued.scene;
                 if keeps {
                     last_scene = Some(Arc::clone(&s));
                 }
@@ -4025,6 +4124,70 @@ mod tests {
         assert_eq!(canvas.finish().draw_count(), 0);
     }
 
+    /// A command that writes a texture waits for the scenes ahead that show
+    /// it, in a snapshot too, and what follows it waits with it; one that
+    /// writes another passes them.
+    #[test]
+    fn a_write_to_a_texture_a_queued_frame_shows_does_not_pass_it() {
+        use fl_ui::gpu::{Command, TextureKind, TextureRef, TextureSpec, TextureStorage};
+        let spec = TextureSpec {
+            storage: TextureStorage::DevicePrivate,
+            // r8g8b8a8UNormInt
+            format: 4,
+            width: 4,
+            height: 4,
+            samples: 1,
+            kind: TextureKind::Texture2D,
+            render_target: true,
+            shader_read: true,
+            mip_levels: 1,
+            zeroed: false,
+        };
+        let whole = [0.0, 0.0, 4.0, 4.0];
+        let showing = |id| {
+            let image = Arc::new(ImageData::of_texture(
+                TextureRef::for_test(id, spec).unwrap(),
+            ));
+            scene_of(picture(vec![draw_image(&image, whole)]))
+        };
+        let write = |id| Command::WriteTexture {
+            id,
+            level: 0,
+            slice: 0,
+            bytes: vec![1; 64],
+        };
+        let queued = |scene| Queued::new(scene);
+
+        // The scene about to be drawn shows 1, and one queued shows 2.
+        let next = queued(showing(1));
+        let mut backlog = VecDeque::from(vec![
+            Work::Gpu(write(2)),
+            Work::Scene(queued(showing(2))),
+            Work::Gpu(write(3)),
+            Work::Gpu(write(2)),
+            Work::Gpu(write(4)),
+        ]);
+        assert_eq!(
+            passing_commands(Some(&next), &mut backlog),
+            [write(2), write(3)]
+        );
+        backlog.pop_front();
+        assert_eq!(passing_commands(None, &mut backlog), [write(2), write(4)]);
+        let mut backlog = VecDeque::from(vec![Work::Gpu(write(1)), Work::Gpu(write(4))]);
+        assert!(passing_commands(Some(&next), &mut backlog).is_empty());
+
+        let snapshot = Arc::new(ImageData::snapshot(
+            4,
+            4,
+            TexelFormat::Rgba8,
+            Snapshot::Scene(showing(5)),
+        ));
+        let next = queued(scene_of(picture(vec![draw_image(&snapshot, whole)])));
+        let mut backlog = VecDeque::from(vec![Work::Gpu(write(5))]);
+        assert!(passing_commands(Some(&next), &mut backlog).is_empty());
+        assert!(snapshot.take_snapshot().is_some(), "left to be drawn");
+    }
+
     /// The left half of a 16x16 picture red: what the snapshot tests draw.
     fn half_red() -> Arc<Picture> {
         picture(vec![Draw::Rect {
@@ -4057,20 +4220,20 @@ mod tests {
         };
         let scene = scene_of(picture(Vec::new()));
         let mut backlog: VecDeque<Work> = VecDeque::from(vec![
-            Work::Scene(Arc::clone(&scene)),
+            Work::Scene(Queued::new(Arc::clone(&scene))),
             Work::Gpu(write(1)),
             Work::Again,
             Work::Textures,
             Work::Gpu(submit.clone()),
             Work::Gpu(Command::DestroyBuffer { id: 2 }),
             Work::Gpu(write(3)),
-            Work::Scene(Arc::clone(&scene)),
+            Work::Scene(Queued::new(Arc::clone(&scene))),
         ]);
-        assert_eq!(passing_commands(&mut backlog), vec![write(1), submit]);
+        assert_eq!(passing_commands(None, &mut backlog), vec![write(1), submit]);
         let left: Vec<&str> = backlog
             .iter()
             .map(|w| match w {
-                Work::Scene(_) => "scene",
+                Work::Scene(..) => "scene",
                 Work::Again => "again",
                 Work::Textures => "textures",
                 Work::Gpu(Command::DestroyBuffer { .. }) => "destroy",
@@ -4083,13 +4246,13 @@ mod tests {
             ["scene", "again", "textures", "destroy", "write", "scene"]
         );
         // Nothing passes the destroy now at the front of the commands.
-        assert!(passing_commands(&mut backlog).is_empty());
+        assert!(passing_commands(None, &mut backlog).is_empty());
         assert_eq!(backlog.len(), 6);
 
         // Nor the end of the thread.
         let mut backlog =
             VecDeque::from(vec![Work::Gpu(write(4)), Work::Finish, Work::Gpu(write(5))]);
-        assert_eq!(passing_commands(&mut backlog), vec![write(4)]);
+        assert_eq!(passing_commands(None, &mut backlog), vec![write(4)]);
         assert!(matches!(backlog.front(), Some(Work::Finish)));
         assert_eq!(backlog.len(), 2);
     }
@@ -5494,11 +5657,235 @@ mod tests {
         assert_eq!(gpu.textures(), 1);
     }
 
+    /// Four by four, drawn into and shown.
+    const DRAWN: fl_ui::gpu::TextureSpec = fl_ui::gpu::TextureSpec {
+        storage: fl_ui::gpu::TextureStorage::DevicePrivate,
+        // r8g8b8a8UNormInt
+        format: 4,
+        width: 4,
+        height: 4,
+        samples: 1,
+        kind: fl_ui::gpu::TextureKind::Texture2D,
+        render_target: true,
+        shader_read: true,
+        mip_levels: 1,
+        zeroed: false,
+    };
+
+    /// Texture `id` made, and drawn over in one color.
+    fn make(id: u64) -> fl_ui::gpu::Command {
+        fl_ui::gpu::Command::CreateTexture { id, spec: DRAWN }
+    }
+
+    fn cleared(texture: u64, clear: [f32; 4]) -> fl_ui::gpu::Command {
+        use fl_ui::gpu::{ColorTarget, Command, Pass, Step};
+        Command::Submit {
+            steps: vec![Step::Pass(Pass {
+                colors: vec![ColorTarget {
+                    texture,
+                    resolve: None,
+                    level: 0,
+                    slice: 0,
+                    // Clear, and store.
+                    load: 2,
+                    store: 1,
+                    clear,
+                }],
+                depth_stencil: None,
+                draws: Vec::new(),
+            })],
+            sent: 0,
+            done: None,
+            presents: Vec::new(),
+        }
+    }
+
+    /// A scene that shows Flutter GPU texture `id`, and an external texture
+    /// no one has registered, which draws nothing.
+    fn showing(id: u64) -> Queued {
+        let image = Arc::new(ImageData::of_texture(
+            fl_ui::gpu::TextureRef::for_test(id, DRAWN).unwrap(),
+        ));
+        let mut scene = Scene {
+            ops: scene_of(picture(vec![draw_image(&image, [0.0, 0.0, 4.0, 4.0])]))
+                .ops
+                .clone(),
+        };
+        scene.ops.push(LayerOp::AddTexture {
+            dx: 0.0,
+            dy: 0.0,
+            width: 1.0,
+            height: 1.0,
+            id: -1,
+            freeze: false,
+            quality: 0,
+        });
+        Queued::new(Arc::new(scene))
+    }
+
+    /// Held while a test sets what ends every wait of the process, or
+    /// waits: the tests run side by side.
+    fn waits_alone() -> std::sync::MutexGuard<'static, ()> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A scene waits for the held commands that write a texture it shows,
+    /// and for no others. Nor longer than the device is given, once, or
+    /// than the run goes on.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_scene_waits_for_the_commands_that_write_what_it_shows() {
+        let _alone = waits_alone();
+        const WHITE: [f32; 4] = [1.0; 4];
+        let mut target = Offscreen::new(4, 4).unwrap();
+        let r = Rastered::default();
+        for id in [1, 2] {
+            carry_out_gpu(&mut target, &r, make(id));
+        }
+        target.device.gpu.give_up_after(Duration::from_secs(60));
+        target.device.gpu.freeze(true);
+        for _ in 0..gpu::MAX_UNFINISHED {
+            carry_out_gpu(&mut target, &r, cleared(2, WHITE));
+        }
+        carry_out_gpu(&mut target, &r, cleared(1, WHITE));
+        assert_eq!(target.device.gpu.held(), 1);
+        assert!(await_commands(&mut target, &showing(2)), "none held");
+        assert_eq!(target.device.gpu.held(), 1);
+
+        // Held, and the run is to end.
+        let interrupt = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            fl_ui::gpu::end_soon(true);
+        });
+        let begun = Instant::now();
+        let carried = await_commands(&mut target, &showing(1));
+        interrupt.join().unwrap();
+        fl_ui::gpu::end_soon(false);
+        assert!(!carried);
+        assert!(begun.elapsed() >= Duration::from_millis(90));
+        assert_eq!(target.device.gpu.held(), 1);
+
+        // The device finishes: it is carried out, and the scene drawn.
+        target.device.gpu.freeze(false);
+        assert!(await_commands(&mut target, &showing(1)));
+        assert_eq!(target.device.gpu.held(), 0);
+
+        // It finishes nothing, with three times what it may have behind it:
+        // given up on once, and not for each.
+        let Device { ctx, gpu, .. } = &mut target.device;
+        gpu.finish(ctx);
+        gpu.freeze(true);
+        for _ in 0..gpu::MAX_UNFINISHED * 3 {
+            carry_out_gpu(&mut target, &r, cleared(2, WHITE));
+        }
+        carry_out_gpu(&mut target, &r, cleared(1, WHITE));
+        target.device.gpu.give_up_after(Duration::from_millis(200));
+        assert!(!await_commands(&mut target, &showing(1)));
+        assert!(target.device.gpu.held() > gpu::MAX_UNFINISHED);
+        target.device.gpu.give_up_after(Duration::from_secs(60));
+        let Device { ctx, gpu, .. } = &mut target.device;
+        gpu.finish(ctx);
+    }
+
+    /// An offscreen target that notes a texel of each frame.
+    struct Noted {
+        target: Offscreen,
+        seen: Arc<Mutex<Vec<[u8; 4]>>>,
+    }
+
+    impl Target for Noted {
+        fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
+            let pixels = self.target.render(scene)?;
+            self.seen.lock().unwrap().push(pixel(&pixels, 4, 2, 2));
+            Ok(Some(pixels))
+        }
+        fn device(&mut self) -> &mut Device {
+            &mut self.target.device
+        }
+        fn format(&self) -> PixelFormat {
+            self.target.format()
+        }
+    }
+
+    /// The texel of each frame the raster thread draws of `work`, the
+    /// device taking `takes` or more over a submission.
+    fn frames_of(work: Vec<Work>, takes: Duration) -> Vec<[u8; 4]> {
+        let in_flight = InFlight::default();
+        let scenes = work.iter().filter(|w| matches!(w, Work::Scene(_)));
+        *in_flight.n.lock().unwrap() = scenes.count();
+        let (tx, rx) = mpsc::channel();
+        for work in work {
+            tx.send(work).unwrap();
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (ready, _made) = mpsc::channel();
+        let noted = Arc::clone(&seen);
+        let make = move || {
+            let mut target = Offscreen::new(4, 4)?;
+            target.device.gpu.take_at_least(takes);
+            Ok(Noted {
+                target,
+                seen: noted,
+            })
+        };
+        let r = raster_main(make, None, &rx, &ready, &in_flight);
+        assert_eq!(r.error, None);
+        assert_eq!(*in_flight.n.lock().unwrap(), 0, "the UI thread is let on");
+        let seen = seen.lock().unwrap().clone();
+        seen
+    }
+
+    /// An application that draws into two textures in turn, all of it sent
+    /// before the raster thread looks: each scene shows its own picture,
+    /// where the device is behind, and where an external texture asks for
+    /// the last scene again.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn pictures_drawn_into_two_textures_in_turn_are_shown_in_order() {
+        let _alone = waits_alone();
+        const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+        const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+        const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+        let in_order = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let sent = |before: usize, again: fn() -> Option<Work>| {
+            let mut work: Vec<Work> = [make(1), make(2), make(3)].map(Work::Gpu).into();
+            work.extend((0..before).map(|_| Work::Gpu(cleared(3, RED))));
+            work.push(Work::Gpu(cleared(1, RED)));
+            work.push(Work::Scene(showing(1)));
+            work.extend(again());
+            work.push(Work::Gpu(cleared(2, GREEN)));
+            work.push(Work::Scene(showing(2)));
+            work.push(Work::Gpu(cleared(1, BLUE)));
+            work.push(Work::Scene(showing(1)));
+            work.push(Work::Finish);
+            work
+        };
+        let seen = frames_of(sent(0, || None), Duration::ZERO);
+        assert_eq!(seen, in_order);
+        let behind = sent(gpu::MAX_UNFINISHED * 2, || None);
+        assert_eq!(frames_of(behind, Duration::from_millis(100)), in_order);
+
+        // The run is to end: a scene that would wait is not drawn, and the
+        // thread ends as it would have.
+        fl_ui::gpu::end_soon(true);
+        let behind = sent(gpu::MAX_UNFINISHED * 2, || None);
+        let seen = frames_of(behind, Duration::from_millis(100));
+        fl_ui::gpu::end_soon(false);
+        assert!(seen.is_empty(), "{seen:?}");
+
+        // The scene that was last by then is the one drawn again.
+        let mut seen = frames_of(sent(0, || Some(Work::Textures)), Duration::ZERO);
+        assert_eq!(seen.len(), 4);
+        seen.dedup();
+        assert_eq!(seen, in_order);
+    }
+
     /// New frames of external textures that come while a frame waits are
     /// drawn as one, and not across a scene, which may show others.
     #[test]
     fn a_wait_gathers_one_redraw_for_external_textures() {
-        let scene = || Work::Scene(Arc::new(Scene { ops: Vec::new() }));
+        let scene = || Work::Scene(Queued::new(Arc::new(Scene { ops: Vec::new() })));
         let mut backlog = VecDeque::new();
         for work in [
             Work::Textures,
@@ -5514,7 +5901,7 @@ mod tests {
             .iter()
             .map(|w| match w {
                 Work::Textures => 't',
-                Work::Scene(_) => 's',
+                Work::Scene(..) => 's',
                 _ => 'f',
             })
             .collect();
@@ -5558,6 +5945,7 @@ mod tests {
     #[test]
     #[ignore = "app lane: needs a Vulkan driver"]
     fn a_late_display_is_waited_for_and_a_stopped_one_is_not() {
+        let _alone = waits_alone();
         let mut display = LateDisplay {
             target: Offscreen::new(4, 4).unwrap(),
             lands: Some(Instant::now() + Duration::from_millis(600)),

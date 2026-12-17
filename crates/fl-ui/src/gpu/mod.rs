@@ -558,6 +558,22 @@ impl Command {
         )
     }
 
+    /// Whether it changes what a texture `shown` is true of holds.
+    pub fn writes_texture(&self, shown: impl Fn(u64) -> bool) -> bool {
+        match self {
+            Self::WriteTexture { id, .. } => shown(*id),
+            Self::Submit { steps, .. } => steps.iter().any(|step| match step {
+                Step::Pass(pass) => {
+                    let drawn = |c: &ColorTarget| shown(c.texture) || c.resolve.is_some_and(&shown);
+                    pass.colors.iter().any(drawn)
+                        || pass.depth_stencil.is_some_and(|d| shown(d.texture))
+                }
+                Step::Copy(copy) => copy.writes().is_some_and(|(id, ..)| shown(id)),
+            }),
+            _ => false,
+        }
+    }
+
     /// The resource it is about, if it is about one.
     pub fn id(&self) -> Option<u64> {
         match self {

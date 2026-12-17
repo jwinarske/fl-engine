@@ -162,6 +162,14 @@ impl ImageData {
             .take()
     }
 
+    /// The scene a snapshot not drawn yet is to draw, left where it is.
+    pub fn snapshot_scene(&self) -> Option<Arc<crate::compositing::Scene>> {
+        match &*self.snapshot.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(Snapshot::Scene(scene)) => Some(Arc::clone(scene)),
+            _ => None,
+        }
+    }
+
     /// The bytes it takes, here or on the device: what the Dart GC is told.
     pub(crate) fn size(&self) -> usize {
         // A texture's own wrapper has told of its bytes already.
