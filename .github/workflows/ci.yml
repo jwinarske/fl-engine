@@ -357,6 +357,37 @@ jobs:
           (cd apps/gpu_passes && "$FLUTTER_ROOT/bin/flutter" test --enable-impeller --enable-flutter-gpu)
           # flutter_scene's scenes, drawn through Flutter GPU, test/goldens.
           (cd apps/scenes && "$FLUTTER_ROOT/bin/flutter" test --enable-impeller --enable-flutter-gpu)
+      # fl-engine's macOS references (#192): the stock framework with the
+      # platform macOS, its conventions drawn here on lavapipe like the
+      # goldens above. The counter's goldens (centered title, Cupertino page
+      # transition) and scroll's physics. Those committed are checked; one
+      # not yet committed is made and kept as the macos-references artifact,
+      # to be committed from there, and said so.
+      - name: macOS references
+        id: macos-references
+        run: |
+          made=()
+          for ref in counter:test/goldens/macos/counter.png counter:test/goldens/macos/counter_tapped.png scroll:test/macos/scroll_settled.txt; do
+            app="${ref%%:*}" file="${ref#*:}"
+            [[ -f "apps/$app/$file" ]] || made+=("$app")
+          done
+          for app in counter scroll; do
+            if [[ " ${made[*]-} " == *" $app "* ]]; then
+              (cd "apps/$app" && FL_GOLDEN_PLATFORM=macos "$FLUTTER_ROOT/bin/flutter" test --enable-impeller --update-goldens)
+              echo "::warning::apps/$app's macOS references were made, not checked: commit them from the macos-references artifact"
+              echo "made=true" >> "$GITHUB_OUTPUT"
+            else
+              (cd "apps/$app" && FL_GOLDEN_PLATFORM=macos "$FLUTTER_ROOT/bin/flutter" test --enable-impeller)
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: steps.macos-references.outputs.made == 'true'
+        with:
+          name: macos-references
+          path: |
+            apps/counter/test/goldens/macos/
+            apps/scroll/test/macos/
+          if-no-files-found: error
       - name: Apps
         env:
           GITHUB_TOKEN: ${{ github.token }}
