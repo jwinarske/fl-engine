@@ -1,0 +1,27 @@
+[package]
+name = "fl-platform-appkit"
+description = "fl-engine on macOS: an AppKit window with a CAMetalLayer, and what it says of its size, its scale and its close"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# No dependencies: the Objective-C runtime and the few AppKit messages a
+# window needs are declared by hand, as fl-platform-win32 declares user32,
+# and a window is named to Vulkan by its layer alone.
+
+# The test that a swapchain is made on the window's layer and shows frames:
+# emblema's Metal surface, which fl-raster's window target will draw
+# through. AppKit wants its windows on the main thread, and the test
+# harness runs each test on a thread of its own, so the tests run their own
+# main.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+emblema = { workspace = true, features = ["vulkan", "present-wsi"] }
+
+[[test]]
+name = "window"
+harness = false
+
+[lints]
+workspace = true
