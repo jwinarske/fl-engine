@@ -628,12 +628,14 @@ dependencies = [
  "fl-input",
  "fl-input-script",
  "fl-platform-kms",
+ "fl-platform-win32",
  "fl-raster",
  "fl-shader",
  "fl-shell",
  "fl-ui",
  "libc",
  "png",
+ "raw-window-handle",
 ]
 
 [[package]]

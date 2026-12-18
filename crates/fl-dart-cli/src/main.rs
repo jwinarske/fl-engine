@@ -3,7 +3,7 @@
 //! ```text
 //! fl-dart run hello.dill [args...]       # JIT, dev hosts (--features jit)
 //! fl-dart run-aot hello.aot [args...]    # precompiled runtime, every target
-//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]
+//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window]
 //!                                       # a Flutter app, through dart:ui (M2);
 //!                                       # JIT takes the app's kernel instead
 //! fl-dart app-cycle libapp.so <n> [run-app options]
@@ -23,6 +23,8 @@ mod process;
 #[path = "process_macos.rs"]
 mod process;
 mod stop;
+#[cfg(all(windows, feature = "window"))]
+mod window;
 
 use std::process::ExitCode;
 
@@ -264,7 +266,7 @@ fn usage() -> ExitCode {
         "libapp.so"
     };
     eprintln!(
-        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
+        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
     );
     ExitCode::from(64)
 }
@@ -1040,6 +1042,11 @@ fn raster_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
             .map_err(|e| Failure::Other(format!("{}: {e}", path.display())))?;
         fl_raster::note_gpu_pipelines();
     }
+    if app.kms && app.window {
+        return Err(Failure::Other(
+            "--kms and --window: frames go to one or the other".into(),
+        ));
+    }
     if app.kms {
         if app.png.is_some() || app.frames_dir.is_some() {
             return Err(Failure::Other(
@@ -1047,6 +1054,14 @@ fn raster_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
             ));
         }
         return screen_for(app_path, app);
+    }
+    if app.window {
+        if app.png.is_some() || app.frames_dir.is_some() {
+            return Err(Failure::Other(
+                "--window: a window's frames are not read back; drop --png and --frames-dir".into(),
+            ));
+        }
+        return window_for(app_path, app);
     }
     if app.png.is_none() && app.frames_dir.is_none() && app.gpu_pipelines.is_none() {
         return Ok((None, None));
@@ -1066,10 +1081,13 @@ fn raster_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
 
 /// The display `--kms` draws to, and what it did.
 struct Screen {
-    /// `card=… mode=WxH@Hz`.
+    /// What it is: `kms` or `window`.
+    kind: &'static str,
+    /// `card=… mode=WxH@Hz`, or a window's `WxH@dpr`.
     what: String,
+    /// A display's flips; none for a window.
     #[cfg(feature = "kms")]
-    pacing: std::sync::Arc<fl_platform_kms::Pacing>,
+    pacing: Option<std::sync::Arc<fl_platform_kms::Pacing>>,
 }
 
 impl Screen {
@@ -1079,15 +1097,18 @@ impl Screen {
     /// frames drawn while another session had the card.
     fn line(&self) -> String {
         #[cfg(feature = "kms")]
-        let did = format!(
-            " flips={} vblanks={} dropped={}",
-            self.pacing.flips(),
-            self.pacing.vblanks(),
-            self.pacing.dropped()
-        );
+        let did = match &self.pacing {
+            Some(pacing) => format!(
+                " flips={} vblanks={} dropped={}",
+                pacing.flips(),
+                pacing.vblanks(),
+                pacing.dropped()
+            ),
+            None => String::new(),
+        };
         #[cfg(not(feature = "kms"))]
         let did = "";
-        format!("kms: {}{did}", self.what)
+        format!("{}: {}{did}", self.kind, self.what)
     }
 }
 
@@ -1120,6 +1141,11 @@ impl fl_input::MouseCursor for SaidCursor {
 /// is the run's input, reads the seat's devices for it: the loop then runs
 /// until it is stopped, as an app on a board does.
 fn attach_display(wake: &fl_shell::Wake, app: &AppArgs) -> Result<(), Failure> {
+    #[cfg(all(windows, feature = "window"))]
+    if app.window {
+        // As a display's devices are read only without a script.
+        window::attach(wake, app.input.is_none());
+    }
     #[cfg(feature = "kms")]
     {
         let mut kms = KMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1214,6 +1240,8 @@ fn captures(
 /// The run's loop has ended: its devices are let go, and the display's
 /// flips are told to none.
 fn detach_display() {
+    #[cfg(all(windows, feature = "window"))]
+    window::detach();
     #[cfg(feature = "kms")]
     if let Some(kms) = KMS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         kms.seat.release_devices();
@@ -1221,6 +1249,30 @@ fn detach_display() {
         kms.cursor = None;
         kms.wake = None;
     }
+}
+
+/// `--window`: a window opened at the view's size, which the view becomes,
+/// and a raster thread drawing to it.
+#[cfg(all(windows, feature = "window"))]
+fn window_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
+    let (raster, what) = window::open(app_path, &mut app.view, app.dpr_given)
+        .map_err(|e| Failure::Other(format!("--window: {e}")))?;
+    let screen = Screen {
+        kind: "window",
+        what,
+        #[cfg(feature = "kms")]
+        pacing: None,
+    };
+    Ok((Some(raster), Some(screen)))
+}
+
+#[cfg(not(all(windows, feature = "window")))]
+fn window_for(_: &str, _: &mut AppArgs) -> Result<Raster, Failure> {
+    Err(Failure::Other(if cfg!(windows) {
+        "--window: build fl-dart with `--features window`".into()
+    } else {
+        "--window: Windows only so far".into()
+    }))
 }
 
 #[cfg(feature = "kms")]
@@ -1244,8 +1296,9 @@ fn screen_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
         }
     });
     let screen = Screen {
+        kind: "kms",
         what: format!("card={} mode={w}x{h}@{hz:.3}", display.path().display()),
-        pacing: display.pacing(),
+        pacing: Some(display.pacing()),
     };
     app.view.width = f64::from(w);
     app.view.height = f64::from(h);
@@ -1497,6 +1550,11 @@ struct AppArgs {
     frames: Option<u64>,
     /// `--kms`: frames go to a display, not offscreen.
     kms: bool,
+    /// `--window`: frames go to a window of their own, not offscreen.
+    window: bool,
+    /// A size given with `@dpr`: the view's scale is that, not the
+    /// window's display's.
+    dpr_given: bool,
     /// `--connector`: which display, `HDMI-A-1`; the first with one if not
     /// given.
     connector: Option<String>,
@@ -1518,7 +1576,7 @@ struct AppArgs {
     io_concurrency: Option<usize>,
 }
 
-/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]`,
+/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window]`,
 /// in any order; no size is the default view. Sizes are physical pixels.
 /// `--assets` names the app's asset bundle; without it, `<app>.assets` beside
 /// the program is used if it is there, as `tools/flutter-app/build.sh` puts
@@ -1554,6 +1612,10 @@ struct AppArgs {
 /// the app's input, on `--keymap`'s layout, and the app runs until `--frames` or until it is
 /// stopped; `--capture` then makes Print Screen write what the display shows, the mouse's cursor
 /// with it, to a PNG, the first as named and those after numbered.
+/// `--window` draws to a window of its own, opened at the size given and
+/// at its display's scale unless an `@dpr` says otherwise; without `--input` the app runs
+/// until `--frames` or until the window is closed, and closing it ends a run in any case (needs the `window`
+/// feature, and Windows).
 fn app_args(args: &[&str]) -> Option<AppArgs> {
     let mut app = AppArgs::default();
     let mut it = args.iter();
@@ -1590,6 +1652,7 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
             "--frames" => app.frames = Some(it.next()?.parse().ok().filter(|n| *n > 0)?),
             "--hz" => app.view.refresh_rate = it.next()?.parse().ok().filter(|v: &f64| *v > 0.0)?,
             "--kms" => app.kms = true,
+            "--window" => app.window = true,
             "--times" => app.times = true,
             "--record-gpu-pipelines" => {
                 app.gpu_pipelines = Some((std::path::PathBuf::from(it.next()?), Vec::new()));
@@ -1624,6 +1687,7 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
                 }
                 if let Some(dpr) = dpr {
                     app.view.device_pixel_ratio = dpr.parse().ok().filter(|v: &f64| *v > 0.0)?;
+                    app.dpr_given = true;
                 }
             }
         }
