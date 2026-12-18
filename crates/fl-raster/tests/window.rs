@@ -83,6 +83,7 @@ fn frames_are_drawn_and_shown_in_the_window() {
     }
     let done = raster.finish();
     assert_eq!(done.error, None);
+    assert_eq!(done.unshown, 0);
     assert_eq!(done.frames, 6);
     // A window's frames are shown, not kept.
     assert_eq!(done.last, None);
@@ -113,6 +114,7 @@ fn the_window_resized_is_still_drawn_to() {
     }
     let done = raster.finish();
     assert_eq!(done.error, None);
+    assert_eq!(done.unshown, 0);
     assert_eq!(done.frames, 10);
     // The view is as it was made.
     assert_eq!((done.width, done.height), (640, 400));
@@ -134,7 +136,29 @@ fn a_window_that_is_not_drawable_is_not_presented_to() {
     }
     let done = raster.finish();
     assert_eq!(done.error, None);
+    assert_eq!(done.unshown, 0);
     assert_eq!(done.frames, 4);
+}
+
+/// With nothing to draw to when the raster thread starts, as a window
+/// opened minimized has, the thread starts and shows frames once the window
+/// has an area.
+#[test]
+fn a_window_not_drawable_at_the_start_is_shown_to_later() {
+    let window = open(320, 200);
+    let client: Client = Arc::new(Mutex::new(None));
+    let Some(raster) = raster(&window, &client) else {
+        return;
+    };
+    for shown in [false, true, true] {
+        *client.lock().unwrap() = shown.then(|| window.size());
+        assert!(raster.submit(scene(0.4)));
+        raster.wait_drawn();
+    }
+    let done = raster.finish();
+    assert_eq!(done.error, None);
+    assert_eq!(done.unshown, 0);
+    assert_eq!(done.frames, 3);
 }
 
 /// Minimized while the platform still says it has its area, as when the
@@ -177,5 +201,6 @@ fn a_window_minimized_before_the_platform_says_so_is_not_a_failure() {
     raster.wait_drawn();
     let done = raster.finish();
     assert_eq!(done.error, None);
+    assert_eq!(done.unshown, 0);
     assert_eq!(done.frames, 5);
 }

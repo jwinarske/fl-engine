@@ -634,6 +634,10 @@ trait Target {
     fn fence_waits(&self) -> u64 {
         0
     }
+    /// [`Rastered::unshown`].
+    fn unshown(&self) -> u64 {
+        0
+    }
     /// Draws `scene` as [`Target::draw`] does, and leaves it to
     /// [`Target::show`] to show, where showing waits on the frame before: a
     /// display's commit, which waits for the flip before it. The raster
@@ -1536,6 +1540,10 @@ pub struct Rastered {
     /// which sets the mode, and every one where the card or the driver takes
     /// none. 0 offscreen.
     pub fence_waits: u64,
+    /// Frames drawn and not shown, a window having had an area for them:
+    /// each one the swapchain could not show, which was then made again.
+    /// 0 for any other target.
+    pub unshown: u64,
     /// Whether the pipelines a run before kept were taken at the start
     /// (`RasterThread::spawn_scanout`).
     pub pipelines_loaded: bool,
@@ -2508,6 +2516,7 @@ fn raster_main<T: Target>(
     }
     r.memory_end = MemoryUsed::of(&d.ctx);
     r.fence_waits = target.fence_waits();
+    r.unshown = target.unshown();
     if !settled {
         drop(target);
         for texture in fl_ui::texture::take_unregistered() {

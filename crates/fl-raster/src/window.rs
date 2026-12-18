@@ -85,8 +85,24 @@ pub(crate) struct Window {
     /// The device, and the texture each frame is drawn into.
     offscreen: Offscreen,
     surface: Option<ash::vk::SurfaceKHR>,
+    /// `None` until one can be made: while the window has no area, and
+    /// after a frame that could not be shown.
     target: Option<SwapchainTarget>,
     client: Client,
+    /// Frames in a row that could not be shown, the window having an area.
+    unshown: u32,
+    /// [`crate::Rastered::unshown`].
+    unshown_all: u64,
+}
+
+/// Frames in a row a window may fail to show, its swapchain made again
+/// after each, before the run is told: one going out of date twice during
+/// a resize is passing, every frame failing is not.
+const UNSHOWN_LIMIT: u32 = 8;
+
+/// Whether `e` is the driver saying the window has nothing to draw to.
+fn no_area(e: &Error) -> bool {
+    matches!(e, Error::Unsupported(why) if why.contains("no area"))
 }
 
 fn vulkan(ctx: &mut Context) -> Result<&mut emblema::vulkan::VulkanContext, RasterError> {
@@ -139,6 +155,8 @@ impl Window {
             surface: None,
             target: None,
             client: handles.client,
+            unshown: 0,
+            unshown_all: 0,
         };
         let vk = vulkan(&mut window.offscreen.device.ctx)?;
         // SAFETY: the handles name a live window, which outlives this:
@@ -148,31 +166,32 @@ impl Window {
                 RasterError::Unsupported(format!("no Vulkan surface on the window: {e}"))
             })?;
         window.surface = Some(surface);
-        let extent = match (window.client)() {
-            Some((w, h)) => Extent2D::new(w, h),
-            None => Extent2D::new(width, height),
-        };
-        window.target =
-            Some(swapchain(vk, surface, extent).map_err(|e| {
-                RasterError::Unsupported(format!("no swapchain on the window: {e}"))
-            })?);
+        // None while the window has no area, opened minimized: the first
+        // frame after it has one makes it. Any other failure is the run's.
+        if let Some((w, h)) = (window.client)() {
+            window.target = match swapchain(vk, surface, Extent2D::new(w, h)) {
+                Ok(target) => Some(target),
+                Err(e) if no_area(&e) => None,
+                Err(e) => {
+                    return Err(RasterError::Unsupported(format!(
+                        "no swapchain on the window: {e}"
+                    )))
+                }
+            };
+        }
         Ok(window)
     }
 
-    /// The swapchain made again on the same surface, the old one gone first:
-    /// after a frame was acquired and could not be presented, which the old
-    /// one would hold acquired, refusing every frame after it.
+    /// The swapchain let go, after a frame that could not be shown, which
+    /// it may hold acquired, refusing every frame after it: the next frame
+    /// makes another.
     fn remake(&mut self) {
         let Ok(vk) = vulkan(&mut self.offscreen.device.ctx) else {
             return;
         };
-        let (Some(old), Some(surface)) = (self.target.take(), self.surface) else {
-            return;
-        };
-        let extent = old.extent();
-        old.destroy(vk);
-        // None if it cannot be made now; the next frame tries again.
-        self.target = swapchain(vk, surface, extent).ok();
+        if let Some(old) = self.target.take() {
+            old.destroy(vk);
+        }
     }
 
     /// Draws `scene` into the texture, and waits for it.
@@ -218,30 +237,38 @@ impl Window {
     /// Draws the texture into the swapchain's next image and presents it:
     /// at the window's top left, over black where the window is larger.
     /// Nothing, while the window has no area.
+    ///
+    /// A frame that cannot be shown is not the run's failure, unless the
+    /// device is lost or [`UNSHOWN_LIMIT`] fail in a row: the swapchain,
+    /// which may hold the frame's image acquired, is let go, and the next
+    /// frame makes another, as it does after the window had no area.
     fn present(&mut self) -> Result<(), RasterError> {
         let Some(client) = (self.client)() else {
             return Ok(());
         };
-        if self.target.is_none() {
-            // Not made again after a frame that could not be presented.
-            let surface = self
-                .surface
-                .ok_or_else(|| RasterError::Unsupported("a destroyed target".into()))?;
-            let vk = vulkan(&mut self.offscreen.device.ctx)?;
-            self.target = Some(swapchain(vk, surface, Extent2D::new(client.0, client.1))?);
-        }
         match self.show(client) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.unshown = 0;
+                Ok(())
+            }
             Err(Error::DeviceLost) => Err(Error::DeviceLost.into()),
-            // The window has no area after all: minimized since it was
-            // asked, which the driver saw first.
-            Err(_) if (self.client)().is_none() => Ok(()),
-            Err(Error::Unsupported(why)) if why.contains("no area") => Ok(()),
             Err(e) => {
-                // Acquired and not presented, perhaps: a swapchain left so
-                // refuses every frame after this one.
                 self.remake();
-                Err(e.into())
+                // The window has no area after all: minimized since it was
+                // asked, which the driver saw first.
+                if no_area(&e) || (self.client)().is_none() {
+                    return Ok(());
+                }
+                self.unshown += 1;
+                self.unshown_all += 1;
+                if self.unshown >= UNSHOWN_LIMIT {
+                    return Err(e.into());
+                }
+                // Said when it starts, not for each frame after.
+                if self.unshown == 1 {
+                    eprintln!("fl-raster: a frame was not shown in the window: {e}");
+                }
+                Ok(())
             }
         }
     }
@@ -255,17 +282,25 @@ impl Window {
             stages,
             ..
         } = &mut self.offscreen.device;
-        let (Some(target), Some(Surface::Vulkan(texture))) =
-            (self.target.as_mut(), self.offscreen.surface.as_ref())
-        else {
-            return Err(Error::Unsupported("a destroyed target"));
-        };
         let vk = match ctx {
             Context::Vulkan(vk) => vk,
             #[allow(unreachable_patterns)]
             _ => return Err(Error::Unsupported("a window without Vulkan")),
         };
         let client = Extent2D::new(client.0, client.1);
+        if self.target.is_none() {
+            // Let go after a frame that could not be shown, or never made,
+            // the window having had no area.
+            let surface = self
+                .surface
+                .ok_or(Error::Unsupported("a destroyed target"))?;
+            self.target = Some(swapchain(vk, surface, client)?);
+        }
+        let (Some(target), Some(Surface::Vulkan(texture))) =
+            (self.target.as_mut(), self.offscreen.surface.as_ref())
+        else {
+            return Err(Error::Unsupported("a destroyed target"));
+        };
         if target.extent() != client {
             target.reconfigure(vk, client)?;
         }
@@ -350,6 +385,10 @@ impl Target for Window {
     /// Uncovered, or back from minimized, a window has to be drawn again.
     fn loses_its_frame(&self) -> bool {
         true
+    }
+
+    fn unshown(&self) -> u64 {
+        self.unshown_all
     }
 }
 
