@@ -89,12 +89,7 @@ pub fn prepare(s: &mut HandleScope<'_>, view: &ViewConfig) -> Result<(), DartErr
     let lifecycle = s.new_string("AppLifecycleState.resumed")?;
     s.invoke(ui, "_updateInitialLifecycleState", &[lifecycle])?;
 
-    let ids = s.new_i64_list(&[DISPLAY_ID])?;
-    let widths = s.new_f64_list(&[view.width])?;
-    let heights = s.new_f64_list(&[view.height])?;
-    let dprs = s.new_f64_list(&[view.device_pixel_ratio])?;
-    let rates = s.new_f64_list(&[view.refresh_rate])?;
-    s.invoke(ui, "_updateDisplays", &[ids, widths, heights, dprs, rates])?;
+    update_displays(s, view)?;
 
     // Last, as the engine binds the plugins in `RunFromLibrary`, the view
     // and settings already given, just before it runs `main`
@@ -103,10 +98,46 @@ pub fn prepare(s: &mut HandleScope<'_>, view: &ViewConfig) -> Result<(), DartErr
     Ok(())
 }
 
+/// `_updateDisplays`: the one display, the view's size, scale and rate.
+fn update_displays(s: &mut HandleScope<'_>, view: &ViewConfig) -> Result<(), DartError> {
+    let ui = s.lookup_library("dart:ui")?;
+    let ids = s.new_i64_list(&[DISPLAY_ID])?;
+    let widths = s.new_f64_list(&[view.width])?;
+    let heights = s.new_f64_list(&[view.height])?;
+    let dprs = s.new_f64_list(&[view.device_pixel_ratio])?;
+    let rates = s.new_f64_list(&[view.refresh_rate])?;
+    s.invoke(ui, "_updateDisplays", &[ids, widths, heights, dprs, rates])
+        .map(drop)
+}
+
+/// The view's new size or scale, as the engine tells the framework of one
+/// (`PlatformConfiguration::UpdateViewMetrics`): `_updateWindowMetrics`,
+/// with `_addView`'s arguments, and the display with it, since the view is
+/// the display's here. Then the microtasks that queued; the framework asks
+/// for a frame laid out at the new size.
+pub(crate) fn update_view(s: &mut HandleScope<'_>, view: &ViewConfig) -> Result<(), DartError> {
+    fl_ui::set_device_pixel_ratio(view.device_pixel_ratio);
+    update_displays(s, view)?;
+    let ui = s.lookup_library("dart:ui")?;
+    let args = view_args(s, view)?;
+    s.invoke(ui, "_updateWindowMetrics", &args)?;
+    s.run_microtasks()
+}
+
 /// `_addView`, all 29 arguments (hooks.dart:8-38; the engine's order is
 /// platform_configuration.cc:107-140).
 fn add_view(s: &mut HandleScope<'_>, view: &ViewConfig) -> Result<(), DartError> {
     let ui = s.lookup_library("dart:ui")?;
+    let args = view_args(s, view)?;
+    s.invoke(ui, "_addView", &args).map(drop)
+}
+
+/// The arguments `_addView` and `_updateWindowMetrics` both take, in their
+/// order.
+fn view_args<'s>(
+    s: &mut HandleScope<'s>,
+    view: &ViewConfig,
+) -> Result<Vec<fl_dart_vm::Handle<'s>>, DartError> {
     let mut args = vec![s.new_int(IMPLICIT_VIEW_ID)];
     args.push(s.new_double(view.device_pixel_ratio)?);
     args.push(s.new_double(view.width)?);
@@ -133,5 +164,5 @@ fn add_view(s: &mut HandleScope<'_>, view: &ViewConfig) -> Result<(), DartError>
         args.push(s.new_double(0.0)?);
     }
     debug_assert_eq!(args.len(), 29);
-    s.invoke(ui, "_addView", &args).map(drop)
+    Ok(args)
 }

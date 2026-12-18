@@ -1548,6 +1548,8 @@ pub struct Rastered {
     pub frames: u64,
     /// The last frame's pixels, as [`Offscreen::render`] returns them.
     pub last: Option<Vec<u8>>,
+    /// The size frames were drawn at, at the end: a window's, which
+    /// follows the window, as it was last.
     pub width: u32,
     pub height: u32,
     /// The first failure, naming the frame. Frames after it are not drawn.
@@ -2602,6 +2604,7 @@ fn raster_main<T: Target>(
         0
     };
     d.images.retire(&mut d.ctx, finished);
+    (r.width, r.height) = (d.width, d.height);
     r.gpu_images = d.images.len();
     r.gpu_bytes = d.images.bytes();
     r.gpu_buffers = d.gpu.buffers();

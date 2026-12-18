@@ -1165,7 +1165,7 @@ fn attach_display(wake: &fl_shell::Wake, app: &AppArgs) -> Result<(), Failure> {
     #[cfg(all(windows, feature = "window"))]
     if app.window {
         // As a display's devices are read only without a script.
-        window::attach(wake, app.input.is_none());
+        window::attach(wake, app.input.is_none(), &app.view);
     }
     #[cfg(feature = "kms")]
     {
