@@ -13,12 +13,13 @@
 //! texture is finished before the next frame is recorded, and the copy
 //! draws nothing of the application's.
 //!
-//! The swapchain is the size of the window's client area, whatever the
-//! view's: before each frame it is compared with the area the platform
+//! The swapchain and the texture are the size of the window's client
+//! area: before each frame both are compared with the area the platform
 //! says the window has, and made again if they differ, which some drivers
-//! do not report. A view smaller than its window is drawn at the window's
-//! top left over black, and one larger is cut off, until the view follows
-//! the window.
+//! do not report. The view is the window's too once the platform has told
+//! the application its new size; a scene laid out before that is drawn at
+//! the window's top left, over black where the window is larger and cut
+//! off where it is smaller, until the next.
 //!
 //! A frame of a moment the window has no area, minimized, is drawn and not
 //! shown, whether the platform said so first or the driver did.
@@ -93,6 +94,9 @@ pub(crate) struct Window {
     unshown: u32,
     /// [`crate::Rastered::unshown`].
     unshown_all: u64,
+    /// A size the texture could not be made at: not tried again until the
+    /// window is another.
+    unmade: Option<(u32, u32)>,
 }
 
 /// Frames in a row a window may fail to show, its swapchain made again
@@ -157,6 +161,7 @@ impl Window {
             client: handles.client,
             unshown: 0,
             unshown_all: 0,
+            unmade: None,
         };
         let vk = vulkan(&mut window.offscreen.device.ctx)?;
         // SAFETY: the handles name a live window, which outlives this:
@@ -194,8 +199,66 @@ impl Window {
         }
     }
 
-    /// Draws `scene` into the texture, and waits for it.
+    /// The texture made again at `size`, the window's client area, for
+    /// this frame and those after. The swapchain, which samples the old one
+    /// in the frames it has in flight, is let go before the old texture,
+    /// which waits for them; the next frame shown makes another.
+    ///
+    /// A size the texture cannot be made at, past the device's largest
+    /// image or its memory, is not the run's failure: frames go on at the
+    /// size they were, cut off, until the window is another.
+    ///
+    /// What the device's memory is kept by is the size it was made at
+    /// ([`crate::memory`]): what was needed at that size is kept at the
+    /// first resize, and nothing after, which would be another size's.
+    fn resize(&mut self, (width, height): (u32, u32)) {
+        if self.unmade == Some((width, height)) {
+            return;
+        }
+        // Before the new texture is made, whose memory is another size's.
+        let device = &mut self.offscreen.device;
+        device.save_memory();
+        device.memory = None;
+        let made = self
+            .offscreen
+            .device
+            .ctx
+            .create_surface(Extent2D::new(width, height), PixelFormat::Rgba8Unorm);
+        let texture = match made {
+            Ok(texture) => texture,
+            Err(e) => {
+                eprintln!(
+                    "fl-raster: no texture at the window's {width}x{height}, \
+                     drawing at {}x{}: {e}",
+                    self.offscreen.device.width, self.offscreen.device.height
+                );
+                self.unmade = Some((width, height));
+                return;
+            }
+        };
+        self.unmade = None;
+        self.remake();
+        let device = &mut self.offscreen.device;
+        if let Some(old) = self.offscreen.surface.replace(texture) {
+            device.ctx.destroy_surface(old);
+        }
+        device.width = width;
+        device.height = height;
+    }
+
+    /// Draws `scene` into the texture, and waits for it: the window's size,
+    /// the texture made again first if the window has been resized.
     fn render(&mut self, scene: &Scene) -> Result<(), RasterError> {
+        if let Some(client) = (self.client)() {
+            let device = &self.offscreen.device;
+            if client == (device.width, device.height) {
+                // Back at the texture's size: a size that failed is tried
+                // again when the window is next at it.
+                self.unmade = None;
+            } else {
+                self.resize(client);
+            }
+        }
         let Device {
             ctx,
             images,
@@ -378,6 +441,7 @@ impl Window {
             client: Box::new(|| None),
             unshown: 0,
             unshown_all: 0,
+            unmade: None,
         }
     }
 

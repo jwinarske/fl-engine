@@ -100,7 +100,7 @@ fn the_window_resized_is_still_drawn_to() {
     };
     assert!(raster.submit(scene(0.1)));
     raster.wait_drawn();
-    for (i, (width, height)) in [(800, 500), (320, 200), (640, 400)].into_iter().enumerate() {
+    for (i, (width, height)) in [(800, 500), (640, 400), (320, 200)].into_iter().enumerate() {
         window.resize(width, height);
         assert_eq!(
             window.events().recv_timeout(Duration::from_secs(10)),
@@ -116,8 +116,8 @@ fn the_window_resized_is_still_drawn_to() {
     assert_eq!(done.error, None);
     assert_eq!(done.unshown, 0);
     assert_eq!(done.frames, 10);
-    // The view is as it was made.
-    assert_eq!((done.width, done.height), (640, 400));
+    // What was drawn into followed the window.
+    assert_eq!((done.width, done.height), (320, 200));
 }
 
 /// With nothing to draw to, a frame is drawn and not shown, and showing

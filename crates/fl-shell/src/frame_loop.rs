@@ -206,6 +206,9 @@ struct Pending {
     idle: bool,
     /// A vertical blank of the display, and the time between two.
     vsync: Option<(Instant, Duration)>,
+    /// The view's size or scale changed, to this: the latest, not yet told
+    /// to the framework ([`Wake::set_view`]).
+    view: Option<crate::ViewConfig>,
 }
 
 /// A source's way in to the loop ([`Wake::input`]). While one is alive the
@@ -413,6 +416,19 @@ impl Wake {
         self.inner.changed.notify_one();
     }
 
+    /// The view is now `view`, its window resized or moved to a display of
+    /// another scale: the framework is told before the loop's next input
+    /// or message, as the engine's `SetViewportMetrics` tells it, and lays
+    /// out a frame at it. From any thread; only the latest of several told
+    /// before the loop takes them is given.
+    pub fn set_view(&self, view: crate::ViewConfig) {
+        let mut p = self.inner.lock();
+        p.view = Some(view);
+        p.idle = false;
+        drop(p);
+        self.inner.changed.notify_one();
+    }
+
     /// A frame at the next vsync: what `ScheduleFrame` does.
     pub fn request_frame(&self) {
         let mut p = self.inner.lock();
@@ -593,6 +609,9 @@ fn run_steps(
                     p.exit = true;
                     break Step::Exit;
                 }
+                if let Some(view) = p.view.take() {
+                    break Step::View(view);
+                }
                 if p.messages > 0 {
                     p.messages -= 1;
                     break Step::Message;
@@ -635,6 +654,7 @@ fn run_steps(
                 break;
             }
             Step::Message => isolate.with(|s| s.handle_message())?,
+            Step::View(view) => isolate.with(|s| crate::update_view(s, &view))?,
             Step::Replies => isolate.with(|s| {
                 // SAFETY: inside `with`, this isolate is current with a scope
                 // open, and it is the isolate whose natives queued them.
@@ -704,6 +724,7 @@ fn run_steps(
                 let decoding = fl_ui::awaiting_replies();
                 let mut p = inner.lock();
                 if p.exit
+                    || p.view.is_some()
                     || p.messages > 0
                     || p.frame.is_some()
                     || p.replies
@@ -752,6 +773,7 @@ fn run_steps(
 
 enum Step {
     Exit,
+    View(crate::ViewConfig),
     Message,
     Replies,
     Dispatch(Outbound),
