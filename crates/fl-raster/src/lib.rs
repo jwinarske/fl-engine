@@ -32,6 +32,7 @@ use fl_ui::{
     RRect, Scene, Seg, Shader, Snapshot, Style, TexelFormat,
 };
 
+mod builds;
 pub mod compiled;
 mod glyphs;
 mod gpu;
@@ -621,6 +622,13 @@ trait Target {
     fn loses_its_frame(&self) -> bool {
         false
     }
+    /// Whether a frame is for someone watching, so that one is drawn while
+    /// a Flutter GPU pipeline is being built, with the last finished picture
+    /// in place of what waits for it ([`gpu::Resources::stand_in`]). Not
+    /// where each frame is kept, and is to be what the application drew.
+    fn is_watched(&self) -> bool {
+        false
+    }
     /// Waits for the frames it is still drawing, before an image one of
     /// them may be drawn from is destroyed. Nothing, for a target that waits
     /// for each frame. False if they could not be waited for, and may be
@@ -1127,11 +1135,38 @@ fn images_in_scene(scene: &Scene, out: &mut Vec<Arc<ImageData>>) {
     }
 }
 
+/// The Flutter GPU textures `scene` draws itself, each once, in order.
+fn textures_drawn(scene: &Scene) -> Vec<u64> {
+    let mut found = Vec::new();
+    images_in_scene(scene, &mut found);
+    let mut textures = Vec::new();
+    for id in found.iter().filter_map(|i| i.texture()).map(|t| t.id()) {
+        if !textures.contains(&id) {
+            textures.push(id);
+        }
+    }
+    textures
+}
+
 /// The Flutter GPU textures `scene` shows, those of the snapshots it is to
 /// draw among them.
 fn textures_in_scene(scene: &Scene) -> Vec<u64> {
     let mut found = Vec::new();
     images_in_scene(scene, &mut found);
+    textures_among(found)
+}
+
+/// The Flutter GPU textures in the snapshots `scene` is to draw, whether or
+/// not it draws them itself as well.
+fn textures_in_snapshots(scene: &Scene) -> Vec<u64> {
+    let mut found = Vec::new();
+    images_in_scene(scene, &mut found);
+    found.retain(|image| image.texture().is_none());
+    textures_among(found)
+}
+
+/// The Flutter GPU textures among `found` and in the snapshots there.
+fn textures_among(mut found: Vec<Arc<ImageData>>) -> Vec<u64> {
     let mut seen = HashSet::new();
     let mut textures = Vec::new();
     while let Some(image) = found.pop() {
@@ -1317,6 +1352,10 @@ enum Work {
     /// scene that showed a texture is drawn again, as the engine draws its
     /// last layer tree again for one, with the frame it now has.
     Textures,
+    /// A scene drawn while the drawing of something it shows was held, for
+    /// a Flutter GPU pipeline most often, which is carried out now: drawn
+    /// again. Never in the channel.
+    Built(Arc<Scene>),
     /// Nothing more is coming from the thread's owner: what is queued
     /// before this is drawn, and the thread ends. Said, not left to the
     /// channel's closing, since an uploader or a redrawer handed out may
@@ -1933,7 +1972,9 @@ fn passing_commands(
                     passing.push(command);
                 }
             }
-            Work::Scene(..) | Work::Upload(_) | Work::Again | Work::Textures => i += 1,
+            Work::Scene(..) | Work::Upload(_) | Work::Again | Work::Textures | Work::Built(_) => {
+                i += 1
+            }
             Work::Gpu(_) | Work::Readback(_) | Work::IfLost(_) | Work::Finish => break,
         }
     }
@@ -1960,10 +2001,20 @@ fn draw_frame<T: Target>(
     backlog: &mut VecDeque<Work>,
     scene: &Scene,
 ) -> Result<Option<Vec<u8>>, RasterError> {
+    // Nothing stands in yet: one not drawn, or with nothing of Flutter GPU's
+    // to show, is not to be drawn again for what the frame before waited for.
+    target.device().gpu.stand_in(&[]);
     if fl_ui::gpu::ending() && target.flip_pending() {
         return Ok(None);
     }
-    let pixels = target.draw_unshown(scene)?;
+    let watched = target.is_watched() && target.device().gpu.textures() > 0;
+    let shown = watched.then(|| textures_drawn(scene));
+    if let Some(shown) = &shown {
+        target.device().gpu.stand_in(shown);
+    }
+    let drawn = target.draw_unshown(scene);
+    target.device().gpu.stood_in();
+    let pixels = drawn?;
     if target.flip_pending() {
         let begun = Instant::now();
         await_flip(target, r, rx, backlog);
@@ -1972,22 +2023,30 @@ fn draw_frame<T: Target>(
             return Ok(pixels);
         }
     }
-    target.show(scene)?;
+    // Drawn over there if the display was set up anew meanwhile, with what
+    // stands in now: commands were carried out since.
+    if let Some(shown) = &shown {
+        target.device().gpu.stand_in_again(shown);
+    }
+    let done = target.show(scene);
+    target.device().gpu.stood_in();
+    done?;
     Ok(pixels)
 }
 
 /// Waits, before `next` is drawn, for the commands that write a texture it
-/// shows and are held, the device being behind: whether none is left. All
-/// were sent before it, as none sent after passes it ([`passing_commands`]).
+/// shows and are held, the device being behind: whether the wait ended as
+/// it should. All were sent before it, as none sent after passes it
+/// ([`passing_commands`]).
 /// Drawn before them, it would show the texture as it was: an application
 /// that draws into two in turn then had an older picture shown between two
 /// newer ones. The device is asked, and not waited for. No longer than it
 /// goes on: once it gives up on a submission the scene is drawn as things
-/// are, and is not drawn again for what is carried out later; nor longer
-/// than the run goes on.
+/// are; nor longer than the run goes on.
 fn await_commands<T: Target>(target: &mut T, next: &Queued) -> bool {
     let begun = Instant::now();
     let given_up = target.device().gpu.given_up();
+    let watched = target.is_watched();
     loop {
         let Device { ctx, gpu, .. } = target.device();
         if !gpu.holds_write(|id| next.shows(id)) {
@@ -1995,6 +2054,16 @@ fn await_commands<T: Target>(target: &mut T, next: &Queued) -> bool {
         }
         if ctx.is_lost() || fl_ui::gpu::ending() || gpu.given_up() != given_up {
             return false;
+        }
+        // A pipeline may be minutes in the building: the scene is drawn
+        // without what waits for it, and again after ([`Work::Built`]). Not
+        // one that takes a snapshot of it, which is drawn once, whether or
+        // not it draws it besides.
+        if gpu.builds() && watched {
+            let kept = textures_in_snapshots(&next.scene);
+            if !gpu.holds_write(|id| kept.contains(&id)) {
+                return true;
+            }
         }
         if begun.elapsed() >= gpu::SAID_SLOW_AFTER {
             gpu.say_slow();
@@ -2132,6 +2201,9 @@ fn raster_main<T: Target>(
     // Work taken off the channel ahead of its turn, to find the commands
     // that pass it ([`passing_commands`]), and taken in its turn from here.
     let mut backlog: VecDeque<Work> = VecDeque::new();
+    // The last scene drawn, while the drawing of something it shows is
+    // held, for a Flutter GPU pipeline to be built most often.
+    let mut waiting: Option<Queued> = None;
     loop {
         // What Flutter GPU waits on the device for is asked after between
         // frames, and never waited for: a submission's callback is told
@@ -2155,7 +2227,13 @@ fn raster_main<T: Target>(
             lost = true;
             device_lost(&mut target, &mut r, if_lost.take());
         }
-        let work = if let Some(work) = backlog.pop_front() {
+        let built = {
+            let gpu = &target.device().gpu;
+            waiting.take_if(|s| !gpu.holds_write(|id| s.shows(id)))
+        };
+        let work = if let Some(built) = built {
+            Work::Built(built.scene)
+        } else if let Some(work) = backlog.pop_front() {
             work
         } else if target.device().gpu.pending() {
             let interval = target.device().gpu.poll_interval();
@@ -2241,6 +2319,16 @@ fn raster_main<T: Target>(
             }
         }
         let scene = match work {
+            Work::Built(scene) => {
+                while let Ok(next) = rx.try_recv() {
+                    queue(&mut backlog, next);
+                }
+                // A newer one is on its way, and shows it.
+                if r.error.is_some() || backlog.iter().any(|w| matches!(w, Work::Scene(_))) {
+                    continue;
+                }
+                scene
+            }
             Work::Scene(queued) => {
                 if r.error.is_none()
                     && !await_commands(&mut target, &queued)
@@ -2334,7 +2422,13 @@ fn raster_main<T: Target>(
         let drawn = if r.error.is_some() {
             None
         } else {
-            Some(draw_frame(&mut target, &r, rx, &mut backlog, &scene))
+            let drawn = draw_frame(&mut target, &r, rx, &mut backlog, &scene);
+            waiting = target
+                .device()
+                .gpu
+                .stands_in()
+                .then(|| Queued::new(Arc::clone(&scene)));
+            Some(drawn)
         };
         drop(scene);
         let Some(drawn) = drawn else {
@@ -2414,6 +2508,7 @@ fn raster_main<T: Target>(
     // the application and not with the device.
     drop(last_scene);
     drop(textured);
+    drop(waiting);
     let rest = backlog
         .into_iter()
         .chain(std::iter::from_fn(|| rx.try_recv().ok()));
@@ -2438,11 +2533,19 @@ fn raster_main<T: Target>(
     // What was held is carried out, the destroys above among them, before
     // what is left is counted; and a readback kept back is answered.
     {
+        // A display's run does not end minutes late for a picture no one
+        // would see.
+        let builds = !target.is_watched();
         let Device { ctx, gpu, .. } = target.device();
-        gpu.settle(ctx, GPU_SETTLE);
+        gpu.settle(ctx, GPU_SETTLE, builds);
     }
     for readback in kept_back.drain(..) {
-        read_back(&mut target, readback);
+        // Not as what it reads was before what is still held.
+        if target.device().gpu.holds() {
+            readback.answer(Err("the run ended before it was drawn".into()));
+        } else {
+            read_back(&mut target, readback);
+        }
     }
     let d = target.device();
     if settled {
@@ -3751,7 +3854,9 @@ pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fl_ui::gpu::Command;
     use fl_ui::Clip;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     fn picture(draws: Vec<Draw>) -> Arc<Picture> {
@@ -5879,6 +5984,639 @@ mod tests {
         assert_eq!(seen.len(), 4);
         seen.dedup();
         assert_eq!(seen, in_order);
+    }
+
+    /// What draws texture `to` over in `color` with a pipeline, 20, that
+    /// `cleared` has no need of: the commands to make it with, and those to
+    /// draw.
+    fn with_a_pipeline(to: u64, color: [f32; 4]) -> (Vec<Command>, Command) {
+        use fl_ui::gpu::{Draw, DrawState, Pass, Step, UniformBinding, VertexBinding, Viewport};
+        let bundle = fl_ui::gpu::bundle::parse(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../fl-ui/tests/gpu_shaders/fixture.shaderbundle"
+        )))
+        .unwrap();
+        let stage = |name: &str| {
+            let (_, stage) = bundle.iter().find(|(n, _)| n == name).unwrap();
+            Arc::new(stage.clone())
+        };
+        let spec =
+            fl_ui::gpu::PipelineSpec::of(stage("TexturedVertex"), stage("UnlitFragment")).unwrap();
+        let floats =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let buffer = |id: u64, bytes: Vec<u8>| Command::CreateBuffer {
+            id,
+            size: bytes.len() as u64,
+            host_visible: true,
+            bytes: Some(bytes),
+        };
+        // One triangle over all of it: position, coordinates, color.
+        let vertices: Vec<f32> = [(-1.0, -1.0), (3.0, -1.0), (-1.0, 3.0)]
+            .iter()
+            .flat_map(|(x, y)| [*x, *y, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+            .collect();
+        let mut frame_info = vec![0.0f32; 32];
+        for diagonal in [0, 5, 10, 15] {
+            frame_info[diagonal] = 1.0;
+        }
+        frame_info[16..20].copy_from_slice(&color);
+        let uniforms = spec
+            .bindings
+            .iter()
+            .filter(|b| !b.texture)
+            .map(|b| UniformBinding {
+                binding: b.binding,
+                buffer: 11,
+                offset: 0,
+                length: u64::from(b.bytes).min(128),
+            })
+            .collect();
+        let Command::Submit { mut steps, .. } = cleared(to, [0.0; 4]) else {
+            unreachable!()
+        };
+        if let [Step::Pass(Pass { draws, .. })] = &mut steps[..] {
+            draws.push(Draw {
+                pipeline: 20,
+                state: Arc::new(DrawState::default()),
+                vertex_buffers: vec![VertexBinding {
+                    slot: 0,
+                    buffer: 10,
+                    offset: 0,
+                }],
+                indices: None,
+                uniforms,
+                textures: Vec::new(),
+                viewport: Viewport {
+                    x: 0.0,
+                    y: 4.0,
+                    width: 4.0,
+                    height: -4.0,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                scissor: None,
+                stencil_reference: 0,
+                count: 3,
+                instances: 1,
+            });
+        }
+        let made = vec![
+            buffer(10, floats(&vertices)),
+            buffer(11, floats(&frame_info)),
+            Command::CreatePipeline {
+                id: 20,
+                spec: Arc::new(spec),
+            },
+        ];
+        let submit = Command::Submit {
+            steps,
+            sent: 0,
+            done: None,
+            presents: Vec::new(),
+        };
+        (made, submit)
+    }
+
+    const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+    const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+
+    /// While a pipeline is being built, a display's frames go on: what
+    /// waits for it is shown as the last finished picture, and as itself
+    /// once it is there, in a frame no one asked for. Frames that are kept
+    /// wait for it.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn frames_go_on_while_a_pipeline_is_built() {
+        let _alone = waits_alone();
+        for watched in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let in_flight = InFlight::default();
+            *in_flight.n.lock().unwrap() = 4;
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (ready, _made) = mpsc::channel();
+            let noted = Arc::clone(&seen);
+            let frozen = Arc::new(AtomicBool::new(watched));
+            let thaw = Arc::clone(&frozen);
+            let frames = Arc::clone(&seen);
+            // Sent before the thread looks, but for the last scene: it goes
+            // once two frames have been drawn without the picture.
+            let (made, submit) = with_a_pipeline(2, GREEN);
+            for command in [make(1), make(2), make(3), cleared(1, RED)] {
+                tx.send(Work::Gpu(command)).unwrap();
+            }
+            tx.send(Work::Scene(showing(1))).unwrap();
+            for command in made {
+                tx.send(Work::Gpu(command)).unwrap();
+            }
+            tx.send(Work::Gpu(submit)).unwrap();
+            // The second as an application goes on that shows the last
+            // picture it asked for until that is drawn.
+            tx.send(Work::Scene(showing(2))).unwrap();
+            tx.send(Work::Scene(showing(2))).unwrap();
+            // One that shows nothing of it.
+            tx.send(Work::Scene(showing(3))).unwrap();
+            let app = std::thread::spawn(move || {
+                let begun = Instant::now();
+                let least = if watched { 4 } else { 0 };
+                while frames.lock().unwrap().len() < least
+                    && begun.elapsed() < Duration::from_secs(20)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                tx.send(Work::Scene(showing(2))).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                thaw.store(false, Ordering::SeqCst);
+                let total = if watched { 6 } else { 5 };
+                while frames.lock().unwrap().len() < total
+                    && begun.elapsed() < Duration::from_secs(20)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                tx.send(Work::Finish).unwrap();
+            });
+            let make = move || {
+                let target = Offscreen::new(4, 4)?;
+                Ok(Watched {
+                    noted: Noted {
+                        target,
+                        seen: noted,
+                    },
+                    watched,
+                    frozen,
+                })
+            };
+            let r = raster_main(make, None, &rx, &ready, &in_flight);
+            app.join().unwrap();
+            assert_eq!(r.error, None);
+            const R: [u8; 4] = [255, 0, 0, 255];
+            const G: [u8; 4] = [0, 255, 0, 255];
+            let seen = seen.lock().unwrap().clone();
+            if watched {
+                // Red in place of green; the empty texture as itself; then
+                // nothing, which is what was last shown in full; then green
+                // unasked.
+                assert_eq!(seen, [R, R, R, [0; 4], [0; 4], G]);
+            } else {
+                assert_eq!(seen, [R, G, G, [0; 4], G]);
+            }
+        }
+    }
+
+    /// A pipeline that cannot be built has what draws with it refused, and
+    /// is not tried again; what comes after is carried out. One let go of
+    /// while it is being built is no one's. And a run that is to end waits
+    /// for none.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_pipeline_not_built_holds_nothing_up_for_good() {
+        let _alone = waits_alone();
+        let mut target = Offscreen::new(4, 4).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        let (made, submit) = with_a_pipeline(1, GREEN);
+        gpu.freeze_builds(true);
+        for command in [make(1), cleared(1, RED)].into_iter().chain(made) {
+            gpu.apply(ctx, command);
+        }
+        gpu.apply(ctx, submit);
+        assert!(gpu.builds());
+        // What comes after is held behind it.
+        gpu.apply(ctx, make(2));
+        gpu.apply(ctx, cleared(2, RED));
+        assert_eq!((gpu.held(), gpu.textures()), (3, 1));
+        assert!(fl_ui::gpu::building() > 0);
+
+        // Neither the end of a run nor a wait for it is held up.
+        fl_ui::gpu::end_soon(true);
+        let begun = Instant::now();
+        assert!(!gpu.settle(ctx, Duration::from_secs(60), true));
+        fl_ui::gpu::end_soon(false);
+        assert!(begun.elapsed() < Duration::from_secs(10));
+        assert!(
+            !gpu.settle(ctx, Duration::from_millis(100), true),
+            "in time"
+        );
+        // Nor the end of a display's run, whatever ends it.
+        let begun = Instant::now();
+        assert!(!gpu.settle(ctx, Duration::from_secs(60), false));
+        assert!(begun.elapsed() < Duration::from_secs(10));
+
+        gpu.fail_builds("it cannot be");
+        gpu.poll(ctx);
+        assert_eq!((gpu.held(), gpu.textures()), (0, 2));
+        let red = [255, 0, 0, 255];
+        assert_eq!(gpu.read_texture(ctx, 1, 0, 0).unwrap()[..4], red);
+        let (_, submit) = with_a_pipeline(1, GREEN);
+        gpu.apply(ctx, submit);
+        assert!(!gpu.builds(), "not tried again");
+        assert_eq!(gpu.read_texture(ctx, 1, 0, 0).unwrap()[..4], red);
+
+        // Let go of, with its build still to come.
+        gpu.apply(ctx, Command::DestroyPipeline { id: 20 });
+        gpu.freeze_builds(false);
+        let begun = Instant::now();
+        while fl_ui::gpu::building() > 0 && begun.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        gpu.poll(ctx);
+        let (made, submit) = with_a_pipeline(1, GREEN);
+        for command in made {
+            gpu.apply(ctx, command);
+        }
+        gpu.apply(ctx, submit);
+        assert_eq!(
+            gpu.read_texture(ctx, 1, 0, 0).unwrap()[..4],
+            [0, 255, 0, 255]
+        );
+    }
+
+    /// A snapshot of texture `id`, not drawn yet.
+    fn snapshot_of(id: u64) -> Arc<ImageData> {
+        let scene = Arc::clone(&showing(id).scene);
+        let what = Snapshot::Scene(scene);
+        Arc::new(ImageData::snapshot(4, 4, TexelFormat::Rgba8, what))
+    }
+
+    /// Texture 1 is red and was shown; 2, green, waits for a pipeline that
+    /// is not begun.
+    fn held_up() -> Offscreen {
+        let mut target = Offscreen::new(4, 4).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        gpu.freeze_builds(true);
+        let (made, submit) = with_a_pipeline(2, GREEN);
+        for command in [make(1), make(2), cleared(1, RED)].into_iter().chain(made) {
+            gpu.apply(ctx, command);
+        }
+        gpu.stand_in(&[1]);
+        gpu.stood_in();
+        gpu.apply(ctx, submit);
+        assert!(gpu.builds());
+        target
+    }
+
+    /// What stands in for a texture does so for a display's frame, and not
+    /// in a snapshot, which is drawn once and kept: neither in one read
+    /// back after that frame, nor in one a scene draws beside the texture.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_snapshot_never_keeps_what_stands_in() {
+        let _alone = waits_alone();
+        let green = [0, 255, 0, 255];
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut target = Watched {
+            noted: Noted {
+                target: held_up(),
+                seen: Arc::clone(&seen),
+            },
+            watched: true,
+            frozen: Arc::new(AtomicBool::new(true)),
+        };
+        let (_tx, rx) = mpsc::channel();
+        let mut backlog = VecDeque::new();
+        let r = Rastered::default();
+        // The texture alone: at once, as what was shown before it.
+        let alone = showing(2);
+        assert!(await_commands(&mut target, &alone));
+        draw_frame(&mut target, &r, &rx, &mut backlog, &alone.scene).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [[255, 0, 0, 255]]);
+
+        // With a snapshot of it too: only once it is built.
+        let direct = Arc::new(ImageData::of_texture(
+            fl_ui::gpu::TextureRef::for_test(2, DRAWN).unwrap(),
+        ));
+        let both = Queued::new(scene_of(picture(vec![
+            draw_image(&direct, [0.0, 0.0, 4.0, 4.0]),
+            draw_image(&snapshot_of(2), [0.0, 0.0, 4.0, 4.0]),
+        ])));
+        let thaw = Arc::clone(&target.frozen);
+        let later = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            thaw.store(false, Ordering::SeqCst);
+        });
+        assert!(await_commands(&mut target, &both));
+        later.join().unwrap();
+        assert!(!target.device().gpu.builds());
+        draw_frame(&mut target, &r, &rx, &mut backlog, &both.scene).unwrap();
+        assert_eq!(seen.lock().unwrap()[1], green);
+
+        let (read, _) = target
+            .device()
+            .read_back(&snapshot_of(2), PixelFormat::Rgba8Unorm, true)
+            .unwrap();
+        assert_eq!(read[..4], green);
+    }
+
+    /// A texture whose destroy is held stands in for nothing: it would go
+    /// from under the frames that draw from it.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn what_is_to_be_destroyed_stands_in_for_nothing() {
+        let _alone = waits_alone();
+        let mut target = held_up();
+        carry_out_gpu(
+            &mut target,
+            &Rastered::default(),
+            Command::DestroyTexture { id: 1 },
+        );
+        target.device.gpu.stand_in(&[2]);
+        assert!(target.device.gpu.stands_in());
+        let shown = target.render(&showing(2).scene).unwrap();
+        assert_eq!(pixel(&shown, 4, 2, 2), [0; 4]);
+        assert!(!target.device.gpu.shown(1));
+        let Device { ctx, gpu, .. } = &mut target.device;
+        gpu.freeze_builds(false);
+        gpu.finish(ctx);
+        assert_eq!(gpu.textures(), 1);
+    }
+
+    /// A pipeline let go of before its build was begun is not built: a
+    /// thread may be wanted for another.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_build_no_one_wants_is_not_begun() {
+        let _alone = waits_alone();
+        let mut target = held_up();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        assert_eq!(gpu.waiting_builds(), 1);
+        gpu.fail_builds("it cannot be");
+        gpu.poll(ctx);
+        gpu.apply(ctx, Command::DestroyPipeline { id: 20 });
+        assert_eq!(gpu.waiting_builds(), 0);
+    }
+
+    /// The pipeline of a submission behind one that waits for its own is
+    /// built meanwhile, though it and what it draws into are made after.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_pipeline_is_built_while_another_s_submission_waits() {
+        use fl_ui::gpu::Step;
+        let _alone = waits_alone();
+        let mut target = held_up();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        assert_eq!(gpu.building(), 1);
+        let (mut made, mut submit) = with_a_pipeline(3, GREEN);
+        if let Some(Command::CreatePipeline { id, .. }) = made.last_mut() {
+            *id = 21;
+        }
+        if let Command::Submit { steps, .. } = &mut submit {
+            if let [Step::Pass(pass)] = &mut steps[..] {
+                pass.draws[0].pipeline = 21;
+            }
+        }
+        // As an application's own is, where the device can.
+        let mut target = make(3);
+        if let Command::CreateTexture { spec, .. } = &mut target {
+            spec.zeroed = true;
+        }
+        gpu.apply(ctx, target);
+        assert_eq!(gpu.textures(), 2, "it is held");
+        gpu.apply(ctx, made.pop().unwrap());
+        gpu.apply(ctx, submit);
+        assert_eq!(gpu.building(), 2);
+        // The submissions are carried out in their order all the same.
+        assert_eq!(gpu.held(), 3);
+        gpu.freeze_builds(false);
+        gpu.finish(ctx);
+        for id in [2, 3] {
+            let read = gpu.read_texture(ctx, id, 0, 0).unwrap();
+            assert_eq!(read[..4], [0, 255, 0, 255], "{id}");
+        }
+    }
+
+    /// A pipeline sent while the device is behind, and nothing is being
+    /// built, is made at once, and what draws with it has it built: not
+    /// when the device has caught up, by when another may hide it.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_pipeline_is_built_while_the_device_is_behind() {
+        let _alone = waits_alone();
+        let mut target = Offscreen::new(4, 4).unwrap();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        gpu.freeze_builds(true);
+        gpu.apply(ctx, make(1));
+        gpu.freeze(true);
+        for _ in 0..=gpu::MAX_UNFINISHED {
+            gpu.apply(ctx, cleared(1, RED));
+        }
+        assert_eq!(gpu.held(), 1);
+        assert!(!gpu.builds());
+        let before = gpu.pipelines();
+        let (made, submit) = with_a_pipeline(2, GREEN);
+        gpu.apply(ctx, make(2));
+        for command in made {
+            gpu.apply(ctx, command);
+        }
+        assert_eq!(gpu.pipelines(), before + 1);
+        gpu.apply(ctx, submit);
+        assert_eq!(gpu.building(), 1);
+        gpu.freeze(false);
+        gpu.freeze_builds(false);
+        gpu.finish(ctx);
+        let read = gpu.read_texture(ctx, 2, 0, 0).unwrap();
+        assert_eq!(read[..4], [0, 255, 0, 255]);
+    }
+
+    /// Textures made and let go of during a build take nothing on the
+    /// device.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn textures_let_go_of_during_a_build_are_not_made() {
+        let _alone = waits_alone();
+        let mut target = held_up();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        for id in 100..300 {
+            gpu.apply(ctx, make(id));
+            gpu.apply(ctx, Command::DestroyTexture { id });
+        }
+        assert_eq!(gpu.textures(), 2);
+        assert_eq!(gpu.leaving(), (200, 0, 0));
+        gpu.freeze_builds(false);
+        gpu.finish(ctx);
+        assert_eq!(gpu.textures(), 2);
+        assert_eq!(gpu.leaving(), (0, 0, 0));
+    }
+
+    /// The last picture stands in for a texture that is itself still to be
+    /// made, as one an application makes for each frame is, and for one of
+    /// another size it does not.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_picture_stands_in_for_a_texture_not_made_yet() {
+        let _alone = waits_alone();
+        for (width, expected) in [(4, [255, 0, 0, 255]), (8, [0; 4])] {
+            let mut target = held_up();
+            let Device { ctx, gpu, .. } = &mut target.device;
+            let mut texture = make(3);
+            if let Command::CreateTexture { spec, .. } = &mut texture {
+                spec.width = width;
+            }
+            gpu.apply(ctx, texture);
+            gpu.apply(ctx, cleared(3, GREEN));
+            assert_eq!(gpu.textures(), 2, "it is held");
+            gpu.stand_in(&[3]);
+            assert!(gpu.stands_in());
+            let shown = target.render(&showing(3).scene).unwrap();
+            assert_eq!(pixel(&shown, 4, 2, 2), expected, "{width}");
+            let Device { ctx, gpu, .. } = &mut target.device;
+            gpu.stood_in();
+            gpu.freeze_builds(false);
+            gpu.finish(ctx);
+            let read = gpu.read_texture(ctx, 3, 0, 0).unwrap();
+            assert_eq!(read[..4], [0, 255, 0, 255]);
+        }
+    }
+
+    /// Pipelines made and let go of during a build do not pile up on the
+    /// device past a bound: what the application makes is then held too.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn pipelines_let_go_of_during_a_build_are_bounded() {
+        let _alone = waits_alone();
+        let mut target = held_up();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        let before = gpu.pipelines();
+        let (made, _) = with_a_pipeline(2, GREEN);
+        let spec = made.iter().find_map(|c| match c {
+            Command::CreatePipeline { spec, .. } => Some(Arc::clone(spec)),
+            _ => None,
+        });
+        let spec = spec.unwrap();
+        for id in 10_000..15_000 {
+            let spec = Arc::clone(&spec);
+            gpu.apply(ctx, Command::CreatePipeline { id, spec });
+            gpu.apply(ctx, Command::DestroyPipeline { id });
+        }
+        // 64 MiB in 16 KiB each.
+        assert_eq!(gpu.pipelines(), before + 4096);
+        assert_eq!(gpu.leaving(), (0, 5000, 64 << 20));
+        gpu.freeze_builds(false);
+        gpu.finish(ctx);
+        assert_eq!(gpu.pipelines(), before);
+        assert_eq!(gpu.leaving(), (0, 0, 0));
+    }
+
+    /// A run that ends while a frame that showed a stand-in is still on its
+    /// way to the screen does not take the next one for such a frame, again
+    /// and again: it ends, though the flip never comes.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_run_ends_though_the_flip_of_a_stand_in_never_comes() {
+        struct Stuck {
+            target: Offscreen,
+            shown: Arc<std::sync::atomic::AtomicUsize>,
+            lands: Arc<AtomicBool>,
+        }
+        impl Target for Stuck {
+            fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
+                Target::draw(&mut self.target, scene)
+            }
+            fn device(&mut self) -> &mut Device {
+                self.target.device.gpu.freeze_builds(true);
+                &mut self.target.device
+            }
+            fn format(&self) -> PixelFormat {
+                PixelFormat::Rgba8Unorm
+            }
+            fn is_watched(&self) -> bool {
+                true
+            }
+            fn show(&mut self, _scene: &Scene) -> Result<(), RasterError> {
+                self.shown.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn flip_pending(&mut self) -> bool {
+                self.shown.load(Ordering::SeqCst) >= 2 && !self.lands.load(Ordering::SeqCst)
+            }
+            fn wait_flip(&mut self, timeout: Duration) {
+                std::thread::sleep(timeout);
+            }
+        }
+        let _alone = waits_alone();
+        let shown = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lands = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let (seen, land) = (Arc::clone(&shown), Arc::clone(&lands));
+        let raster = std::thread::spawn(move || {
+            let (ready, _made) = mpsc::channel();
+            let make = move || {
+                let target = Offscreen::new(4, 4)?;
+                Ok(Stuck {
+                    target,
+                    shown: seen,
+                    lands: land,
+                })
+            };
+            raster_main(make, None, &rx, &ready, &InFlight::default())
+        });
+        let (made, submit) = with_a_pipeline(2, GREEN);
+        for command in [make(1), make(2), cleared(1, RED)] {
+            tx.send(Work::Gpu(command)).unwrap();
+        }
+        tx.send(Work::Scene(showing(1))).unwrap();
+        for command in made {
+            tx.send(Work::Gpu(command)).unwrap();
+        }
+        tx.send(Work::Gpu(submit)).unwrap();
+        tx.send(Work::Scene(showing(2))).unwrap();
+        let within = |done: &dyn Fn() -> bool| {
+            let begun = Instant::now();
+            while !done() && begun.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done()
+        };
+        let both = within(&|| shown.load(Ordering::SeqCst) >= 2);
+        fl_ui::gpu::end_soon(true);
+        tx.send(Work::Scene(showing(1))).unwrap();
+        tx.send(Work::Finish).unwrap();
+        let ended = within(&|| raster.is_finished());
+        // Whatever came of it, so that the thread ends.
+        lands.store(true, Ordering::SeqCst);
+        let r = raster.join().unwrap();
+        fl_ui::gpu::end_soon(false);
+        assert!(both, "two frames were not shown");
+        assert!(ended, "the run did not end");
+        assert_eq!(r.error, None);
+    }
+
+    /// A frame that waited for nothing is not drawn again for what was sent
+    /// after it, while its flip was waited for.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_frame_shown_whole_is_not_drawn_again() {
+        let _alone = waits_alone();
+        let mut target = held_up();
+        let Device { ctx, gpu, .. } = &mut target.device;
+        gpu.stand_in(&[1]);
+        assert!(!gpu.stands_in());
+        gpu.apply(ctx, cleared(1, GREEN));
+        gpu.stand_in_again(&[1]);
+        gpu.stood_in();
+        assert!(!gpu.stands_in());
+    }
+
+    /// A [`Noted`] that is watched as a display is, or is not, and builds
+    /// no pipeline while it is told not to.
+    struct Watched {
+        noted: Noted,
+        watched: bool,
+        frozen: Arc<AtomicBool>,
+    }
+
+    impl Target for Watched {
+        fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
+            self.noted.draw(scene)
+        }
+        fn device(&mut self) -> &mut Device {
+            let frozen = self.frozen.load(Ordering::SeqCst);
+            self.noted.target.device.gpu.freeze_builds(frozen);
+            self.noted.device()
+        }
+        fn format(&self) -> PixelFormat {
+            self.noted.format()
+        }
+        fn is_watched(&self) -> bool {
+            self.watched
+        }
     }
 
     /// New frames of external textures that come while a frame waits are

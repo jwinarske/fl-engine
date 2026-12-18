@@ -30,8 +30,29 @@ use fl_dart_vm::{DartError, IsolateConfig, Vm, VmConfig};
 
 const EXIT_COMPILE: u8 = 254;
 const EXIT_ERROR: u8 = 255;
+const EXIT_OK: u8 = 0;
 
 fn main() -> ExitCode {
+    let code = command();
+    // A driver still compiling a pipeline of an application's cannot be
+    // interrupted, and takes minutes over a large one. Its exit handlers,
+    // which a return from here runs, would run under it: they are passed
+    // over, and the system takes back what the process has.
+    if fl_ui::gpu::building() > 0 {
+        use std::io::Write;
+        // The C library's, on Windows too.
+        extern "C" {
+            fn _exit(code: std::ffi::c_int) -> !;
+        }
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        // SAFETY: it ends the process and does nothing else.
+        unsafe { _exit(code.into()) }
+    }
+    ExitCode::from(code)
+}
+
+fn command() -> u8 {
     // Touch the table so it is not discarded with the functions it holds.
     std::hint::black_box(&ffi::KEEP);
 
@@ -75,15 +96,15 @@ fn main() -> ExitCode {
         _ => return usage(),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => EXIT_OK,
         Err(e) => {
             eprintln!("fl-dart: {e}");
-            ExitCode::from(match e {
+            match e {
                 Failure::Dart(
                     DartError::Compilation(_) | DartError::SnapshotVersionMismatch { .. },
                 ) => EXIT_COMPILE,
                 _ => EXIT_ERROR,
-            })
+            }
         }
     }
 }
@@ -107,16 +128,16 @@ fn main() -> ExitCode {
 /// sets what they are drawn with, as it runs; so a run says it, on any
 /// machine that draws the app, and this builds it on the one that is slow
 /// to. On a Pi 5 flutter_scene's larger materials are a minute to two and a
-/// half each, in the app's first frames otherwise. One that cannot be built
-/// here is named and left; none that can is a failure.
-fn prepare(assets: Option<&std::path::Path>, recipes: Option<&std::path::Path>) -> ExitCode {
+/// half each, and what they draw is missing meanwhile otherwise. One that
+/// cannot be built here is named and left; none that can is a failure.
+fn prepare(assets: Option<&std::path::Path>, recipes: Option<&std::path::Path>) -> u8 {
     let started = std::time::Instant::now();
     let listed = recipes.is_some();
     let recipes = match recipes.map(read_recipes).transpose() {
         Ok(recipes) => recipes.unwrap_or_default(),
         Err(e) => {
             eprintln!("fl-dart: prepare: {e}");
-            return ExitCode::from(EXIT_ERROR);
+            return EXIT_ERROR;
         }
     };
     let mut shaders = fl_ui::gpu::recipe::Shaders::new();
@@ -151,7 +172,7 @@ fn prepare(assets: Option<&std::path::Path>, recipes: Option<&std::path::Path>) 
         Ok(None) => Vec::new(),
         Err(e) => {
             eprintln!("fl-dart: prepare: assets: {e}");
-            return ExitCode::from(EXIT_ERROR);
+            return EXIT_ERROR;
         }
     };
     let made = fl_raster::Offscreen::new(1, 1).and_then(|mut t| {
@@ -184,13 +205,13 @@ fn prepare(assets: Option<&std::path::Path>, recipes: Option<&std::path::Path>) 
             // of another app's or another build's, or of a run that drew
             // nothing with Flutter GPU.
             if listed && built == 0 {
-                return ExitCode::from(EXIT_ERROR);
+                return EXIT_ERROR;
             }
-            ExitCode::SUCCESS
+            EXIT_OK
         }
         Err(e) => {
             eprintln!("fl-dart: prepare: {e}");
-            ExitCode::from(EXIT_ERROR)
+            EXIT_ERROR
         }
     }
 }
@@ -246,7 +267,7 @@ fn write_recipes(
     Ok(count)
 }
 
-fn usage() -> ExitCode {
+fn usage() -> u8 {
     let modes = if cfg!(feature = "jit") {
         "run <file.dill>"
     } else {
@@ -266,7 +287,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
     );
-    ExitCode::from(64)
+    64
 }
 
 #[derive(Debug)]

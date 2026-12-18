@@ -450,6 +450,10 @@ impl Target for Scanout {
         true
     }
 
+    fn is_watched(&self) -> bool {
+        true
+    }
+
     fn fence_waits(&self) -> u64 {
         self.target.as_ref().map_or(0, DrmScanoutTarget::cpu_waits)
     }
