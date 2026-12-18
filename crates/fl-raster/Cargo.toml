@@ -16,6 +16,11 @@ aot = ["fl-ui/aot"]
 # for a display controller that takes no buffer of the GPU's (a VisionFive
 # 2's). libgbm is opened when that ring is asked for, not linked.
 scanout = ["emblema/drm", "dep:emblema-hal", "dep:emblema-present-drm"]
+# A window as the target (#191): emblema's Vulkan swapchain, on a window
+# the platform names by its raw-window-handle handles. ash, emblema's own
+# version of it, for the one type of a Vulkan surface that emblema hands
+# back and does not name.
+window = ["emblema/present-wsi", "dep:raw-window-handle", "dep:ash"]
 
 [dependencies]
 fl-ui = { workspace = true }
@@ -28,6 +33,8 @@ emblema-hal = { workspace = true, optional = true }
 # The facade's `drm` is this crate; named for its `gbm` feature alone, which
 # the facade does not pass on.
 emblema-present-drm = { workspace = true, optional = true, features = ["gbm"] }
+raw-window-handle = { version = "0.6", optional = true }
+ash = { version = "0.38", optional = true }
 png = "0.18"
 # Glyph coverage (brief M3 D2): the outline and its hinting from skrifa,
 # FreeType's light auto-hinter as Skia asks of it for Impeller's text, and
@@ -41,6 +48,11 @@ fl-text = { workspace = true }
 trybuild = { workspace = true }
 # The effect limits fl-ui refuses a program over, checked against emblema's.
 emblema-hal = { workspace = true }
+
+# The window the window target's test draws to.
+[target.'cfg(windows)'.dev-dependencies]
+fl-platform-win32 = { workspace = true }
+raw-window-handle = "0.6"
 
 [lints]
 workspace = true

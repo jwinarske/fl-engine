@@ -1,0 +1,371 @@
+//! A window as the raster thread's target (#191): emblema's Vulkan
+//! swapchain on a window the platform made.
+//!
+//! Nothing here names a window system: the window is its two
+//! `raw-window-handle` handles, which emblema makes a Vulkan surface of.
+//!
+//! A frame is drawn as the offscreen target draws it, into a texture the
+//! view's size, and waited for; then that texture is drawn into the
+//! swapchain's image and presented. A copy a frame more than a display's
+//! ring costs, for this reason: an image an application has let go of is
+//! destroyed once the frames that may draw it have finished, and emblema's
+//! swapchain does not say when one has, as its scanout ring does. The
+//! texture is finished before the next frame is recorded, and the copy
+//! draws nothing of the application's.
+//!
+//! The swapchain is the size of the window's client area, whatever the
+//! view's: before each frame it is compared with the area the platform
+//! says the window has, and made again if they differ, which some drivers
+//! do not report. A view smaller than its window is drawn at the window's
+//! top left over black, and one larger is cut off, until the view follows
+//! the window.
+//!
+//! A frame of a moment the window has no area, minimized, is drawn and not
+//! shown, whether the platform said so first or the driver did.
+
+use std::time::Instant;
+
+use emblema::Error;
+
+use emblema::present::PresentTarget;
+use emblema::wsi::{create_window_surface, destroy_surface, PresentMode, SwapchainTarget};
+use emblema::{Canvas, Color, Context, Extent2D, Paint, PixelFormat, Rect, Surface};
+use fl_ui::Scene;
+
+pub use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+
+use crate::{Device, Offscreen, RasterError, Target};
+
+/// What the platform says of its window's client area: its size in
+/// physical pixels, or `None` while it has none to draw to (minimized).
+type Client = Box<dyn Fn() -> Option<(u32, u32)> + Send>;
+
+/// A window to draw to, as the platform that made it names it.
+pub struct Handles {
+    display: RawDisplayHandle,
+    window: RawWindowHandle,
+    client: Client,
+}
+
+// SAFETY: the raster thread hands the handles to the driver, once, to make
+// a surface on the window. A Win32 window, and a Wayland or an X11 one, may
+// be named so from any thread; an AppKit or a UIKit view may not, since
+// making a surface on one changes its layer, which only the main thread
+// may, so `Window::new` refuses those. `Handles::new`'s caller answers for
+// the window they name.
+unsafe impl Send for Handles {}
+
+impl Handles {
+    /// `client` says, when asked before a frame, the window's client area
+    /// in physical pixels, or `None` while it has nothing to draw to:
+    /// minimized, when a swapchain on it has no size. A frame of such a
+    /// moment is drawn and not shown. The swapchain follows the area it
+    /// says.
+    ///
+    /// # Safety
+    ///
+    /// The handles must name a live window, which must stay so until the
+    /// raster thread given this has finished ([`crate::RasterThread::finish`]
+    /// or its drop): the driver reads the window through them.
+    pub unsafe fn new(
+        display: RawDisplayHandle,
+        window: RawWindowHandle,
+        client: impl Fn() -> Option<(u32, u32)> + Send + 'static,
+    ) -> Handles {
+        Handles {
+            display,
+            window,
+            client: Box::new(client),
+        }
+    }
+}
+
+/// The raster thread's device with a window for its target.
+pub(crate) struct Window {
+    /// The device, and the texture each frame is drawn into.
+    offscreen: Offscreen,
+    surface: Option<ash::vk::SurfaceKHR>,
+    target: Option<SwapchainTarget>,
+    client: Client,
+}
+
+fn vulkan(ctx: &mut Context) -> Result<&mut emblema::vulkan::VulkanContext, RasterError> {
+    match ctx {
+        Context::Vulkan(vk) => Ok(vk),
+        #[allow(unreachable_patterns)]
+        _ => Err(RasterError::Unsupported("a window without Vulkan".into())),
+    }
+}
+
+impl Window {
+    /// A view of `width` by `height` physical pixels, shown in the window.
+    pub(crate) fn new(
+        handles: Handles,
+        width: u32,
+        height: u32,
+        pipelines: Option<std::path::PathBuf>,
+        memory: Option<crate::memory::Kept>,
+    ) -> Result<Window, RasterError> {
+        if matches!(
+            handles.window,
+            RawWindowHandle::AppKit(_) | RawWindowHandle::UiKit(_)
+        ) {
+            return Err(RasterError::Unsupported(
+                "a window target on an AppKit or UIKit view: its surface is made on the raster thread, and a view's layer is the main thread's".into(),
+            ));
+        }
+        // The driver asks the system for the window's size on the thread
+        // that makes and remakes the swapchain, this one, and a thread not
+        // aware of each display's scale is told a size divided by it.
+        #[cfg(windows)]
+        aware_of_each_display_s_scale();
+        let mut device = Device::new(width, height, memory)?;
+        device.width = width;
+        device.height = height;
+        if let Some(path) = pipelines {
+            device.keep_pipelines(path);
+        }
+        let texture = device
+            .ctx
+            .create_surface(Extent2D::new(width, height), PixelFormat::Rgba8Unorm)?;
+        // From here the device and its texture are let go by `Offscreen`'s
+        // drop, and the swapchain and its surface by this one's, before it.
+        let mut window = Window {
+            offscreen: Offscreen {
+                device,
+                surface: Some(texture),
+                _raster_thread: std::marker::PhantomData,
+            },
+            surface: None,
+            target: None,
+            client: handles.client,
+        };
+        let vk = vulkan(&mut window.offscreen.device.ctx)?;
+        // SAFETY: the handles name a live window, which outlives this:
+        // `Handles::new`'s caller's to keep.
+        let surface = unsafe { create_window_surface(vk, handles.display, handles.window) }
+            .map_err(|e| {
+                RasterError::Unsupported(format!("no Vulkan surface on the window: {e}"))
+            })?;
+        window.surface = Some(surface);
+        let extent = match (window.client)() {
+            Some((w, h)) => Extent2D::new(w, h),
+            None => Extent2D::new(width, height),
+        };
+        window.target =
+            Some(swapchain(vk, surface, extent).map_err(|e| {
+                RasterError::Unsupported(format!("no swapchain on the window: {e}"))
+            })?);
+        Ok(window)
+    }
+
+    /// The swapchain made again on the same surface, the old one gone first:
+    /// after a frame was acquired and could not be presented, which the old
+    /// one would hold acquired, refusing every frame after it.
+    fn remake(&mut self) {
+        let Ok(vk) = vulkan(&mut self.offscreen.device.ctx) else {
+            return;
+        };
+        let (Some(old), Some(surface)) = (self.target.take(), self.surface) else {
+            return;
+        };
+        let extent = old.extent();
+        old.destroy(vk);
+        // None if it cannot be made now; the next frame tries again.
+        self.target = swapchain(vk, surface, extent).ok();
+    }
+
+    /// Draws `scene` into the texture, and waits for it.
+    fn render(&mut self, scene: &Scene) -> Result<(), RasterError> {
+        let Device {
+            ctx,
+            images,
+            glyphs,
+            gpu,
+            width,
+            height,
+            stages,
+            ..
+        } = &mut self.offscreen.device;
+        let begun = Instant::now();
+        let (recording, slots) = crate::record(
+            ctx,
+            images,
+            glyphs,
+            gpu,
+            (*width, *height),
+            PixelFormat::Rgba8Unorm,
+            scene,
+            // Each frame is waited for, and so finished, before the next.
+            u64::MAX,
+            &mut || Ok(()),
+        )?;
+        stages.record.add(begun);
+        let texture = self
+            .offscreen
+            .surface
+            .as_mut()
+            .ok_or_else(|| RasterError::Unsupported("a destroyed target".into()))?;
+        let begun = Instant::now();
+        ctx.draw_with_images(texture, &recording, &slots.table)?;
+        stages.draw.add(begun);
+        // Waited for, so finished: what this frame buried is drawn by
+        // nothing.
+        images.free_buried(ctx);
+        Ok(())
+    }
+
+    /// Draws the texture into the swapchain's next image and presents it:
+    /// at the window's top left, over black where the window is larger.
+    /// Nothing, while the window has no area.
+    fn present(&mut self) -> Result<(), RasterError> {
+        let Some(client) = (self.client)() else {
+            return Ok(());
+        };
+        if self.target.is_none() {
+            // Not made again after a frame that could not be presented.
+            let surface = self
+                .surface
+                .ok_or_else(|| RasterError::Unsupported("a destroyed target".into()))?;
+            let vk = vulkan(&mut self.offscreen.device.ctx)?;
+            self.target = Some(swapchain(vk, surface, Extent2D::new(client.0, client.1))?);
+        }
+        match self.show(client) {
+            Ok(()) => Ok(()),
+            Err(Error::DeviceLost) => Err(Error::DeviceLost.into()),
+            // The window has no area after all: minimized since it was
+            // asked, which the driver saw first.
+            Err(_) if (self.client)().is_none() => Ok(()),
+            Err(Error::Unsupported(why)) if why.contains("no area") => Ok(()),
+            Err(e) => {
+                // Acquired and not presented, perhaps: a swapchain left so
+                // refuses every frame after this one.
+                self.remake();
+                Err(e.into())
+            }
+        }
+    }
+
+    /// [`Window::present`]'s frame, into a swapchain of `client`'s size.
+    fn show(&mut self, client: (u32, u32)) -> Result<(), Error> {
+        let Device {
+            ctx,
+            width,
+            height,
+            stages,
+            ..
+        } = &mut self.offscreen.device;
+        let (Some(target), Some(Surface::Vulkan(texture))) =
+            (self.target.as_mut(), self.offscreen.surface.as_ref())
+        else {
+            return Err(Error::Unsupported("a destroyed target"));
+        };
+        let vk = match ctx {
+            Context::Vulkan(vk) => vk,
+            #[allow(unreachable_patterns)]
+            _ => return Err(Error::Unsupported("a window without Vulkan")),
+        };
+        let client = Extent2D::new(client.0, client.1);
+        if target.extent() != client {
+            target.reconfigure(vk, client)?;
+        }
+        let begun = Instant::now();
+        // Waits for an image, which the presentation engine gives at the
+        // display's rate: what paces the thread.
+        target.acquire(vk)?;
+        stages.wait.add(begun);
+        let begun = Instant::now();
+        // One sample: the copy is of whole pixels, and an application's
+        // frame is drawn at the samples it is drawn at, `FL_CANVAS_SAMPLES`
+        // or one where multisampling is drawn wrong, not again at four.
+        let mut canvas = Canvas::new(target.extent()).with_samples(1);
+        canvas.clear(Color::rgba8(0, 0, 0, 255));
+        let whole = Rect::new(0.0, 0.0, *width as f32, *height as f32);
+        canvas.draw_rect(whole, &Paint::image(0, whole).with_anti_alias(false))?;
+        target.submit_recording(vk, &canvas.finish(), &[texture])?;
+        target.present(vk)?;
+        stages.show.add(begun);
+        Ok(())
+    }
+}
+
+/// A swapchain on `surface` of `extent`, first in, first out: a frame is
+/// shown at the display's next refresh and none is dropped, as a display's
+/// ring shows them.
+fn swapchain(
+    vk: &mut emblema::vulkan::VulkanContext,
+    surface: ash::vk::SurfaceKHR,
+    extent: Extent2D,
+) -> Result<SwapchainTarget, Error> {
+    SwapchainTarget::new(vk, surface, extent, PresentMode::Fifo)
+}
+
+/// This thread told each display's own scale, where the system can: the
+/// raster thread's, which makes the swapchain. Windows 10 1607 on; looked
+/// up, not imported, so a system without it still starts the process.
+#[cfg(windows)]
+fn aware_of_each_display_s_scale() {
+    type SetThreadDpiAwarenessContext = unsafe extern "system" fn(isize) -> isize;
+    /// `((DPI_AWARENESS_CONTEXT)-4)`.
+    const PER_MONITOR_AWARE_V2: isize = -4;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+        fn GetProcAddress(
+            module: isize,
+            name: *const std::ffi::c_char,
+        ) -> Option<SetThreadDpiAwarenessContext>;
+    }
+    let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+    // SAFETY: the name is NUL-terminated. user32 is loaded where a window
+    // is; where it is not, nothing is looked for.
+    let module = unsafe { GetModuleHandleW(user32.as_ptr()) };
+    if module == 0 {
+        return;
+    }
+    // SAFETY: the module is user32 and the name NUL-terminated; the
+    // function of that name has the type it is taken as.
+    if let Some(set) = unsafe { GetProcAddress(module, c"SetThreadDpiAwarenessContext".as_ptr()) } {
+        // SAFETY: the context is one of the system's constants.
+        unsafe { set(PER_MONITOR_AWARE_V2) };
+    }
+}
+
+impl Target for Window {
+    fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
+        self.render(scene)?;
+        self.present()?;
+        Ok(None)
+    }
+
+    fn device(&mut self) -> &mut Device {
+        &mut self.offscreen.device
+    }
+
+    /// The texture's, which is what a frame's pipelines are built for.
+    fn format(&self) -> PixelFormat {
+        PixelFormat::Rgba8Unorm
+    }
+
+    /// Uncovered, or back from minimized, a window has to be drawn again.
+    fn loses_its_frame(&self) -> bool {
+        true
+    }
+}
+
+impl Drop for Window {
+    /// The swapchain, then its surface, then with `Offscreen` the texture
+    /// and the device: each before what it was made on.
+    fn drop(&mut self) {
+        let Ok(vk) = vulkan(&mut self.offscreen.device.ctx) else {
+            return;
+        };
+        if let Some(target) = self.target.take() {
+            target.destroy(vk);
+        }
+        if let Some(surface) = self.surface.take() {
+            // SAFETY: the swapchain made on it is destroyed, above.
+            unsafe { destroy_surface(vk, surface) };
+        }
+    }
+}
