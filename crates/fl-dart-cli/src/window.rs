@@ -145,6 +145,11 @@ fn watch(
                     Event::CloseRequested => {
                         let attached = lock(&attached);
                         CLOSED.store(true, Ordering::Release);
+                        // The loop, or the run's last frames after it, may
+                        // be waiting for a slow device or for a pipeline
+                        // being built, as for an interrupt. Left so: a run
+                        // after this one ends at once too.
+                        fl_ui::gpu::end_soon(true);
                         if let Some((wake, _)) = attached.as_ref() {
                             wake.request_exit();
                         }

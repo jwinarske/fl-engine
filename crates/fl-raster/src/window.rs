@@ -366,6 +366,27 @@ fn aware_of_each_display_s_scale() {
     }
 }
 
+#[cfg(test)]
+impl Window {
+    /// Minimized for good, and so with no surface: frames are drawn into
+    /// `offscreen`'s texture as in any window, and not shown.
+    pub(crate) fn minimized(offscreen: Offscreen) -> Window {
+        Window {
+            offscreen,
+            surface: None,
+            target: None,
+            client: Box::new(|| None),
+            unshown: 0,
+            unshown_all: 0,
+        }
+    }
+
+    /// The texture the last frame was drawn into.
+    pub(crate) fn offscreen(&mut self) -> &mut Offscreen {
+        &mut self.offscreen
+    }
+}
+
 impl Target for Window {
     fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
         self.render(scene)?;
@@ -380,6 +401,10 @@ impl Target for Window {
     /// The texture's, which is what a frame's pipelines are built for.
     fn format(&self) -> PixelFormat {
         PixelFormat::Rgba8Unorm
+    }
+
+    fn is_watched(&self) -> bool {
+        true
     }
 
     /// Uncovered, or back from minimized, a window has to be drawn again.
