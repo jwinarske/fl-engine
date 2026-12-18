@@ -25,7 +25,7 @@
 //! what the Dart side declares.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -1022,22 +1022,44 @@ pub fn live_resources() -> usize {
     live(|l| l.len())
 }
 
+/// A count any thread may change, as a budget's is.
+pub(crate) trait Count<N> {
+    /// Changes it to what `to` makes of it, or leaves it where that is
+    /// none: whether it was changed. `to` may be asked more than once, so
+    /// it must have no side effects.
+    fn change(&self, to: impl FnMut(N) -> Option<N>) -> bool;
+}
+
+// `fetch_update` is deprecated from Rust 1.99 for `try_update`, which is
+// stable only from 1.95, and `rust-version` is older. Once that is 1.95 or
+// later, call `try_update` here and drop the `allow`s.
+#[allow(deprecated)]
+impl Count<u64> for AtomicU64 {
+    fn change(&self, to: impl FnMut(u64) -> Option<u64>) -> bool {
+        self.fetch_update(Ordering::Relaxed, Ordering::Relaxed, to)
+            .is_ok()
+    }
+}
+
+#[allow(deprecated)]
+impl Count<usize> for AtomicUsize {
+    fn change(&self, to: impl FnMut(usize) -> Option<usize>) -> bool {
+        self.fetch_update(Ordering::Relaxed, Ordering::Relaxed, to)
+            .is_ok()
+    }
+}
+
 /// The bytes the application's buffers hold now, live objects' alone.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
 /// Takes `bytes` of the budget if they fit under `limit`.
 pub(crate) fn hold(bytes: u64, limit: u64) -> bool {
-    HELD.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-        held.checked_add(bytes).filter(|total| *total <= limit)
-    })
-    .is_ok()
+    HELD.change(|held| held.checked_add(bytes).filter(|total| *total <= limit))
 }
 
 /// Gives `bytes` back.
 pub(crate) fn release(bytes: u64) {
-    let _ = HELD.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-        Some(held.saturating_sub(bytes))
-    });
+    HELD.change(|held| Some(held.saturating_sub(bytes)));
 }
 
 /// The bytes the application's buffers hold, for a run to report: back to
@@ -1052,18 +1074,12 @@ static HELD_BY_TEXTURES: AtomicU64 = AtomicU64::new(0);
 
 /// Takes `bytes` of the textures' budget if they fit under `limit`.
 pub(crate) fn hold_texture(bytes: u64, limit: u64) -> bool {
-    HELD_BY_TEXTURES
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-            held.checked_add(bytes).filter(|total| *total <= limit)
-        })
-        .is_ok()
+    HELD_BY_TEXTURES.change(|held| held.checked_add(bytes).filter(|total| *total <= limit))
 }
 
 /// Gives `bytes` back.
 pub(crate) fn release_texture(bytes: u64) {
-    let _ = HELD_BY_TEXTURES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-        Some(held.saturating_sub(bytes))
-    });
+    HELD_BY_TEXTURES.change(|held| Some(held.saturating_sub(bytes)));
 }
 
 /// The bytes the application's textures hold, for a run to report.
