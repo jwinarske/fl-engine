@@ -20,13 +20,15 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod clipboard;
 mod keymap;
 mod objc;
 mod view;
 mod window;
 
+pub use clipboard::Clipboard;
 pub use keymap::Layout;
-pub use view::Typing;
+pub use view::{Cursor, Typing};
 pub use window::{
     pump_events, wake, Button, Event, Options, State, Vblank, Window, WindowError, MAX_SIDE,
 };

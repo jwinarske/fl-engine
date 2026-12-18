@@ -803,6 +803,7 @@ fn app_once(
     if app.window && script.is_none() {
         if let Some(typing) = window::typing() {
             fl_ui::text_input::set_input_method(Box::new(typing));
+            fl_ui::set_clipboard(Box::new(fl_platform_appkit::Clipboard));
         }
     }
     let rendered = Arc::new(Mutex::new(0u64));
@@ -917,6 +918,10 @@ fn app_once(
         // for is said instead.
         if app.input.is_some() {
             fl_ui::set_mouse_cursor(Some(Box::new(SaidCursor)));
+        }
+        #[cfg(all(feature = "window", target_os = "macos", target_arch = "aarch64"))]
+        if app.window && app.input.is_none() {
+            fl_ui::set_mouse_cursor(window::cursor());
         }
         // Opt in: a test or a kiosk opens nothing an app asks it to.
         if app.open_urls {

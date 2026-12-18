@@ -55,7 +55,7 @@ pub(crate) fn handle_call(message: Option<&[u8]>) -> Option<Vec<u8>> {
             None => json::error("Bad Arguments", "Expected string"),
         },
         "Clipboard.hasStrings" => {
-            let has = clipboard.text().is_some_and(|t| !t.is_empty());
+            let has = clipboard.has_text();
             json::success(&format!("{{\"value\":{has}}}"))
         }
         // A method of the clipboard's the embedder does not have.

@@ -181,6 +181,46 @@ mod tests {
         assert!(dx == 0.0 && dy > 0.0, "{dx} {dy}");
     }
 
+    fn the_cursor_is_the_app_s_over_the_content_alone() {
+        use fl_input::MouseCursor;
+        let window = open(160, 100);
+        let view = send!(window.ns_window().as_ptr(), c"contentView" => Id);
+        let shown = || send!(class(c"NSCursor"), c"currentCursor" => Id);
+        let named = |name: &std::ffi::CStr| send!(class(c"NSCursor"), name => Id);
+        let leave = || send!(view, c"mouseExited:", std::ptr::null_mut(); Id => ());
+        let mut cursor = window.cursor().unwrap();
+        // Asked for with the mouse elsewhere: shown once it is here.
+        leave();
+        send!(named(c"arrowCursor"), c"set" => ());
+        cursor.activate("text");
+        pump_events(Duration::from_millis(50));
+        assert_eq!(shown(), named(c"arrowCursor"));
+        mouse(&window, 5, Point(10.0, 30.0));
+        assert_eq!(shown(), named(c"IBeamCursor"));
+        // And at once while it is.
+        for (name, is) in [
+            ("pointer", c"pointingHandCursor"),
+            ("none", c"pointingHandCursor"),
+            ("a cursor of no theme", c"arrowCursor"),
+            ("grab", c"openHandCursor"),
+        ] {
+            cursor.activate(name);
+            pump_events(Duration::from_millis(50));
+            assert_eq!(shown(), named(is), "{name}");
+        }
+        leave();
+        assert_eq!(shown(), named(c"arrowCursor"));
+        // Of a window that is gone: nothing.
+        mouse(&window, 5, Point(10.0, 30.0));
+        cursor.activate("none");
+        pump_events(Duration::from_millis(50));
+        drop(window);
+        assert_eq!(shown(), named(c"arrowCursor"));
+        cursor.activate("text");
+        pump_events(Duration::from_millis(50));
+        assert_eq!(shown(), named(c"arrowCursor"));
+    }
+
     fn keys_are_told_and_let_go_with_the_keyboard() {
         let window = open(160, 100);
         told(&window);
@@ -381,7 +421,11 @@ mod tests {
     }
 
     pub fn main() {
-        let tests: [(&str, fn()); 16] = [
+        let tests: [(&str, fn()); 17] = [
+            (
+                "the_cursor_is_the_app_s_over_the_content_alone",
+                the_cursor_is_the_app_s_over_the_content_alone,
+            ),
             (
                 "the_mouse_is_told_from_the_top_left",
                 the_mouse_is_told_from_the_top_left,

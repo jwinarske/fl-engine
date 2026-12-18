@@ -19,7 +19,7 @@ use crate::objc::{
     objc_retain, on_main_thread, sel, CACurrentMediaTime, CGPoint, CGRect, CGSize, Id,
     NSDefaultRunLoopMode, NSRunLoopCommonModes, Sel,
 };
-use crate::view::{Typing, View};
+use crate::view::{Cursor, Typing, View};
 
 /// What the window was told, in the order it was told.
 #[derive(Clone, Debug, PartialEq)]
@@ -409,6 +409,12 @@ impl Window {
     /// handle. `None` if the window has none to give.
     pub fn typing(&self) -> Option<Typing> {
         View::typing(self.view)
+    }
+
+    /// The mouse's cursor while it is over the window's content, for the
+    /// engine of the app the window shows.
+    pub fn cursor(&self) -> Option<Cursor> {
+        View::cursor(self.view)
     }
 
     /// The keyboard's layout, as the window last saw it:

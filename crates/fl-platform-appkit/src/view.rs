@@ -29,18 +29,10 @@ use fl_input::xkb::XkbKey;
 
 use crate::keymap::{flags, gdk_state, modifier_down, Layout, CAPS_LOCK_KEY};
 use crate::objc::{
-    class, conform, ivar_offset, make_class, msg, objc_release, objc_retain, CGPoint, CGRect,
-    CGSize, Id, Sel,
+    class, conform, ivar_offset, make_class, msg, objc_release, objc_retain, string_from,
+    string_of, CGPoint, CGRect, CGSize, Id, NSRange, Sel,
 };
 use crate::window::{Button, Event, Shared};
-
-/// `NSRange`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NSRange {
-    location: usize,
-    length: usize,
-}
 
 /// `NSNotFound`, as a range's location.
 const NOT_FOUND: usize = isize::MAX as usize;
@@ -130,6 +122,12 @@ pub(crate) struct View {
     /// The mouse's buttons down, and whether it left meanwhile.
     buttons: Cell<u32>,
     left: Cell<bool>,
+    /// The mouse is over the content, and the cursor the app's.
+    over: Cell<bool>,
+    /// What the app last asked to be shown, a cursor theme's name.
+    cursor: RefCell<String>,
+    /// The cursor is hidden, which is the system's and is undone once.
+    hidden: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -147,6 +145,54 @@ pub struct Typing {
     typed: Arc<Typed>,
     /// A text field wants input.
     focused: bool,
+}
+
+/// The mouse's cursor over a window's content, for the engine of the app it
+/// shows ([`crate::Window::cursor`]).
+#[derive(Clone)]
+pub struct Cursor {
+    typed: Arc<Typed>,
+}
+
+impl fl_input::MouseCursor for Cursor {
+    fn activate(&mut self, name: &str) {
+        on_main(
+            |(typed, name): (Arc<Typed>, String)| {
+                if let Some(view) = view_of(&typed) {
+                    *view.cursor.borrow_mut() = name;
+                    if view.over.get() {
+                        crate::objc::autoreleased(|| view.show_cursor());
+                    }
+                }
+            },
+            (Arc::clone(&self.typed), name.to_owned()),
+        );
+    }
+}
+
+/// The `NSCursor` for a cursor theme's name: the stock macOS embedder's
+/// table (`FlutterMouseCursorPlugin.mm`), by fl-input's names for the
+/// framework's kinds. The arrow for one macOS has no cursor for.
+fn cursor_for(name: &str) -> &'static CStr {
+    match name {
+        "alias" => c"dragLinkCursor",
+        "pointer" => c"pointingHandCursor",
+        "context-menu" => c"contextualMenuCursor",
+        "copy" => c"dragCopyCursor",
+        "not-allowed" | "no-drop" => c"operationNotAllowedCursor",
+        "grab" => c"openHandCursor",
+        "grabbing" => c"closedHandCursor",
+        "crosshair" => c"crosshairCursor",
+        "text" => c"IBeamCursor",
+        "vertical-text" => c"IBeamCursorForVerticalLayout",
+        "col-resize" | "ew-resize" => c"resizeLeftRightCursor",
+        "row-resize" | "ns-resize" => c"resizeUpDownCursor",
+        "s-resize" => c"resizeDownCursor",
+        "n-resize" => c"resizeUpCursor",
+        "w-resize" => c"resizeLeftCursor",
+        "e-resize" => c"resizeRightCursor",
+        _ => c"arrowCursor",
+    }
 }
 
 /// A key the framework did not handle, on its way to the main thread.
@@ -216,7 +262,7 @@ impl InputMethod for Typing {
 }
 
 /// Runs `f` with `with` on the main thread, when its run loop next turns.
-fn on_main<T: Send + 'static>(f: fn(T), with: T) {
+pub(crate) fn on_main<T: Send + 'static>(f: fn(T), with: T) {
     struct Call<T>(fn(T), T);
     extern "C" fn run<T>(call: *mut c_void) {
         // SAFETY: the box made below, run once.
@@ -275,7 +321,7 @@ impl View {
         shared: Arc<Shared>,
         tx: Sender<Event>,
     ) -> Id {
-        let Some((class, offset)) =
+        let Some((ours, offset)) =
             view_class().and_then(|class| Some((class, ivar_offset(class, IVAR)?)))
         else {
             return std::ptr::null_mut();
@@ -283,7 +329,7 @@ impl View {
         // SAFETY: AppKit's messages, on the main thread as the caller says,
         // and the instance variable the class was made with.
         unsafe {
-            let view: Id = msg!(class, c"alloc" => Id);
+            let view: Id = msg!(ours, c"alloc" => Id);
             let view: Id = msg!(view, c"initWithFrame:", frame; CGRect => Id);
             if view.is_null() {
                 return view;
@@ -303,10 +349,13 @@ impl View {
                 making: RefCell::default(),
                 buttons: Cell::new(0),
                 left: Cell::new(false),
+                over: Cell::new(false),
+                cursor: RefCell::new(fl_input::FALLBACK_CURSOR.to_owned()),
+                hidden: Cell::new(false),
             }));
             *view.cast::<u8>().offset(offset).cast::<*mut View>() = state;
             // Follows the view's size by itself.
-            let area: Id = msg!(class_named(c"NSTrackingArea"), c"alloc" => Id);
+            let area: Id = msg!(class(c"NSTrackingArea"), c"alloc" => Id);
             let area: Id = msg!(
                 area,
                 c"initWithRect:options:owner:userInfo:",
@@ -346,6 +395,7 @@ impl View {
         }
         // SAFETY: as above; nothing else reaches it, its variable cleared.
         let state = unsafe { Box::from_raw(state) };
+        state.cursor_elsewhere();
         state
             .typed
             .view
@@ -362,6 +412,59 @@ impl View {
             typed: Arc::clone(&state.typed),
             focused: false,
         })
+    }
+
+    /// The mouse's cursor over what `view` shows.
+    pub(crate) fn cursor(view: Id) -> Option<Cursor> {
+        state(view).map(|state| Cursor {
+            typed: Arc::clone(&state.typed),
+        })
+    }
+
+    /// Shows the cursor the app asked for, the mouse being over it.
+    fn show_cursor(&self) {
+        let name = self.cursor.borrow();
+        let hide = *name == "none";
+        // SAFETY: NSCursor's own messages, on the main thread; hiding and
+        // showing are told in pairs, as the system counts them.
+        unsafe {
+            let cursors = class(c"NSCursor");
+            if hide != self.hidden.replace(hide) {
+                if hide {
+                    msg!(cursors, c"hide" => ());
+                } else {
+                    msg!(cursors, c"unhide" => ());
+                }
+            }
+            if !hide {
+                let cursor: Id = msg!(cursors, cursor_for(&name) => Id);
+                msg!(cursor, c"set" => ());
+            }
+        }
+    }
+
+    /// The mouse is over the content.
+    fn cursor_here(&self) {
+        if !self.over.replace(true) {
+            self.show_cursor();
+        }
+    }
+
+    /// It is not, or the window is another's to be behind: the cursor is the
+    /// system's again.
+    fn cursor_elsewhere(&self) {
+        if !self.over.replace(false) {
+            return;
+        }
+        // SAFETY: as in `show_cursor`.
+        unsafe {
+            let cursors = class(c"NSCursor");
+            if self.hidden.replace(false) {
+                msg!(cursors, c"unhide" => ());
+            }
+            let arrow: Id = msg!(cursors, c"arrowCursor" => Id);
+            msg!(arrow, c"set" => ());
+        }
     }
 
     fn tell(&self, event: Event) {
@@ -414,6 +517,7 @@ impl View {
         });
         // It left during the drag that this ends.
         if self.buttons.get() == 0 && self.left.take() {
+            self.cursor_elsewhere();
             self.tell(Event::MouseLeft);
         }
     }
@@ -560,6 +664,7 @@ impl View {
     /// release will go to another.
     pub(crate) fn unfocused(view: Id) {
         let Some(state) = state(view) else { return };
+        state.cursor_elsewhere();
         for code in state.held.take().into_iter().rev() {
             let key = state
                 .layout
@@ -778,43 +883,9 @@ fn typed_by(event: Id) -> Option<char> {
         .filter(|c| !c.is_control() && !('\u{F700}'..='\u{F8FF}').contains(c))
 }
 
-/// An `NSString`'s text, or an `NSAttributedString`'s; empty for neither.
-fn string_of(text: Id) -> String {
-    if text.is_null() {
-        return String::new();
-    }
-    // SAFETY: an object AppKit handed over, asked what it is first. The
-    // units are written into room for as many as the string says it has.
-    unsafe {
-        let attributed = class(c"NSAttributedString");
-        let text = if msg!(text, c"isKindOfClass:", attributed; Id => bool) {
-            msg!(text, c"string" => Id)
-        } else {
-            text
-        };
-        if !msg!(text, c"isKindOfClass:", class(c"NSString"); Id => bool) {
-            return String::new();
-        }
-        let length = msg!(text, c"length" => usize);
-        let mut units = vec![0u16; length];
-        msg!(
-            text,
-            c"getCharacters:range:",
-            units.as_mut_ptr(); *mut u16,
-            NSRange { location: 0, length }; NSRange
-            => ()
-        );
-        String::from_utf16_lossy(&units)
-    }
-}
-
-/// `NSTrackingMouseEnteredAndExited | MouseMoved | ActiveInKeyWindow |
-/// InVisibleRect`.
-const TRACKING: u64 = 0x01 | 0x02 | 0x20 | 0x200;
-
-fn class_named(name: &CStr) -> Id {
-    class(name)
-}
+/// `NSTrackingMouseEnteredAndExited | MouseMoved | CursorUpdate |
+/// ActiveInKeyWindow | InVisibleRect`.
+const TRACKING: u64 = 0x01 | 0x02 | 0x04 | 0x20 | 0x200;
 
 /// The view's class, made the first time it is asked for.
 fn view_class() -> Option<Id> {
@@ -847,6 +918,7 @@ fn view_class() -> Option<Id> {
             (c"otherMouseUp:", told(released), v),
             (c"mouseEntered:", told(entered), v),
             (c"mouseExited:", told(exited), v),
+            (c"cursorUpdate:", told(cursor_update), v),
             (c"scrollWheel:", told(scrolled), v),
             (c"magnifyWithEvent:", told(magnified), v),
             (c"rotateWithEvent:", told(rotated), v),
@@ -947,6 +1019,8 @@ extern "C" fn first_mouse(_: Id, _: Sel, _: Id) -> bool {
 
 extern "C" fn moved(this: Id, _: Sel, event: Id) {
     if let Some(view) = state(this) {
+        // A drag that has left is still the app's, and the cursor with it.
+        view.cursor_here();
         let (x, y) = view.at(event);
         view.tell(Event::MouseMoved { x, y });
     }
@@ -975,10 +1049,19 @@ extern "C" fn exited(this: Id, _: Sel, _: Id) {
     if let Some(view) = state(this) {
         // A drag goes on outside, and the mouse has left once it ends.
         if view.buttons.get() == 0 {
+            view.cursor_elsewhere();
             view.tell(Event::MouseLeft);
         } else {
             view.left.set(true);
         }
+    }
+}
+
+/// AppKit asks which cursor is to be shown here, where it would show its own.
+extern "C" fn cursor_update(this: Id, _: Sel, _: Id) {
+    if let Some(view) = state(this) {
+        view.over.set(true);
+        view.show_cursor();
     }
 }
 
@@ -1103,9 +1186,9 @@ extern "C" fn substring(this: Id, _: Sel, range: NSRange, actual: *mut NSRange) 
     if units.is_empty() {
         return std::ptr::null_mut();
     }
-    // SAFETY: the units are copied by the string, which the attributed one
-    // keeps and which is released here; the attributed one is autoreleased,
-    // as the method's result is. `actual` is null or room for a range.
+    // SAFETY: the attributed string keeps the autoreleased one it is made of
+    // and is autoreleased itself, as the method's result is. `actual` is
+    // null or room for a range.
     unsafe {
         if !actual.is_null() {
             *actual = NSRange {
@@ -1113,17 +1196,8 @@ extern "C" fn substring(this: Id, _: Sel, range: NSRange, actual: *mut NSRange) 
                 length: end - start,
             };
         }
-        let string: Id = msg!(class(c"NSString"), c"alloc" => Id);
-        let string: Id = msg!(
-            string,
-            c"initWithCharacters:length:",
-            units.as_ptr(); *const u16,
-            units.len(); usize
-            => Id
-        );
         let out: Id = msg!(class(c"NSAttributedString"), c"alloc" => Id);
-        let out: Id = msg!(out, c"initWithString:", string; Id => Id);
-        msg!(string, c"release" => ());
+        let out: Id = msg!(out, c"initWithString:", string_from(&units); Id => Id);
         msg!(out, c"autorelease" => Id)
     }
 }

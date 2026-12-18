@@ -9,6 +9,12 @@ pub trait Clipboard: Send {
 
     /// The clipboard's text, if it has any.
     fn text(&mut self) -> Option<String>;
+
+    /// Whether it has any text, which a platform may know without reading
+    /// it: one that asks the user before it is read is not to ask for this.
+    fn has_text(&mut self) -> bool {
+        self.text().is_some_and(|text| !text.is_empty())
+    }
 }
 
 /// A clipboard in the process: what there is with no display server.

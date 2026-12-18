@@ -103,6 +103,8 @@ struct Opened {
     layout: Option<fl_platform_appkit::Layout>,
     #[cfg(target_os = "macos")]
     typing: Option<fl_platform_appkit::Typing>,
+    #[cfg(target_os = "macos")]
+    cursor: Option<fl_platform_appkit::Cursor>,
     #[cfg(windows)]
     window: Window,
 }
@@ -184,6 +186,15 @@ fn open_window(options: Options, paced: bool) -> Result<Opened, String> {
 #[cfg(target_os = "macos")]
 static TYPING: Mutex<Option<fl_platform_appkit::Typing>> = Mutex::new(None);
 
+/// The mouse's cursor over the window, for each run's engine.
+#[cfg(target_os = "macos")]
+static CURSOR: Mutex<Option<fl_platform_appkit::Cursor>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
+    Some(Box::new(lock(&CURSOR).clone()?))
+}
+
 /// The window's text input, for the engine, which keeps it from run to run:
 /// given once.
 #[cfg(target_os = "macos")]
@@ -264,6 +275,7 @@ pub(crate) fn beside_main(command: fn() -> u8, failed: u8) -> u8 {
             hz: window.refresh_rate(),
             layout: window.layout(),
             typing: window.typing(),
+            cursor: window.cursor(),
         };
         OPEN.store(true, Ordering::Release);
         let _ = reply.send(Ok(opened));
@@ -349,6 +361,7 @@ pub(crate) fn open(
     #[cfg(target_os = "macos")]
     {
         *lock(&TYPING) = opened.typing;
+        *lock(&CURSOR) = opened.cursor;
     }
     #[cfg(windows)]
     if !hz_given {
