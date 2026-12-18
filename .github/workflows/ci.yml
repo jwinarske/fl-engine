@@ -199,6 +199,10 @@ jobs:
       # the tests that draw are marked ignored, and there is no Vulkan here.
       - name: dart:ui and shell unit tests
         run: ci/annotate-on-fail.sh cargo test -p fl-dart-ffi -p fl-ui -p fl-raster -p fl-shell --features aot --lib
+      # The raster thread's window target. It passes over itself with no
+      # Vulkan device, as here; what this step holds is that it builds.
+      - name: Window target
+        run: ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --test window
 
   # The L2 suite and the crates' own tests on Apple silicon (#192): the
   # macOS aot archive linked with Apple's linker, and snapshots the stock

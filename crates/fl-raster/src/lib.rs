@@ -40,6 +40,8 @@ mod images;
 pub mod memory;
 #[cfg(feature = "scanout")]
 pub mod scanout;
+#[cfg(feature = "window")]
+pub mod window;
 
 pub use glyphs::Glyphs;
 pub use gpu::note_pipelines as note_gpu_pipelines;
@@ -1597,6 +1599,30 @@ impl RasterThread {
     ) -> Result<RasterThread, RasterError> {
         RasterThread::spawn_with(
             move || scanout::Scanout::new(output, pipelines, memory),
+            None,
+        )
+    }
+
+    /// Starts the thread with a window as its target: each frame of a view
+    /// of `width` by `height` physical pixels is drawn and shown in the
+    /// window `handles` names, at the rate its swapchain gives images, the
+    /// display's ([`window`]). No frame's pixels are kept.
+    ///
+    /// With `pipelines` ([`compiled::default_path`]) what the driver compiles
+    /// is kept in that file and taken from it by the next run, and with
+    /// `memory` ([`memory::Kept`]) the device's memory is taken in a block
+    /// of what that app needed at this size in a run before: as a display's
+    /// (`RasterThread::spawn_scanout`).
+    #[cfg(feature = "window")]
+    pub fn spawn_window(
+        handles: window::Handles,
+        width: u32,
+        height: u32,
+        pipelines: Option<PathBuf>,
+        memory: Option<memory::Kept>,
+    ) -> Result<RasterThread, RasterError> {
+        RasterThread::spawn_with(
+            move || window::Window::new(handles, width, height, pipelines, memory),
             None,
         )
     }

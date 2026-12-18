@@ -717,12 +717,15 @@ dependencies = [
 name = "fl-raster"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "emblema",
  "emblema-hal",
  "emblema-present-drm",
+ "fl-platform-win32",
  "fl-text",
  "fl-ui",
  "png",
+ "raw-window-handle",
  "skrifa 0.49.0",
  "swash",
  "trybuild",
