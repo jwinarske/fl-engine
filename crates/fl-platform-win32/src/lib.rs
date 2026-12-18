@@ -11,7 +11,8 @@
 //! (`Window::hwnd`, `Window::hinstance`), which name it to
 //! `VK_KHR_win32_surface`; this crate does not name Vulkan or emblema.
 //!
-//! user32 and kernel32 alone, declared here. Nothing above `fl-input` names
+//! user32, kernel32 and dwmapi alone, declared here. The display's
+//! vertical blanks are the compositor's (`vblank`). Nothing above `fl-input` names
 //! this crate.
 //!
 //! Windows only: elsewhere the crate is empty, so the workspace still
@@ -19,6 +20,8 @@
 
 #![cfg(windows)]
 
+mod vsync;
 mod window;
 
+pub use vsync::{vblank, Vblank};
 pub use window::{Button, Event, Options, State, Window, WindowError};
