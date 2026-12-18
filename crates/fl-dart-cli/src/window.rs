@@ -12,18 +12,34 @@
 //! is drawn again, as nothing of it is kept. While a run is attached the
 //! loop is kept running, as a board's devices keep it, until the window is
 //! closed or the run stopped.
+//!
+//! Without `--input` the mouse over the window is the app's: its moves,
+//! buttons and wheels are made into pointer events by fl-input's
+//! converters, as a board's mouse is, and delivered to the run. With a
+//! script, the script is the input, and the window's mouse is not.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use fl_platform_win32::{Event, Options, Window};
+use fl_input::pointer::{button, At, Mouse, Scroll, Scrolling};
+use fl_input::EventSink;
+use fl_platform_win32::{Button, Event, Options, Window};
 use fl_raster::window::{Handles, RawDisplayHandle, RawWindowHandle};
 use raw_window_handle::{Win32WindowHandle, WindowsDisplayHandle};
 
-/// The run the window's close ends: its loop, and what keeps the loop
-/// running while it is attached.
-type Attached = Arc<Mutex<Option<(fl_shell::Wake, Option<fl_shell::Input>)>>>;
+/// The run attached to the window.
+struct Run {
+    /// What the window's close ends.
+    wake: fl_shell::Wake,
+    /// What the window's mouse is delivered through, which keeps the loop
+    /// running: none with a script, which is the input then.
+    input: Option<fl_shell::Input>,
+    /// Which run it is: the mouse is told to each from its start.
+    id: u64,
+}
+
+type Attached = Arc<Mutex<Option<Run>>>;
 
 /// The window has been closed: a run attached after it, the app still
 /// loading when it was or an `app-cycle`'s next, ends at once.
@@ -96,6 +112,7 @@ pub(crate) fn open(
         window.take_events(),
         Arc::clone(&attached),
         raster.redrawer(),
+        view.device_pixel_ratio,
     )?;
     *lock(&SHOWN) = Some(Shown {
         _window: window,
@@ -113,9 +130,14 @@ pub(crate) fn open(
 /// as a user's input may come at any time; without, a script being the
 /// input, it ends when the app and the script have.
 pub(crate) fn attach(wake: &fl_shell::Wake, hold: bool) {
+    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if let Some(shown) = lock(&SHOWN).as_ref() {
         let mut attached = lock(&shown.attached);
-        *attached = Some((wake.clone(), hold.then(|| wake.input())));
+        *attached = Some(Run {
+            wake: wake.clone(),
+            input: hold.then(|| wake.input()),
+            id: RUNS.fetch_add(1, Ordering::Relaxed),
+        });
         // Read under the lock the close is told under: one or the other
         // sees it.
         if CLOSED.load(Ordering::Acquire) {
@@ -131,15 +153,18 @@ pub(crate) fn detach() {
     }
 }
 
-/// The window's events, on a thread that ends with the window.
+/// The window's events, on a thread that ends with the window. `scale` is
+/// the view's: a wheel's notch scrolls so many logical pixels.
 fn watch(
     events: Receiver<Event>,
     attached: Attached,
     redraw: impl Fn() + Send + 'static,
+    scale: f64,
 ) -> Result<(), String> {
     std::thread::Builder::new()
         .name("fl-window-events".into())
         .spawn(move || {
+            let mut pointer = Pointer::new(scale);
             for event in events {
                 match event {
                     Event::CloseRequested => {
@@ -150,8 +175,21 @@ fn watch(
                         // being built, as for an interrupt. Left so: a run
                         // after this one ends at once too.
                         fl_ui::gpu::end_soon(true);
-                        if let Some((wake, _)) = attached.as_ref() {
-                            wake.request_exit();
+                        if let Some(run) = attached.as_ref() {
+                            run.wake.request_exit();
+                        }
+                    }
+                    Event::MouseMoved { .. }
+                    | Event::MouseButton { .. }
+                    | Event::MouseLeft
+                    | Event::Wheel { .. } => {
+                        if let Some(Run {
+                            input: Some(input),
+                            id,
+                            ..
+                        }) = lock(&attached).as_ref()
+                        {
+                            pointer.deliver(*id, &event, input);
                         }
                     }
                     // Nothing of the last frame is kept by a window, and
@@ -168,6 +206,115 @@ fn watch(
         })
         .map(drop)
         .map_err(|e| format!("the window's events: {e}"))
+}
+
+/// The window's mouse, made into pointer events for a run.
+struct Pointer {
+    /// The run the converters' state is of: a run's framework is told the
+    /// mouse is there before it is told anything it did.
+    run: Option<u64>,
+    mouse: Mouse,
+    scrolling: Scrolling,
+    scale: f64,
+    /// Where the mouse last was.
+    last: (f64, f64),
+    out: Vec<fl_input::PointerEvent>,
+}
+
+impl Pointer {
+    fn new(scale: f64) -> Pointer {
+        Pointer {
+            run: None,
+            mouse: Mouse::new(0),
+            scrolling: Scrolling::new(0),
+            scale,
+            last: (0.0, 0.0),
+            out: Vec::new(),
+        }
+    }
+
+    /// Delivers what `event` is to run `id` through `sink`, as one packet.
+    fn deliver(&mut self, id: u64, event: &Event, sink: &dyn EventSink) {
+        if self.run != Some(id) {
+            self.run = Some(id);
+            self.mouse = Mouse::new(0);
+            self.scrolling = Scrolling::new(0);
+        }
+        let time = sink.now();
+        self.out.clear();
+        match *event {
+            Event::MouseMoved { x, y } => {
+                let (x, y) = (f64::from(x), f64::from(y));
+                self.last = (x, y);
+                self.scrolling.set_last_mouse_position(x, y);
+                self.mouse.motion(&At::mouse(time, x, y), &mut self.out);
+            }
+            Event::MouseButton {
+                button: which,
+                pressed,
+                x,
+                y,
+            } => {
+                let at = At::mouse(time, f64::from(x), f64::from(y));
+                self.last = (at.x, at.y);
+                let which = match which {
+                    Button::Left => button::PRIMARY,
+                    Button::Right => button::SECONDARY,
+                    Button::Middle => button::MIDDLE,
+                    Button::Back => button::BACK,
+                    Button::Forward => button::FORWARD,
+                };
+                if pressed {
+                    self.mouse.button_press(&at, which, &mut self.out);
+                } else {
+                    self.mouse.button_release(&at, which, &mut self.out);
+                }
+            }
+            Event::MouseLeft => {
+                // Where it left is not said: where it last was.
+                let at = At::mouse(time, self.last.0, self.last.1);
+                self.mouse.leave(&at, &mut self.out);
+            }
+            Event::Wheel {
+                x,
+                y,
+                delta,
+                horizontal,
+            } => {
+                // Notches, a turn away from the user being up the page:
+                // GDK's sign, which the converter takes, is the other way.
+                let notches = f64::from(delta) / 120.0;
+                let (delta_x, delta_y) = if horizontal {
+                    (notches, 0.0)
+                } else {
+                    (0.0, -notches)
+                };
+                let (x, y) = (f64::from(x), f64::from(y));
+                // The window says the mouse is there before a wheel; this
+                // is for a run attached since.
+                self.mouse.enter(&At::mouse(time, x, y), &mut self.out);
+                self.last = (x, y);
+                self.scrolling.set_last_mouse_position(x, y);
+                self.scrolling.scroll(
+                    &Scroll {
+                        time,
+                        x,
+                        y,
+                        delta_x,
+                        delta_y,
+                        touchpad: false,
+                        stop: false,
+                    },
+                    self.scale,
+                    &mut self.out,
+                );
+            }
+            _ => {}
+        }
+        if !self.out.is_empty() {
+            sink.pointer_events(&self.out);
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
