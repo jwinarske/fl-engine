@@ -7,11 +7,12 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::objc::{
     autoreleased, class, ivar_offset, kCAGravityTopLeft, make_class, msg, objc_release,
-    on_main_thread, CGPoint, CGRect, CGSize, Id, NSDefaultRunLoopMode, Sel,
+    objc_retain, on_main_thread, sel, CACurrentMediaTime, CGPoint, CGRect, CGSize, Id,
+    NSDefaultRunLoopMode, NSRunLoopCommonModes, Sel,
 };
 
 /// What the window was told, in the order it was told.
@@ -36,6 +37,43 @@ pub enum Event {
     /// [`Window::request_close`]. It stays open until the [`Window`] is
     /// dropped; whether to close is the holder's to decide.
     CloseRequested,
+    /// When its display's vertical blanks are, after
+    /// [`Window::ask_vblank`].
+    Vblank(Vblank),
+}
+
+/// A vertical blank of the display a window is on, and the time between
+/// two: those after it are whole periods on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Vblank {
+    /// The last there was when it was asked.
+    pub at: Instant,
+    pub period: Duration,
+    /// Blanks a second: the display's refresh rate.
+    pub hz: f64,
+}
+
+impl Vblank {
+    /// The blank at `timestamp` by the host's clock, which reads `host_now`
+    /// at `now`, and those `duration` seconds apart. `None` for what is no
+    /// display's: under 20 a second or over 1,000, or a time that is none.
+    fn new(timestamp: f64, duration: f64, host_now: f64, now: Instant) -> Option<Vblank> {
+        let hz = 1.0 / duration;
+        if !(20.0..=1000.0).contains(&hz) {
+            return None;
+        }
+        let since = host_now - timestamp;
+        let at = if since >= 0.0 {
+            now.checked_sub(Duration::try_from_secs_f64(since).ok()?)?
+        } else {
+            now.checked_add(Duration::try_from_secs_f64(-since).ok()?)?
+        };
+        Some(Vblank {
+            at,
+            period: Duration::from_secs_f64(duration),
+            hz,
+        })
+    }
 }
 
 /// What a window is opened as.
@@ -109,6 +147,8 @@ struct Inner {
     layer: Id,
     shared: Arc<Shared>,
     tx: Sender<Event>,
+    /// Whether the display link has fired since it was asked.
+    fired: AtomicBool,
 }
 
 /// A top-level window, open until this is dropped.
@@ -122,6 +162,8 @@ pub struct Window {
     view: Id,
     layer: Id,
     delegate: Id,
+    /// A `CADisplayLink` telling the delegate, paused but when asked.
+    link: Id,
     inner: *mut Inner,
     shared: Arc<Shared>,
     events: Receiver<Event>,
@@ -137,6 +179,8 @@ const REGULAR: isize = 0;
 const ANY_EVENT: u64 = u64::MAX;
 /// `NSEventTypeApplicationDefined`.
 const APPLICATION_DEFINED: u64 = 15;
+/// What the display link tells the delegate.
+const BLANKED: &std::ffi::CStr = c"flBlanked:";
 const DELEGATE_IVAR: &std::ffi::CStr = c"fl_inner";
 
 impl Window {
@@ -233,6 +277,7 @@ impl Window {
                     layer,
                     shared: Arc::clone(&shared),
                     tx,
+                    fired: AtomicBool::new(false),
                 }));
                 lay_out(&*inner, scale);
                 let delegate: Id = msg!(delegate_class, c"alloc" => Id);
@@ -247,6 +292,22 @@ impl Window {
                 *delegate.cast::<u8>().offset(offset).cast::<*mut Inner>() = inner;
                 msg!(window, c"setDelegate:", delegate; Id => ());
 
+                // It holds the delegate until it is invalidated, and follows
+                // the window from display to display.
+                let link: Id = msg!(
+                    window,
+                    c"displayLinkWithTarget:selector:",
+                    delegate; Id,
+                    sel(BLANKED); Sel
+                    => Id
+                );
+                if !link.is_null() {
+                    objc_retain(link);
+                    msg!(link, c"setPaused:", true; bool => ());
+                    let run_loop: Id = msg!(class(c"NSRunLoop"), c"mainRunLoop" => Id);
+                    msg!(link, c"addToRunLoop:forMode:", run_loop; Id, NSRunLoopCommonModes; Id => ());
+                }
+
                 if options.visible {
                     msg!(window, c"center" => ());
                     msg!(window, c"makeKeyAndOrderFront:", std::ptr::null_mut(); Id => ());
@@ -257,6 +318,7 @@ impl Window {
                     view,
                     layer,
                     delegate,
+                    link,
                     inner,
                     shared,
                     events,
@@ -316,6 +378,29 @@ impl Window {
         State(Arc::clone(&self.shared))
     }
 
+    /// The most times a second the display the window is on is drawn, as
+    /// the system says; `None` where it is on none, or it does not say.
+    pub fn refresh_rate(&self) -> Option<f64> {
+        // SAFETY: the window is live, on the main thread; a message to no
+        // screen is answered with zero.
+        let hz = autoreleased(|| unsafe {
+            let screen: Id = msg!(self.window, c"screen" => Id);
+            msg!(screen, c"maximumFramesPerSecond" => isize)
+        });
+        (20..=1000).contains(&hz).then_some(hz as f64)
+    }
+
+    /// Asks when the blanks of the display the window is on are: an
+    /// [`Event::Vblank`] says within a few of them, once [`pump_events`] runs. None
+    /// comes while the window is on no display, as one not shown. The
+    /// display link is stopped between, as it would otherwise wake the main
+    /// thread at each blank, with nothing drawn too.
+    pub fn ask_vblank(&self) {
+        // SAFETY: the link is this window's, on the main thread; none, where
+        // it was not made, does nothing.
+        autoreleased(|| unsafe { msg!(self.link, c"setPaused:", false; bool => ()) });
+    }
+
     /// Asks for content of `width` by `height` physical pixels, each taken
     /// as 1 to [`MAX_SIDE`]. An [`Event::Resized`] says what it came to, if
     /// it changed. A minimized window stays so, and is that size when it is
@@ -344,10 +429,12 @@ impl Drop for Window {
             // made, and released once; the delegate is taken off before what
             // it reads is freed, so nothing tells it of the close.
             unsafe {
+                // The link first: it tells the delegate, and holds it.
+                msg!(self.link, c"invalidate" => ());
                 msg!(self.window, c"setDelegate:", std::ptr::null_mut(); Id => ());
                 msg!(self.window, c"orderOut:", std::ptr::null_mut(); Id => ());
                 msg!(self.window, c"close" => ());
-                for object in [self.delegate, self.view, self.layer, self.window] {
+                for object in [self.link, self.delegate, self.view, self.layer, self.window] {
                     release(object);
                 }
                 drop(Box::from_raw(self.inner));
@@ -480,7 +567,7 @@ fn delegate_class() -> Option<Id> {
     let class = *CLASS.get_or_init(|| {
         type Notified = extern "C" fn(Id, Sel, Id);
         type Asked = extern "C" fn(Id, Sel, Id) -> bool;
-        let methods: [(&std::ffi::CStr, *const c_void, &std::ffi::CStr); 5] = [
+        let methods: [(&std::ffi::CStr, *const c_void, &std::ffi::CStr); 6] = [
             (
                 c"windowDidResize:",
                 did_resize as Notified as *const c_void,
@@ -501,6 +588,7 @@ fn delegate_class() -> Option<Id> {
                 did_change_backing as Notified as *const c_void,
                 c"v@:@",
             ),
+            (BLANKED, blanked as Notified as *const c_void, c"v@:@"),
             (
                 c"windowShouldClose:",
                 should_close as Asked as *const c_void,
@@ -533,6 +621,35 @@ fn inner<'a>(this: Id) -> Option<&'a Inner> {
             .cast::<*const Inner>()
             .read()
             .as_ref()
+    }
+}
+
+/// The display link's message: a blank there was, told once, and the link
+/// stopped until the next is asked for.
+///
+/// The second after it is started: the first a new link tells is timed off
+/// the display's blanks, by up to half a period, and every one after is on
+/// them to a thousandth. Left out each time, not once, as a link moved to
+/// another display may be as good as new.
+extern "C" fn blanked(this: Id, _: Sel, link: Id) {
+    let Some(inner) = inner(this) else { return };
+    if !inner.fired.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    inner.fired.store(false, Ordering::Relaxed);
+    // SAFETY: the link AppKit hands its target, on the main thread; its
+    // times are doubles, in seconds by the host's clock.
+    let (timestamp, duration, host_now, now) = unsafe {
+        msg!(link, c"setPaused:", true; bool => ());
+        (
+            msg!(link, c"timestamp" => f64),
+            msg!(link, c"duration" => f64),
+            CACurrentMediaTime(),
+            Instant::now(),
+        )
+    };
+    if let Some(vblank) = Vblank::new(timestamp, duration, host_now, now) {
+        let _ = inner.tx.send(Event::Vblank(vblank));
     }
 }
 
@@ -736,6 +853,28 @@ mod tests {
         assert_eq!(clamp(0), 1);
         assert_eq!(clamp(u32::MAX), MAX_SIDE);
         assert_eq!(unpack(pack(7, 9)), (7, 9));
+    }
+
+    #[test]
+    fn a_blank_is_told_in_the_clock_an_instant_is() {
+        let now = Instant::now();
+        let told = Vblank::new(99.995, 1.0 / 120.0, 100.0, now).expect("a blank");
+        assert!((told.hz - 120.0).abs() < 1e-9);
+        let ago = (now - told.at).as_secs_f64();
+        assert!((ago - 0.005).abs() < 1e-6, "{ago}");
+        // The next, not yet there.
+        let next = Vblank::new(100.004, 1.0 / 60.0, 100.0, now).expect("a blank");
+        assert!(next.at > now);
+        for duration in [0.0, -1.0, 1.0, 1e-6, f64::NAN, f64::INFINITY] {
+            assert_eq!(Vblank::new(99.0, duration, 100.0, now), None, "{duration}");
+        }
+        for timestamp in [f64::NAN, f64::INFINITY, -1e300] {
+            assert_eq!(
+                Vblank::new(timestamp, 0.01, 100.0, now),
+                None,
+                "{timestamp}"
+            );
+        }
     }
 
     #[test]

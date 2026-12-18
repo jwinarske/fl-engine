@@ -26,7 +26,11 @@ mod tests {
     use fl_platform_appkit::{pump_events, wake, Event, Options, Window};
 
     pub fn main() {
-        let tests: [(&str, fn()); 11] = [
+        let tests: [(&str, fn()); 12] = [
+            (
+                "a_shown_window_s_blanks_are_whole_periods_apart",
+                a_shown_window_s_blanks_are_whole_periods_apart,
+            ),
             (
                 "a_windows_state_and_events_are_read_on_another_thread",
                 a_windows_state_and_events_are_read_on_another_thread,
@@ -325,6 +329,47 @@ mod tests {
         }
         assert_eq!(next(&a), Event::CloseRequested);
         assert_eq!(next(&b), Event::CloseRequested);
+    }
+
+    /// Asked a few times, each once: the display's rate, and blanks on one
+    /// grid. The window is put behind the others, as only one on a display
+    /// has blanks. A display that answers none, as a runner's may, is said.
+    fn a_shown_window_s_blanks_are_whole_periods_apart() {
+        let window = open(160, 100);
+        tell(&window, c"orderBack:");
+        let mut told = Vec::new();
+        for _ in 0..8 {
+            window.ask_vblank();
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                pump_events(Duration::from_millis(30));
+                if let Ok(event) = window.events().try_recv() {
+                    let Event::Vblank(vblank) = event else {
+                        panic!("{event:?}");
+                    };
+                    told.push(vblank);
+                    break;
+                }
+            }
+            if told.is_empty() {
+                eprintln!("skipping: the display tells no blanks");
+                return;
+            }
+        }
+        assert_eq!(told.len(), 8);
+        // Told once each: nothing more comes unasked.
+        pump_events(Duration::from_millis(100));
+        assert!(window.events().try_recv().is_err());
+        let first = told[0];
+        eprintln!("{:.3} Hz of at most {:?}", first.hz, window.refresh_rate());
+        for next in &told[1..] {
+            assert!((next.hz - first.hz).abs() < 0.5, "{first:?} then {next:?}");
+            let periods = (next.at - first.at).as_secs_f64() / first.period.as_secs_f64();
+            assert!(
+                (periods - periods.round()).abs() < 0.1,
+                "{first:?} then {next:?}: {periods} periods apart"
+            );
+        }
     }
 
     fn pumping_with_nothing_waiting_returns_by_its_timeout() {

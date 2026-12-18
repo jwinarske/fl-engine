@@ -20,6 +20,13 @@ on:
     - cron: "17 9 * * *"
   workflow_dispatch:
 
+# A pull request's push ends the run of the one before it, which nobody
+# will read. Every other run is a group of its own, so that none ends or
+# takes the place of another: each merge to main is checked.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
   checks: write
