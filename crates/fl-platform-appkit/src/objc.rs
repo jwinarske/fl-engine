@@ -53,6 +53,7 @@ extern "C" {
     fn class_getInstanceVariable(class: Id, name: *const c_char) -> *mut c_void;
     fn ivar_getOffset(ivar: *mut c_void) -> isize;
     pub fn objc_release(object: Id);
+    pub fn objc_retain(object: Id) -> Id;
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
 }
@@ -65,12 +66,17 @@ extern "C" {}
 extern "C" {
     /// `kCAGravityTopLeft`: contents at the top left, at their own size.
     pub static kCAGravityTopLeft: Id;
+    /// The host's clock in seconds, the one a display link's times are in.
+    pub fn CACurrentMediaTime() -> f64;
 }
 
 #[link(name = "Foundation", kind = "framework")]
 extern "C" {
     /// `NSDefaultRunLoopMode`, the mode events are read in.
     pub static NSDefaultRunLoopMode: Id;
+    /// `NSRunLoopCommonModes`: the default, and those AppKit runs while the
+    /// user drags or a menu is open.
+    pub static NSRunLoopCommonModes: Id;
 }
 
 extern "C" {

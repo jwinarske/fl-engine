@@ -24,8 +24,7 @@
 //! is offered those the framework did not handle, as there. A key down
 //! when the window loses the keyboard is told up.
 //!
-//! On macOS the mouse and keys are not read yet, nor are the display's
-//! blanks.
+//! On macOS the mouse and keys are not read yet.
 //!
 //! AppKit's windows are the main thread's. So on macOS a command given
 //! `--window` runs on a thread of its own, the app's UI thread with it, and
@@ -43,9 +42,9 @@ use fl_input::xkb::{Keymap, Keys};
 #[cfg(windows)]
 use fl_input::EventSink;
 #[cfg(target_os = "macos")]
-use fl_platform_appkit::{Event, Options, Window};
+use fl_platform_appkit::{Event, Options, Vblank, Window};
 #[cfg(windows)]
-use fl_platform_win32::{Button, Event, Locks, Options, Win32Keymap, Window};
+use fl_platform_win32::{vblank, Button, Event, Locks, Options, Win32Keymap, Window};
 use fl_raster::window::Handles;
 #[cfg(windows)]
 use fl_raster::window::{RawDisplayHandle, RawWindowHandle};
@@ -84,8 +83,8 @@ struct Shown {
     _window: Window,
     attached: Attached,
     view: View,
-    /// Frames are begun at the display's blanks ([`pace`]).
-    #[cfg(windows)]
+    /// Frames are begun at the display's blanks: [`pace`] tells them, or on
+    /// macOS the window does.
     paced: bool,
 }
 
@@ -97,12 +96,16 @@ struct Opened {
     scale: f64,
     handles: Handles,
     events: Receiver<Event>,
+    /// The display's rate, if the system says one.
+    hz: Option<f64>,
     #[cfg(windows)]
     window: Window,
 }
 
+/// Opens the window. Whether its run is paced is the main thread's to know
+/// on macOS, where that thread asks for the display's blanks.
 #[cfg(windows)]
-fn open_window(options: Options) -> Result<Opened, String> {
+fn open_window(options: Options, _paced: bool) -> Result<Opened, String> {
     let mut window = Window::open(options).map_err(|e| e.to_string())?;
     let mut handle = Win32WindowHandle::new(
         std::num::NonZeroIsize::new(window.hwnd()).ok_or("the window has no handle")?,
@@ -123,6 +126,7 @@ fn open_window(options: Options) -> Result<Opened, String> {
         scale: window.scale(),
         handles,
         events: window.take_events(),
+        hz: vblank().map(|vblank| vblank.hz),
         window,
     })
 }
@@ -132,6 +136,8 @@ fn open_window(options: Options) -> Result<Opened, String> {
 #[cfg(target_os = "macos")]
 struct Ask {
     options: Options,
+    /// Whether the window is to say when its display's blanks are.
+    paced: bool,
     reply: std::sync::mpsc::Sender<Result<Opened, String>>,
 }
 
@@ -139,12 +145,30 @@ struct Ask {
 #[cfg(target_os = "macos")]
 static MAIN: Mutex<Option<std::sync::mpsc::Sender<Ask>>> = Mutex::new(None);
 
+/// The last blank the window told, for a run attached after it.
 #[cfg(target_os = "macos")]
-fn open_window(options: Options) -> Result<Opened, String> {
+static BLANK: Mutex<Option<Vblank>> = Mutex::new(None);
+
+/// A blank of the window's display and its rate, or `None` before it has
+/// told one.
+#[cfg(target_os = "macos")]
+fn vblank() -> Option<Vblank> {
+    *lock(&BLANK)
+}
+
+#[cfg(target_os = "macos")]
+fn open_window(options: Options, paced: bool) -> Result<Opened, String> {
     let (reply, opened) = std::sync::mpsc::channel();
     lock(&MAIN)
         .as_ref()
-        .and_then(|main| main.send(Ask { options, reply }).ok())
+        .and_then(|main| {
+            main.send(Ask {
+                options,
+                paced,
+                reply,
+            })
+            .ok()
+        })
         .ok_or("the main thread is not there to open it")?;
     opened
         .recv()
@@ -157,7 +181,7 @@ fn open_window(options: Options) -> Result<Opened, String> {
 /// which has been said.
 #[cfg(target_os = "macos")]
 pub(crate) fn beside_main(command: fn() -> u8, failed: u8) -> u8 {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// The command has ended.
     static ENDED: AtomicBool = AtomicBool::new(false);
@@ -195,7 +219,12 @@ pub(crate) fn beside_main(command: fn() -> u8, failed: u8) -> u8 {
         }
     };
     // Ends with the command, if it never asks.
-    while let Ok(Ask { options, reply }) = asked.recv() {
+    while let Ok(Ask {
+        options,
+        paced,
+        reply,
+    }) = asked.recv()
+    {
         let mut window = match Window::open(options) {
             Ok(window) => window,
             Err(e) => {
@@ -216,13 +245,27 @@ pub(crate) fn beside_main(command: fn() -> u8, failed: u8) -> u8 {
             scale: window.scale(),
             handles,
             events: window.take_events(),
+            hz: window.refresh_rate(),
         };
         OPEN.store(true, Ordering::Release);
         let _ = reply.send(Ok(opened));
+        // Waits for events, the command's end among them. The time is the
+        // next ask's, and with none to make only so that the wait has one.
+        let mut asked_at = None::<Instant>;
         while !ENDED.load(Ordering::Acquire) {
-            // Waits for an event, the command's end among them; the time is
-            // only so that the wait has one.
-            fl_platform_appkit::pump_events(Duration::from_secs(3600));
+            let wait = if paced {
+                let since = asked_at.map_or(PACE_EVERY, |at| at.elapsed());
+                if since >= PACE_EVERY {
+                    window.ask_vblank();
+                    asked_at = Some(Instant::now());
+                    PACE_EVERY
+                } else {
+                    PACE_EVERY - since
+                }
+            } else {
+                Duration::from_secs(3600)
+            };
+            fl_platform_appkit::pump_events(wait);
         }
         // Never dropped, as on Windows.
         std::mem::forget(window);
@@ -238,17 +281,18 @@ pub(crate) fn open(
     app_path: &str,
     view: &mut fl_shell::ViewConfig,
     dpr_given: bool,
-    #[cfg_attr(target_os = "macos", allow(unused_variables))] hz_given: bool,
+    hz_given: bool,
 ) -> Result<(Arc<fl_raster::RasterThread>, String), String> {
     let name = std::path::Path::new(app_path)
         .file_name()
         .map_or_else(|| app_path.into(), |n| n.to_string_lossy());
-    let opened = open_window(Options {
+    let options = Options {
         title: format!("{name} - fl-dart"),
         width: view.width.round() as u32,
         height: view.height.round() as u32,
         visible: true,
-    })?;
+    };
+    let opened = open_window(options, !hz_given)?;
     let (width, height) = opened.size;
     view.width = f64::from(width);
     view.height = f64::from(height);
@@ -256,11 +300,8 @@ pub(crate) fn open(
         view.device_pixel_ratio = opened.scale;
     }
     // The display's rate, which frames are begun at, unless `--hz` said.
-    #[cfg(windows)]
-    if !hz_given {
-        if let Some(vblank) = fl_platform_win32::vblank() {
-            view.refresh_rate = vblank.hz;
-        }
+    if let (false, Some(hz)) = (hz_given, opened.hz) {
+        view.refresh_rate = hz;
     }
     // What this app needed of the device's memory in a run before, kept
     // beside the pipelines and by the app's file, as a display's.
@@ -294,7 +335,6 @@ pub(crate) fn open(
         _window: opened.window,
         attached,
         view: shared,
-        #[cfg(windows)]
         paced: !hz_given,
     });
     let what = format!(
@@ -326,9 +366,8 @@ pub(crate) fn attach(wake: &fl_shell::Wake, hold: bool, started: &fl_shell::View
         }
         // Its frames at the display's blanks from the first, unless a rate
         // was given: the view's is the display's then ([`open`]).
-        #[cfg(windows)]
         if shown.paced {
-            if let Some(vblank) = fl_platform_win32::vblank() {
+            if let Some(vblank) = vblank() {
                 wake.vsync(vblank.at, vblank.period);
             }
         }
@@ -350,7 +389,6 @@ pub(crate) fn detach() {
 /// How often the display's blanks are asked for: their rate is exact, and
 /// a loop extrapolates from the last, so this is for a drift, a rate that
 /// changes, or a compositor gone idle and back.
-#[cfg(windows)]
 const PACE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The attached run's frames begun at the display's blanks, as a KMS
@@ -363,7 +401,7 @@ fn pace(attached: Attached) -> Result<(), String> {
         .name("fl-window-vsync".into())
         .spawn(move || loop {
             std::thread::sleep(PACE_EVERY);
-            if let Some(vblank) = fl_platform_win32::vblank() {
+            if let Some(vblank) = vblank() {
                 if let Some(run) = lock(&attached).as_ref() {
                     run.wake.vsync(vblank.at, vblank.period);
                 }
@@ -474,6 +512,25 @@ fn watch(
                             }
                         }
                         redraw();
+                    }
+                    // Told to the run as a KMS display's flips are. The view
+                    // is told the rate too once the window is on a display
+                    // of another; what the system rounds is the same one.
+                    #[cfg(target_os = "macos")]
+                    Event::Vblank(vblank) => {
+                        let attached = lock(&attached);
+                        *lock(&BLANK) = Some(vblank);
+                        let mut now = lock(&view);
+                        let moved = (now.refresh_rate - vblank.hz).abs() > 0.5;
+                        if moved {
+                            now.refresh_rate = vblank.hz;
+                        }
+                        if let Some(run) = attached.as_ref() {
+                            run.wake.vsync(vblank.at, vblank.period);
+                            if moved {
+                                run.wake.set_view(*now);
+                            }
+                        }
                     }
                     // Nothing of the last frame is kept by a window.
                     Event::Restored => redraw(),
