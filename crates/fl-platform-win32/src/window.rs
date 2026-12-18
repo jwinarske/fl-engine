@@ -8,6 +8,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
+use crate::keymap::{keycode, Locks, Modifiers};
+
 /// What the window was told, in the order it was told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -57,6 +59,37 @@ pub enum Event {
         delta: i32,
         horizontal: bool,
     },
+    /// A key went down, again while held, or came up, with the window
+    /// having the keyboard: its XKB keycode ([`crate::keycode`]), which a
+    /// [`crate::Win32Keymap`] resolves. AltGr is Right Alt alone: the Left
+    /// Control a Windows layout with AltGr sends with it is not told. A key
+    /// an input method is taking (`VK_PROCESSKEY`) is not told going down:
+    /// what the method makes of them is not yet had. Coming up it is, as
+    /// it may have gone down before the method was on.
+    ///
+    /// So is a character an input source gave as such (`VK_PACKET`),
+    /// which is no key's.
+    ///
+    /// `modifiers` are those Windows has down with it: one a keymap holds
+    /// that Windows does not had its release go elsewhere, a menu's loop
+    /// or another desktop ([`crate::Win32Keymap::released`]). `locks` are
+    /// Windows' after it.
+    Key {
+        keycode: u16,
+        pressed: bool,
+        modifiers: Modifiers,
+        locks: Locks,
+    },
+    /// It has the keyboard, with this layout (an `HKL`) and these locks on.
+    /// Whatever was down before is not known to be: a key told down while
+    /// it had the keyboard last is told up before it lost it.
+    Focused { layout: isize, locks: Locks },
+    /// It no longer has the keyboard, or a menu of its has it: the keys it
+    /// was told went down are still down as far as the holder knows, and
+    /// no more is told of them. A menu's ending is [`Event::Focused`].
+    FocusLost,
+    /// The user switched its keyboard layout to this one.
+    LayoutChanged { layout: isize },
 }
 
 /// A mouse button, as [`Event::MouseButton`] names it.
@@ -326,6 +359,8 @@ struct Proc {
     /// Whether the mouse is over the client area as the holder was told:
     /// moved there, and not yet told [`Event::MouseLeft`].
     inside: Cell<bool>,
+    /// The layout the thread last had, and whether it has AltGr.
+    altgr: Cell<(isize, bool)>,
 }
 
 impl Proc {
@@ -572,6 +607,7 @@ fn run(
         buttons: Cell::new(0),
         tracking: Cell::new(false),
         inside: Cell::new(false),
+        altgr: Cell::new((0, false)),
     };
     // SAFETY: `proc` is on this thread's stack until the loop below has
     // ended, which is after the window that points to it is destroyed.
@@ -594,9 +630,12 @@ fn run(
     let mut msg = Msg::default();
     // SAFETY: `msg` is a valid MSG to write to; the loop is this thread's
     // own. Zero is WM_QUIT, which WM_DESTROY posts, and -1 an error.
+    //
+    // Not translated: a key's character is the layout's, asked of it
+    // (`Win32Keymap`), and a translation would keep a dead key's state on
+    // this thread, which the next key's character would hang on.
     unsafe {
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
-            TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
@@ -892,6 +931,56 @@ unsafe extern "system" fn window_proc(
             }
             0
         }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+            // As the message has them: read before anything else is.
+            let modifiers = Modifiers::now();
+            // SAFETY: on the window's thread.
+            let locks = unsafe { locks_now() };
+            // SAFETY: a plain call, for this thread's layout.
+            let layout = unsafe { GetKeyboardLayout(0) };
+            if proc.altgr.get().0 != layout {
+                proc.altgr.set((layout, crate::keymap::has_altgr(layout)));
+            }
+            let altgr = proc.altgr.get().1;
+            // SAFETY: on the window's thread, with its message.
+            if let Some(keycode) = unsafe { key_of(hwnd, msg, wparam, lparam, altgr) } {
+                let _ = proc.events.send(Event::Key {
+                    keycode,
+                    pressed,
+                    modifiers,
+                    locks,
+                });
+            }
+            match msg {
+                // Alt's keys go on to the system, which closes the window
+                // on Alt and F4. Untranslated, they make no character the
+                // system would sound its bell at.
+                // SAFETY: the system's own arguments, passed on.
+                WM_SYSKEYDOWN | WM_SYSKEYUP => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+                _ => 0,
+            }
+        }
+        // Alt alone or F10 would put the window in its menu's mode, where
+        // its keys go to a menu it does not show.
+        WM_SYSCOMMAND if wparam & 0xfff0 == SC_KEYMENU && lparam == 0 => 0,
+        // The window's menu, from its title bar, takes the keys while it
+        // is open, their releases too: as the keyboard's loss and return.
+        WM_SETFOCUS | WM_EXITMENULOOP => {
+            // SAFETY: plain calls, for this thread's own input state.
+            let (layout, locks) = unsafe { (GetKeyboardLayout(0), locks_now()) };
+            let _ = proc.events.send(Event::Focused { layout, locks });
+            0
+        }
+        WM_KILLFOCUS | WM_ENTERMENULOOP => {
+            let _ = proc.events.send(Event::FocusLost);
+            0
+        }
+        WM_INPUTLANGCHANGE => {
+            let _ = proc.events.send(Event::LayoutChanged { layout: lparam });
+            // SAFETY: the system's own arguments, passed on.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_CLOSE => {
             // Not destroyed, as the default would: the holder is told.
             let _ = proc.events.send(Event::CloseRequested);
@@ -925,12 +1014,104 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+/// The XKB keycode of the key a key message is of, or `None` for one that
+/// is not told: no key evdev names, or the Left Control a Windows layout
+/// with AltGr sends just before its Right Alt, at the same time.
+///
+/// # Safety
+///
+/// On the window's thread, with the message it is handling.
+unsafe fn key_of(hwnd: isize, msg: u32, wparam: usize, lparam: isize, altgr: bool) -> Option<u16> {
+    let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
+    // An input method's key is not told going down; coming up it is, by
+    // its scan code, as it may have gone down before the method was on.
+    if wparam == VK_PACKET || (wparam == VK_PROCESSKEY && !up) {
+        return None;
+    }
+    let (mut scan, mut extended) = (((lparam >> 16) & 0xff) as u16, (lparam >> 24) & 1 != 0);
+    if scan == 0 {
+        // A key some source gave no scan code: its virtual key's.
+        // SAFETY: plain values.
+        let code = unsafe { MapVirtualKeyW(wparam as u32, MAPVK_VK_TO_VSC_EX) };
+        (scan, extended) = match code & 0xff00 {
+            // Pause, which alone has the 0xE1 prefix: as Windows gives it
+            // with a scan code.
+            0xe100 => (0x45, false),
+            prefix => ((code & 0xff) as u16, prefix == 0xe000),
+        };
+    }
+    if altgr && scan == 0x1d && !extended {
+        let mut next = Msg::default();
+        // SAFETY: `next` is a MSG; the window is this thread's, and the
+        // message is left where it is. Keys alone are looked at, so no
+        // message sent from another thread is handled meanwhile.
+        let peeked = unsafe {
+            PeekMessageW(
+                &mut next,
+                hwnd,
+                WM_KEYFIRST,
+                WM_KEYLAST,
+                PM_NOREMOVE | PM_QS_KEY,
+            )
+        };
+        let same_way = matches!(
+            (msg, next.message),
+            (WM_KEYDOWN | WM_SYSKEYDOWN, WM_KEYDOWN | WM_SYSKEYDOWN)
+                | (WM_KEYUP | WM_SYSKEYUP, WM_KEYUP | WM_SYSKEYUP)
+        );
+        let right_alt = (next.lparam >> 16) & 0xff == 0x38 && (next.lparam >> 24) & 1 != 0;
+        // SAFETY: a plain call, of this thread's message.
+        if peeked != 0 && same_way && right_alt && next.time == unsafe { GetMessageTime() } as u32 {
+            return None;
+        }
+    }
+    keycode(scan, extended)
+}
+
+/// The locks as this thread's input state has them.
+///
+/// # Safety
+///
+/// On the window's thread.
+unsafe fn locks_now() -> Locks {
+    // SAFETY: plain calls, for this thread's own input state.
+    unsafe {
+        Locks {
+            caps: GetKeyState(VK_CAPITAL) & 1 != 0,
+            num: GetKeyState(VK_NUMLOCK) & 1 != 0,
+            scroll: GetKeyState(VK_SCROLL) & 1 != 0,
+        }
+    }
+}
+
 /// A display at a scale of one.
 const DEFAULT_DPI: u32 = 96;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
 const WM_CLOSE: u32 = 0x0010;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_KILLFOCUS: u32 = 0x0008;
+const WM_INPUTLANGCHANGE: u32 = 0x0051;
+const WM_KEYFIRST: u32 = 0x0100;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
+const WM_KEYLAST: u32 = 0x0109;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_KEYMENU: usize = 0xf100;
+const PM_NOREMOVE: u32 = 0;
+/// `PM_QS_INPUT` for keys alone: `QS_KEY` in the high word.
+const PM_QS_KEY: u32 = 0x0001 << 16;
+const MAPVK_VK_TO_VSC_EX: u32 = 4;
+const VK_PROCESSKEY: usize = 0xe5;
+const VK_PACKET: usize = 0xe7;
+const WM_ENTERMENULOOP: u32 = 0x0211;
+const WM_EXITMENULOOP: u32 = 0x0212;
+const VK_CAPITAL: i32 = 0x14;
+const VK_NUMLOCK: i32 = 0x90;
+const VK_SCROLL: i32 = 0x91;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_NCDESTROY: u32 = 0x0082;
@@ -1132,8 +1313,12 @@ extern "system" {
     fn DestroyWindow(hwnd: isize) -> i32;
     fn ShowWindow(hwnd: isize, show: i32) -> i32;
     fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn PeekMessageW(msg: *mut Msg, hwnd: isize, first: u32, last: u32, remove: u32) -> i32;
+    fn GetMessageTime() -> i32;
+    fn GetKeyboardLayout(thread: u32) -> isize;
+    fn GetKeyState(vk: i32) -> i16;
+    fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
     fn GetMessageW(msg: *mut Msg, hwnd: isize, first: u32, last: u32) -> i32;
-    fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn PostQuitMessage(code: i32);

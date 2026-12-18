@@ -16,8 +16,16 @@
 //! Without `--input` the mouse over the window is the app's: its moves,
 //! buttons and wheels are made into pointer events by fl-input's
 //! converters, as a board's mouse is, and delivered to the run. With a
-//! script, the script is the input, and the window's mouse is not. On
-//! macOS the mouse is not read yet, nor are the display's blanks.
+//! script, the script is the input, and the window's mouse is not.
+//!
+//! So are its keys, on Windows, while it has the keyboard: resolved
+//! against its layout by fl-platform-win32's keymap and told as the Linux
+//! embedder tells them, through fl-input's key path, a board's. Text input
+//! is offered those the framework did not handle, as there. A key down
+//! when the window loses the keyboard is told up.
+//!
+//! On macOS the mouse and keys are not read yet, nor are the display's
+//! blanks.
 //!
 //! AppKit's windows are the main thread's. So on macOS a command given
 //! `--window` runs on a thread of its own, the app's UI thread with it, and
@@ -31,11 +39,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(windows)]
 use fl_input::pointer::{button, At, Mouse, Scroll, Scrolling};
 #[cfg(windows)]
+use fl_input::xkb::{Keymap, Keys};
+#[cfg(windows)]
 use fl_input::EventSink;
 #[cfg(target_os = "macos")]
 use fl_platform_appkit::{Event, Options, Window};
 #[cfg(windows)]
-use fl_platform_win32::{Button, Event, Options, Window};
+use fl_platform_win32::{Button, Event, Locks, Options, Win32Keymap, Window};
 use fl_raster::window::Handles;
 #[cfg(windows)]
 use fl_raster::window::{RawDisplayHandle, RawWindowHandle};
@@ -380,6 +390,8 @@ fn watch(
         .spawn(move || {
             #[cfg(windows)]
             let mut pointer = Pointer::new(scale);
+            #[cfg(windows)]
+            let mut keyboard = Keyboard::new();
             for event in events {
                 match event {
                     Event::CloseRequested => {
@@ -407,6 +419,18 @@ fn watch(
                         {
                             pointer.deliver(*id, &event, input);
                         }
+                    }
+                    #[cfg(windows)]
+                    Event::Key { .. }
+                    | Event::Focused { .. }
+                    | Event::FocusLost
+                    | Event::LayoutChanged { .. } => {
+                        let attached = lock(&attached);
+                        let to = attached
+                            .as_ref()
+                            .and_then(|run| Some((run.id, run.input.as_ref()?)));
+                        keyboard
+                            .handle(&event, to.map(|(id, input)| (id, input as &dyn EventSink)));
                     }
                     // The view is the window's: the run is told, and lays out
                     // a frame at it. Meanwhile the last is drawn again, at
@@ -462,6 +486,88 @@ fn watch(
 }
 
 /// The window's mouse, made into pointer events for a run.
+#[cfg(windows)]
+/// The window's keys, as the framework is told them: its layout as a
+/// keymap, which follows every key, and the key path of the run they are
+/// told to.
+struct Keyboard {
+    /// The run `keys` is of: a run's framework has been told of no key.
+    run: Option<u64>,
+    keymap: Win32Keymap,
+    keys: Keys,
+}
+
+#[cfg(windows)]
+impl Keyboard {
+    fn new() -> Keyboard {
+        Keyboard {
+            run: None,
+            keymap: Win32Keymap::new(0, Locks::default()),
+            keys: Keys::new(),
+        }
+    }
+
+    /// What `event` is, to run `id` through its sink if one is attached.
+    fn handle(&mut self, event: &Event, to: Option<(u64, &dyn EventSink)>) {
+        if let Some((id, _)) = to {
+            if self.run != Some(id) {
+                self.run = Some(id);
+                self.keys = Keys::new();
+            }
+        }
+        let sink = to.map(|(_, sink)| sink);
+        match *event {
+            Event::Key {
+                keycode,
+                pressed,
+                modifiers,
+                locks,
+            } => {
+                for released in self.keymap.released(modifiers, keycode) {
+                    self.key(released, false, sink);
+                }
+                self.key(keycode, pressed, sink);
+                // Windows' own, which the keymap's could part from.
+                self.keymap.set_locks(locks);
+            }
+            Event::Focused { layout, locks } => {
+                self.keymap.set_layout(layout);
+                self.keys.keymap_changed();
+                self.keymap.focused(locks);
+                // The locks as they now are, which the framework was told
+                // otherwise if they changed while the window had not the
+                // keyboard.
+                if let Some(sink) = sink {
+                    if let Some(sync) = self.keys.sync_modifiers(self.keymap.state(), sink.now()) {
+                        sink.key_event(sync);
+                    }
+                }
+            }
+            Event::FocusLost => {
+                for keycode in self.keymap.held().into_iter().rev() {
+                    self.key(keycode, false, sink);
+                }
+            }
+            Event::LayoutChanged { layout } => {
+                self.keymap.set_layout(layout);
+                self.keys.keymap_changed();
+            }
+            _ => {}
+        }
+    }
+
+    /// One key: the keymap follows it, and the run is told it.
+    fn key(&mut self, keycode: u16, pressed: bool, sink: Option<&dyn EventSink>) {
+        let time = sink.map_or(std::time::Duration::ZERO, |s| s.now());
+        let key = self.keymap.key(time, keycode, pressed);
+        if let Some(sink) = sink {
+            let keymap = &self.keymap;
+            let event = self.keys.handle(&key, |c, g, l| keymap.lookup(c, g, l));
+            sink.key_event(event);
+        }
+    }
+}
+
 #[cfg(windows)]
 struct Pointer {
     /// The run the converters' state is of: a run's framework is told the
