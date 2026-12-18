@@ -3,12 +3,12 @@
 //! swapchain on it.
 //!
 //! AppKit wants its windows made, changed and ended on the main thread, and
-//! tells them what happened there too, so a [`Window`] is opened on the
+//! tells them what happened there too, so a `Window` is opened on the
 //! main thread and stays on it: it is neither `Send` nor `Sync`. What the
-//! window is told arrives as [`Event`]s; [`pump_events`] has AppKit deliver
+//! window is told arrives as `Event`s; `pump_events` has AppKit deliver
 //! what the user did, and what this crate asks of a window it tells at once.
 //!
-//! What a swapchain needs of the window is its layer ([`Window::layer`]),
+//! What a swapchain needs of the window is its layer (`Window::layer`),
 //! which names it to `VK_EXT_metal_surface`; this crate does not name
 //! Vulkan or emblema.
 //!
@@ -23,4 +23,4 @@
 mod objc;
 mod window;
 
-pub use window::{pump_events, Event, Options, Window, WindowError};
+pub use window::{pump_events, Event, Options, Window, WindowError, MAX_SIDE};
