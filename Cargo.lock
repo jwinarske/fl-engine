@@ -679,6 +679,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fl-platform-appkit"
+version = "0.1.0"
+dependencies = [
+ "emblema",
+]
+
+[[package]]
 name = "fl-platform-kms"
 version = "0.1.0"
 dependencies = [

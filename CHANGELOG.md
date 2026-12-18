@@ -97,6 +97,7 @@ Not published, no versions yet.
 
 ### Milestone 4: input
 
+* `fl-platform-appkit`: an AppKit window on macOS whose view hosts a `CAMetalLayer`, which emblema's Metal surface makes a swapchain on, and what the window is told, as `Event`s: resizes in physical pixels, minimizing and restoring, a change of scale, and a close asked for, which leaves the window open for its holder to decide. AppKit's windows are the main thread's, so a `Window` is opened there and stays there, and `pump_events` has AppKit deliver what the user did. The Objective-C runtime and AppKit are declared by hand, as fl-platform-win32 declares user32. Not yet used by `fl-dart`
 * Engine-to-framework messages, each answered once: by the framework, or with null at shutdown
 * `fl-input`: events as data in `embedder.h`'s shape, sent from any thread; the Linux embedder's pointer, scrolling and touch managers, its key path and its text input model, ported with their unit tests
 * `fl_ui::pointer`: `PointerData` packets and the engine's packet converter; `flutter/keyevent`, `flutter/keyboard`, `flutter/textinput`, the clipboard on `flutter/platform`, `flutter/mousecursor`
