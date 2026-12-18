@@ -54,5 +54,14 @@ emblema-hal = { workspace = true }
 fl-platform-win32 = { workspace = true }
 raw-window-handle = "0.6"
 
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
+fl-platform-appkit = { workspace = true }
+
+# AppKit's windows are the main thread's, and the test harness runs tests on
+# threads of their own: a program of its own, on a Mac.
+[[test]]
+name = "window_appkit"
+harness = false
+
 [lints]
 workspace = true

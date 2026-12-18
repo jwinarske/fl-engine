@@ -23,10 +23,22 @@ mod tests {
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
 
-    use fl_platform_appkit::{pump_events, Event, Options, Window};
+    use fl_platform_appkit::{pump_events, wake, Event, Options, Window};
 
     pub fn main() {
-        let tests: [(&str, fn()); 8] = [
+        let tests: [(&str, fn()); 11] = [
+            (
+                "a_windows_state_and_events_are_read_on_another_thread",
+                a_windows_state_and_events_are_read_on_another_thread,
+            ),
+            (
+                "a_wake_ends_the_wait_for_events",
+                a_wake_ends_the_wait_for_events,
+            ),
+            (
+                "a_quit_asks_every_window_to_close",
+                a_quit_asks_every_window_to_close,
+            ),
             (
                 "a_window_opens_at_the_size_asked_for",
                 a_window_opens_at_the_size_asked_for,
@@ -237,6 +249,82 @@ mod tests {
                 height: 340
             }
         );
+    }
+
+    fn a_windows_state_and_events_are_read_on_another_thread() {
+        let mut window = open(640, 400);
+        let (state, events) = (window.state(), window.take_events());
+        let told = std::thread::spawn(move || {
+            let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+            (event, state.size(), state.minimized(), state.scale())
+        });
+        window.resize(800, 500);
+        let (event, size, minimized, scale) = told.join().unwrap();
+        assert_eq!(
+            event,
+            Event::Resized {
+                width: 800,
+                height: 500
+            }
+        );
+        assert_eq!(
+            (size, minimized, scale),
+            ((800, 500), false, window.scale())
+        );
+        assert!(window.events().try_recv().is_err());
+    }
+
+    /// Both while the main thread waits and before it does.
+    fn a_wake_ends_the_wait_for_events() {
+        let _window = open(160, 100);
+        pump_events(Duration::from_millis(50));
+        for before in [Duration::ZERO, Duration::from_millis(200)] {
+            let waker = std::thread::spawn(move || {
+                std::thread::sleep(before);
+                wake();
+            });
+            if before.is_zero() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let start = Instant::now();
+            pump_events(Duration::from_secs(30));
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{:?}",
+                start.elapsed()
+            );
+            waker.join().unwrap();
+        }
+    }
+
+    /// The process would be gone by the next line had it been let quit.
+    fn a_quit_asks_every_window_to_close() {
+        let (a, b) = (open(320, 200), open(480, 320));
+        #[link(name = "objc", kind = "dylib")]
+        extern "C" {
+            fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
+            fn sel_registerName(name: *const std::ffi::c_char) -> *const c_void;
+            fn objc_msgSend();
+        }
+        // SAFETY: the shared application, on the main thread, told to quit
+        // as the Dock tells it; each message is sent with its types.
+        unsafe {
+            let get: unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let quit: unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+            let app = get(
+                objc_getClass(c"NSApplication".as_ptr()),
+                sel_registerName(c"sharedApplication".as_ptr()),
+            );
+            quit(
+                app,
+                sel_registerName(c"terminate:".as_ptr()),
+                std::ptr::null_mut(),
+            );
+        }
+        assert_eq!(next(&a), Event::CloseRequested);
+        assert_eq!(next(&b), Event::CloseRequested);
     }
 
     fn pumping_with_nothing_waiting_returns_by_its_timeout() {

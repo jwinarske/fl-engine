@@ -2948,6 +2948,56 @@ fn a_signal_ends_a_run_with_its_report() {
     assert!(out.contains("\nraster: frames="), "{out}");
 }
 
+/// `--window` on a Mac (#192), where the main thread is AppKit's and the
+/// app's is another: the frames asked for are shown and the run ends, a run
+/// with no end of its own is ended by a signal, and one that fails before
+/// there is a window ends too.
+#[cfg(all(feature = "window", target_os = "macos", target_arch = "aarch64"))]
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn an_app_is_shown_in_a_window_until_it_ends() {
+    let app = build_app("ticker");
+    let window: [&std::ffi::OsStr; 4] = [
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "320x200".as_ref(),
+        "--window".as_ref(),
+    ];
+    let o = common::fl_dart_cmd()
+        .args(window)
+        .args(["--frames", "30", "--times"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{o:?}");
+    assert!(out.contains("\nframe 30: view 0 320x200 "), "{out}");
+    assert!(out.contains("\nwindow: 320x200@"), "{out}");
+    assert!(out.contains("\nraster: frames=30 "), "{out}");
+
+    let child = common::fl_dart_cmd()
+        .args(window)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let o = child.wait_with_output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    assert!(String::from_utf8_lossy(&o.stdout).contains("\nwindow: 320x200@"));
+
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        "no-such-app".as_ref(),
+        "--window".as_ref(),
+    ]);
+    assert_eq!(o.status.code(), Some(255), "{o:?}");
+}
+
 /// A GPU device that is lost ends the run (#133): the ticker, which
 /// animates until stopped, is told after its fifth frame that the device
 /// is lost (`FL_RASTER_LOSE_DEVICE`), and exits by itself, failed and saying

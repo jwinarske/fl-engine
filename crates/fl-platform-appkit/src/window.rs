@@ -10,8 +10,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::objc::{
-    autoreleased, class, ivar_offset, make_class, msg, objc_release, on_main_thread, CGPoint,
-    CGRect, CGSize, Id, NSDefaultRunLoopMode, Sel,
+    autoreleased, class, ivar_offset, kCAGravityTopLeft, make_class, msg, objc_release,
+    on_main_thread, CGPoint, CGRect, CGSize, Id, NSDefaultRunLoopMode, Sel,
 };
 
 /// What the window was told, in the order it was told.
@@ -32,7 +32,7 @@ pub enum Event {
     /// [`Event::Resized`] follows, as the same points are now that many
     /// pixels.
     ScaleChanged { scale: f64 },
-    /// The user asked it to close: its close button, or
+    /// The user asked it to close: its close button, the Dock's Quit, or
     /// [`Window::request_close`]. It stays open until the [`Window`] is
     /// dropped; whether to close is the holder's to decide.
     CloseRequested,
@@ -78,6 +78,28 @@ struct Shared {
     minimized: AtomicBool,
 }
 
+/// A window's size, scale and whether it is minimized, as they are: what
+/// [`Window::state`] gives, for any thread.
+#[derive(Clone)]
+pub struct State(Arc<Shared>);
+
+impl State {
+    /// As [`Window::size`].
+    pub fn size(&self) -> (u32, u32) {
+        unpack(self.0.size.load(Ordering::Acquire))
+    }
+
+    /// As [`Window::minimized`].
+    pub fn minimized(&self) -> bool {
+        self.0.minimized.load(Ordering::Acquire)
+    }
+
+    /// As [`Window::scale`].
+    pub fn scale(&self) -> f64 {
+        f64::from_bits(self.0.scale.load(Ordering::Acquire))
+    }
+}
+
 /// What the delegate reaches through its one instance variable: the
 /// objects it reads and the channel it tells. Freed after the delegate is
 /// taken off the window.
@@ -113,6 +135,8 @@ const BUFFERED: u64 = 2;
 const REGULAR: isize = 0;
 /// Every kind of event.
 const ANY_EVENT: u64 = u64::MAX;
+/// `NSEventTypeApplicationDefined`.
+const APPLICATION_DEFINED: u64 = 15;
 const DELEGATE_IVAR: &std::ffi::CStr = c"fl_inner";
 
 impl Window {
@@ -183,6 +207,9 @@ impl Window {
                     }
                     return Err(WindowError("the view or its layer was not made".into()));
                 }
+                // A frame of the size the window was stays at its top left
+                // until one of its size is shown, and is not stretched.
+                msg!(layer, c"setContentsGravity:", kCAGravityTopLeft; Id => ());
                 msg!(view, c"setLayer:", layer; Id => ());
                 msg!(view, c"setWantsLayer:", true; bool => ());
                 msg!(window, c"setContentView:", view; Id => ());
@@ -275,6 +302,20 @@ impl Window {
         &self.events
     }
 
+    /// What the window is told, from now on, for a thread of the holder's
+    /// to wait on: [`Window::events`] has none after this. The receiver
+    /// ends when the window does.
+    pub fn take_events(&mut self) -> Receiver<Event> {
+        let (_, ended) = mpsc::channel();
+        std::mem::replace(&mut self.events, ended)
+    }
+
+    /// The window's size, scale and whether it is minimized, as they are,
+    /// for any thread: what a raster thread asks before each frame.
+    pub fn state(&self) -> State {
+        State(Arc::clone(&self.shared))
+    }
+
     /// Asks for content of `width` by `height` physical pixels, each taken
     /// as 1 to [`MAX_SIDE`]. An [`Event::Resized`] says what it came to, if
     /// it changed. A minimized window stays so, and is that size when it is
@@ -358,6 +399,36 @@ pub fn pump_events(timeout: Duration) -> usize {
     })
 }
 
+/// Ends a [`pump_events`] that is waiting, or the next one if none is, as
+/// an event that came would: from any thread, for what the main thread is
+/// to see besides its windows.
+pub fn wake() {
+    autoreleased(|| {
+        // SAFETY: an event may be posted to the application from any thread;
+        // the types are those the methods are declared with.
+        unsafe {
+            let app: Id = msg!(class(c"NSApplication"), c"sharedApplication" => Id);
+            let event: Id = msg!(
+                class(c"NSEvent"),
+                c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
+                APPLICATION_DEFINED; u64,
+                CGPoint::default(); CGPoint,
+                0; u64,
+                0.0; f64,
+                0; isize,
+                std::ptr::null_mut(); Id,
+                0; i16,
+                0; isize,
+                0; isize
+                => Id
+            );
+            if !event.is_null() {
+                msg!(app, c"postEvent:atStart:", event; Id, false; bool => ());
+            }
+        }
+    });
+}
+
 /// The shared application, made ready to show windows on the first call,
 /// and a regular one, with a Dock icon, once a window is shown.
 ///
@@ -375,7 +446,30 @@ unsafe fn application(visible: bool) -> Id {
                 msg!(app, c"setActivationPolicy:", REGULAR; isize => bool);
             });
         }
-        LAUNCHED.get_or_init(|| msg!(app, c"finishLaunching" => ()));
+        LAUNCHED.get_or_init(|| {
+            // Its Quit, the Dock's, would end the process under the threads
+            // that are drawing: it asks the windows to close instead. A host
+            // with a delegate of its own answers for itself.
+            let host: Id = msg!(app, c"delegate" => Id);
+            if host.is_null() {
+                let class = make_class(
+                    c"FlPlatformAppDelegate",
+                    c"NSObject",
+                    DELEGATE_IVAR,
+                    &[(
+                        c"applicationShouldTerminate:",
+                        should_terminate as extern "C" fn(Id, Sel, Id) -> u64 as *const c_void,
+                        c"Q@:@",
+                    )],
+                );
+                if !class.is_null() {
+                    // Kept for the process: the application does not retain it.
+                    let delegate: Id = msg!(class, c"new" => Id);
+                    msg!(app, c"setDelegate:", delegate; Id => ());
+                }
+            }
+            msg!(app, c"finishLaunching" => ());
+        });
         app
     }
 }
@@ -480,6 +574,30 @@ extern "C" fn did_change_backing(this: Id, _: Sel, _: Id) {
             unsafe { resized(inner) };
         }
     }
+}
+
+/// The application was asked to quit: each of this crate's windows is
+/// asked to close, and the holder of each decides.
+extern "C" fn should_terminate(_: Id, _: Sel, app: Id) -> u64 {
+    /// `NSTerminateCancel`.
+    const CANCEL: u64 = 0;
+    let Some(ours) = delegate_class() else {
+        return CANCEL;
+    };
+    // SAFETY: AppKit's and Foundation's messages, on the main thread, where
+    // AppKit asks this.
+    unsafe {
+        let windows: Id = msg!(app, c"windows" => Id);
+        let count = msg!(windows, c"count" => usize);
+        for i in 0..count {
+            let window: Id = msg!(windows, c"objectAtIndex:", i; usize => Id);
+            let delegate: Id = msg!(window, c"delegate" => Id);
+            if msg!(delegate, c"isKindOfClass:", ours; Id => bool) {
+                should_close(delegate, std::ptr::null(), window);
+            }
+        }
+    }
+    CANCEL
 }
 
 extern "C" fn should_close(this: Id, _: Sel, _: Id) -> bool {

@@ -23,4 +23,4 @@
 mod objc;
 mod window;
 
-pub use window::{pump_events, Event, Options, Window, WindowError, MAX_SIDE};
+pub use window::{pump_events, wake, Event, Options, State, Window, WindowError, MAX_SIDE};

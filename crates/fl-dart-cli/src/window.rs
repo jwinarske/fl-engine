@@ -1,6 +1,6 @@
-//! `--window`: the app's frames shown in a window of its own (#191), on
-//! Windows, through fl-platform-win32's window and fl-raster's window
-//! target.
+//! `--window`: the app's frames shown in a window of its own, on Windows
+//! (#191) through fl-platform-win32's window and on macOS (#192) through
+//! fl-platform-appkit's, and fl-raster's window target.
 //!
 //! The window is opened before the app runs, at the view's size, and the
 //! view is then what the system gave it: its client area, at its display's
@@ -16,16 +16,30 @@
 //! Without `--input` the mouse over the window is the app's: its moves,
 //! buttons and wheels are made into pointer events by fl-input's
 //! converters, as a board's mouse is, and delivered to the run. With a
-//! script, the script is the input, and the window's mouse is not.
+//! script, the script is the input, and the window's mouse is not. On
+//! macOS the mouse is not read yet, nor are the display's blanks.
+//!
+//! AppKit's windows are the main thread's. So on macOS a command given
+//! `--window` runs on a thread of its own, the app's UI thread with it, and
+//! the main thread opens the window when the command asks and then has
+//! AppKit deliver its events until the command ends ([`beside_main`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
+#[cfg(windows)]
 use fl_input::pointer::{button, At, Mouse, Scroll, Scrolling};
+#[cfg(windows)]
 use fl_input::EventSink;
+#[cfg(target_os = "macos")]
+use fl_platform_appkit::{Event, Options, Window};
+#[cfg(windows)]
 use fl_platform_win32::{Button, Event, Options, Window};
-use fl_raster::window::{Handles, RawDisplayHandle, RawWindowHandle};
+use fl_raster::window::Handles;
+#[cfg(windows)]
+use fl_raster::window::{RawDisplayHandle, RawWindowHandle};
+#[cfg(windows)]
 use raw_window_handle::{Win32WindowHandle, WindowsDisplayHandle};
 
 /// The run attached to the window.
@@ -34,8 +48,10 @@ struct Run {
     wake: fl_shell::Wake,
     /// What the window's mouse is delivered through, which keeps the loop
     /// running: none with a script, which is the input then.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     input: Option<fl_shell::Input>,
     /// Which run it is: the mouse is told to each from its start.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     id: u64,
 }
 
@@ -52,47 +68,32 @@ type View = Arc<Mutex<fl_shell::ViewConfig>>;
 /// The window, and the run it is attached to.
 struct Shown {
     /// Never dropped: the raster thread draws to it until it is finished,
-    /// which is after the run, and the process ends after that.
+    /// which is after the run, and the process ends after that. On macOS
+    /// the main thread keeps it.
+    #[cfg(windows)]
     _window: Window,
     attached: Attached,
     view: View,
     /// Frames are begun at the display's blanks ([`pace`]).
+    #[cfg(windows)]
     paced: bool,
 }
 
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
-/// Opens the window and a raster thread drawing to it, and makes `view`
-/// the window's: its size, its scale unless `dpr_given`, and its display's
-/// rate unless `hz_given`. What it is, for the run's last line.
-pub(crate) fn open(
-    app_path: &str,
-    view: &mut fl_shell::ViewConfig,
-    dpr_given: bool,
-    hz_given: bool,
-) -> Result<(Arc<fl_raster::RasterThread>, String), String> {
-    let name = std::path::Path::new(app_path)
-        .file_name()
-        .map_or_else(|| app_path.into(), |n| n.to_string_lossy());
-    let mut window = Window::open(Options {
-        title: format!("{name} - fl-dart"),
-        width: view.width.round() as u32,
-        height: view.height.round() as u32,
-        visible: true,
-    })
-    .map_err(|e| e.to_string())?;
-    let (width, height) = window.size();
-    view.width = f64::from(width);
-    view.height = f64::from(height);
-    if !dpr_given {
-        view.device_pixel_ratio = window.scale();
-    }
-    // The display's rate, which frames are begun at, unless `--hz` said.
-    if !hz_given {
-        if let Some(vblank) = fl_platform_win32::vblank() {
-            view.refresh_rate = vblank.hz;
-        }
-    }
+/// A window as it was opened: what the threads that are not its own need.
+struct Opened {
+    size: (u32, u32),
+    scale: f64,
+    handles: Handles,
+    events: Receiver<Event>,
+    #[cfg(windows)]
+    window: Window,
+}
+
+#[cfg(windows)]
+fn open_window(options: Options) -> Result<Opened, String> {
+    let mut window = Window::open(options).map_err(|e| e.to_string())?;
     let mut handle = Win32WindowHandle::new(
         std::num::NonZeroIsize::new(window.hwnd()).ok_or("the window has no handle")?,
     );
@@ -107,6 +108,150 @@ pub(crate) fn open(
             move || (!state.minimized()).then(|| state.size()),
         )
     };
+    Ok(Opened {
+        size: window.size(),
+        scale: window.scale(),
+        handles,
+        events: window.take_events(),
+        window,
+    })
+}
+
+/// What the command asks of the main thread: a window, and where to say
+/// what came of it.
+#[cfg(target_os = "macos")]
+struct Ask {
+    options: Options,
+    reply: std::sync::mpsc::Sender<Result<Opened, String>>,
+}
+
+/// How the command asks, while [`beside_main`] runs it.
+#[cfg(target_os = "macos")]
+static MAIN: Mutex<Option<std::sync::mpsc::Sender<Ask>>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+fn open_window(options: Options) -> Result<Opened, String> {
+    let (reply, opened) = std::sync::mpsc::channel();
+    lock(&MAIN)
+        .as_ref()
+        .and_then(|main| main.send(Ask { options, reply }).ok())
+        .ok_or("the main thread is not there to open it")?;
+    opened
+        .recv()
+        .map_err(|_| "the main thread did not open it")?
+}
+
+/// Runs `command` on a thread of its own, and on this one, the main, opens
+/// the window it asks for and has AppKit deliver what the window is told,
+/// until the command ends. What it returned, or `failed` if it panicked,
+/// which has been said.
+#[cfg(target_os = "macos")]
+pub(crate) fn beside_main(command: fn() -> u8, failed: u8) -> u8 {
+    use std::time::Duration;
+
+    /// The command has ended.
+    static ENDED: AtomicBool = AtomicBool::new(false);
+    /// A window is open, and the main thread in AppKit.
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    /// Says so as the command's thread ends, by a panic too.
+    struct Ending;
+    impl Drop for Ending {
+        fn drop(&mut self) {
+            lock(&MAIN).take();
+            ENDED.store(true, Ordering::Release);
+            if OPEN.load(Ordering::Acquire) {
+                fl_platform_appkit::wake();
+            }
+        }
+    }
+    /// The stack macOS gives a main thread, which the command is written to
+    /// have; another thread's is half a megabyte to two.
+    const STACK: usize = 8 << 20;
+
+    let (main, asked) = std::sync::mpsc::channel::<Ask>();
+    *lock(&MAIN) = Some(main);
+    let spawned = std::thread::Builder::new()
+        .name("fl-dart".into())
+        .stack_size(STACK)
+        .spawn(move || {
+            let _ending = Ending;
+            command()
+        });
+    let thread = match spawned {
+        Ok(thread) => thread,
+        Err(e) => {
+            eprintln!("fl-dart: --window: {e}");
+            return failed;
+        }
+    };
+    // Ends with the command, if it never asks.
+    while let Ok(Ask { options, reply }) = asked.recv() {
+        let mut window = match Window::open(options) {
+            Ok(window) => window,
+            Err(e) => {
+                let _ = reply.send(Err(e.to_string()));
+                continue;
+            }
+        };
+        let state = window.state();
+        // SAFETY: the layer is the window's, which is kept until the process
+        // ends, below, and so outlives the raster thread.
+        let handles = unsafe {
+            Handles::metal_layer(window.layer(), move || {
+                (!state.minimized()).then(|| state.size())
+            })
+        };
+        let opened = Opened {
+            size: window.size(),
+            scale: window.scale(),
+            handles,
+            events: window.take_events(),
+        };
+        OPEN.store(true, Ordering::Release);
+        let _ = reply.send(Ok(opened));
+        while !ENDED.load(Ordering::Acquire) {
+            // Waits for an event, the command's end among them; the time is
+            // only so that the wait has one.
+            fl_platform_appkit::pump_events(Duration::from_secs(3600));
+        }
+        // Never dropped, as on Windows.
+        std::mem::forget(window);
+        break;
+    }
+    thread.join().unwrap_or(failed)
+}
+
+/// Opens the window and a raster thread drawing to it, and makes `view`
+/// the window's: its size, its scale unless `dpr_given`, and its display's
+/// rate unless `hz_given`. What it is, for the run's last line.
+pub(crate) fn open(
+    app_path: &str,
+    view: &mut fl_shell::ViewConfig,
+    dpr_given: bool,
+    #[cfg_attr(target_os = "macos", allow(unused_variables))] hz_given: bool,
+) -> Result<(Arc<fl_raster::RasterThread>, String), String> {
+    let name = std::path::Path::new(app_path)
+        .file_name()
+        .map_or_else(|| app_path.into(), |n| n.to_string_lossy());
+    let opened = open_window(Options {
+        title: format!("{name} - fl-dart"),
+        width: view.width.round() as u32,
+        height: view.height.round() as u32,
+        visible: true,
+    })?;
+    let (width, height) = opened.size;
+    view.width = f64::from(width);
+    view.height = f64::from(height);
+    if !dpr_given {
+        view.device_pixel_ratio = opened.scale;
+    }
+    // The display's rate, which frames are begun at, unless `--hz` said.
+    #[cfg(windows)]
+    if !hz_given {
+        if let Some(vblank) = fl_platform_win32::vblank() {
+            view.refresh_rate = vblank.hz;
+        }
+    }
     // What this app needed of the device's memory in a run before, kept
     // beside the pipelines and by the app's file, as a display's.
     let memory = fl_raster::memory::default_path().map(|path| fl_raster::memory::Kept {
@@ -114,7 +259,7 @@ pub(crate) fn open(
         key: fl_raster::memory::key(std::path::Path::new(app_path)),
     });
     let raster = fl_raster::RasterThread::spawn_window(
-        handles,
+        opened.handles,
         width,
         height,
         fl_raster::compiled::default_path(),
@@ -124,19 +269,22 @@ pub(crate) fn open(
     let attached: Attached = Arc::default();
     let shared: View = Arc::new(Mutex::new(*view));
     watch(
-        window.take_events(),
+        opened.events,
         Arc::clone(&attached),
         raster.redrawer(),
         Arc::clone(&shared),
         dpr_given,
     )?;
+    #[cfg(windows)]
     if !hz_given {
         pace(Arc::clone(&attached))?;
     }
     *lock(&SHOWN) = Some(Shown {
-        _window: window,
+        #[cfg(windows)]
+        _window: opened.window,
         attached,
         view: shared,
+        #[cfg(windows)]
         paced: !hz_given,
     });
     let what = format!(
@@ -168,6 +316,7 @@ pub(crate) fn attach(wake: &fl_shell::Wake, hold: bool, started: &fl_shell::View
         }
         // Its frames at the display's blanks from the first, unless a rate
         // was given: the view's is the display's then ([`open`]).
+        #[cfg(windows)]
         if shown.paced {
             if let Some(vblank) = fl_platform_win32::vblank() {
                 wake.vsync(vblank.at, vblank.period);
@@ -191,12 +340,14 @@ pub(crate) fn detach() {
 /// How often the display's blanks are asked for: their rate is exact, and
 /// a loop extrapolates from the last, so this is for a drift, a rate that
 /// changes, or a compositor gone idle and back.
+#[cfg(windows)]
 const PACE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The attached run's frames begun at the display's blanks, as a KMS
 /// display's flips begin them ([`fl_shell::Wake::vsync`]): the
 /// compositor's, told every [`PACE_EVERY`], on a thread that ends with the
 /// process. A run is told first as it is attached ([`attach`]).
+#[cfg(windows)]
 fn pace(attached: Attached) -> Result<(), String> {
     std::thread::Builder::new()
         .name("fl-window-vsync".into())
@@ -222,10 +373,12 @@ fn watch(
     view: View,
     dpr_given: bool,
 ) -> Result<(), String> {
+    #[cfg(windows)]
     let scale = lock(&view).device_pixel_ratio;
     std::thread::Builder::new()
         .name("fl-window-events".into())
         .spawn(move || {
+            #[cfg(windows)]
             let mut pointer = Pointer::new(scale);
             for event in events {
                 match event {
@@ -241,6 +394,7 @@ fn watch(
                             run.wake.request_exit();
                         }
                     }
+                    #[cfg(windows)]
                     Event::MouseMoved { .. }
                     | Event::MouseButton { .. }
                     | Event::MouseLeft
@@ -272,12 +426,25 @@ fn watch(
                     }
                     // Followed by the window's resizing, as the system
                     // suggests: the run is told both at once.
+                    #[cfg(windows)]
                     Event::ScaleChanged { dpi } => {
                         if !dpr_given {
                             let attached = lock(&attached);
                             let mut now = lock(&view);
                             now.device_pixel_ratio = f64::from(dpi) / 96.0;
                             pointer.scale = now.device_pixel_ratio;
+                            if let Some(run) = attached.as_ref() {
+                                run.wake.set_view(*now);
+                            }
+                        }
+                        redraw();
+                    }
+                    #[cfg(target_os = "macos")]
+                    Event::ScaleChanged { scale } => {
+                        if !dpr_given {
+                            let attached = lock(&attached);
+                            let mut now = lock(&view);
+                            now.device_pixel_ratio = scale;
                             if let Some(run) = attached.as_ref() {
                                 run.wake.set_view(*now);
                             }
@@ -295,6 +462,7 @@ fn watch(
 }
 
 /// The window's mouse, made into pointer events for a run.
+#[cfg(windows)]
 struct Pointer {
     /// The run the converters' state is of: a run's framework is told the
     /// mouse is there before it is told anything it did.
@@ -307,6 +475,7 @@ struct Pointer {
     out: Vec<fl_input::PointerEvent>,
 }
 
+#[cfg(windows)]
 impl Pointer {
     fn new(scale: f64) -> Pointer {
         Pointer {
