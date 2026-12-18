@@ -713,6 +713,7 @@ name = "fl-platform-win32"
 version = "0.1.0"
 dependencies = [
  "emblema",
+ "fl-input",
  "raw-window-handle",
 ]
 

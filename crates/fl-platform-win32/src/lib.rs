@@ -12,7 +12,9 @@
 //! `VK_KHR_win32_surface`; this crate does not name Vulkan or emblema.
 //!
 //! user32, kernel32 and dwmapi alone, declared here. The display's
-//! vertical blanks are the compositor's (`vblank`). Nothing above `fl-input` names
+//! vertical blanks are the compositor's (`vblank`). Keys are XKB keycodes,
+//! and the window's layout a keymap (`Win32Keymap`), for `fl-input`'s key
+//! path, the Linux embedder's. Nothing above `fl-input` names
 //! this crate.
 //!
 //! Windows only: elsewhere the crate is empty, so the workspace still
@@ -20,8 +22,10 @@
 
 #![cfg(windows)]
 
+mod keymap;
 mod vsync;
 mod window;
 
+pub use keymap::{keycode, Locks, Modifiers, Win32Keymap};
 pub use vsync::{vblank, Vblank};
 pub use window::{Button, Event, Options, State, Window, WindowError};

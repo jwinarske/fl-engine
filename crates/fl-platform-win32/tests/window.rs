@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use fl_platform_win32::{Button, Event, Options, Window};
+use fl_platform_win32::{Button, Event, Locks, Modifiers, Options, Win32Keymap, Window};
 
 fn open(width: u32, height: u32) -> Window {
     Window::open(Options {
@@ -336,6 +336,8 @@ fn events_and_state_are_had_on_other_threads() {
 #[link(name = "user32")]
 extern "system" {
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn GetWindowThreadProcessId(hwnd: isize, process: *mut u32) -> u32;
+    fn GetKeyboardLayout(thread: u32) -> isize;
 }
 
 /// A mouse message for the window, as the system would send it: `x` and
@@ -457,4 +459,123 @@ fn the_mouse_is_told() {
             "{at:?}"
         );
     }
+}
+
+/// A key message for the window, as the system would send it: `scan` in
+/// `lparam`, extended or not, and the bits a release has.
+fn post_key(window: &Window, msg: u32, vk: usize, scan: u32, extended: bool) {
+    let up = matches!(msg, 0x0101 | 0x0105);
+    let lparam = 1 | scan << 16 | u32::from(extended) << 24 | if up { 3 << 30 } else { 0 };
+    // SAFETY: the window is live.
+    assert_ne!(
+        unsafe { PostMessageW(window.hwnd(), msg, vk, lparam as i32 as isize) },
+        0
+    );
+}
+
+/// Keys are told by their XKB keycodes, extended ones and Alt's too, and a
+/// key no evdev code is had for is not; the Left Control a layout with
+/// AltGr sends with Right Alt, at the same moment, is not told; and the
+/// keyboard's loss and a layout's change are.
+#[test]
+fn keys_are_told() {
+    const WM_KILLFOCUS: u32 = 0x0008;
+    const WM_INPUTLANGCHANGE: u32 = 0x0051;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
+    let window = open(320, 200);
+    // Posted, the keys are not in Windows' own state, which says no
+    // modifier is down; its locks are what they are.
+    let key = |keycode, pressed| (keycode, pressed, Modifiers::default());
+    let told = |window: &Window| match next(window) {
+        Event::Key {
+            keycode,
+            pressed,
+            modifiers,
+            ..
+        } => (keycode, pressed, modifiers),
+        other => panic!("not a key: {other:?}"),
+    };
+    let named = |name| fl_input::xkb::keycode_named(name).unwrap();
+
+    post_key(&window, WM_KEYDOWN, 0x41, 0x1e, false);
+    assert_eq!(told(&window), key(named("keyA"), true));
+    post_key(&window, WM_KEYUP, 0x41, 0x1e, false);
+    assert_eq!(told(&window), key(named("keyA"), false));
+    // Extended: Right Control, not Left.
+    post_key(&window, WM_KEYDOWN, 0x11, 0x1d, true);
+    assert_eq!(told(&window), key(named("controlRight"), true));
+    post_key(&window, WM_KEYUP, 0x11, 0x1d, true);
+    assert_eq!(told(&window), key(named("controlRight"), false));
+    // Alt's, which go on to the system too.
+    post_key(&window, WM_SYSKEYDOWN, 0x12, 0x38, false);
+    assert_eq!(told(&window), key(named("altLeft"), true));
+    post_key(&window, WM_SYSKEYUP, 0x12, 0x38, false);
+    assert_eq!(told(&window), key(named("altLeft"), false));
+
+    // No evdev code: not told, so the next told is the key after it.
+    post_key(&window, WM_KEYDOWN, 0xff, 0x7f, true);
+    post_key(&window, WM_KEYDOWN, 0x42, 0x30, false);
+    assert_eq!(told(&window), key(named("keyB"), true));
+
+    // On a layout with AltGr, the Left Control posted with Right Alt, in
+    // the same moment of the system's clock, is not told; on one without,
+    // it is a key. The window's thread may take the first before the
+    // second is posted, or the clock tick between them, and then has no
+    // way to know: tried until it was not so.
+    // SAFETY: the window is live; plain calls.
+    let layout = unsafe {
+        GetKeyboardLayout(GetWindowThreadProcessId(
+            window.hwnd(),
+            std::ptr::null_mut(),
+        ))
+    };
+    let altgr = Win32Keymap::new(layout, Locks::default()).has_altgr();
+    let mut dropped = false;
+    for _ in 0..20 {
+        post_key(&window, WM_KEYDOWN, 0x11, 0x1d, false);
+        post_key(&window, WM_KEYDOWN, 0x12, 0x38, true);
+        let first = told(&window);
+        if first == key(named("altRight"), true) {
+            dropped = true;
+            break;
+        }
+        assert_eq!(first, key(named("controlLeft"), true));
+        assert_eq!(told(&window), key(named("altRight"), true));
+        if !altgr {
+            break;
+        }
+    }
+    assert_eq!(
+        dropped, altgr,
+        "AltGr's Left Control on a layout with AltGr: {altgr}"
+    );
+
+    // An input method's key going up is told: it may have gone down
+    // before the method was on.
+    post_key(&window, WM_KEYUP, 0xe5, 0x1e, false);
+    assert_eq!(told(&window), key(named("keyA"), false));
+
+    // A key an input method takes is not told, nor a character given as
+    // such, which is no key's.
+    post_key(&window, WM_KEYDOWN, 0xe5, 0x1e, false);
+    post_key(&window, WM_KEYDOWN, 0xe7, 0x31, false);
+    post_key(&window, WM_KEYDOWN, 0x43, 0x2e, false);
+    assert_eq!(told(&window), key(named("keyC"), true));
+    // Pause from a source that gave no scan code is Pause.
+    post_key(&window, WM_KEYDOWN, 0x13, 0, false);
+    assert_eq!(told(&window), key(named("pause"), true));
+
+    post_key(&window, WM_KILLFOCUS, 0, 0, false);
+    assert_eq!(next(&window), Event::FocusLost);
+    // SAFETY: the window is live; a layout id the window passes on.
+    unsafe { PostMessageW(window.hwnd(), WM_INPUTLANGCHANGE, 0, 0x0409_0409) };
+    assert_eq!(
+        next(&window),
+        Event::LayoutChanged {
+            layout: 0x0409_0409
+        }
+    );
 }
