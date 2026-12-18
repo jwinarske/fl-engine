@@ -13,7 +13,7 @@ use fl_dart_ffi::{args, guard, peer, sys};
 
 use super::bundle::{Input, Shader as Stage, Stage as Kind, View};
 use super::shader::{Handle, Shared};
-use super::Command;
+use super::{Command, Count};
 
 /// What a vertex attribute's components are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,11 +164,9 @@ pub(super) fn not_made(id: u64) {
 impl Pipeline {
     /// Counts one more pipeline, if there may be one more.
     fn new(spec: PipelineSpec) -> Option<Arc<Pipeline>> {
-        PIPELINES
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < MAX_PIPELINES).then_some(n + 1)
-            })
-            .ok()?;
+        if !PIPELINES.change(|n| (n < MAX_PIPELINES).then_some(n + 1)) {
+            return None;
+        }
         Some(Arc::new(Pipeline {
             id: super::new_id(),
             spec: Arc::new(spec),

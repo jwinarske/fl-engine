@@ -25,7 +25,7 @@ use super::bundle::Stage as Kind;
 use super::bundle::View as SamplerView;
 use super::pipeline::{Pipeline, VERTEX_BUFFER_SLOTS};
 use super::texture::{Storage, Texture};
-use super::GpuDevice;
+use super::{Count, GpuDevice};
 
 /// How many values each of `flutter_gpu`'s enums has: an index under it is
 /// one of them. The device's side has the same lists, and a test there
@@ -844,20 +844,13 @@ impl Commands {
     pub(super) fn take(&self) -> bool {
         let most = self.most_unsubmitted;
         self.unsubmitted
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                (held < most).then_some(held + 1)
-            })
-            .is_ok()
+            .change(|held| (held < most).then_some(held + 1))
     }
 
     /// `n` draws or copies wait no longer. Never below none, whatever is
     /// asked.
     pub(super) fn give_back(&self, n: usize) {
-        let _ = self
-            .unsubmitted
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                Some(held.saturating_sub(n))
-            });
+        self.unsubmitted.change(|held| Some(held.saturating_sub(n)));
     }
 }
 
@@ -1635,12 +1628,7 @@ impl Recording {
                 pipeline.uncount(variant);
             }
         };
-        let taken = commands
-            .draws
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(1)
-            });
-        if taken.is_err() {
+        if !commands.draws.change(|left| left.checked_sub(1)) {
             uncount();
             eprintln!(
                 "fl-ui: Flutter GPU: a command buffer holds {MAX_DRAWS} draws, the most it may; \
@@ -1652,13 +1640,10 @@ impl Recording {
         // is freed when the collector gets to it, which does not know how
         // much it holds.
         let most = commands.most_unsubmitted;
-        let room =
-            commands
-                .unsubmitted
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
-                    (held < most).then_some(held + 1)
-                });
-        if room.is_err() {
+        let room = commands
+            .unsubmitted
+            .change(|held| (held < most).then_some(held + 1));
+        if !room {
             uncount();
             commands.draws.fetch_add(1, Ordering::Relaxed);
             eprintln!(
