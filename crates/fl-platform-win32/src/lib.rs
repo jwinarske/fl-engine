@@ -21,4 +21,4 @@
 
 mod window;
 
-pub use window::{Event, Options, State, Window, WindowError};
+pub use window::{Button, Event, Options, State, Window, WindowError};

@@ -1,6 +1,7 @@
 //! The window: made, sized and ended on its own thread, which reads its
 //! messages and says what they mean to whoever holds the [`Window`].
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -29,6 +30,65 @@ pub enum Event {
     /// system's menu. It stays open until the [`Window`] is dropped; whether
     /// to close is the holder's to decide.
     CloseRequested,
+    /// The mouse moved over the client area, or anywhere while a button
+    /// pressed in it is down. Positions are physical pixels from the client
+    /// area's top left, outside it while a drag goes on.
+    MouseMoved { x: i32, y: i32 },
+    /// A mouse button went down or came up. While any pressed in the
+    /// client area is down the mouse is the window's, so that each that
+    /// went down is told coming up, outside the window too, or as it is
+    /// taken from the window (a switch to another, say).
+    MouseButton {
+        button: Button,
+        pressed: bool,
+        x: i32,
+        y: i32,
+    },
+    /// The mouse left the client area with no button down, or a drag
+    /// ended outside it.
+    MouseLeft,
+    /// A mouse wheel turned with the mouse over the client area, or during
+    /// a drag: in 120ths of a notch, as the system counts, positive away
+    /// from the user or, `horizontal`, to the right. A [`Event::MouseMoved`]
+    /// there comes first if the mouse was not over it.
+    Wheel {
+        x: i32,
+        y: i32,
+        delta: i32,
+        horizontal: bool,
+    },
+}
+
+/// A mouse button, as [`Event::MouseButton`] names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    /// The first extra button (`XBUTTON1`), back in a browser.
+    Back,
+    /// The second extra button (`XBUTTON2`), forward.
+    Forward,
+}
+
+impl Button {
+    fn bit(self) -> u8 {
+        match self {
+            Button::Left => 1,
+            Button::Right => 2,
+            Button::Middle => 4,
+            Button::Back => 8,
+            Button::Forward => 16,
+        }
+    }
+
+    const ALL: [Button; 5] = [
+        Button::Left,
+        Button::Right,
+        Button::Middle,
+        Button::Back,
+        Button::Forward,
+    ];
 }
 
 /// What a window is opened as.
@@ -257,6 +317,15 @@ struct Proc {
     /// Set once the window is as it was asked for: what it is told while it
     /// is made and first sized is not news to anyone.
     live: AtomicBool,
+    /// The mouse buttons down that went down in the client area, as
+    /// [`Button::bit`]s: while any is, the window has the mouse captured.
+    /// The window's thread alone reads and writes these.
+    buttons: Cell<u8>,
+    /// Whether the system was asked to say when the mouse leaves.
+    tracking: Cell<bool>,
+    /// Whether the mouse is over the client area as the holder was told:
+    /// moved there, and not yet told [`Event::MouseLeft`].
+    inside: Cell<bool>,
 }
 
 impl Proc {
@@ -280,6 +349,206 @@ impl Proc {
     }
 }
 
+impl Proc {
+    fn send(&self, event: Event) {
+        if self.live.load(Ordering::Acquire) {
+            let _ = self.events.send(event);
+        }
+    }
+
+    /// The mouse moved to `x`, `y` of the client area.
+    ///
+    /// # Safety
+    /// On the window's thread, `hwnd` being the window.
+    unsafe fn mouse_moved(&self, hwnd: isize, x: i32, y: i32) {
+        if !self.tracking.get() {
+            // SAFETY: as this function's.
+            unsafe { self.watch_leaving(hwnd) };
+        }
+        self.inside.set(true);
+        self.send(Event::MouseMoved { x, y });
+    }
+
+    /// Asks the system to say when the mouse leaves the client area: at
+    /// once, if it is not over it now, as the system judges it, the window
+    /// on the screen there and not another over it.
+    ///
+    /// # Safety
+    /// On the window's thread, `hwnd` being the window.
+    unsafe fn watch_leaving(&self, hwnd: isize) {
+        let mut track = TrackMouseEventInfo {
+            size: std::mem::size_of::<TrackMouseEventInfo>() as u32,
+            flags: TME_LEAVE,
+            hwnd,
+            hover_time: 0,
+        };
+        // SAFETY: `track` is a TRACKMOUSEEVENT for this thread's window.
+        self.tracking
+            .set(unsafe { TrackMouseEvent(&mut track) } != 0);
+    }
+
+    /// The last button is up, or the mouse was taken: the drag is over, at
+    /// `x`, `y`. Out of the client area, the mouse has left it; in it, the
+    /// system is asked again to say when it leaves, which it says at once
+    /// if another window is over it there.
+    ///
+    /// # Safety
+    /// On the window's thread, `hwnd` being the window.
+    unsafe fn drag_ended(&self, hwnd: isize, x: i32, y: i32) {
+        // SAFETY: as this function's.
+        if unsafe { in_client(hwnd, x, y) } {
+            // SAFETY: as this function's.
+            unsafe { self.watch_leaving(hwnd) };
+        } else {
+            self.left();
+        }
+    }
+
+    /// A button went down or came up at `x`, `y` of the client area.
+    ///
+    /// # Safety
+    /// On the window's thread, `hwnd` being the window.
+    unsafe fn mouse_button(&self, hwnd: isize, button: Button, pressed: bool, x: i32, y: i32) {
+        let before = self.buttons.get();
+        if pressed {
+            if before & button.bit() != 0 {
+                return;
+            }
+            if !self.inside.get() {
+                // SAFETY: as this function's.
+                unsafe { self.mouse_moved(hwnd, x, y) };
+            }
+            self.buttons.set(before | button.bit());
+            if before == 0 {
+                // SAFETY: the window is this thread's.
+                unsafe { SetCapture(hwnd) };
+            }
+            self.send(Event::MouseButton {
+                button,
+                pressed,
+                x,
+                y,
+            });
+            return;
+        }
+        if before & button.bit() == 0 {
+            // Pressed elsewhere: nothing the holder was told of.
+            return;
+        }
+        let after = before & !button.bit();
+        self.buttons.set(after);
+        self.send(Event::MouseButton {
+            button,
+            pressed,
+            x,
+            y,
+        });
+        if after == 0 {
+            // Taken again by WM_CAPTURECHANGED, which finds no button down.
+            // SAFETY: on this thread, which has the capture.
+            unsafe { ReleaseCapture() };
+            // SAFETY: as this function's.
+            unsafe { self.drag_ended(hwnd, x, y) };
+        }
+    }
+
+    /// The window no longer has the mouse: each button still down comes up
+    /// where the mouse is.
+    ///
+    /// # Safety
+    /// On the window's thread, `hwnd` being the window.
+    unsafe fn capture_lost(&self, hwnd: isize) {
+        let down = self.buttons.replace(0);
+        if down == 0 {
+            return;
+        }
+        // SAFETY: as this function's.
+        let (x, y) = unsafe { cursor_in_client(hwnd) };
+        for button in Button::ALL {
+            if down & button.bit() != 0 {
+                self.send(Event::MouseButton {
+                    button,
+                    pressed: false,
+                    x,
+                    y,
+                });
+            }
+        }
+        // SAFETY: as this function's.
+        unsafe { self.drag_ended(hwnd, x, y) };
+    }
+
+    /// A wheel turned with the mouse at `x`, `y` of the client area. The
+    /// system sends it to the window with the keyboard's focus wherever the
+    /// mouse is: over the title bar, say. It is told only during a drag, or
+    /// with the mouse over the client area as the holder was told, so that
+    /// the [`Event::MouseLeft`] that follows a move follows it too.
+    ///
+    /// # Safety
+    /// On the window's thread, `hwnd` being the window.
+    unsafe fn wheel(&self, hwnd: isize, x: i32, y: i32, delta: i32, horizontal: bool) {
+        // SAFETY: as this function's.
+        if self.buttons.get() == 0 && !(self.inside.get() && unsafe { in_client(hwnd, x, y) }) {
+            return;
+        }
+        self.send(Event::Wheel {
+            x,
+            y,
+            delta,
+            horizontal,
+        });
+    }
+
+    /// The system says the mouse left the client area. With a button down
+    /// the drag goes on, and its end asks again.
+    fn mouse_left(&self) {
+        self.tracking.set(false);
+        if self.buttons.get() == 0 {
+            self.left();
+        }
+    }
+
+    fn left(&self) {
+        if self.inside.replace(false) {
+            self.send(Event::MouseLeft);
+        }
+    }
+}
+
+/// Where the mouse is, in physical pixels of the client area.
+///
+/// # Safety
+/// `hwnd` is a window.
+unsafe fn cursor_in_client(hwnd: isize) -> (i32, i32) {
+    let mut at = Point::default();
+    // SAFETY: `at` is a POINT to write to; `hwnd` a window.
+    unsafe {
+        GetCursorPos(&mut at);
+        ScreenToClient(hwnd, &mut at);
+    }
+    (at.x, at.y)
+}
+
+/// Whether `x`, `y` of the client area is in it.
+///
+/// # Safety
+/// `hwnd` is a window.
+unsafe fn in_client(hwnd: isize, x: i32, y: i32) -> bool {
+    let mut client = Rect::default();
+    // SAFETY: `client` is a RECT to write to.
+    unsafe { GetClientRect(hwnd, &mut client) };
+    x >= client.left && y >= client.top && x < client.right && y < client.bottom
+}
+
+/// The signed position packed in a mouse message's `lparam`: the low word
+/// is x, the high y, each a 16-bit signed number (`GET_X_LPARAM`).
+fn position(lparam: isize) -> (i32, i32) {
+    (
+        i32::from(lparam as u16 as i16),
+        i32::from((lparam >> 16) as u16 as i16),
+    )
+}
+
 fn pack(width: u32, height: u32) -> u64 {
     u64::from(width) << 32 | u64::from(height)
 }
@@ -300,6 +569,9 @@ fn run(
         shared,
         events,
         live: AtomicBool::new(false),
+        buttons: Cell::new(0),
+        tracking: Cell::new(false),
+        inside: Cell::new(false),
     };
     // SAFETY: `proc` is on this thread's stack until the loop below has
     // ended, which is after the window that points to it is destroyed.
@@ -569,6 +841,57 @@ unsafe extern "system" fn window_proc(
         }
         // Painted by the swapchain, so there is nothing to erase.
         WM_ERASEBKGND => 1,
+        WM_MOUSEMOVE => {
+            let (x, y) = position(lparam);
+            // SAFETY: on the window's thread.
+            unsafe { proc.mouse_moved(hwnd, x, y) };
+            0
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+        | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let button = match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => Button::Left,
+                WM_RBUTTONDOWN | WM_RBUTTONUP => Button::Right,
+                WM_MBUTTONDOWN | WM_MBUTTONUP => Button::Middle,
+                // The high word of `wparam` says which extra button.
+                _ if (wparam >> 16) & 0xffff == XBUTTON2 => Button::Forward,
+                _ => Button::Back,
+            };
+            let pressed = matches!(
+                msg,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            );
+            let (x, y) = position(lparam);
+            // SAFETY: on the window's thread.
+            unsafe { proc.mouse_button(hwnd, button, pressed, x, y) };
+            // An extra button's message is answered TRUE, the others 0.
+            isize::from(matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONUP))
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            // The high word of `wparam` is the turn, signed; the position
+            // is the screen's.
+            let delta = i32::from((wparam >> 16) as u16 as i16);
+            let (sx, sy) = position(lparam);
+            let mut at = Point { x: sx, y: sy };
+            // SAFETY: `at` is a POINT; the window is this thread's.
+            unsafe { ScreenToClient(hwnd, &mut at) };
+            // SAFETY: on the window's thread.
+            unsafe { proc.wheel(hwnd, at.x, at.y, delta, msg == WM_MOUSEHWHEEL) };
+            0
+        }
+        WM_MOUSELEAVE => {
+            proc.mouse_left();
+            0
+        }
+        WM_CAPTURECHANGED => {
+            // `lparam` is the window gaining the mouse: not this one, once
+            // its last button came up and let it go, or another took it.
+            if lparam != hwnd {
+                // SAFETY: on the window's thread.
+                unsafe { proc.capture_lost(hwnd) };
+            }
+            0
+        }
         WM_CLOSE => {
             // Not destroyed, as the default would: the holder is told.
             let _ = proc.events.send(Event::CloseRequested);
@@ -612,6 +935,21 @@ const WM_ERASEBKGND: u32 = 0x0014;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_XBUTTONDOWN: u32 = 0x020B;
+const WM_XBUTTONUP: u32 = 0x020C;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
+const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const XBUTTON2: usize = 2;
+const TME_LEAVE: u32 = 0x2;
 /// `WM_APP`, the first of the messages that are an application's own.
 const WM_APP: u32 = 0x8000;
 /// [`Window::resize`]: `wparam` wide, `lparam` high.
@@ -663,6 +1001,22 @@ struct Rect {
     top: i32,
     right: i32,
     bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+/// `TRACKMOUSEEVENT`.
+#[repr(C)]
+struct TrackMouseEventInfo {
+    size: u32,
+    flags: u32,
+    hwnd: isize,
+    hover_time: u32,
 }
 
 #[repr(C)]
@@ -800,4 +1154,11 @@ extern "system" {
     fn SetWindowPlacement(hwnd: isize, placement: *const WindowPlacement) -> i32;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+    fn SetCapture(hwnd: isize) -> isize;
+    fn ReleaseCapture() -> i32;
+    fn TrackMouseEvent(track: *mut TrackMouseEventInfo) -> i32;
+    fn ScreenToClient(hwnd: isize, point: *mut Point) -> i32;
+    fn GetCursorPos(point: *mut Point) -> i32;
+    fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
+
 }

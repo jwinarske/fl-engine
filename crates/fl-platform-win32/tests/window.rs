@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use fl_platform_win32::{Event, Options, Window};
+use fl_platform_win32::{Button, Event, Options, Window};
 
 fn open(width: u32, height: u32) -> Window {
     Window::open(Options {
@@ -331,4 +331,130 @@ fn events_and_state_are_had_on_other_threads() {
     assert_eq!(size, (800, 500));
     assert!(!minimized);
     assert!((scale - window.scale()).abs() < 1e-9);
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+}
+
+/// A mouse message for the window, as the system would send it: `x` and
+/// `y` packed as a mouse message's `lparam` packs them.
+fn post(window: &Window, msg: u32, wparam: usize, x: i32, y: i32) {
+    let lparam = ((y as u16 as u32) << 16 | x as u16 as u32) as i32 as isize;
+    // SAFETY: the window is live.
+    assert_ne!(
+        unsafe { PostMessageW(window.hwnd(), msg, wparam, lparam) },
+        0
+    );
+}
+
+/// The mouse's moves, buttons and wheels are told, in order: a button
+/// pressed is told coming up outside the window, and as the window loses
+/// the mouse, and one that came up without going down in it is not.
+///
+/// The real cursor is not over a hidden window, so the system says the
+/// mouse left it soon after it is asked to watch, at a moment of its own,
+/// and a button pressed after may be told with a move before it or not:
+/// [`Event::MouseLeft`] and the moves are set aside here, the moves to be
+/// looked at after.
+#[test]
+fn the_mouse_is_told() {
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_XBUTTONDOWN: u32 = 0x020B;
+    const WM_XBUTTONUP: u32 = 0x020C;
+    const WM_MOUSEHWHEEL: u32 = 0x020E;
+    const WM_CAPTURECHANGED: u32 = 0x0215;
+    let window = open(320, 200);
+    let mut moves = Vec::new();
+    let mut told = || loop {
+        match next(&window) {
+            Event::MouseLeft => {}
+            Event::MouseMoved { x, y } => moves.push((x, y)),
+            event => return event,
+        }
+    };
+    let button = |button, pressed, x, y| Event::MouseButton {
+        button,
+        pressed,
+        x,
+        y,
+    };
+
+    post(&window, WM_MOUSEMOVE, 0, 10, 20);
+    post(&window, WM_LBUTTONDOWN, 0, 10, 20);
+    assert_eq!(told(), button(Button::Left, true, 10, 20));
+    // Dragged out past the left edge, and let go there.
+    post(&window, WM_MOUSEMOVE, 0, -5, 30);
+    post(&window, WM_LBUTTONUP, 0, -5, 30);
+    assert_eq!(told(), button(Button::Left, false, -5, 30));
+
+    // An extra button: the high word of `wparam` says which.
+    post(&window, WM_XBUTTONDOWN, 2 << 16, 40, 50);
+    assert_eq!(told(), button(Button::Forward, true, 40, 50));
+    post(&window, WM_XBUTTONUP, 2 << 16, 40, 50);
+    assert_eq!(told(), button(Button::Forward, false, 40, 50));
+
+    // A button down as the mouse is taken from the window comes up.
+    post(&window, WM_RBUTTONDOWN, 0, 60, 70);
+    assert_eq!(told(), button(Button::Right, true, 60, 70));
+    post(&window, WM_CAPTURECHANGED, 0, 0, 0);
+    assert!(matches!(
+        told(),
+        Event::MouseButton {
+            button: Button::Right,
+            pressed: false,
+            ..
+        }
+    ));
+
+    // A button that came up without going down in the window is nobody's,
+    // and a wheel turned where the window is not on the screen is not the
+    // window's: the next told is the wheels during a drag. The turn is in
+    // the high word of `wparam`, signed.
+    post(&window, WM_LBUTTONUP, 0, 10, 10);
+    post(&window, WM_MOUSEWHEEL, 120 << 16, 0, 0);
+    post(&window, WM_LBUTTONDOWN, 0, 80, 90);
+    assert_eq!(told(), button(Button::Left, true, 80, 90));
+    post(
+        &window,
+        WM_MOUSEWHEEL,
+        (-240i16 as u16 as usize) << 16,
+        0,
+        0,
+    );
+    assert!(matches!(
+        told(),
+        Event::Wheel {
+            delta: -240,
+            horizontal: false,
+            ..
+        }
+    ));
+    post(&window, WM_MOUSEHWHEEL, 120 << 16, 0, 0);
+    assert!(matches!(
+        told(),
+        Event::Wheel {
+            delta: 120,
+            horizontal: true,
+            ..
+        }
+    ));
+    post(&window, WM_LBUTTONUP, 0, 80, 90);
+    assert_eq!(told(), button(Button::Left, false, 80, 90));
+    // Each move posted, the drag's outside the window among them, and
+    // none the window made up but where a button went down.
+    for at in [(10, 20), (-5, 30)] {
+        assert!(moves.contains(&at), "{at:?} not in {moves:?}");
+    }
+    for at in &moves {
+        assert!(
+            [(10, 20), (-5, 30), (40, 50), (60, 70), (80, 90)].contains(at),
+            "{at:?}"
+        );
+    }
 }
