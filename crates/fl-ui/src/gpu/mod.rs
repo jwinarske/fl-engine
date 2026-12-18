@@ -700,6 +700,35 @@ pub fn ending() -> bool {
     ENDING.load(Ordering::Relaxed)
 }
 
+/// The pipelines being built, or waiting to be.
+static BUILDING: AtomicU64 = AtomicU64::new(0);
+
+/// One pipeline being built on a thread of its own, or waiting to be, from
+/// when it is asked for until nothing of it is left.
+#[derive(Debug)]
+pub struct Building(());
+
+impl Building {
+    pub fn begin() -> Self {
+        BUILDING.fetch_add(1, Ordering::SeqCst);
+        Self(())
+    }
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        BUILDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How many pipelines are being built or waiting to be. A driver takes
+/// minutes over a large one (#243) and cannot be interrupted: what waits
+/// behind it waits for a device that goes on, and a process that ends while
+/// there is one must not run the driver's exit handlers under it.
+pub fn building() -> u64 {
+    BUILDING.load(Ordering::SeqCst)
+}
+
 /// The bytes sent and not yet carried out.
 struct Queued {
     bytes: Mutex<u64>,
@@ -715,18 +744,24 @@ impl Queued {
     }
 
     /// Counts `n` more, waiting for there to be room under `limit`: up to
-    /// `wait` since any was last given. Something larger than the limit
+    /// `wait` since any was last given, or a pipeline was last being built.
+    /// Something larger than the limit
     /// goes when nothing is ahead of it. False if there was no room in
     /// time, or there is none and the run is to end; nothing is counted.
     fn take(&self, n: u64, limit: u64, wait: Duration) -> bool {
+        self.take_within(n, || limit, wait)
+    }
+
+    /// [`Self::take`], the limit asked for again as it waits.
+    fn take_within(&self, n: u64, limit: impl Fn() -> u64, wait: Duration) -> bool {
         if n == 0 {
             return true;
         }
         let mut since = Instant::now();
         let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen = *bytes;
-        while *bytes != 0 && bytes.saturating_add(n) > limit {
-            if *bytes < seen {
+        while *bytes != 0 && bytes.saturating_add(n) > limit() {
+            if *bytes < seen || building() > 0 {
                 since = Instant::now();
             }
             seen = *bytes;
@@ -742,6 +777,12 @@ impl Queued {
         }
         *bytes = bytes.saturating_add(n);
         true
+    }
+
+    /// Counts `n` more whatever there is room for.
+    fn count(&self, n: u64) {
+        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        *bytes = bytes.saturating_add(n);
     }
 
     fn give(&self, n: u64) {
@@ -777,14 +818,37 @@ pub fn queued_bytes() -> u64 {
 /// held here, on its own thread, and the raster thread is not (#133).
 const SUBMISSION_LIMIT: u64 = 64;
 
+/// The most while a pipeline is being built: most of them then wait for it,
+/// and not on the device. flutter_scene fills an environment's light in a
+/// few hundred small ones over as many frames, and an application held
+/// here draws no frame of its 2D either, for as long as a build takes. What
+/// they carry is counted with the rest ([`QUEUE_LIMIT`]).
+const BUILDING_SUBMISSION_LIMIT: u64 = 1 << 10;
+
 /// The submissions sent and not yet finished.
 static UNFINISHED: Queued = Queued::new();
 
 /// Counts one more submission about to be sent, waiting as long as a
 /// write waits for the device to finish one where as many as may be are
-/// unfinished. False if none was in time: the device has stopped.
+/// unfinished. False if none was in time: the device has stopped. A run
+/// that is to end does not wait, and it is not a failure here: what it
+/// submits then is let go of with the run.
 pub(crate) fn submits() -> bool {
-    UNFINISHED.take(1, SUBMISSION_LIMIT, STOPPED_AFTER)
+    let limit = || {
+        if building() > 0 {
+            BUILDING_SUBMISSION_LIMIT
+        } else {
+            SUBMISSION_LIMIT
+        }
+    };
+    if UNFINISHED.take_within(1, limit, STOPPED_AFTER) {
+        return true;
+    }
+    if ending() {
+        UNFINISHED.count(1);
+        return true;
+    }
+    false
 }
 
 /// Says a submission is over: the device finished it, or it was not given
@@ -1070,6 +1134,36 @@ mod tests {
         assert!(q.take(100, 100, Duration::from_millis(1800)));
         assert!(started.elapsed() >= Duration::from_millis(1900));
         t.join().unwrap();
+    }
+
+    /// The limit is the one there is now: more is let go at once when it
+    /// rises, with nothing given back.
+    #[test]
+    fn a_limit_that_rises_lets_what_waits_go() {
+        let q = Arc::new(Queued::new());
+        assert!(q.take(64, 64, Duration::ZERO));
+        let raised = Arc::new(AtomicBool::new(false));
+        let waiting = {
+            let (q, raised) = (Arc::clone(&q), Arc::clone(&raised));
+            std::thread::spawn(move || {
+                let limit = || {
+                    if raised.load(Ordering::SeqCst) {
+                        100
+                    } else {
+                        64
+                    }
+                };
+                q.take_within(1, limit, Duration::from_secs(20))
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiting.is_finished());
+        raised.store(true, Ordering::SeqCst);
+        assert!(waiting.join().unwrap());
+        assert_eq!(q.now(), 65);
+        // Counted past it, for what is not to wait.
+        q.count(100);
+        assert_eq!(q.now(), 165);
     }
 
     /// What the device refuses is kept for a resource that is still

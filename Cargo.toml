@@ -130,9 +130,11 @@ naga = { version = "23", default-features = false }
 # 0.9.1 for a Raspberry Pi's V3D: a barrier its driver loses between
 # submissions is repeated, so flutter_scene's skinned models draw whole
 # (emblema #475, #476), and images draw with a smaller shader (emblema #478).
-emblema = { version = "0.9.1", default-features = false }
-emblema-hal = { version = "0.9.1" }
-emblema-present-drm = { version = "0.9.1" }
+# 0.9.2 for pipelines built on another thread (emblema #482), so one the
+# driver takes minutes over does not stop the raster thread (#243).
+emblema = { version = "0.9.2", default-features = false }
+emblema-hal = { version = "0.9.2" }
+emblema-present-drm = { version = "0.9.2" }
 
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }

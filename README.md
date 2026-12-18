@@ -37,7 +37,7 @@ $ fl-dart run-app app.so --record-gpu-pipelines pipelines.txt
 $ fl-dart prepare --assets app.assets --gpu-pipelines pipelines.txt
 ```
 
-The list has the pipelines that run drew with; another run with the same file adds its own. It is for one build of the app's shaders. On a Pi 5, flutter_scene's Dice Shadows stops for about five minutes on its first run, while the driver compiles two shaders. After a `prepare` there, from a list written on a workstation, its longest stop was 1.1 s. The `prepare` itself took eight minutes, for the 35 pipelines of three examples. It helps where the driver keeps what it compiles, as Mesa's do.
+The list has the pipelines that run drew with; another run with the same file adds its own. It is for one build of the app's shaders. On a Pi 5, flutter_scene's Dice Shadows shows its 3D only 4.5 minutes into its first run, when the driver has compiled two shaders; the rest of the app is drawn meanwhile. After a `prepare` there, from a list written on a workstation, its longest stop was 1.1 s. The `prepare` itself took five minutes, for the 35 pipelines of three examples. It helps where the driver keeps what it compiles, as Mesa's do.
 
 ## On a Pi 5
 

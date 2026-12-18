@@ -103,7 +103,7 @@ pub struct DepthTarget {
 
 /// How a draw's color is combined with one attachment's. Impeller's
 /// defaults, which are what a pass has until it is told otherwise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Blend {
     pub enabled: bool,
     pub color_operation: u32,
@@ -129,7 +129,7 @@ impl Default for Blend {
 }
 
 /// The stencil test of one face.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StencilFace {
     pub compare: u32,
     pub stencil_failure: u32,
@@ -168,7 +168,7 @@ impl StencilFace {
 
 /// What a draw is made with besides its pipeline. Every index is one of
 /// its enum's.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DrawState {
     pub primitive: u32,
     pub polygon_mode: u32,

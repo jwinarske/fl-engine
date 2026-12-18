@@ -444,9 +444,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "emblema"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33028d4fe50aaf8c213440ea5a70802ea1544e6f934c98245cfc21fa5aeac960"
+checksum = "9ba71eb4c4076e14d90cd7b1a5703a465d1bfeb3a8c057d8839e3aa76f7a052c"
 dependencies = [
  "emblema-core",
  "emblema-hal",
@@ -459,9 +459,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-core"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4339fadbc42b4d20a7992ab4ffe578cf08c12a38402263113a91bba67d5ff58b"
+checksum = "f0887fb04b446e382d45e416c7c6c20e71ceb448521f80e1f4671a4002b897a0"
 dependencies = [
  "emblema-geometry",
  "emblema-hal",
@@ -473,9 +473,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-geometry"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8af5b062d2111e144c8ecd91b74d26da505407f3fac1bdeba2a009dbd78bde4d"
+checksum = "ad6fd8560e8a678f6f8fba96f7c350c33b4fc3f2cc7d22b33028333c2bf9c3a6"
 dependencies = [
  "earcutr",
  "glam",
@@ -485,18 +485,18 @@ dependencies = [
 
 [[package]]
 name = "emblema-hal"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e544eda4ee7805e8efc37b6406bf608a2f57eb65ff35329e596509613f25bc77"
+checksum = "f3c61ab0a28498f9e4744ea443f55293c4d0e34c8f12e809eb383b541ba2c4de"
 dependencies = [
  "thiserror 1.0.69",
 ]
 
 [[package]]
 name = "emblema-hal-vulkan"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5668b77a5a2698f9b115ce99ccdced9bedef40a9160438b7f1c2f1ad3ee079d"
+checksum = "dd190de24efd24f5c1754b58ffeeafad5ebafa355f13abb4d13a11a1b61a3167"
 dependencies = [
  "ash",
  "emblema-hal",
@@ -506,9 +506,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-present"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "742ab998b1da0ed77b2d04cb39ccf9b113778bf42d39520c8c786d4fa7aa58c3"
+checksum = "a5435b2b57484c179fcdd663e6c8c7ca54174c98d174e6f6d750a50fc8b47d54"
 dependencies = [
  "emblema-hal",
  "log",
@@ -516,9 +516,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-present-drm"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "814f7b4b4516996d5b43a0bc8bf544362a2c60f69e4982918f7badcccd3ab6b9"
+checksum = "4ccb23b089af9e184f6eb1830885a28444b5283cdd634095b83eabcd54dfc413"
 dependencies = [
  "drm",
  "drmkit-gbm",
@@ -531,9 +531,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-present-vk"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5edf05cc5958f4f6d91c29be1339e6364cc437e8370ff5a64319afd736d9653"
+checksum = "76a1838dc16033703690b05ab680af5fe4b26d0a7cfc55aa3514679f8af6fe35"
 dependencies = [
  "ash",
  "ash-window",
@@ -546,9 +546,9 @@ dependencies = [
 
 [[package]]
 name = "emblema-renderer"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ec5aebd70e5851314a9dc26c6788a0958542b56253f0141b4c32ded8046f3e3"
+checksum = "0834731fa66221bd9c41c94f3b0332c04814ced4ac165775e9375da52020ffc0"
 dependencies = [
  "emblema-geometry",
  "emblema-hal",
@@ -557,18 +557,18 @@ dependencies = [
 
 [[package]]
 name = "emblema-shaders"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90d452374a0b97f9cfe4f41edac6c8a9e79d767435b99f0b21b9ff44648d46c7"
+checksum = "820f3bfede7c17949ac5b660259b9733ccafb4e9d00b3e685670ba93d088a023"
 dependencies = [
  "naga 23.1.0",
 ]
 
 [[package]]
 name = "emblema-text"
-version = "0.9.1"
+version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "694973666636a3b06df89f2e5823273324ffb914115f60340a6ac96c3919e85a"
+checksum = "103d93c414da788fa1c926839c1631aba71a534746fa03e4c25dc176b17493e5"
 
 [[package]]
 name = "equivalent"

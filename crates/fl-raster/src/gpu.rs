@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::builds::{self, Builds};
 use emblema::vulkan::gpu::{
     self as device, Buffer, PixelFormat, Program, Shader, ShaderStage, StorageMode, Submission,
     Texture, TextureDescriptor, TextureType,
 };
 use emblema::vulkan::VulkanContext;
 use emblema::Context;
-use fl_ui::gpu::bundle::View;
 use fl_ui::gpu::recipe::{Recipe, ShaderId, Shaders, Target, DEFAULT_DEPTH_STENCIL};
 use fl_ui::gpu::{
     Command, FormatUses, GpuCopy, GpuDevice, Masks, PipelineSpec, Region, Scalar, StencilMasks,
@@ -52,6 +52,18 @@ const SLOW_AFTER: Duration = Duration::from_secs(1);
 
 /// How long a frame waits for the device before that is said.
 pub(crate) const SAID_SLOW_AFTER: Duration = Duration::from_secs(5);
+
+/// The most that pipelines the application has let go of, and whose destroys
+/// are held, may take on the device before one it makes is held as well.
+/// They no longer count against how many it may have.
+const LEAVING_LIMIT: u64 = 64 << 20;
+
+/// The least each of them is counted as: a driver keeps more of one than its
+/// shaders.
+const LEAVING_LEAST: u64 = 16 << 10;
+
+/// Why a pipeline was not built when the thread building it says nothing.
+const NO_ANSWER: &str = "the thread building it ended";
 
 /// Whether the pipelines drawn with are noted ([`note_pipelines`]).
 static NOTED: AtomicBool = AtomicBool::new(false);
@@ -287,9 +299,89 @@ struct Made {
     program: Program,
     vertex: Shader,
     fragment: Shader,
+    /// The bytes of the two shaders, which the device keeps.
+    size: u64,
     /// What it was made of and its two shaders' ids, where the pipelines
     /// drawn with are noted.
     noted: Option<(Arc<PipelineSpec>, [ShaderId; 2])>,
+}
+
+/// A texture's format, width, height and sample count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Kind {
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    samples: u32,
+}
+
+/// Pipelines the application has let go of, whose destroys are held: what each
+/// takes on the device, 0 until it is there, and the sum.
+#[derive(Default)]
+struct Leaving {
+    of: HashMap<u64, u64>,
+    size: u64,
+}
+
+impl Leaving {
+    /// `id` is one of them, of `size` if it is there.
+    fn add(&mut self, id: u64, size: Option<u64>) {
+        self.of.entry(id).or_insert(0);
+        if let Some(size) = size {
+            self.made(id, size);
+        }
+    }
+
+    /// Counts `id`, which is there, as taking `size`, if it is one of them.
+    fn made(&mut self, id: u64, size: u64) {
+        if let Some(counted) = self.of.get_mut(&id) {
+            let size = size.max(LEAVING_LEAST);
+            self.size = self.size.saturating_sub(*counted).saturating_add(size);
+            *counted = size;
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(counted) = self.of.remove(&id) {
+            self.size = self.size.saturating_sub(counted);
+        }
+    }
+}
+
+/// A pipeline as a draw needs it built: the application's, with a state and
+/// in a kind of pass. The stencil masks, which none is built for, are left
+/// as they are by default, so that draws that differ in them ask for one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Wanted {
+    pipeline: u64,
+    state: fl_ui::gpu::DrawState,
+    colors: Vec<device::ColorFormat>,
+    depth_stencil: Option<PixelFormat>,
+    samples: u32,
+}
+
+impl Wanted {
+    fn new(pipeline: u64, state: &fl_ui::gpu::DrawState, pass: &device::PassFormats<'_>) -> Self {
+        let mut state = state.clone();
+        for face in [&mut state.stencil_front, &mut state.stencil_back] {
+            (face.read_mask, face.write_mask) = (u32::MAX, u32::MAX);
+        }
+        Self {
+            pipeline,
+            state,
+            colors: pass.colors.to_vec(),
+            depth_stencil: pass.depth_stencil,
+            samples: pass.sample_count,
+        }
+    }
+}
+
+/// What became of a pipeline asked for and not on the device.
+enum Asked {
+    Building,
+    /// Why it could not be built: it is not tried again, which could take
+    /// as long again, and a submission that draws with it is refused.
+    Failed(String),
 }
 
 /// A sixteen-bit float as the thirty-two-bit one of the same value.
@@ -423,6 +515,34 @@ pub(crate) struct Resources {
     /// something the device has not finished, and every command after it,
     /// since they are carried out in the order they were sent.
     held: VecDeque<Command>,
+    /// The textures and the pipelines whose destroys are among them.
+    leaving_textures: HashSet<u64>,
+    leaving_pipelines: Leaving,
+    /// The textures that are still to be made by one of them, and as what:
+    /// enough to build the pipelines that draw into them, and to find what
+    /// stands in for them.
+    coming: HashMap<u64, Kind>,
+    /// The pipelines asked for and not on the device, until they are, or
+    /// the application lets go of them.
+    asked: HashMap<Wanted, Asked>,
+    /// The threads that build them.
+    builds: Builds<Wanted>,
+    /// Of those, the ones the first command held waits for, and since when.
+    front: HashSet<Wanted>,
+    front_since: Option<Instant>,
+    /// Why the submission about to be carried out is refused: a pipeline it
+    /// draws with could not be built.
+    unbuilt: Option<String>,
+    /// Whether a frame's long wait for a build has been said.
+    building_said: bool,
+    /// The textures the last frame that showed nothing unfinished showed,
+    /// in the order it drew them.
+    complete: Vec<u64>,
+    /// What is drawn in place of a texture whose drawing is held, or
+    /// nothing: for the frame being drawn ([`Self::stand_in`]).
+    stand_ins: HashMap<u64, Option<u64>>,
+    /// Whether the last frame drawn showed such a texture.
+    standing: bool,
     /// How many submissions were given up on.
     given_up: u64,
     /// A test's: the device is not asked what it has finished.
@@ -447,9 +567,12 @@ pub(crate) struct Resources {
 
 impl Resources {
     /// Takes one command, and carries it out unless it must follow
-    /// something the device has not finished: then it is held, with every
-    /// command after it, until [`Self::poll`] finds the device has. The
-    /// device is never waited for here. Each command's bytes stop being
+    /// something the device has not finished, or a pipeline not built yet:
+    /// then it is held, with every command after it, until [`Self::poll`]
+    /// finds it done. Neither is ever waited for here. What makes a
+    /// pipeline is not held behind either: nothing sent before it can name
+    /// it, and the builds of the submissions after it are begun at once
+    /// only if it is there. Each command's bytes stop being
     /// counted as waiting when it is carried out, and not before.
     pub(crate) fn apply(&mut self, ctx: &mut Context, command: Command) {
         #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
@@ -463,15 +586,76 @@ impl Resources {
             }
         };
         self.advance(vulkan);
-        if !self.held.is_empty() || self.waits(vulkan, &command) {
-            self.held.push_back(command);
+        if !self.held.is_empty() {
+            // What it will wait for is begun now, where it is known: more
+            // is then built at once.
+            match &command {
+                Command::Submit { steps, .. } => {
+                    self.begin_builds(vulkan, steps);
+                }
+                // Not only during a build: held behind a device that is
+                // behind, it would hide the builds of what comes after it
+                // until the first of them is done.
+                Command::CreatePipeline { .. } if self.leaving_pipelines.size < LEAVING_LIMIT => {
+                    self.carry_out(vulkan, command);
+                    return;
+                }
+                _ => {}
+            }
+            self.hold(command);
+        } else if self.waits(vulkan, &command) {
+            self.hold(command);
         } else {
             self.carry_out(vulkan, command);
         }
     }
 
-    /// Whether anything waits on the device: a submission it has not
-    /// finished, or a command held behind one. While it does, the raster
+    /// Holds `command`, behind those held already.
+    fn hold(&mut self, command: Command) {
+        match &command {
+            Command::DestroyTexture { id } => {
+                self.leaving_textures.insert(*id);
+            }
+            // There already, unless its create was held: then it is counted
+            // when it is made.
+            Command::DestroyPipeline { id } => {
+                let size = self.pipelines.get(id).map(|made| made.size);
+                self.leaving_pipelines.add(*id, size);
+            }
+            Command::CreateTexture { id, spec } => {
+                if let Some(format) = PixelFormat::from_index(spec.format) {
+                    let kind = Kind {
+                        format,
+                        width: spec.width,
+                        height: spec.height,
+                        samples: spec.samples,
+                    };
+                    self.coming.insert(*id, kind);
+                }
+            }
+            _ => {}
+        }
+        self.held.push_back(command);
+    }
+
+    /// What texture `id` is, made or still to be.
+    fn kind(&self, id: u64) -> Option<Kind> {
+        match self.textures.get(&id) {
+            Some(texture) => {
+                let desc = texture.descriptor();
+                Some(Kind {
+                    format: desc.format,
+                    width: desc.width,
+                    height: desc.height,
+                    samples: desc.sample_count,
+                })
+            }
+            None => self.coming.get(&id).copied(),
+        }
+    }
+
+    /// Whether anything waits: a submission the device has not finished, or
+    /// a command held behind one or behind a pipeline being built. While it does, the raster
     /// thread asks again between frames ([`Self::poll`]).
     pub(crate) fn pending(&self) -> bool {
         !self.unfinished.is_empty() || !self.held.is_empty()
@@ -499,14 +683,16 @@ impl Resources {
     /// How long to sleep before [`Self::poll`] is next worth calling.
     pub(crate) fn poll_interval(&self) -> Duration {
         match self.unfinished.front() {
+            None if self.front_since.is_some_and(|s| s.elapsed() >= SLOW_AFTER) => SLOW_POLL,
             Some(oldest) if oldest.since.elapsed() >= SLOW_AFTER => SLOW_POLL,
             _ => POLL,
         }
     }
 
     /// Asks the device, without waiting, what it has finished: each
-    /// submission it has is let go of and its callback told, in order, and
-    /// the commands held behind them are carried out.
+    /// submission it has is let go of and its callback told, in order, what
+    /// has been built is taken, and the commands held behind either are
+    /// carried out.
     pub(crate) fn poll(&mut self, ctx: &mut Context) {
         #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
         let vulkan = match ctx {
@@ -521,11 +707,28 @@ impl Resources {
     /// write to a buffer a copy still fills, whose bytes are the device's
     /// until it has; and a texture write or a zeroed texture's clear when
     /// the context has as many of those waiting as it keeps, where it
-    /// would wait for the oldest itself.
-    fn waits(&self, vulkan: &VulkanContext, command: &Command) -> bool {
+    /// would wait for the oldest itself. Or a pipeline it draws with, which
+    /// is then being built: asked only of the command to be carried out
+    /// next.
+    fn waits(&mut self, vulkan: &mut VulkanContext, command: &Command) -> bool {
+        if let Command::Submit { steps, .. } = command {
+            self.unbuilt = None;
+            if self.unfinished.len() >= MAX_UNFINISHED || !self.front.is_empty() {
+                return true;
+            }
+            let (wanted, unbuilt) = self.begin_builds(vulkan, steps);
+            self.unbuilt = unbuilt;
+            // Refused already, whatever becomes of the rest.
+            if self.unbuilt.is_some() || wanted.is_empty() {
+                self.front_since = None;
+                return false;
+            }
+            self.front = wanted;
+            self.front_since.get_or_insert_with(Instant::now);
+            return true;
+        }
         let writes_wait = || vulkan.gpu_adopted_count() >= device::MAX_PENDING_WRITES;
         match command {
-            Command::Submit { .. } => self.unfinished.len() >= MAX_UNFINISHED,
             Command::WriteBuffer { id, .. } => self.unfinished.iter().any(|u| u.fills.contains(id)),
             Command::WriteTexture { .. } => writes_wait(),
             Command::CreateTexture { spec, .. } => spec.zeroed && writes_wait(),
@@ -533,9 +736,219 @@ impl Resources {
         }
     }
 
+    /// Has each pipeline that `steps` draws with and that is not on the
+    /// device built, if it is not being: those not there yet, and why one
+    /// never will be, if one will not. What the submission would be refused
+    /// for is left to it: a pipeline or a texture not made, or a state or a
+    /// kind of pass the device does not have.
+    fn begin_builds(
+        &mut self,
+        vulkan: &mut VulkanContext,
+        steps: &[Step],
+    ) -> (HashSet<Wanted>, Option<String>) {
+        let mut wanted = HashSet::new();
+        let mut unbuilt = None;
+        let mut begun = false;
+        for step in steps {
+            let Step::Pass(pass) = step else {
+                continue;
+            };
+            let Some((colors, depth_stencil, sample_count)) = self.formats(pass) else {
+                continue;
+            };
+            let formats = device::PassFormats {
+                colors: &colors,
+                depth_stencil,
+                sample_count,
+            };
+            let mut last = None;
+            for draw in &pass.draws {
+                // Draws that follow one another mostly share both. A draw
+                // of nothing needs no pipeline.
+                let this = (draw.pipeline, Arc::as_ptr(&draw.state));
+                if draw.count == 0 || last == Some(this) {
+                    continue;
+                }
+                last = Some(this);
+                let Some(made) = self.pipelines.get(&draw.pipeline) else {
+                    continue;
+                };
+                let Some(state) = draw_state(&draw.state) else {
+                    continue;
+                };
+                if !matches!(
+                    vulkan.gpu_has_pipeline(&made.program, &state, &formats),
+                    Ok(false)
+                ) {
+                    continue;
+                }
+                let key = Wanted::new(draw.pipeline, &draw.state, &formats);
+                match self.asked.get(&key) {
+                    Some(Asked::Building) => {
+                        wanted.insert(key);
+                    }
+                    Some(Asked::Failed(why)) => {
+                        unbuilt.get_or_insert_with(|| format!("a draw: {why}"));
+                    }
+                    None => {
+                        let Ok(job) = vulkan.gpu_pipeline_job(&made.program, &state, &formats)
+                        else {
+                            continue;
+                        };
+                        self.builds.begin(key.clone(), job);
+                        self.asked.insert(key.clone(), Asked::Building);
+                        wanted.insert(key);
+                        begun = true;
+                    }
+                }
+            }
+        }
+        // Noted now, and not only once it is drawn with: a run that ends
+        // first would leave out the ones that take longest.
+        if begun && NOTED.load(Ordering::Relaxed) {
+            self.note(steps, default_depth_stencil(vulkan));
+        }
+        (wanted, unbuilt)
+    }
+
+    /// What `pass` draws into, as a pipeline is built for it, if all of it
+    /// is the device's, or will be: one held back is no reason for a
+    /// build to be.
+    #[allow(clippy::type_complexity)]
+    fn formats(
+        &self,
+        pass: &fl_ui::gpu::Pass,
+    ) -> Option<(Vec<device::ColorFormat>, Option<PixelFormat>, u32)> {
+        let mut samples = 1;
+        let mut colors = Vec::with_capacity(pass.colors.len());
+        for color in &pass.colors {
+            let kind = self.kind(color.texture)?;
+            samples = kind.samples;
+            let mut format = device::ColorFormat::new(kind.format);
+            format.resolved = color.resolve.is_some();
+            colors.push(format);
+        }
+        let depth_stencil = match &pass.depth_stencil {
+            Some(depth) => {
+                let kind = self.kind(depth.texture)?;
+                samples = kind.samples;
+                Some(kind.format)
+            }
+            None => None,
+        };
+        Some((colors, depth_stencil, samples))
+    }
+
+    /// Takes what has been built, waiting up to `timeout` for one if there
+    /// is none.
+    fn collect(&mut self, vulkan: &mut VulkanContext, timeout: Duration) {
+        let mut timeout = timeout;
+        while let Some((key, built)) = self.builds.take(timeout) {
+            timeout = Duration::ZERO;
+            let kept = match built {
+                Some(built) => vulkan.gpu_keep_pipeline(built).map_err(|e| e.to_string()),
+                None => Err(NO_ANSWER.to_owned()),
+            };
+            self.front.remove(&key);
+            // Let go of meanwhile: no one asks for it.
+            let Some(asked) = self.asked.get_mut(&key) else {
+                continue;
+            };
+            match kept {
+                Ok(_) => {
+                    self.asked.remove(&key);
+                }
+                Err(why) => *asked = Asked::Failed(why),
+            }
+        }
+    }
+
+    /// Whether the first command held waits for a pipeline to be built, and
+    /// not for the device.
+    pub(crate) fn builds(&self) -> bool {
+        !self.front.is_empty()
+    }
+
+    /// From here until it is next called, the frames drawn show the
+    /// Flutter GPU textures `shown`, in the order they draw them, each as
+    /// the last finished picture where what draws its own is held: what was
+    /// shown in its place in the last frame that waited for nothing, or
+    /// nothing. [`Self::stands_in`] says whether any waited.
+    ///
+    /// Its own content would not do: an application that draws into two
+    /// textures in turn would have the picture before the last one shown.
+    /// Where it was itself shown last, its own content is the finished
+    /// picture, unless its next one is drawn by several submissions and
+    /// some of them are carried out: then it is shown as they leave it,
+    /// in its own place or in another's.
+    pub(crate) fn stand_in(&mut self, shown: &[u64]) {
+        self.stand_ins.clear();
+        self.standing = false;
+        for (i, id) in shown.iter().enumerate() {
+            if !self.holds_write(|written| written == *id) {
+                continue;
+            }
+            self.standing = true;
+            // Its own picture is the last finished one.
+            if self.complete.contains(id) {
+                continue;
+            }
+            let other = self
+                .complete
+                .get(i)
+                .copied()
+                .filter(|_| self.complete.len() == shown.len())
+                .filter(|other| self.alike(*id, *other))
+                // Its destroy is held, and does not wait for a frame that
+                // draws from it when its turn comes.
+                .filter(|other| !self.leaving_textures.contains(other));
+            self.stand_ins.insert(*id, other);
+        }
+        if !self.standing && !shown.is_empty() {
+            self.complete.clear();
+            self.complete.extend_from_slice(shown);
+        }
+    }
+
+    /// [`Self::stand_in`] for a frame already drawn with it, that may have
+    /// to be drawn over. Whether it waited for anything is as it was: what
+    /// is held since was sent after it.
+    pub(crate) fn stand_in_again(&mut self, shown: &[u64]) {
+        let standing = self.standing;
+        self.stand_in(shown);
+        self.standing = standing;
+    }
+
+    /// The frame is drawn: from here each texture is itself again, to a
+    /// snapshot read back between two frames among others.
+    pub(crate) fn stood_in(&mut self) {
+        self.stand_ins.clear();
+    }
+
+    /// Whether the last frame drawn showed something whose drawing was
+    /// held, and so is to be drawn again.
+    pub(crate) fn stands_in(&self) -> bool {
+        self.standing
+    }
+
+    /// Whether the textures are of one size and format.
+    fn alike(&self, one: u64, other: u64) -> bool {
+        let of = |id| self.kind(id).map(|k| (k.format, k.width, k.height));
+        of(one).is_some_and(|one| of(other) == Some(one))
+    }
+
     /// Lets go of each submission the device has finished, oldest first,
-    /// and carries out the commands that were held behind them.
+    /// takes what has been built, and carries out the commands that were
+    /// held behind either.
     fn advance(&mut self, vulkan: &mut VulkanContext) {
+        self.collect(vulkan, Duration::ZERO);
+        if self.builds()
+            && self
+                .front_since
+                .is_some_and(|s| s.elapsed() >= SAID_SLOW_AFTER)
+        {
+            self.say_building();
+        }
         loop {
             while let Some(oldest) = self.unfinished.front() {
                 let finished = match &oldest.submission {
@@ -592,13 +1005,14 @@ impl Resources {
             // clears, is let go of as the device finishes it: asked, and
             // not waited for.
             let _ = vulkan.gpu_settle(Duration::ZERO);
-            match self.held.front() {
-                Some(next) if !self.waits(vulkan, next) => {}
-                _ => return,
+            let Some(next) = self.held.pop_front() else {
+                return;
+            };
+            if self.waits(vulkan, &next) {
+                self.held.push_front(next);
+                return;
             }
-            if let Some(next) = self.held.pop_front() {
-                self.carry_out(vulkan, next);
-            }
+            self.carry_out(vulkan, next);
         }
     }
 
@@ -616,6 +1030,47 @@ impl Resources {
         self.takes = time;
     }
 
+    /// From here no pipeline is begun to be built, or they are again: for
+    /// a test of what waits for one.
+    #[cfg(test)]
+    pub(crate) fn freeze_builds(&mut self, frozen: bool) {
+        self.builds.freeze(frozen);
+    }
+
+    /// How many of them no thread has begun.
+    #[cfg(test)]
+    pub(crate) fn waiting_builds(&self) -> usize {
+        self.builds.waiting()
+    }
+
+    /// Has the pipelines being built taken for ones that cannot be.
+    #[cfg(test)]
+    pub(crate) fn fail_builds(&mut self, why: &str) {
+        for (wanted, asked) in &mut self.asked {
+            *asked = Asked::Failed(why.to_owned());
+            self.front.remove(wanted);
+        }
+    }
+
+    /// How many pipelines are asked for and not there, and not failed.
+    #[cfg(test)]
+    pub(crate) fn building(&self) -> usize {
+        let building = |a: &&Asked| matches!(a, Asked::Building);
+        self.asked.values().filter(building).count()
+    }
+
+    /// How many textures and pipelines have a destroy held, and what the
+    /// pipelines are counted as taking.
+    #[cfg(test)]
+    pub(crate) fn leaving(&self) -> (usize, usize, u64) {
+        let pipelines = &self.leaving_pipelines;
+        (
+            self.leaving_textures.len(),
+            pipelines.of.len(),
+            pipelines.size,
+        )
+    }
+
     /// How many commands are held behind what the device has not finished.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
@@ -625,8 +1080,9 @@ impl Resources {
     /// Waits up to `timeout` for the device to finish everything, and
     /// carries out every command held; whether nothing is left. For the
     /// end of a run, and a test that reads what was drawn: never for a
-    /// frame.
-    pub(crate) fn settle(&mut self, ctx: &mut Context, timeout: Duration) -> bool {
+    /// frame. A pipeline being built is waited for only with `builds`: one
+    /// may take minutes.
+    pub(crate) fn settle(&mut self, ctx: &mut Context, timeout: Duration, builds: bool) -> bool {
         #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
         let vulkan = match ctx {
             Context::Vulkan(vulkan) => vulkan,
@@ -643,6 +1099,13 @@ impl Resources {
                 return false;
             }
             let step = left.min(Duration::from_millis(50));
+            if self.builds() {
+                if !builds || fl_ui::gpu::ending() {
+                    return false;
+                }
+                self.collect(vulkan, step);
+                continue;
+            }
             match self.unfinished.front().and_then(|u| u.submission.as_ref()) {
                 Some(submission) => {
                     let _ = vulkan.gpu_wait(submission, step);
@@ -667,9 +1130,22 @@ impl Resources {
         self.progressed.filter(|_| self.finished <= given)
     }
 
-    /// Says, once, that a frame waits for a device that is behind.
+    /// Says, once, that the 3D waits for the driver.
+    fn say_building(&mut self) {
+        if !std::mem::replace(&mut self.building_said, true) {
+            eprintln!(
+                "fl-raster: Flutter GPU: the driver has been building shaders for {} s; what they \
+                 draw is shown when it is done (`fl-dart prepare` with `--gpu-pipelines` builds \
+                 them ahead)",
+                SAID_SLOW_AFTER.as_secs()
+            );
+        }
+    }
+
+    /// Says, once, that a frame waits for a device that is behind; not for
+    /// a build, which is said by itself.
     pub(crate) fn say_slow(&mut self) {
-        if !std::mem::replace(&mut self.slow_said, true) {
+        if !self.builds() && !std::mem::replace(&mut self.slow_said, true) {
             eprintln!(
                 "fl-raster: a frame has waited {} s for the device or the display; frames go on when \
                  it does",
@@ -692,7 +1168,11 @@ impl Resources {
     #[cfg(test)]
     pub(crate) fn finish(&mut self, ctx: &mut Context) {
         self.frozen = false;
-        assert!(self.settle(ctx, Duration::from_secs(60)));
+        // Again where another test says the run is to end.
+        let begun = Instant::now();
+        while !self.settle(ctx, Duration::from_secs(60), true) {
+            assert!(begun.elapsed() < Duration::from_secs(60));
+        }
     }
 
     /// A test's: how long the device may finish nothing before it is given
@@ -711,9 +1191,12 @@ impl Resources {
         let (id, done) = match command {
             Command::CreatePipeline { id, spec } => (id, self.create_pipeline(vulkan, id, &spec)),
             Command::DestroyPipeline { id } => {
+                self.leaving_pipelines.remove(id);
                 if let Some(made) = self.pipelines.remove(&id) {
                     destroy_pipeline(vulkan, made);
                 }
+                self.asked.retain(|wanted, _| wanted.pipeline != id);
+                self.builds.forget(|wanted| wanted.pipeline == id);
                 return;
             }
             Command::Submit {
@@ -725,7 +1208,11 @@ impl Resources {
                 // Whether the device took it is said now: all of it or
                 // none, and what none of it was to store the UI thread
                 // takes back (#147).
-                match self.submit(vulkan, &steps) {
+                let submitted = match self.unbuilt.take() {
+                    Some(why) => Err(why),
+                    None => self.submit(vulkan, &steps),
+                };
+                match submitted {
                     Ok((submission, fills)) => {
                         fl_ui::gpu::taken(sent, true);
                         self.unfinished.push_back(Unfinished {
@@ -781,7 +1268,10 @@ impl Resources {
                 }
                 return;
             }
-            Command::CreateTexture { id, spec } => (id, self.create_texture(vulkan, id, &spec)),
+            Command::CreateTexture { id, spec } => {
+                self.coming.remove(&id);
+                (id, self.create_texture(vulkan, id, &spec))
+            }
             Command::WriteTexture {
                 id,
                 level,
@@ -797,6 +1287,7 @@ impl Resources {
                 (id, done)
             }
             Command::DestroyTexture { id } => {
+                self.leaving_textures.remove(&id);
                 if let Some(texture) = self.textures.remove(&id) {
                     vulkan.gpu_destroy_texture(texture);
                 }
@@ -834,93 +1325,12 @@ impl Resources {
         id: u64,
         spec: &Arc<PipelineSpec>,
     ) -> Result<(), String> {
-        let shader = |vulkan: &mut VulkanContext, stage, bytes: &[u8], what: &str| {
-            let words = words(bytes).ok_or_else(|| format!("{what}: not whole words"))?;
-            vulkan
-                .gpu_create_shader(stage, &words, ENTRY_POINT)
-                .map_err(|e| format!("{what} '{ENTRY_POINT}': {e}"))
-        };
-        if spec.strides.len() != spec.instanced.len() {
-            return Err("a vertex layout without a step for each buffer".to_owned());
-        }
-        let layout = device::VertexLayout {
-            buffers: (0u32..)
-                .zip(spec.strides.iter().zip(&spec.instanced))
-                .map(
-                    |(binding, (stride, instanced))| device::VertexBufferLayout {
-                        binding,
-                        stride: *stride,
-                        step: if *instanced {
-                            device::VertexStep::Instance
-                        } else {
-                            device::VertexStep::Vertex
-                        },
-                    },
-                )
-                .collect(),
-            attributes: spec
-                .attributes
-                .iter()
-                .map(|a| {
-                    Some(device::VertexAttribute {
-                        location: a.location,
-                        binding: a.buffer,
-                        format: vertex_format(a.scalar, a.components)?,
-                        offset: a.offset,
-                    })
-                })
-                .collect::<Option<_>>()
-                .ok_or("a pipeline: a vertex attribute of no format")?,
-        };
-        let bindings = spec
-            .bindings
-            .iter()
-            .map(|b| device::Binding {
-                binding: b.binding,
-                kind: if b.texture {
-                    device::BindingKind::SampledTexture
-                } else {
-                    device::BindingKind::UniformBuffer
-                },
-                vertex: b.vertex,
-                fragment: b.fragment,
-            })
-            .collect();
-        let vertex = shader(
-            vulkan,
-            ShaderStage::Vertex,
-            &spec.vertex.spirv,
-            "a vertex shader",
-        )?;
-        let fragment = match shader(
-            vulkan,
-            ShaderStage::Fragment,
-            &spec.fragment.spirv,
-            "a fragment shader",
-        ) {
-            Ok(fragment) => fragment,
-            Err(why) => {
-                vulkan.gpu_destroy_shader(vertex);
-                return Err(why);
-            }
-        };
-        let program = match vulkan.gpu_create_program(&vertex, &fragment, layout, bindings) {
-            Ok(program) => program,
-            Err(e) => {
-                vulkan.gpu_destroy_shader(vertex);
-                vulkan.gpu_destroy_shader(fragment);
-                return Err(format!("a pipeline: {e}"));
-            }
-        };
-        let made = Made {
-            program,
-            vertex,
-            fragment,
-            noted: NOTED.load(Ordering::Relaxed).then(|| {
-                let ids = [&spec.vertex, &spec.fragment].map(|s| ShaderId::of(&s.spirv));
-                (Arc::clone(spec), ids)
-            }),
-        };
+        let mut made = make_pipeline(vulkan, spec)?;
+        made.noted = NOTED.load(Ordering::Relaxed).then(|| {
+            let ids = [&spec.vertex, &spec.fragment].map(|s| ShaderId::of(&s.spirv));
+            (Arc::clone(spec), ids)
+        });
+        self.leaving_pipelines.made(id, made.size);
         if let Some(old) = self.pipelines.insert(id, made) {
             destroy_pipeline(vulkan, old);
         }
@@ -1300,24 +1710,24 @@ impl Resources {
         }
     }
 
-    /// What kind of pass `pass` is, if its attachments are the device's.
+    /// What kind of pass `pass` is, if its attachments are the device's or
+    /// will be.
     fn target(&self, pass: &fl_ui::gpu::Pass, default: u32) -> Option<Target> {
-        let of = |id: u64| self.textures.get(&id).map(Texture::descriptor);
         let index = |format: PixelFormat| {
             (1..PIXEL_FORMATS as u32).find(|i| PixelFormat::from_index(*i) == Some(format))
         };
         let mut samples = 1;
         let mut colors = Vec::with_capacity(pass.colors.len());
         for color in &pass.colors {
-            let desc = of(color.texture)?;
-            samples = desc.sample_count;
-            colors.push(index(desc.format)?);
+            let kind = self.kind(color.texture)?;
+            samples = kind.samples;
+            colors.push(index(kind.format)?);
         }
         let depth_stencil = match &pass.depth_stencil {
             Some(depth) => {
-                let desc = of(depth.texture)?;
-                samples = desc.sample_count;
-                let format = index(desc.format)?;
+                let kind = self.kind(depth.texture)?;
+                samples = kind.samples;
+                let format = index(kind.format)?;
                 // An application that takes the device's own is given
                 // another's elsewhere.
                 Some(if format == default {
@@ -1341,11 +1751,9 @@ impl Resources {
     }
 
     /// Has the driver build the pipeline of each of `recipes`, of the
-    /// shaders in `shaders`, for `fl-dart prepare`: each is recorded in a
-    /// draw that is dropped, so the device runs nothing. How many were
-    /// built; what stopped each of the others is given to `said`.
-    ///
-    /// These resources are otherwise unused: the ids are this function's.
+    /// shaders in `shaders`, for `fl-dart prepare`, [`builds::AT_ONCE`] at
+    /// a time. How many were built; what stopped each of the others is
+    /// given to `said`.
     pub(crate) fn prepare(
         &mut self,
         vulkan: &mut VulkanContext,
@@ -1353,113 +1761,53 @@ impl Resources {
         shaders: &Shaders,
         said: &mut dyn FnMut(String),
     ) -> usize {
+        let mut building: Builds<usize> = Builds::default();
+        let mut rest = recipes.iter().enumerate();
+        let mut under_way = 0;
         let mut built = 0;
-        for recipe in recipes {
-            let done = match recipe.spec(shaders) {
-                Ok(Some(spec)) => self.build(vulkan, &Arc::new(spec), recipe),
-                Ok(None) => Err("its shaders are not in the bundle".to_owned()),
-                Err(why) => Err(why),
-            };
-            match done {
-                Ok(()) => built += 1,
-                Err(why) => said(format!(
+        let mut failed = |at: usize, why: &str| {
+            if let Some(recipe) = recipes.get(at) {
+                said(format!(
                     "a Flutter GPU pipeline of {} and {}: {why}",
                     recipe.vertex, recipe.fragment
-                )),
+                ));
             }
-        }
-        built
-    }
-
-    fn build(
-        &mut self,
-        vulkan: &mut VulkanContext,
-        spec: &Arc<PipelineSpec>,
-        recipe: &Recipe,
-    ) -> Result<(), String> {
-        let colors = &recipe.target.colors;
-        let depth_stencil = recipe.target.depth_stencil.map(|format| match format {
-            DEFAULT_DEPTH_STENCIL => default_depth_stencil(vulkan),
-            // An application that takes the device's stencil format is given
-            // the depth and stencil one where there is no stencil alone.
-            S8_UINT if !draws_depth_stencil(vulkan, S8_UINT) => default_depth_stencil(vulkan),
-            format => format,
-        });
-        let mut made = Vec::new();
-        let done = (|| {
-            for (id, format) in (ATTACHMENTS..).zip(colors.iter().copied().chain(depth_stencil)) {
-                let samples = recipe.target.samples;
-                self.create_texture(
-                    vulkan,
-                    id,
-                    &TextureSpec {
-                        storage: TextureStorage::DevicePrivate,
-                        format,
-                        width: PREPARED_SIDE,
-                        height: PREPARED_SIDE,
-                        samples,
-                        kind: if samples == 1 {
-                            TextureKind::Texture2D
-                        } else {
-                            TextureKind::Texture2DMultisample
-                        },
-                        render_target: true,
-                        shader_read: false,
-                        mip_levels: 1,
-                        zeroed: false,
-                    },
-                )?;
-                made.push(id);
-            }
-            for (view, id, ty, format) in [
-                (
-                    View::Texture2DArray,
-                    ARRAY,
-                    TextureType::Texture2DArray,
-                    PixelFormat::R8G8B8A8Unorm,
-                ),
-                (
-                    View::Stencil2D,
-                    STENCIL,
-                    TextureType::Texture2D,
-                    PixelFormat::S8Uint,
-                ),
-            ] {
-                if spec.bindings.iter().any(|b| b.view == view) {
-                    let texture = Zeros::texture(vulkan, ty, format, 1)?;
-                    self.textures.insert(id, texture);
-                    made.push(id);
+        };
+        loop {
+            // One waiting for each being built, and no more: each keeps its
+            // shaders on the device.
+            while under_way < builds::AT_ONCE * 2 {
+                let Some((at, recipe)) = rest.next() else {
+                    break;
+                };
+                let job = match recipe.spec(shaders) {
+                    Ok(Some(spec)) => prepared(vulkan, &spec, recipe),
+                    Ok(None) => Err("its shaders are not in the bundle".to_owned()),
+                    Err(why) => Err(why),
+                };
+                match job {
+                    Ok(job) => {
+                        building.begin(at, job);
+                        under_way += 1;
+                    }
+                    Err(why) => failed(at, &why),
                 }
             }
-            self.create_buffer(
-                vulkan,
-                ID,
-                u64::from(ZERO_UNIFORM_BYTES),
-                true,
-                Some(vec![0; ZERO_UNIFORM_BYTES as usize]),
-            )?;
-            self.create_pipeline(vulkan, ID, spec)?;
-            let pass = prepared_pass(spec, recipe)?;
-            if self.zeros.is_none() {
-                self.zeros = Some(Zeros::make(vulkan)?);
+            if under_way == 0 {
+                return built;
             }
-            let mut encoder = vulkan.gpu_begin().map_err(|e| e.to_string())?;
-            let recorded = self.record(vulkan, &mut encoder, &[Step::Pass(pass)]);
-            vulkan.gpu_discard(encoder);
-            recorded
-        })();
-        for id in made {
-            if let Some(texture) = self.textures.remove(&id) {
-                vulkan.gpu_destroy_texture(texture);
+            let Some((at, done)) = building.take(Duration::from_secs(1)) else {
+                continue;
+            };
+            under_way -= 1;
+            // Its program has gone, so it is destroyed: the driver keeps
+            // what it compiled.
+            match done.map(|done| vulkan.gpu_keep_pipeline(done)) {
+                Some(Ok(_)) => built += 1,
+                Some(Err(e)) => failed(at, &e.to_string()),
+                None => failed(at, NO_ANSWER),
             }
         }
-        if let Some(buffer) = self.buffers.remove(&ID) {
-            vulkan.gpu_destroy_buffer(buffer);
-        }
-        if let Some(made) = self.pipelines.remove(&ID) {
-            destroy_pipeline(vulkan, made);
-        }
-        done
     }
 
     /// How many pipelines there are.
@@ -1480,6 +1828,11 @@ impl Resources {
         let vulkan = match ctx {
             Context::Vulkan(vulkan) => vulkan,
             _ => return None,
+        };
+        // Another's picture, or none, while its own waits for a pipeline.
+        let id = match self.stand_ins.get(&id) {
+            Some(other) => (*other)?,
+            None => id,
         };
         let image = vulkan.gpu_texture_image(self.textures.get(&id)?).ok()?;
         self.shown.insert(id);
@@ -1550,7 +1903,7 @@ impl Resources {
     /// A level of a texture, for a test to read what a command wrote.
     #[cfg(test)]
     pub(crate) fn read_texture(
-        &self,
+        &mut self,
         ctx: &mut Context,
         id: u64,
         level: u32,
@@ -1561,6 +1914,11 @@ impl Resources {
             Context::Vulkan(vulkan) => vulkan,
             _ => return None,
         };
+        // What draws into it may wait for a pipeline to be built.
+        while self.builds() {
+            self.collect(vulkan, Duration::from_millis(50));
+            self.advance(vulkan);
+        }
         let texture = self.textures.get(&id)?;
         vulkan.gpu_read_texture(texture, level, slice).ok()
     }
@@ -1622,6 +1980,14 @@ impl Resources {
             held.refused();
             fl_ui::gpu::carried_out(held.bytes());
         }
+        self.leaving_textures.clear();
+        self.leaving_pipelines = Leaving::default();
+        self.coming.clear();
+        // What is being built is no one's: the threads are left to it.
+        self.builds = Builds::default();
+        self.asked.clear();
+        self.front.clear();
+        self.front_since = None;
     }
 
     /// Destroys everything, before the context goes.
@@ -1635,6 +2001,10 @@ impl Resources {
         // The next application's refusals are its own to be told of.
         self.said.clear();
         self.refusals = 0;
+        self.building_said = false;
+        self.complete.clear();
+        self.stand_ins.clear();
+        self.standing = false;
         for (_, made) in self.pipelines.drain() {
             destroy_pipeline(vulkan, made);
         }
@@ -1665,117 +2035,6 @@ fn draws_depth_stencil(vulkan: &VulkanContext, format: u32) -> bool {
         .is_some_and(|f| vulkan.gpu_format_support(f).depth_stencil_target)
 }
 
-/// The side of what a pipeline is prepared in, and the ids of what it is
-/// prepared with: the pipeline and its vertices, an array texture, a
-/// stencil, and the first attachment.
-const PREPARED_SIDE: u32 = 4;
-const ID: u64 = 1;
-const ARRAY: u64 = 2;
-const STENCIL: u64 = 3;
-const ATTACHMENTS: u64 = 4;
-
-/// A pass of `recipe`'s kind with one triangle drawn by `spec`'s pipeline,
-/// everything it reads zeros.
-fn prepared_pass(spec: &PipelineSpec, recipe: &Recipe) -> Result<fl_ui::gpu::Pass, String> {
-    use fl_ui::gpu::{
-        ColorTarget, DepthTarget, Draw, Pass, Sampler, TextureBinding, UniformBinding,
-        VertexBinding, Viewport,
-    };
-    const CLEAR: u32 = device::LoadAction::Clear as u32;
-    const DROP: u32 = device::StoreAction::DontCare as u32;
-    let colors: Vec<_> = (ATTACHMENTS..)
-        .zip(&recipe.target.colors)
-        .map(|(texture, _)| ColorTarget {
-            texture,
-            level: 0,
-            slice: 0,
-            resolve: None,
-            load: CLEAR,
-            store: DROP,
-            clear: [0.0; 4],
-        })
-        .collect();
-    let depth_stencil = recipe.target.depth_stencil.map(|_| DepthTarget {
-        texture: ATTACHMENTS + colors.len() as u64,
-        level: 0,
-        slice: 0,
-        depth_load: CLEAR,
-        depth_store: DROP,
-        depth_clear: 1.0,
-        stencil_load: CLEAR,
-        stencil_store: DROP,
-        stencil_clear: 0,
-    });
-    let (mut uniforms, mut textures) = (Vec::new(), Vec::new());
-    for binding in &spec.bindings {
-        if binding.texture {
-            textures.push(TextureBinding {
-                binding: binding.binding,
-                texture: match binding.view {
-                    View::Texture2D => ZERO_TEXTURE,
-                    View::Cube => ZERO_CUBE,
-                    View::Texture2DArray => ARRAY,
-                    View::Stencil2D => STENCIL,
-                    // Nothing is ever bound to it, so nothing draws with it.
-                    View::Other => return Err("a texture of no kind known".to_owned()),
-                },
-                sampler: Sampler {
-                    min_filter: 0,
-                    mag_filter: 0,
-                    mip_filter: 0,
-                    width_address_mode: 0,
-                    height_address_mode: 0,
-                    max_anisotropy: 1,
-                },
-            });
-        } else {
-            // Nothing runs to read past it: a larger block is given as much
-            // as there is.
-            if binding.bytes == 0 {
-                return Err("a uniform block of no bytes".to_owned());
-            }
-            uniforms.push(UniformBinding {
-                binding: binding.binding,
-                buffer: ZERO_UNIFORMS,
-                offset: 0,
-                length: u64::from(binding.bytes.min(ZERO_UNIFORM_BYTES)),
-            });
-        }
-    }
-    let side = PREPARED_SIDE as f32;
-    Ok(Pass {
-        colors,
-        depth_stencil,
-        draws: vec![Draw {
-            pipeline: ID,
-            state: Arc::new(recipe.state.clone()),
-            vertex_buffers: (0u32..)
-                .zip(&spec.strides)
-                .map(|(slot, _)| VertexBinding {
-                    slot,
-                    buffer: ID,
-                    offset: 0,
-                })
-                .collect(),
-            indices: None,
-            uniforms,
-            textures,
-            viewport: Viewport {
-                x: 0.0,
-                y: side,
-                width: side,
-                height: -side,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            },
-            scissor: None,
-            stencil_reference: 0,
-            count: 3,
-            instances: 1,
-        }],
-    })
-}
-
 /// A submission is over: the device finished it, or it was never given to
 /// the device. The UI thread counts one fewer unfinished, and its callback,
 /// if it has one, is told whether everything in it was carried out.
@@ -1798,6 +2057,140 @@ fn binds_zeros(steps: &[Step]) -> bool {
         }),
         Step::Copy(_) => false,
     })
+}
+
+/// The program of `spec` and its two shaders, on the device.
+fn make_pipeline(vulkan: &mut VulkanContext, spec: &PipelineSpec) -> Result<Made, String> {
+    let shader = |vulkan: &mut VulkanContext, stage, bytes: &[u8], what: &str| {
+        let words = words(bytes).ok_or_else(|| format!("{what}: not whole words"))?;
+        vulkan
+            .gpu_create_shader(stage, &words, ENTRY_POINT)
+            .map_err(|e| format!("{what} '{ENTRY_POINT}': {e}"))
+    };
+    if spec.strides.len() != spec.instanced.len() {
+        return Err("a vertex layout without a step for each buffer".to_owned());
+    }
+    let layout = device::VertexLayout {
+        buffers: (0u32..)
+            .zip(spec.strides.iter().zip(&spec.instanced))
+            .map(
+                |(binding, (stride, instanced))| device::VertexBufferLayout {
+                    binding,
+                    stride: *stride,
+                    step: if *instanced {
+                        device::VertexStep::Instance
+                    } else {
+                        device::VertexStep::Vertex
+                    },
+                },
+            )
+            .collect(),
+        attributes: spec
+            .attributes
+            .iter()
+            .map(|a| {
+                Some(device::VertexAttribute {
+                    location: a.location,
+                    binding: a.buffer,
+                    format: vertex_format(a.scalar, a.components)?,
+                    offset: a.offset,
+                })
+            })
+            .collect::<Option<_>>()
+            .ok_or("a pipeline: a vertex attribute of no format")?,
+    };
+    let bindings = spec
+        .bindings
+        .iter()
+        .map(|b| device::Binding {
+            binding: b.binding,
+            kind: if b.texture {
+                device::BindingKind::SampledTexture
+            } else {
+                device::BindingKind::UniformBuffer
+            },
+            vertex: b.vertex,
+            fragment: b.fragment,
+        })
+        .collect();
+    let vertex = shader(
+        vulkan,
+        ShaderStage::Vertex,
+        &spec.vertex.spirv,
+        "a vertex shader",
+    )?;
+    let fragment = match shader(
+        vulkan,
+        ShaderStage::Fragment,
+        &spec.fragment.spirv,
+        "a fragment shader",
+    ) {
+        Ok(fragment) => fragment,
+        Err(why) => {
+            vulkan.gpu_destroy_shader(vertex);
+            return Err(why);
+        }
+    };
+    let program = match vulkan.gpu_create_program(&vertex, &fragment, layout, bindings) {
+        Ok(program) => program,
+        Err(e) => {
+            vulkan.gpu_destroy_shader(vertex);
+            vulkan.gpu_destroy_shader(fragment);
+            return Err(format!("a pipeline: {e}"));
+        }
+    };
+    Ok(Made {
+        program,
+        vertex,
+        fragment,
+        size: (spec.vertex.spirv.len() + spec.fragment.spirv.len()) as u64,
+        noted: None,
+    })
+}
+
+/// The building of `recipe`'s pipeline, of `spec`'s shaders, on its own:
+/// its program has gone, which the job does not need.
+fn prepared(
+    vulkan: &mut VulkanContext,
+    spec: &PipelineSpec,
+    recipe: &Recipe,
+) -> Result<device::PipelineJob, String> {
+    let of = |index: u32| {
+        PixelFormat::from_index(index).ok_or_else(|| format!("format {index} is none"))
+    };
+    let colors = recipe
+        .target
+        .colors
+        .iter()
+        .map(|index| of(*index).map(device::ColorFormat::new))
+        .collect::<Result<Vec<_>, _>>()?;
+    let depth_stencil = recipe
+        .target
+        .depth_stencil
+        .map(|index| match index {
+            DEFAULT_DEPTH_STENCIL => default_depth_stencil(vulkan),
+            // An application that takes the device's stencil format is given
+            // the depth and stencil one where there is no stencil alone.
+            S8_UINT if !draws_depth_stencil(vulkan, S8_UINT) => default_depth_stencil(vulkan),
+            index => index,
+        })
+        .map(of)
+        .transpose()?;
+    let state = draw_state(&recipe.state).ok_or("a draw's state that is not one")?;
+    let made = make_pipeline(vulkan, spec)?;
+    let job = vulkan
+        .gpu_pipeline_job(
+            &made.program,
+            &state,
+            &device::PassFormats {
+                colors: &colors,
+                depth_stencil,
+                sample_count: recipe.target.samples,
+            },
+        )
+        .map_err(|e| e.to_string());
+    destroy_pipeline(vulkan, made);
+    job
 }
 
 /// A program goes before the shaders it is made of.
