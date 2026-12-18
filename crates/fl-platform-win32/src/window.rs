@@ -57,6 +57,29 @@ impl std::fmt::Display for WindowError {
 
 impl std::error::Error for WindowError {}
 
+/// What a [`Window`] says of itself, read from any thread, as the window's
+/// own thread last saw it. It outlives the window, and then says what was
+/// last seen.
+#[derive(Clone)]
+pub struct State(Arc<Shared>);
+
+impl State {
+    /// As [`Window::size`].
+    pub fn size(&self) -> (u32, u32) {
+        unpack(self.0.size.load(Ordering::Acquire))
+    }
+
+    /// As [`Window::minimized`].
+    pub fn minimized(&self) -> bool {
+        self.0.minimized.load(Ordering::Acquire)
+    }
+
+    /// As [`Window::scale`].
+    pub fn scale(&self) -> f64 {
+        f64::from(self.0.dpi.load(Ordering::Acquire)) / f64::from(DEFAULT_DPI)
+    }
+}
+
 /// What the window's thread keeps current and any thread reads.
 struct Shared {
     /// The client area, its width in the high half and its height in the
@@ -165,9 +188,24 @@ impl Window {
     }
 
     /// What the window has been told since it was last asked. The sender is
-    /// the window's thread, so this ends only when the window does.
+    /// the window's thread, so this ends only when the window does. Empty
+    /// and ended once [`Window::take_events`] has them.
     pub fn events(&self) -> &Receiver<Event> {
         &self.events
+    }
+
+    /// What the window is told, from now on, for a thread of the holder's
+    /// to wait on: [`Window::events`] has none after this. The receiver
+    /// ends when the window does.
+    pub fn take_events(&mut self) -> Receiver<Event> {
+        let (_, ended) = mpsc::channel();
+        std::mem::replace(&mut self.events, ended)
+    }
+
+    /// The window's size, scale and whether it is minimized, as they are,
+    /// for any thread: what a raster thread asks before each frame.
+    pub fn state(&self) -> State {
+        State(Arc::clone(&self.shared))
     }
 
     /// Asks for a client area of `width` by `height` physical pixels, each

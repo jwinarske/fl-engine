@@ -185,7 +185,8 @@ jobs:
         env:
           FL_DART_SDK_BIN: ${{ github.workspace }}/dart-sdk/bin/dart.exe
           GITHUB_TOKEN: ${{ github.token }}
-        run: ci/annotate-on-fail.sh cargo test -p fl-dart-cli
+        # With `--window`, which only adds an option, so that it is built.
+        run: ci/annotate-on-fail.sh cargo test -p fl-dart-cli --features window
       # The crates that link no VM, as `no-vm` runs them on Linux: what each
       # does of its own on Windows (a path in a manifest, the system's fonts'
       # order, a named pipe refused) is tested only here. No spirv-val on the

@@ -303,3 +303,32 @@ fn a_swapchain_on_the_window_shows_frames_and_follows_its_size() {
     // SAFETY: its swapchain is destroyed, and the window still open.
     unsafe { destroy_surface(&ctx, surface) };
 }
+
+/// What the window is told can be had on a thread of the holder's own, and
+/// what it is read from any thread, while the window is open and after.
+#[test]
+fn events_and_state_are_had_on_other_threads() {
+    let mut window = open(640, 400);
+    let state = window.state();
+    let events = window.take_events();
+    let waiter = std::thread::spawn(move || events.recv_timeout(Duration::from_secs(10)));
+    window.resize(800, 500);
+    assert_eq!(
+        waiter.join().unwrap(),
+        Ok(Event::Resized {
+            width: 800,
+            height: 500
+        })
+    );
+    // Nothing is left for the window's own.
+    window.request_close();
+    assert!(window
+        .events()
+        .recv_timeout(Duration::from_millis(200))
+        .is_err());
+    let reader = std::thread::spawn(move || (state.size(), state.minimized(), state.scale()));
+    let (size, minimized, scale) = reader.join().unwrap();
+    assert_eq!(size, (800, 500));
+    assert!(!minimized);
+    assert!((scale - window.scale()).abs() < 1e-9);
+}
