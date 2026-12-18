@@ -23,7 +23,10 @@ mod process;
 #[path = "process_macos.rs"]
 mod process;
 mod stop;
-#[cfg(all(windows, feature = "window"))]
+#[cfg(all(
+    feature = "window",
+    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+))]
 mod window;
 
 use std::process::ExitCode;
@@ -35,6 +38,15 @@ const EXIT_ERROR: u8 = 255;
 const EXIT_OK: u8 = 0;
 
 fn main() -> ExitCode {
+    // AppKit's windows are the main thread's, and every other run is as it
+    // is anywhere: on this thread.
+    #[cfg(all(feature = "window", target_os = "macos", target_arch = "aarch64"))]
+    let code = if asks_for_a_window() {
+        window::beside_main(command, EXIT_ERROR)
+    } else {
+        command()
+    };
+    #[cfg(not(all(feature = "window", target_os = "macos", target_arch = "aarch64")))]
     let code = command();
     // A driver still compiling a pipeline of an application's cannot be
     // interrupted, and takes minutes over a large one. Its exit handlers,
@@ -52,6 +64,13 @@ fn main() -> ExitCode {
         unsafe { _exit(code.into()) }
     }
     ExitCode::from(code)
+}
+
+/// Whether the command is an app's given `--window`.
+#[cfg(all(feature = "window", target_os = "macos", target_arch = "aarch64"))]
+fn asks_for_a_window() -> bool {
+    let mut args = std::env::args().skip(1);
+    matches!(args.next().as_deref(), Some("run-app" | "app-cycle")) && args.any(|a| a == "--window")
 }
 
 fn command() -> u8 {
@@ -1162,7 +1181,10 @@ impl fl_input::MouseCursor for SaidCursor {
 /// is the run's input, reads the seat's devices for it: the loop then runs
 /// until it is stopped, as an app on a board does.
 fn attach_display(wake: &fl_shell::Wake, app: &AppArgs) -> Result<(), Failure> {
-    #[cfg(all(windows, feature = "window"))]
+    #[cfg(all(
+        feature = "window",
+        any(windows, all(target_os = "macos", target_arch = "aarch64"))
+    ))]
     if app.window {
         // As a display's devices are read only without a script.
         window::attach(wake, app.input.is_none(), &app.view);
@@ -1261,7 +1283,10 @@ fn captures(
 /// The run's loop has ended: its devices are let go, and the display's
 /// flips are told to none.
 fn detach_display() {
-    #[cfg(all(windows, feature = "window"))]
+    #[cfg(all(
+        feature = "window",
+        any(windows, all(target_os = "macos", target_arch = "aarch64"))
+    ))]
     window::detach();
     #[cfg(feature = "kms")]
     if let Some(kms) = KMS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -1274,7 +1299,10 @@ fn detach_display() {
 
 /// `--window`: a window opened at the view's size, which the view becomes,
 /// and a raster thread drawing to it.
-#[cfg(all(windows, feature = "window"))]
+#[cfg(all(
+    feature = "window",
+    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+))]
 fn window_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
     let (raster, what) = window::open(app_path, &mut app.view, app.dpr_given, app.hz_given)
         .map_err(|e| Failure::Other(format!("--window: {e}")))?;
@@ -1287,13 +1315,21 @@ fn window_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
     Ok((Some(raster), Some(screen)))
 }
 
-#[cfg(not(all(windows, feature = "window")))]
+#[cfg(not(all(
+    feature = "window",
+    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+)))]
 fn window_for(_: &str, _: &mut AppArgs) -> Result<Raster, Failure> {
-    Err(Failure::Other(if cfg!(windows) {
-        "--window: build fl-dart with `--features window`".into()
-    } else {
-        "--window: Windows only so far".into()
-    }))
+    Err(Failure::Other(
+        if cfg!(any(
+            windows,
+            all(target_os = "macos", target_arch = "aarch64")
+        )) {
+            "--window: build fl-dart with `--features window`".into()
+        } else {
+            "--window: Windows and Apple silicon Macs only so far".into()
+        },
+    ))
 }
 
 #[cfg(feature = "kms")]
@@ -1639,7 +1675,7 @@ struct AppArgs {
 /// `--window` draws to a window of its own, opened at the size given and
 /// at its display's scale unless an `@dpr` says otherwise; without `--input` the app runs
 /// until `--frames` or until the window is closed, and closing it ends a run in any case (needs the `window`
-/// feature, and Windows).
+/// feature, and Windows or a Mac).
 fn app_args(args: &[&str]) -> Option<AppArgs> {
     let mut app = AppArgs::default();
     let mut it = args.iter();

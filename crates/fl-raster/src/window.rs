@@ -2,7 +2,8 @@
 //! swapchain on a window the platform made.
 //!
 //! Nothing here names a window system: the window is its two
-//! `raw-window-handle` handles, which emblema makes a Vulkan surface of.
+//! `raw-window-handle` handles, which emblema makes a Vulkan surface of, or
+//! on macOS the `CAMetalLayer` its content is (#192).
 //!
 //! A frame is drawn as the offscreen target draws it, into a texture the
 //! view's size, and waited for; then that texture is drawn into the
@@ -43,17 +44,25 @@ type Client = Box<dyn Fn() -> Option<(u32, u32)> + Send>;
 
 /// A window to draw to, as the platform that made it names it.
 pub struct Handles {
-    display: RawDisplayHandle,
-    window: RawWindowHandle,
+    on: On,
     client: Client,
+}
+
+/// What the surface is made on.
+enum On {
+    Window(RawDisplayHandle, RawWindowHandle),
+    /// A `CAMetalLayer`.
+    #[cfg(target_os = "macos")]
+    Layer(std::ptr::NonNull<std::ffi::c_void>),
 }
 
 // SAFETY: the raster thread hands the handles to the driver, once, to make
 // a surface on the window. A Win32 window, and a Wayland or an X11 one, may
 // be named so from any thread; an AppKit or a UIKit view may not, since
 // making a surface on one changes its layer, which only the main thread
-// may, so `Window::new` refuses those. `Handles::new`'s caller answers for
-// the window they name.
+// may, so `Window::new` refuses those, and takes the layer itself, which
+// Metal draws to from any thread. The caller of `Handles::new` or
+// `Handles::metal_layer` answers for what is named.
 unsafe impl Send for Handles {}
 
 impl Handles {
@@ -74,8 +83,27 @@ impl Handles {
         client: impl Fn() -> Option<(u32, u32)> + Send + 'static,
     ) -> Handles {
         Handles {
-            display,
-            window,
+            on: On::Window(display, window),
+            client: Box::new(client),
+        }
+    }
+
+    /// A window by the `CAMetalLayer` its content is, `client` being as in
+    /// [`Handles::new`]. The layer is the platform's to make and to lay out,
+    /// on the main thread; the raster thread only draws to it.
+    ///
+    /// # Safety
+    ///
+    /// `layer` must be a live `CAMetalLayer`, and stay so until the raster
+    /// thread given this has finished, as a window must for
+    /// [`Handles::new`].
+    #[cfg(target_os = "macos")]
+    pub unsafe fn metal_layer(
+        layer: std::ptr::NonNull<std::ffi::c_void>,
+        client: impl Fn() -> Option<(u32, u32)> + Send + 'static,
+    ) -> Handles {
+        Handles {
+            on: On::Layer(layer),
             client: Box::new(client),
         }
     }
@@ -127,11 +155,11 @@ impl Window {
         memory: Option<crate::memory::Kept>,
     ) -> Result<Window, RasterError> {
         if matches!(
-            handles.window,
-            RawWindowHandle::AppKit(_) | RawWindowHandle::UiKit(_)
+            handles.on,
+            On::Window(_, RawWindowHandle::AppKit(_) | RawWindowHandle::UiKit(_))
         ) {
             return Err(RasterError::Unsupported(
-                "a window target on an AppKit or UIKit view: its surface is made on the raster thread, and a view's layer is the main thread's".into(),
+                "a window target on an AppKit or UIKit view: its surface is made on the raster thread, and a view's layer is the main thread's; name the layer instead".into(),
             ));
         }
         // The driver asks the system for the window's size on the thread
@@ -164,12 +192,16 @@ impl Window {
             unmade: None,
         };
         let vk = vulkan(&mut window.offscreen.device.ctx)?;
-        // SAFETY: the handles name a live window, which outlives this:
-        // `Handles::new`'s caller's to keep.
-        let surface = unsafe { create_window_surface(vk, handles.display, handles.window) }
-            .map_err(|e| {
-                RasterError::Unsupported(format!("no Vulkan surface on the window: {e}"))
-            })?;
+        let surface = match handles.on {
+            // SAFETY: the handles name a live window, which outlives this:
+            // `Handles::new`'s caller's to keep.
+            On::Window(display, window) => unsafe { create_window_surface(vk, display, window) },
+            // SAFETY: the layer is live and outlives this:
+            // `Handles::metal_layer`'s caller's to keep.
+            #[cfg(target_os = "macos")]
+            On::Layer(layer) => unsafe { emblema::wsi::create_metal_surface(vk, layer) },
+        }
+        .map_err(|e| RasterError::Unsupported(format!("no Vulkan surface on the window: {e}")))?;
         window.surface = Some(surface);
         // None while the window has no area, opened minimized: the first
         // frame after it has one makes it. Any other failure is the run's.

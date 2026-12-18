@@ -62,7 +62,10 @@ extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {}
 #[link(name = "QuartzCore", kind = "framework")]
-extern "C" {}
+extern "C" {
+    /// `kCAGravityTopLeft`: contents at the top left, at their own size.
+    pub static kCAGravityTopLeft: Id;
+}
 
 #[link(name = "Foundation", kind = "framework")]
 extern "C" {

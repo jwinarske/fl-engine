@@ -242,7 +242,8 @@ jobs:
         env:
           FL_DART_SDK_BIN: ${{ github.workspace }}/dart-sdk/bin/dart
           GITHUB_TOKEN: ${{ github.token }}
-        run: ci/annotate-on-fail.sh cargo test -p fl-dart-cli
+        # With `--window`, as on Windows, so that it is built.
+        run: ci/annotate-on-fail.sh cargo test -p fl-dart-cli --features window
       # As on Windows, what each crate does of its own on macOS is tested
       # only here; xtask's fetch too. No spirv-val on the image either.
       # fl-platform-appkit opens windows, unshown but for one it minimizes,
@@ -258,6 +259,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: ci/annotate-on-fail.sh cargo test -p fl-dart-vm -p fl-dart-ffi -p fl-ui -p fl-raster -p fl-shell --features aot --lib
+      # As on Windows: with no Vulkan device it passes over itself, and what
+      # this step holds is that it builds.
+      - name: Window target
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --test window_appkit
 
   # Exit criterion 8: fl-dart-sys builds, and fl-dart links and runs, with no
   # C++ toolchain present. A bare ubuntu:24.04, not the runner image, which
