@@ -181,6 +181,9 @@ mod tests {
         assert!(dx == 0.0 && dy > 0.0, "{dx} {dy}");
     }
 
+    /// What is shown is waited for, as it is asked for on another thread's
+    /// behalf. A session that shows no cursor of a program behind the others
+    /// has nothing to check, and the test says so.
     fn the_cursor_is_the_app_s_over_the_content_alone() {
         use fl_input::MouseCursor;
         let window = open(160, 100);
@@ -188,37 +191,57 @@ mod tests {
         let shown = || send!(class(c"NSCursor"), c"currentCursor" => Id);
         let named = |name: &std::ffi::CStr| send!(class(c"NSCursor"), name => Id);
         let leave = || send!(view, c"mouseExited:", std::ptr::null_mut(); Id => ());
+        let settle = || {
+            let until = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < until {
+                pump_events(Duration::from_millis(10));
+            }
+        };
+        let comes = |name: &std::ffi::CStr, why: &str| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while shown() != named(name) {
+                assert!(Instant::now() < until, "{why}: no {name:?}");
+                pump_events(Duration::from_millis(10));
+            }
+        };
+        settle();
+        for name in [c"IBeamCursor", c"arrowCursor"] {
+            send!(named(name), c"set" => ());
+            if shown() != named(name) {
+                eprintln!("skipping: {name:?} set here is not shown");
+                return;
+            }
+        }
         let mut cursor = window.cursor().unwrap();
         // Asked for with the mouse elsewhere: shown once it is here.
         leave();
-        send!(named(c"arrowCursor"), c"set" => ());
         cursor.activate("text");
-        pump_events(Duration::from_millis(50));
-        assert_eq!(shown(), named(c"arrowCursor"));
+        settle();
+        assert_eq!(shown(), named(c"arrowCursor"), "the mouse is elsewhere");
         mouse(&window, 5, Point(10.0, 30.0));
-        assert_eq!(shown(), named(c"IBeamCursor"));
+        comes(c"IBeamCursor", "the mouse is here");
         // And at once while it is.
         for (name, is) in [
             ("pointer", c"pointingHandCursor"),
-            ("none", c"pointingHandCursor"),
             ("a cursor of no theme", c"arrowCursor"),
             ("grab", c"openHandCursor"),
+            ("none", c"openHandCursor"),
         ] {
             cursor.activate(name);
-            pump_events(Duration::from_millis(50));
-            assert_eq!(shown(), named(is), "{name}");
+            comes(is, name);
         }
+        settle();
         leave();
-        assert_eq!(shown(), named(c"arrowCursor"));
+        comes(c"arrowCursor", "the mouse left");
         // Of a window that is gone: nothing.
         mouse(&window, 5, Point(10.0, 30.0));
-        cursor.activate("none");
-        pump_events(Duration::from_millis(50));
+        cursor.activate("grab");
+        comes(c"openHandCursor", "the mouse is back");
         drop(window);
-        assert_eq!(shown(), named(c"arrowCursor"));
+        comes(c"arrowCursor", "the window is gone");
         cursor.activate("text");
-        pump_events(Duration::from_millis(50));
-        assert_eq!(shown(), named(c"arrowCursor"));
+        settle();
+        assert_eq!(shown(), named(c"arrowCursor"), "still gone");
     }
 
     fn keys_are_told_and_let_go_with_the_keyboard() {
