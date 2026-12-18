@@ -58,6 +58,23 @@ pub enum ImEvent {
     /// `count` characters to delete, starting `offset` characters from
     /// the caret (`delete-surrounding`).
     DeleteSurrounding { offset: i32, count: i32 },
+    /// What follows takes the place of this range of the text, in UTF-16
+    /// code units: macOS's accents for a key held, in place of the letter.
+    /// Nothing while composing, whose text is what is replaced then.
+    Select { start: usize, end: usize },
+    /// An editing command by its Cocoa name, `moveWordLeft:`, which the
+    /// framework has an intent for on macOS.
+    Perform(String),
+}
+
+/// A text field as an input method that reads it is told it: its text, and
+/// its selection and composing range in UTF-16 code units.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Surrounding {
+    pub text: String,
+    pub selection: (usize, usize),
+    /// `None` with nothing being composed.
+    pub composing: Option<(usize, usize)>,
 }
 
 /// The platform's input method: what GTK's `GtkIMContext` is to the Linux
@@ -81,6 +98,20 @@ pub trait InputMethod: Send {
     /// an input method that shows a window of its own beside it
     /// (`gtk_im_context_set_cursor_location`).
     fn set_cursor_location(&mut self, _x: i32, _y: i32) {}
+
+    /// Where the composing text is in the view, or the caret with none: x,
+    /// y, width and height in logical pixels.
+    fn set_caret_rect(&mut self, _rect: [f64; 4]) {}
+
+    /// Whether it reads the field's text ([`InputMethod::set_surrounding`]).
+    fn reads_surrounding(&self) -> bool {
+        false
+    }
+
+    /// The field is this, or there is none: told before each key, and as the
+    /// framework sets it, with `framework`. What the input method's own
+    /// events do to it since, it knows.
+    fn set_surrounding(&mut self, _field: Option<Surrounding>, _framework: bool) {}
 }
 
 /// The character a key types with no input method between: what GTK's
@@ -146,6 +177,8 @@ pub enum Update {
     Delta { client: i64, delta: EditingDelta },
     /// `TextInputClient.performAction`.
     Action { client: i64, action: String },
+    /// `TextInputClient.performSelectors`: those one key gave, in order.
+    Selectors { client: i64, names: Vec<String> },
 }
 
 /// The engine's `TextEditingDelta` before the selection is added.
@@ -238,6 +271,25 @@ impl TextInput {
         self.model = TextInputModel::new();
         self.transform = [0.0; 16];
         self.composing_rect = [0; 4];
+        self.tell_surrounding(true);
+    }
+
+    /// Tells an input method that reads it what the field is.
+    fn tell_surrounding(&mut self, framework: bool) {
+        if !self.im.reads_surrounding() {
+            return;
+        }
+        let field = (self.client != CLIENT_UNSET).then(|| {
+            let range = |r: TextRange| (r.start(), r.end());
+            let composing = self.model.composing_range();
+            Surrounding {
+                text: self.model.text(),
+                selection: range(self.model.selection()),
+                composing: (self.model.composing() && !composing.collapsed())
+                    .then(|| range(composing)),
+            }
+        });
+        self.im.set_surrounding(field, framework);
     }
 
     /// The text field that has the keyboard, or [`CLIENT_UNSET`].
@@ -308,11 +360,13 @@ impl TextInput {
             let cursor_offset = index(base).wrapping_sub(range.start());
             self.model.set_composing_range(range, cursor_offset);
         }
+        self.tell_surrounding(true);
     }
 
     /// `TextInput.clearClient`.
     pub fn clear_client(&mut self) {
         self.client = CLIENT_UNSET;
+        self.tell_surrounding(true);
     }
 
     /// `TextInput.setEditableSizeAndTransform`: `EditableText`'s
@@ -333,6 +387,14 @@ impl TextInput {
     /// Tells the input method where the composing text ends, in the view
     /// (`update_im_cursor_position`).
     fn update_im_cursor_position(&mut self) {
+        let [x, y, width, height] = self.composing_rect.map(f64::from);
+        let t = &self.transform;
+        self.im.set_caret_rect([
+            x * t[0] + y * t[4] + t[12],
+            x * t[1] + y * t[5] + t[13],
+            width,
+            height,
+        ]);
         // Not composing: there is no such place.
         if !self.model.composing() {
             return;
@@ -352,6 +414,7 @@ impl TextInput {
             return false;
         }
 
+        self.tell_surrounding(false);
         let mut events = Vec::new();
         let filtered = self.im.filter_key(key, &mut events);
         for event in &events {
@@ -422,6 +485,18 @@ impl TextInput {
     /// that composes on its own time delivers them here.
     pub fn im_event(&mut self, event: &ImEvent, updates: &mut Vec<Update>) {
         match event {
+            ImEvent::Select { start, end } => {
+                if !self.model.composing() {
+                    self.model.set_selection(TextRange::new(*start, *end));
+                }
+            }
+            ImEvent::Perform(name) => match updates.last_mut() {
+                Some(Update::Selectors { names, .. }) => names.push(name.clone()),
+                _ => updates.push(Update::Selectors {
+                    client: self.client,
+                    names: vec![name.clone()],
+                }),
+            },
             ImEvent::PreeditStart => self.model.begin_composing(),
             ImEvent::PreeditChanged { text, cursor } => {
                 let text_before = self.model.text();

@@ -441,3 +441,53 @@ fn a_key_types_its_character() {
     assert_eq!(typed_character(&key(0x7f, 0, true)), None, "Delete");
     assert_eq!(typed_character(&key(0xd800, 0, true)), None, "a surrogate");
 }
+
+/// An input method that reads the field is told it before a key and after
+/// each change, its own and the framework's; its commands go to the
+/// framework in order, as one.
+#[test]
+fn an_input_method_that_reads_the_field_is_told_it() {
+    type Told = Arc<Mutex<Vec<(Option<Surrounding>, bool)>>>;
+    struct Reads(Told);
+    impl InputMethod for Reads {
+        fn filter_key(&mut self, _: &XkbKey, events: &mut Vec<ImEvent>) -> bool {
+            events.push(ImEvent::Select { start: 0, end: 1 });
+            events.push(ImEvent::Commit("é".into()));
+            events.push(ImEvent::Perform("moveLeft:".into()));
+            events.push(ImEvent::Perform("moveRight:".into()));
+            true
+        }
+        fn reads_surrounding(&self) -> bool {
+            true
+        }
+        fn set_surrounding(&mut self, field: Option<Surrounding>, framework: bool) {
+            self.0.lock().unwrap().push((field, framework));
+        }
+    }
+    let told = Told::default();
+    let mut input = TextInput::new(Box::new(Reads(Arc::clone(&told))));
+    client(&mut input, InputType::Text, "TextInputAction.done", false);
+    input.set_editing_state("e😄", 3, 3, -1, -1);
+    let field = |text: &str, at| Surrounding {
+        text: text.into(),
+        selection: (at, at),
+        composing: None,
+    };
+    assert_eq!(
+        told.lock().unwrap().last(),
+        Some(&(Some(field("e😄", 3)), true))
+    );
+    // The accent in place of the letter before, the caret after it.
+    assert_eq!(
+        send(&mut input, 0x65, 0),
+        [
+            state(1, "é😄", 1, 1, (-1, -1)),
+            Update::Selectors {
+                client: 1,
+                names: vec!["moveLeft:".into(), "moveRight:".into()],
+            },
+        ]
+    );
+    input.clear_client();
+    assert_eq!(told.lock().unwrap().last(), Some(&(None, true)));
+}

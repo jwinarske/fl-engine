@@ -9,7 +9,9 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use fl_input::text::{EditingDelta, EditingState, InputMethod, InputType, TextInput, Update};
+use fl_input::text::{
+    EditingDelta, EditingState, ImEvent, InputMethod, InputType, TextInput, Update,
+};
 use fl_input::xkb::XkbKey;
 
 use crate::json::{self, Json};
@@ -48,6 +50,20 @@ pub fn filter_key(key: &XkbKey) -> (bool, Vec<Vec<u8>>) {
         .get_or_insert_with(TextInput::default)
         .filter_key(key, &mut updates);
     (taken, updates.iter().map(encode_update).collect())
+}
+
+/// What the input method did outside a key, as one that composes on its own
+/// time does: the messages for the framework, none with no text field.
+pub fn im_events(events: &[ImEvent]) -> Vec<Vec<u8>> {
+    let mut updates = Vec::new();
+    if let Some(input) = handler().as_mut() {
+        if input.client() != fl_input::text::CLIENT_UNSET {
+            for event in events {
+                input.im_event(event, &mut updates);
+            }
+        }
+    }
+    updates.iter().map(encode_update).collect()
 }
 
 /// Answers one of the framework's calls on [`TEXT_INPUT_CHANNEL`]: a
@@ -206,6 +222,18 @@ fn encode_update(update: &Update) -> Vec<u8> {
                 [*composing_base, *composing_extent],
             );
             out.push_str("}]}]}");
+        }
+        Update::Selectors { client, names } => {
+            out.push_str(&format!(
+                "\"TextInputClient.performSelectors\",\"args\":[{client},["
+            ));
+            for (i, name) in names.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json::write_string(&mut out, name);
+            }
+            out.push_str("]]}");
         }
         Update::Action { client, action } => {
             out.push_str(&format!(

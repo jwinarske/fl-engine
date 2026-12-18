@@ -50,6 +50,9 @@ extern "C" {
         types: *const c_char,
     ) -> bool;
     fn class_addMethod(class: Id, sel: Sel, imp: *const c_void, types: *const c_char) -> bool;
+    fn class_addProtocol(class: Id, protocol: Id) -> bool;
+    fn objc_getProtocol(name: *const c_char) -> Id;
+    fn sel_getName(sel: Sel) -> *const c_char;
     fn class_getInstanceVariable(class: Id, name: *const c_char) -> *mut c_void;
     fn ivar_getOffset(ivar: *mut c_void) -> isize;
     pub fn objc_release(object: Id);
@@ -171,6 +174,31 @@ pub unsafe fn make_class(
             std::ptr::null_mut()
         }
     }
+}
+
+/// Says `class` conforms to the protocol named `name`, if there are both.
+///
+/// # Safety
+///
+/// `class` is null or a class this crate made.
+pub unsafe fn conform(class: Id, name: &CStr) {
+    // SAFETY: the class is live, as the caller says, and the name
+    // NUL-terminated.
+    unsafe {
+        let protocol = objc_getProtocol(name.as_ptr());
+        if !class.is_null() && !protocol.is_null() {
+            class_addProtocol(class, protocol);
+        }
+    }
+}
+
+/// A selector's name; empty for none.
+pub fn name_of(sel: Sel) -> &'static CStr {
+    if sel.is_null() {
+        return c"";
+    }
+    // SAFETY: a selector's name is the runtime's, for the process's life.
+    unsafe { CStr::from_ptr(sel_getName(sel)) }
 }
 
 /// Where the pointer-sized instance variable `ivar` of `class` is in each

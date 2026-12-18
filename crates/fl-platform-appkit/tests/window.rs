@@ -23,10 +23,381 @@ mod tests {
     use std::ffi::c_void;
     use std::time::{Duration, Instant};
 
-    use fl_platform_appkit::{pump_events, wake, Event, Options, Window};
+    use fl_input::text::{ImEvent, InputMethod, Surrounding};
+    use fl_input::xkb::{keycode_named, state, XkbKey};
+    use fl_platform_appkit::{pump_events, wake, Button, Event, Options, Window};
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const std::ffi::c_char) -> *mut c_void;
+        fn sel_registerName(name: *const std::ffi::c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+
+    type Id = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Point(f64, f64);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Range(usize, usize);
+
+    const NO_RANGE: Range = Range(isize::MAX as usize, 0);
+
+    /// `[to selector: args…]`, each argument with its type.
+    macro_rules! send {
+        ($to:expr, $selector:expr $(, $arg:expr ; $ty:ty)* => $ret:ty) => {{
+            // SAFETY: live objects, on the main thread, told with the types
+            // their methods are declared with.
+            unsafe {
+                let send: unsafe extern "C" fn(Id, *const c_void $(, $ty)*) -> $ret =
+                    std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+                send($to, sel_registerName($selector.as_ptr()) $(, $arg)*)
+            }
+        }};
+    }
+
+    fn class(name: &std::ffi::CStr) -> Id {
+        // SAFETY: a NUL-terminated name.
+        unsafe { objc_getClass(name.as_ptr()) }
+    }
+
+    fn string(text: &str) -> Id {
+        let text = std::ffi::CString::new(text).unwrap();
+        send!(class(c"NSString"), c"stringWithUTF8String:", text.as_ptr(); *const std::ffi::c_char => Id)
+    }
+
+    const DOWN: u64 = 10;
+    const UP: u64 = 11;
+    const FLAGS: u64 = 12;
+    const SHIFT: u64 = 1 << 17 | 2;
+    const COMMAND: u64 = 1 << 20 | 8;
+
+    /// A key event as AppKit brings the window one.
+    fn key(window: &Window, kind: u64, code: u16, flags: u64, typed: &str) {
+        let number = send!(window.ns_window().as_ptr(), c"windowNumber" => isize);
+        let typed = string(typed);
+        let event = send!(
+            class(c"NSEvent"),
+            c"keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+            kind; u64, Point(0.0, 0.0); Point, flags; u64, 0.0; f64,
+            number; isize,
+            std::ptr::null_mut(); Id, typed; Id, typed; Id, false; bool, code; u16
+            => Id
+        );
+        assert!(!event.is_null());
+        send!(window.ns_window().as_ptr(), c"sendEvent:", event; Id => ());
+    }
+
+    /// The events there are now.
+    fn told(window: &Window) -> Vec<Event> {
+        window.events().try_iter().collect()
+    }
+
+    fn keys(window: &Window) -> Vec<XkbKey> {
+        told(window)
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Key(key) => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn mouse(window: &Window, kind: u64, at: Point) {
+        let number = send!(window.ns_window().as_ptr(), c"windowNumber" => isize);
+        let event = send!(
+            class(c"NSEvent"),
+            c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+            kind; u64, at; Point, 0; u64, 0.0; f64,
+            number; isize,
+            std::ptr::null_mut(); Id, 0; isize, 1; isize, 1.0; f32
+            => Id
+        );
+        let view = send!(window.ns_window().as_ptr(), c"contentView" => Id);
+        // To the view itself: a click sent to the window has AppKit wait for
+        // the button to come up.
+        let selector = match kind {
+            1 => c"mouseDown:",
+            2 => c"mouseUp:",
+            3 => c"rightMouseDown:",
+            5 => c"mouseMoved:",
+            6 => c"mouseDragged:",
+            _ => panic!("{kind}"),
+        };
+        send!(view, selector, event; Id => ());
+    }
+
+    /// A drag that leaves the window goes on, and the mouse has left once it
+    /// ends; a wheel's lines are points.
+    fn the_mouse_is_told_from_the_top_left() {
+        let window = open(640, 400);
+        let scale = window.scale();
+        let (x, y) = (10.0 * scale, 400.0 - 30.0 * scale);
+        told(&window);
+        mouse(&window, 5, Point(10.0, 30.0));
+        mouse(&window, 1, Point(10.0, 30.0));
+        let view = send!(window.ns_window().as_ptr(), c"contentView" => Id);
+        send!(view, c"mouseExited:", std::ptr::null_mut(); Id => ());
+        mouse(&window, 6, Point(-5.0, 30.0));
+        mouse(&window, 2, Point(-5.0, 30.0));
+        let button = |pressed, x| Event::MouseButton {
+            button: Button::Left,
+            pressed,
+            x,
+            y,
+        };
+        assert_eq!(
+            told(&window),
+            [
+                Event::MouseMoved { x, y },
+                button(true, x),
+                Event::MouseMoved { x: -5.0 * scale, y },
+                button(false, -5.0 * scale),
+                Event::MouseLeft,
+            ]
+        );
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventCreateScrollWheelEvent2(
+                source: *const c_void,
+                units: u32,
+                wheels: u32,
+                y: i32,
+                x: i32,
+                z: i32,
+            ) -> Id;
+        }
+        // SAFETY: a plain call; one line down, as a wheel reports it.
+        let turned = unsafe { CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 1, -1, 0, 0) };
+        let event = send!(class(c"NSEvent"), c"eventWithCGEvent:", turned; Id => Id);
+        send!(view, c"scrollWheel:", event; Id => ());
+        let events = told(&window);
+        let [Event::Scroll { dx, dy, .. }] = events[..] else {
+            panic!("{events:?}");
+        };
+        assert!(dx == 0.0 && dy > 0.0, "{dx} {dy}");
+    }
+
+    fn keys_are_told_and_let_go_with_the_keyboard() {
+        let window = open(160, 100);
+        told(&window);
+        let named = |name| keycode_named(name).unwrap();
+        // Shift, A, and A coming up with Shift still held.
+        key(&window, FLAGS, 0x38, SHIFT, "");
+        key(&window, DOWN, 0x00, SHIFT, "A");
+        key(&window, UP, 0x00, SHIFT, "A");
+        let got = keys(&window);
+        let brief: Vec<_> = got
+            .iter()
+            .map(|k| (k.keycode, k.pressed, k.state))
+            .collect();
+        assert_eq!(
+            brief,
+            [
+                (named("shiftLeft"), true, 0),
+                (named("keyA"), true, state::SHIFT),
+                (named("keyA"), false, state::SHIFT),
+            ]
+        );
+        // The layout's own letter, whatever the runner's layout: A's place
+        // types a letter on every one this is run on.
+        assert!(
+            char::from_u32(got[1].unicode).unwrap().is_alphabetic(),
+            "{got:?}"
+        );
+        let layout = window.layout().unwrap();
+        assert_ne!(
+            layout.lookup(named("keyA"), 0, 0),
+            layout.lookup(named("keyA"), 0, 1)
+        );
+        // Caps Lock, turned on: a press and a release.
+        key(&window, FLAGS, 0x39, SHIFT | 1 << 16, "");
+        let caps: Vec<_> = keys(&window)
+            .iter()
+            .map(|k| (k.pressed, k.state & state::LOCK))
+            .collect();
+        assert_eq!(caps, [(true, 0), (false, state::LOCK)]);
+        // A release of what never went down is none.
+        key(&window, UP, 0x01, 0, "s");
+        assert!(keys(&window).is_empty());
+        // The keyboard lost: Shift, still held, is told up.
+        key(&window, DOWN, 0x24, SHIFT, "\r");
+        told(&window);
+        let delegate = send!(window.ns_window().as_ptr(), c"delegate" => Id);
+        send!(delegate, c"windowDidResignKey:", std::ptr::null_mut(); Id => ());
+        let events = told(&window);
+        let up: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Key(k) => Some((k.keycode, k.pressed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(up, [(named("enter"), false), (named("shiftLeft"), false)]);
+        assert_eq!(events.last(), Some(&Event::FocusLost));
+    }
+
+    /// Asks the window's input method what it makes of `key`, from a thread
+    /// of its own as an engine does, with the main thread in AppKit.
+    fn offer(typing: &mut fl_platform_appkit::Typing, key: XkbKey) -> (bool, Vec<ImEvent>) {
+        std::thread::scope(|s| {
+            let asked = s.spawn(move || {
+                let mut events = Vec::new();
+                let taken = typing.filter_key(&key, &mut events);
+                wake();
+                (taken, events)
+            });
+            let until = Instant::now() + Duration::from_secs(5);
+            while !asked.is_finished() && Instant::now() < until {
+                pump_events(Duration::from_millis(20));
+            }
+            asked.join().unwrap()
+        })
+    }
+
+    fn field(text: &str, at: usize) -> Option<Surrounding> {
+        Some(Surrounding {
+            text: text.into(),
+            selection: (at, at),
+            composing: None,
+        })
+    }
+
+    fn an_unhandled_key_is_text_or_a_command() {
+        let window = open(160, 100);
+        let mut typing = window.typing().unwrap();
+        let press = |typing: &mut fl_platform_appkit::Typing, code, flags, typed: &str| {
+            told(&window);
+            key(&window, DOWN, code, flags, typed);
+            let k = keys(&window)[0];
+            key(&window, UP, code, flags, typed);
+            offer(typing, k)
+        };
+        // No field wants input.
+        assert_eq!(press(&mut typing, 0x00, 0, "a"), (false, vec![]));
+        typing.focus_in();
+        typing.set_surrounding(field("xy", 2), true);
+        assert_eq!(
+            press(&mut typing, 0x00, 0, "a"),
+            (true, vec![ImEvent::Commit("a".into())])
+        );
+        let command = |name: &str| (true, vec![ImEvent::Perform(name.into())]);
+        assert_eq!(
+            press(&mut typing, 0x33, 0, "\u{7f}"),
+            command("deleteBackward:")
+        );
+        // An arrow has Function and the keypad's flag; with Option, by words.
+        let arrow = 1 << 23 | 1 << 21;
+        assert_eq!(
+            press(&mut typing, 0x7b, arrow, "\u{f702}"),
+            command("moveLeft:")
+        );
+        assert_eq!(
+            press(&mut typing, 0x7b, arrow | 1 << 19 | 0x20, "\u{f702}"),
+            command("moveWordLeft:")
+        );
+        // Return is the engine's; a shortcut that types nothing is no text.
+        assert_eq!(press(&mut typing, 0x24, 0, "\r"), (false, vec![]));
+        assert_eq!(press(&mut typing, 0x28, COMMAND, "k"), (false, vec![]));
+        // A key the framework handled was never offered: the next is still
+        // itself.
+        key(&window, DOWN, 0x01, 0, "s");
+        assert_eq!(
+            press(&mut typing, 0x02, 0, "d"),
+            (true, vec![ImEvent::Commit("d".into())])
+        );
+        // Asked after the window is gone: not taken, at once.
+        key(&window, DOWN, 0x00, 0, "a");
+        let k = *keys(&window).last().unwrap();
+        drop(window);
+        let start = Instant::now();
+        assert_eq!(offer(&mut typing, k), (false, vec![]));
+        assert!(
+            start.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// The text client, as an input method uses it: composing, choosing,
+    /// settling; then an accent picked in place of a letter.
+    fn an_input_method_composes_into_the_field() {
+        let window = open(160, 100);
+        let view = send!(window.ns_window().as_ptr(), c"contentView" => Id);
+        let mut typing = window.typing().unwrap();
+        typing.focus_in();
+        typing.set_surrounding(field("a😄", 3), true);
+        told(&window);
+        let mark = |text: &str, at: usize| {
+            send!(view, c"setMarkedText:selectedRange:replacementRange:", string(text); Id, Range(at, 0); Range, NO_RANGE; Range => ());
+        };
+        let marked = || {
+            let Range(at, len) = send!(view, c"markedRange" => Range);
+            (send!(view, c"hasMarkedText" => bool), at, len)
+        };
+        let preedit = |text: &str, cursor| ImEvent::PreeditChanged {
+            text: text.into(),
+            cursor,
+        };
+        mark("に", 1);
+        assert_eq!(marked(), (true, 3, 1));
+        mark("日本", 2);
+        assert_eq!(marked(), (true, 3, 2));
+        let Range(at, 0) = send!(view, c"selectedRange" => Range) else {
+            panic!("a caret");
+        };
+        assert_eq!(at, 5);
+        send!(view, c"insertText:replacementRange:", string("日本"); Id, NO_RANGE; Range => ());
+        assert!(!marked().0);
+        // e, then é in its place.
+        send!(view, c"insertText:replacementRange:", string("e"); Id, NO_RANGE; Range => ());
+        send!(view, c"insertText:replacementRange:", string("é"); Id, Range(5, 1); Range => ());
+        assert_eq!(
+            told(&window),
+            [
+                Event::Text(vec![ImEvent::PreeditStart, preedit("に", 1)]),
+                Event::Text(vec![preedit("日本", 2)]),
+                Event::Text(vec![ImEvent::Commit("日本".into()), ImEvent::PreeditEnd]),
+                Event::Text(vec![ImEvent::Commit("e".into())]),
+                Event::Text(vec![
+                    ImEvent::Select { start: 5, end: 6 },
+                    ImEvent::Commit("é".into())
+                ]),
+            ]
+        );
+        // What was typed, read back.
+        let mut actual = NO_RANGE;
+        let got = send!(view, c"attributedSubstringForProposedRange:actualRange:", Range(3, 99); Range, &raw mut actual; *mut Range => Id);
+        let got = send!(got, c"string" => Id);
+        let length = send!(got, c"length" => usize);
+        assert_eq!((length, actual.0, actual.1), (3, 3, 3));
+        // No field: nothing to type into.
+        typing.set_surrounding(None, true);
+        mark("x", 1);
+        assert!(!marked().0 && told(&window).is_empty());
+    }
 
     pub fn main() {
-        let tests: [(&str, fn()); 12] = [
+        let tests: [(&str, fn()); 16] = [
+            (
+                "the_mouse_is_told_from_the_top_left",
+                the_mouse_is_told_from_the_top_left,
+            ),
+            (
+                "keys_are_told_and_let_go_with_the_keyboard",
+                keys_are_told_and_let_go_with_the_keyboard,
+            ),
+            (
+                "an_unhandled_key_is_text_or_a_command",
+                an_unhandled_key_is_text_or_a_command,
+            ),
+            (
+                "an_input_method_composes_into_the_field",
+                an_input_method_composes_into_the_field,
+            ),
             (
                 "a_shown_window_s_blanks_are_whole_periods_apart",
                 a_shown_window_s_blanks_are_whole_periods_apart,

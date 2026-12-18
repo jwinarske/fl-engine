@@ -15,6 +15,6 @@ mod model;
 pub use clipboard::{Clipboard, MemoryClipboard};
 pub use handler::{
     typed_character, Direct, EditingDelta, EditingState, ImEvent, InputMethod, InputType,
-    TextInput, Update, CLIENT_UNSET,
+    Surrounding, TextInput, Update, CLIENT_UNSET,
 };
 pub use model::{TextInputModel, TextRange};

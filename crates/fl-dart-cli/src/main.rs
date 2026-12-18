@@ -28,6 +28,8 @@ mod stop;
     any(windows, all(target_os = "macos", target_arch = "aarch64"))
 ))]
 mod window;
+#[cfg(all(feature = "window", target_os = "macos", target_arch = "aarch64"))]
+mod window_input;
 
 use std::process::ExitCode;
 
@@ -796,6 +798,13 @@ fn app_once(
         }
         _ => None,
     };
+    // A window's keys, which no script's are beside.
+    #[cfg(all(feature = "window", target_os = "macos", target_arch = "aarch64"))]
+    if app.window && script.is_none() {
+        if let Some(typing) = window::typing() {
+            fl_ui::text_input::set_input_method(Box::new(typing));
+        }
+    }
     let rendered = Arc::new(Mutex::new(0u64));
     let builds = Arc::new(Mutex::new(Vec::new()));
     let sink_raster = raster.map(Arc::clone);

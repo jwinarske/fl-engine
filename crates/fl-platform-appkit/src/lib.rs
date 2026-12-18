@@ -20,7 +20,13 @@
 
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+mod keymap;
 mod objc;
+mod view;
 mod window;
 
-pub use window::{pump_events, wake, Event, Options, State, Vblank, Window, WindowError, MAX_SIDE};
+pub use keymap::Layout;
+pub use view::Typing;
+pub use window::{
+    pump_events, wake, Button, Event, Options, State, Vblank, Window, WindowError, MAX_SIDE,
+};
