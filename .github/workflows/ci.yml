@@ -506,7 +506,7 @@ jobs:
       - name: Text tests
         run: |
           ci/annotate-on-fail.sh cargo test -p fl-text -- --ignored
-          ci/annotate-on-fail.sh cargo test -p fl-raster --features aot --lib -- --ignored
+          ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --lib -- --ignored
           # A display as the target, over an output that is no card: the
           # ring of buffers, and its rebuilding when the output says so.
           # Skipped, saying so, until the runner's lavapipe exports dma-bufs

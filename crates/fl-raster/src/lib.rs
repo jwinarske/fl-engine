@@ -1652,6 +1652,10 @@ impl RasterThread {
     /// `memory` ([`memory::Kept`]) the device's memory is taken in a block
     /// of what that app needed at this size in a run before: as a display's
     /// (`RasterThread::spawn_scanout`).
+    ///
+    /// The run may end with a pipeline still being built, as a display's
+    /// may: the process must then leave without the driver's exit handlers
+    /// (`fl_ui::gpu::building`).
     #[cfg(feature = "window")]
     pub fn spawn_window(
         handles: window::Handles,
@@ -2559,8 +2563,8 @@ fn raster_main<T: Target>(
     // What was held is carried out, the destroys above among them, before
     // what is left is counted; and a readback kept back is answered.
     {
-        // A display's run does not end minutes late for a picture no one
-        // would see.
+        // A display's run, or a window's, does not end minutes late for a
+        // picture no one would see.
         let builds = !target.is_watched();
         let Device { ctx, gpu, .. } = target.device();
         gpu.settle(ctx, GPU_SETTLE, builds);
@@ -6329,6 +6333,49 @@ mod tests {
             .read_back(&snapshot_of(2), PixelFormat::Rgba8Unorm, true)
             .unwrap();
         assert_eq!(read[..4], green);
+    }
+
+    /// A window's frames go on while a pipeline is being built, as a
+    /// display's do, and show what was built for once it is there.
+    #[cfg(feature = "window")]
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_window_is_drawn_while_a_pipeline_is_built() {
+        fn shown(window: &mut window::Window) -> [u8; 4] {
+            let Offscreen {
+                device, surface, ..
+            } = window.offscreen();
+            let read = device.ctx.read(surface.as_mut().unwrap()).unwrap();
+            pixel(&read, 4, 2, 2)
+        }
+        let _alone = waits_alone();
+        let mut window = window::Window::minimized(held_up());
+        let (_tx, rx) = mpsc::channel();
+        let mut backlog = VecDeque::new();
+        let r = Rastered::default();
+        let next = showing(2);
+        // Ends the wait of a window that waits for the build, which is not
+        // to come: a failure, and not a test that never ends.
+        let (done, waited) = mpsc::channel::<()>();
+        let limit = std::thread::spawn(move || {
+            if waited.recv_timeout(Duration::from_secs(10)).is_err() {
+                fl_ui::gpu::end_soon(true);
+            }
+        });
+        let at_once = await_commands(&mut window, &next);
+        done.send(()).ok();
+        limit.join().unwrap();
+        fl_ui::gpu::end_soon(false);
+        assert!(at_once, "the frame waited for the build");
+        draw_frame(&mut window, &r, &rx, &mut backlog, &next.scene).unwrap();
+        assert_eq!(shown(&mut window), [255, 0, 0, 255]);
+
+        let Device { ctx, gpu, .. } = window.device();
+        gpu.freeze_builds(false);
+        gpu.finish(ctx);
+        assert!(await_commands(&mut window, &next));
+        draw_frame(&mut window, &r, &rx, &mut backlog, &next.scene).unwrap();
+        assert_eq!(shown(&mut window), [0, 255, 0, 255]);
     }
 
     /// A texture whose destroy is held stands in for nothing: it would go
