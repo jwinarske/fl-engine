@@ -1276,7 +1276,7 @@ fn detach_display() {
 /// and a raster thread drawing to it.
 #[cfg(all(windows, feature = "window"))]
 fn window_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
-    let (raster, what) = window::open(app_path, &mut app.view, app.dpr_given)
+    let (raster, what) = window::open(app_path, &mut app.view, app.dpr_given, app.hz_given)
         .map_err(|e| Failure::Other(format!("--window: {e}")))?;
     let screen = Screen {
         kind: "window",
@@ -1576,6 +1576,9 @@ struct AppArgs {
     /// A size given with `@dpr`: the view's scale is that, not the
     /// window's display's.
     dpr_given: bool,
+    /// `--hz` given: frames are begun at that rate, not the window's
+    /// display's.
+    hz_given: bool,
     /// `--connector`: which display, `HDMI-A-1`; the first with one if not
     /// given.
     connector: Option<String>,
@@ -1671,7 +1674,10 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
             }
             "--compose" => app.compose = Some(it.next().filter(|l| !l.is_empty())?.to_string()),
             "--frames" => app.frames = Some(it.next()?.parse().ok().filter(|n| *n > 0)?),
-            "--hz" => app.view.refresh_rate = it.next()?.parse().ok().filter(|v: &f64| *v > 0.0)?,
+            "--hz" => {
+                app.view.refresh_rate = it.next()?.parse().ok().filter(|v: &f64| *v > 0.0)?;
+                app.hz_given = true;
+            }
             "--kms" => app.kms = true,
             "--window" => app.window = true,
             "--times" => app.times = true,

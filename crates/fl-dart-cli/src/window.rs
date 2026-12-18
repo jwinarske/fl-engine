@@ -56,17 +56,20 @@ struct Shown {
     _window: Window,
     attached: Attached,
     view: View,
+    /// Frames are begun at the display's blanks ([`pace`]).
+    paced: bool,
 }
 
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
 
 /// Opens the window and a raster thread drawing to it, and makes `view`
-/// the window's: its size, and its scale unless `dpr_given`. What it is,
-/// for the run's last line.
+/// the window's: its size, its scale unless `dpr_given`, and its display's
+/// rate unless `hz_given`. What it is, for the run's last line.
 pub(crate) fn open(
     app_path: &str,
     view: &mut fl_shell::ViewConfig,
     dpr_given: bool,
+    hz_given: bool,
 ) -> Result<(Arc<fl_raster::RasterThread>, String), String> {
     let name = std::path::Path::new(app_path)
         .file_name()
@@ -83,6 +86,12 @@ pub(crate) fn open(
     view.height = f64::from(height);
     if !dpr_given {
         view.device_pixel_ratio = window.scale();
+    }
+    // The display's rate, which frames are begun at, unless `--hz` said.
+    if !hz_given {
+        if let Some(vblank) = fl_platform_win32::vblank() {
+            view.refresh_rate = vblank.hz;
+        }
     }
     let mut handle = Win32WindowHandle::new(
         std::num::NonZeroIsize::new(window.hwnd()).ok_or("the window has no handle")?,
@@ -121,10 +130,14 @@ pub(crate) fn open(
         Arc::clone(&shared),
         dpr_given,
     )?;
+    if !hz_given {
+        pace(Arc::clone(&attached))?;
+    }
     *lock(&SHOWN) = Some(Shown {
         _window: window,
         attached,
         view: shared,
+        paced: !hz_given,
     });
     let what = format!(
         "{width}x{height}@{}",
@@ -153,6 +166,13 @@ pub(crate) fn attach(wake: &fl_shell::Wake, hold: bool, started: &fl_shell::View
         if now != *started {
             wake.set_view(now);
         }
+        // Its frames at the display's blanks from the first, unless a rate
+        // was given: the view's is the display's then ([`open`]).
+        if shown.paced {
+            if let Some(vblank) = fl_platform_win32::vblank() {
+                wake.vsync(vblank.at, vblank.period);
+            }
+        }
         // Read under the lock the close is told under: one or the other
         // sees it.
         if CLOSED.load(Ordering::Acquire) {
@@ -166,6 +186,30 @@ pub(crate) fn detach() {
     if let Some(shown) = lock(&SHOWN).as_ref() {
         lock(&shown.attached).take();
     }
+}
+
+/// How often the display's blanks are asked for: their rate is exact, and
+/// a loop extrapolates from the last, so this is for a drift, a rate that
+/// changes, or a compositor gone idle and back.
+const PACE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The attached run's frames begun at the display's blanks, as a KMS
+/// display's flips begin them ([`fl_shell::Wake::vsync`]): the
+/// compositor's, told every [`PACE_EVERY`], on a thread that ends with the
+/// process. A run is told first as it is attached ([`attach`]).
+fn pace(attached: Attached) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("fl-window-vsync".into())
+        .spawn(move || loop {
+            std::thread::sleep(PACE_EVERY);
+            if let Some(vblank) = fl_platform_win32::vblank() {
+                if let Some(run) = lock(&attached).as_ref() {
+                    run.wake.vsync(vblank.at, vblank.period);
+                }
+            }
+        })
+        .map(drop)
+        .map_err(|e| e.to_string())
 }
 
 /// The window's events, on a thread that ends with the window. `view` is
