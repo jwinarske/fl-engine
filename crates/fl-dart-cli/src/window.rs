@@ -24,7 +24,10 @@
 //! is offered those the framework did not handle, as there. A key down
 //! when the window loses the keyboard is told up.
 //!
-//! On macOS the mouse and keys are not read yet.
+//! So they are on macOS, with the trackpad's gestures ([`crate::
+//! window_input`]). There a key the framework did not handle goes to the
+//! system's text input, which has the input methods and the key bindings
+//! ([`typing`]).
 //!
 //! AppKit's windows are the main thread's. So on macOS a command given
 //! `--window` runs on a thread of its own, the app's UI thread with it, and
@@ -57,10 +60,8 @@ struct Run {
     wake: fl_shell::Wake,
     /// What the window's mouse is delivered through, which keeps the loop
     /// running: none with a script, which is the input then.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     input: Option<fl_shell::Input>,
     /// Which run it is: the mouse is told to each from its start.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     id: u64,
 }
 
@@ -98,6 +99,12 @@ struct Opened {
     events: Receiver<Event>,
     /// The display's rate, if the system says one.
     hz: Option<f64>,
+    #[cfg(target_os = "macos")]
+    layout: Option<fl_platform_appkit::Layout>,
+    #[cfg(target_os = "macos")]
+    typing: Option<fl_platform_appkit::Typing>,
+    #[cfg(target_os = "macos")]
+    cursor: Option<fl_platform_appkit::Cursor>,
     #[cfg(windows)]
     window: Window,
 }
@@ -175,6 +182,26 @@ fn open_window(options: Options, paced: bool) -> Result<Opened, String> {
         .map_err(|_| "the main thread did not open it")?
 }
 
+/// The window's text input, until a run takes it ([`typing`]).
+#[cfg(target_os = "macos")]
+static TYPING: Mutex<Option<fl_platform_appkit::Typing>> = Mutex::new(None);
+
+/// The mouse's cursor over the window, for each run's engine.
+#[cfg(target_os = "macos")]
+static CURSOR: Mutex<Option<fl_platform_appkit::Cursor>> = Mutex::new(None);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
+    Some(Box::new(lock(&CURSOR).clone()?))
+}
+
+/// The window's text input, for the engine, which keeps it from run to run:
+/// given once.
+#[cfg(target_os = "macos")]
+pub(crate) fn typing() -> Option<fl_platform_appkit::Typing> {
+    lock(&TYPING).take()
+}
+
 /// Runs `command` on a thread of its own, and on this one, the main, opens
 /// the window it asks for and has AppKit deliver what the window is told,
 /// until the command ends. What it returned, or `failed` if it panicked,
@@ -246,6 +273,9 @@ pub(crate) fn beside_main(command: fn() -> u8, failed: u8) -> u8 {
             handles,
             events: window.take_events(),
             hz: window.refresh_rate(),
+            layout: window.layout(),
+            typing: window.typing(),
+            cursor: window.cursor(),
         };
         OPEN.store(true, Ordering::Release);
         let _ = reply.send(Ok(opened));
@@ -325,7 +355,14 @@ pub(crate) fn open(
         raster.redrawer(),
         Arc::clone(&shared),
         dpr_given,
+        #[cfg(target_os = "macos")]
+        opened.layout,
     )?;
+    #[cfg(target_os = "macos")]
+    {
+        *lock(&TYPING) = opened.typing;
+        *lock(&CURSOR) = opened.cursor;
+    }
     #[cfg(windows)]
     if !hz_given {
         pace(Arc::clone(&attached))?;
@@ -420,6 +457,7 @@ fn watch(
     redraw: impl Fn() + Send + 'static,
     view: View,
     dpr_given: bool,
+    #[cfg(target_os = "macos")] layout: Option<fl_platform_appkit::Layout>,
 ) -> Result<(), String> {
     #[cfg(windows)]
     let scale = lock(&view).device_pixel_ratio;
@@ -430,6 +468,8 @@ fn watch(
             let mut pointer = Pointer::new(scale);
             #[cfg(windows)]
             let mut keyboard = Keyboard::new();
+            #[cfg(target_os = "macos")]
+            let mut input = crate::window_input::Input::new(layout);
             for event in events {
                 match event {
                     Event::CloseRequested => {
@@ -469,6 +509,34 @@ fn watch(
                             .and_then(|run| Some((run.id, run.input.as_ref()?)));
                         keyboard
                             .handle(&event, to.map(|(id, input)| (id, input as &dyn EventSink)));
+                    }
+                    #[cfg(target_os = "macos")]
+                    Event::Text(events) => {
+                        if let Some(Run {
+                            wake,
+                            input: Some(_),
+                            ..
+                        }) = lock(&attached).as_ref()
+                        {
+                            wake.text_events(&events);
+                        }
+                    }
+                    #[cfg(target_os = "macos")]
+                    Event::MouseMoved { .. }
+                    | Event::MouseButton { .. }
+                    | Event::MouseLeft
+                    | Event::Scroll { .. }
+                    | Event::Gesture { .. }
+                    | Event::Key(_)
+                    | Event::Focused { .. }
+                    | Event::FocusLost
+                    | Event::LayoutChanged(_) => {
+                        let attached = lock(&attached);
+                        let scale = lock(&view).device_pixel_ratio;
+                        let to = attached.as_ref().and_then(|run| {
+                            Some((run.id, run.input.as_ref()? as &dyn fl_input::EventSink))
+                        });
+                        input.handle(&event, scale, to);
                     }
                     // The view is the window's: the run is told, and lays out
                     // a frame at it. Meanwhile the last is drawn again, at

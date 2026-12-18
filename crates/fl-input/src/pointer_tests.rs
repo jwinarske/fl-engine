@@ -622,3 +622,49 @@ fn fingers_past_the_last_id_are_bounded() {
     assert!(touches.ids.is_empty());
     assert!(touches.added.is_empty());
 }
+
+/// A pinch that begins while two fingers pan is part of the same pan-zoom,
+/// which ends when both have: the framework has one at a time on a device.
+#[test]
+fn a_trackpad_s_gestures_at_once_are_one_pan_zoom() {
+    let mut pad = Trackpad::new(0);
+    let mut out = Vec::new();
+    let t = Duration::from_millis(1);
+    let at = (10.0, 20.0);
+    for (gesture, step) in [
+        // Called off without having been told of.
+        (Gesture::Pan, Step::Ended),
+        (Gesture::Pan, Step::Began),
+        (Gesture::Pan, Step::Changed(3.0, -4.0)),
+        (Gesture::Zoom, Step::Began),
+        (Gesture::Zoom, Step::Changed(1.0, 0.0)),
+        (Gesture::Pan, Step::Ended),
+        (Gesture::Rotate, Step::Changed(0.5, 0.0)),
+        (Gesture::Zoom, Step::Ended),
+        (Gesture::Rotate, Step::Ended),
+        // The next starts from nothing.
+        (Gesture::Pan, Step::Changed(1.0, 1.0)),
+    ] {
+        pad.step(t, at, gesture, step, &mut out);
+    }
+    let told: Vec<_> = out
+        .iter()
+        .map(|e| (e.phase, e.pan_x, e.pan_y, e.scale, e.rotation))
+        .collect();
+    use PointerPhase::{PanZoomEnd, PanZoomStart, PanZoomUpdate};
+    assert_eq!(
+        told,
+        [
+            (PanZoomStart, 0.0, 0.0, 0.0, 0.0),
+            (PanZoomUpdate, 3.0, -4.0, 1.0, 0.0),
+            (PanZoomUpdate, 3.0, -4.0, 2.0, 0.0),
+            (PanZoomUpdate, 3.0, -4.0, 2.0, 0.5),
+            (PanZoomEnd, 0.0, 0.0, 0.0, 0.0),
+            (PanZoomStart, 0.0, 0.0, 0.0, 0.0),
+            (PanZoomUpdate, 1.0, 1.0, 1.0, 0.0),
+        ]
+    );
+    assert!(out
+        .iter()
+        .all(|e| e.device == PAN_ZOOM_DEVICE && (e.x, e.y) == at));
+}

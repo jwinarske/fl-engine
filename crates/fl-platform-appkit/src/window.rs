@@ -9,14 +9,20 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use fl_input::pointer::{Gesture, Step};
+use fl_input::text::ImEvent;
+use fl_input::xkb::XkbKey;
+
+use crate::keymap::{flags, Layout};
 use crate::objc::{
     autoreleased, class, ivar_offset, kCAGravityTopLeft, make_class, msg, objc_release,
     objc_retain, on_main_thread, sel, CACurrentMediaTime, CGPoint, CGRect, CGSize, Id,
     NSDefaultRunLoopMode, NSRunLoopCommonModes, Sel,
 };
+use crate::view::{Cursor, Typing, View};
 
 /// What the window was told, in the order it was told.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Its content is now this many physical pixels: the user's drag, a
     /// zoom, [`Window::resize`], or a move to a display of another scale.
@@ -40,6 +46,47 @@ pub enum Event {
     /// When its display's vertical blanks are, after
     /// [`Window::ask_vblank`].
     Vblank(Vblank),
+    /// The mouse is here, in physical pixels from the content's top left:
+    /// moved, or come over it. Outside it too, while a button is down.
+    MouseMoved { x: f64, y: f64 },
+    MouseButton {
+        button: Button,
+        pressed: bool,
+        x: f64,
+        y: f64,
+    },
+    /// The mouse has left the content, or another window has the keyboard.
+    MouseLeft,
+    /// A wheel turned, by so many points: down and to the right are more.
+    Scroll { x: f64, y: f64, dx: f64, dy: f64 },
+    /// Two fingers on a trackpad.
+    Gesture {
+        gesture: Gesture,
+        step: Step,
+        x: f64,
+        y: f64,
+    },
+    /// A key moved, its time not said.
+    Key(XkbKey),
+    /// The window has the keyboard, with these modifiers in effect as GDK
+    /// reports them.
+    Focused { state: u32 },
+    /// It has not: what was down has been told up.
+    FocusLost,
+    /// The keyboard's layout is this from now on.
+    LayoutChanged(Layout),
+    /// What an input method did outside a key.
+    Text(Vec<ImEvent>),
+}
+
+/// A button of the mouse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
 }
 
 /// A vertical blank of the display a window is on, and the time between
@@ -108,12 +155,18 @@ impl std::fmt::Display for WindowError {
 impl std::error::Error for WindowError {}
 
 /// What the delegate keeps current and the holder reads.
-struct Shared {
+pub(crate) struct Shared {
     /// The content, its width in the high half and its height in the low.
     size: AtomicU64,
     /// The backing scale factor, an `f64`'s bits.
     scale: AtomicU64,
     minimized: AtomicBool,
+}
+
+impl Shared {
+    pub(crate) fn scale(&self) -> f64 {
+        f64::from_bits(self.scale.load(Ordering::Acquire))
+    }
 }
 
 /// A window's size, scale and whether it is minimized, as they are: what
@@ -177,6 +230,8 @@ const BUFFERED: u64 = 2;
 const REGULAR: isize = 0;
 /// Every kind of event.
 const ANY_EVENT: u64 = u64::MAX;
+/// `NSEventTypeKeyUp`.
+const KEY_UP: u64 = 11;
 /// `NSEventTypeApplicationDefined`.
 const APPLICATION_DEFINED: u64 = 15;
 /// What the display link tells the delegate.
@@ -243,9 +298,17 @@ impl Window {
                 // the layer is this one and not one AppKit makes.
                 let layer: Id = msg!(class(c"CAMetalLayer"), c"alloc" => Id);
                 let layer: Id = msg!(layer, c"init" => Id);
-                let view: Id = msg!(class(c"NSView"), c"alloc" => Id);
-                let view: Id = msg!(view, c"initWithFrame:", rect; CGRect => Id);
+                let (tx, events) = mpsc::channel();
+                let shared = Arc::new(Shared {
+                    size: AtomicU64::new(0),
+                    scale: AtomicU64::new(guess.to_bits()),
+                    minimized: AtomicBool::new(false),
+                });
+                let view = View::make(window, rect, Arc::clone(&shared), tx.clone());
                 if layer.is_null() || view.is_null() {
+                    if !view.is_null() {
+                        View::end(view);
+                    }
                     for object in [layer, view, window] {
                         release(object);
                     }
@@ -265,12 +328,7 @@ impl Window {
                     msg!(window, c"setContentSize:", points(width, height, scale); CGSize => ());
                 }
 
-                let (tx, events) = mpsc::channel();
-                let shared = Arc::new(Shared {
-                    size: AtomicU64::new(0),
-                    scale: AtomicU64::new(scale.to_bits()),
-                    minimized: AtomicBool::new(false),
-                });
+                shared.scale.store(scale.to_bits(), Ordering::Release);
                 let inner = Box::into_raw(Box::new(Inner {
                     window,
                     view,
@@ -284,6 +342,7 @@ impl Window {
                 let delegate: Id = msg!(delegate, c"init" => Id);
                 if delegate.is_null() {
                     drop(Box::from_raw(inner));
+                    View::end(view);
                     for object in [layer, view, window] {
                         release(object);
                     }
@@ -307,6 +366,9 @@ impl Window {
                     let run_loop: Id = msg!(class(c"NSRunLoop"), c"mainRunLoop" => Id);
                     msg!(link, c"addToRunLoop:forMode:", run_loop; Id, NSRunLoopCommonModes; Id => ());
                 }
+
+                // The keyboard is the view's whenever it is the window's.
+                msg!(window, c"makeFirstResponder:", view; Id => bool);
 
                 if options.visible {
                     msg!(window, c"center" => ());
@@ -340,6 +402,25 @@ impl Window {
     /// long as this does, and is the main thread's.
     pub fn ns_window(&self) -> NonNull<c_void> {
         NonNull::new(self.window).unwrap_or(NonNull::dangling())
+    }
+
+    /// macOS's text input, as the input method of the engine whose app the
+    /// window shows: what makes text of the keys the framework does not
+    /// handle. `None` if the window has none to give.
+    pub fn typing(&self) -> Option<Typing> {
+        View::typing(self.view)
+    }
+
+    /// The mouse's cursor while it is over the window's content, for the
+    /// engine of the app the window shows.
+    pub fn cursor(&self) -> Option<Cursor> {
+        View::cursor(self.view)
+    }
+
+    /// The keyboard's layout, as the window last saw it:
+    /// [`Event::LayoutChanged`] tells another.
+    pub fn layout(&self) -> Option<Layout> {
+        View::layout(self.view)
     }
 
     /// The content in physical pixels, as last seen. While the window is
@@ -434,6 +515,7 @@ impl Drop for Window {
                 msg!(self.window, c"setDelegate:", std::ptr::null_mut(); Id => ());
                 msg!(self.window, c"orderOut:", std::ptr::null_mut(); Id => ());
                 msg!(self.window, c"close" => ());
+                View::end(self.view);
                 for object in [self.link, self.delegate, self.view, self.layer, self.window] {
                     release(object);
                 }
@@ -476,7 +558,15 @@ pub fn pump_events(timeout: Duration) -> usize {
                 if event.is_null() {
                     break;
                 }
-                msg!(app, c"sendEvent:", event; Id => ());
+                // The application keeps back a key coming up with Command
+                // down, which would then be held for ever.
+                let kind = msg!(event, c"type" => u64);
+                if kind == KEY_UP && msg!(event, c"modifierFlags" => u64) & flags::COMMAND != 0 {
+                    let window: Id = msg!(app, c"keyWindow" => Id);
+                    msg!(window, c"sendEvent:", event; Id => ());
+                } else {
+                    msg!(app, c"sendEvent:", event; Id => ());
+                }
                 delivered += 1;
                 until = msg!(class(c"NSDate"), c"distantPast" => Id);
             }
@@ -531,6 +621,7 @@ unsafe fn application(visible: bool) -> Id {
         if visible {
             REGULAR_SET.get_or_init(|| {
                 msg!(app, c"setActivationPolicy:", REGULAR; isize => bool);
+                make_menu(app);
             });
         }
         LAUNCHED.get_or_init(|| {
@@ -561,13 +652,61 @@ unsafe fn application(visible: bool) -> Id {
     }
 }
 
+/// The menu every application has, if the host has made none: hide it,
+/// minimize its window, quit it. Their shortcuts are the system's, before
+/// the app sees the keys.
+///
+/// # Safety
+///
+/// On the main thread.
+unsafe fn make_menu(app: Id) {
+    // SAFETY: AppKit's own messages, on the main thread as the caller says;
+    // each object made is kept by the menu it is put in, and let go here.
+    unsafe {
+        let there: Id = msg!(app, c"mainMenu" => Id);
+        if !there.is_null() {
+            return;
+        }
+        let string = |text: &std::ffi::CStr| -> Id {
+            msg!(
+                class(c"NSString"),
+                c"stringWithUTF8String:",
+                text.as_ptr(); *const std::ffi::c_char
+                => Id
+            )
+        };
+        let new = |name: &std::ffi::CStr| -> Id { msg!(class(name), c"new" => Id) };
+        let (bar, item, menu) = (new(c"NSMenu"), new(c"NSMenuItem"), new(c"NSMenu"));
+        for (title, action, key) in [
+            (c"Hide", c"hide:", c"h"),
+            (c"Minimize", c"performMiniaturize:", c"m"),
+            (c"Quit", c"terminate:", c"q"),
+        ] {
+            msg!(
+                menu,
+                c"addItemWithTitle:action:keyEquivalent:",
+                string(title); Id,
+                sel(action); Sel,
+                string(key); Id
+                => Id
+            );
+        }
+        msg!(item, c"setSubmenu:", menu; Id => ());
+        msg!(bar, c"addItem:", item; Id => ());
+        msg!(app, c"setMainMenu:", bar; Id => ());
+        for object in [menu, item, bar] {
+            release(object);
+        }
+    }
+}
+
 /// The delegate's class, made the first time it is asked for.
 fn delegate_class() -> Option<Id> {
     static CLASS: OnceLock<usize> = OnceLock::new();
     let class = *CLASS.get_or_init(|| {
         type Notified = extern "C" fn(Id, Sel, Id);
         type Asked = extern "C" fn(Id, Sel, Id) -> bool;
-        let methods: [(&std::ffi::CStr, *const c_void, &std::ffi::CStr); 6] = [
+        let methods: [(&std::ffi::CStr, *const c_void, &std::ffi::CStr); 8] = [
             (
                 c"windowDidResize:",
                 did_resize as Notified as *const c_void,
@@ -586,6 +725,16 @@ fn delegate_class() -> Option<Id> {
             (
                 c"windowDidChangeBackingProperties:",
                 did_change_backing as Notified as *const c_void,
+                c"v@:@",
+            ),
+            (
+                c"windowDidBecomeKey:",
+                did_become_key as Notified as *const c_void,
+                c"v@:@",
+            ),
+            (
+                c"windowDidResignKey:",
+                did_resign_key as Notified as *const c_void,
                 c"v@:@",
             ),
             (BLANKED, blanked as Notified as *const c_void, c"v@:@"),
@@ -650,6 +799,20 @@ extern "C" fn blanked(this: Id, _: Sel, link: Id) {
     };
     if let Some(vblank) = Vblank::new(timestamp, duration, host_now, now) {
         let _ = inner.tx.send(Event::Vblank(vblank));
+    }
+}
+
+extern "C" fn did_become_key(this: Id, _: Sel, _: Id) {
+    if let Some(inner) = inner(this) {
+        // SAFETY: a class's own message, with no argument.
+        let now = unsafe { msg!(class(c"NSEvent"), c"modifierFlags" => u64) };
+        View::focused(inner.view, now);
+    }
+}
+
+extern "C" fn did_resign_key(this: Id, _: Sel, _: Id) {
+    if let Some(inner) = inner(this) {
+        View::unfocused(inner.view);
     }
 }
 

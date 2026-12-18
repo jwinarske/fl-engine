@@ -50,6 +50,9 @@ extern "C" {
         types: *const c_char,
     ) -> bool;
     fn class_addMethod(class: Id, sel: Sel, imp: *const c_void, types: *const c_char) -> bool;
+    fn class_addProtocol(class: Id, protocol: Id) -> bool;
+    fn objc_getProtocol(name: *const c_char) -> Id;
+    fn sel_getName(sel: Sel) -> *const c_char;
     fn class_getInstanceVariable(class: Id, name: *const c_char) -> *mut c_void;
     fn ivar_getOffset(ivar: *mut c_void) -> isize;
     pub fn objc_release(object: Id);
@@ -130,6 +133,63 @@ pub fn autoreleased<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// `NSRange`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NSRange {
+    pub location: usize,
+    pub length: usize,
+}
+
+/// An `NSString`'s text, or an `NSAttributedString`'s; empty for neither.
+pub fn string_of(text: Id) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    // SAFETY: an object AppKit handed over, asked what it is first. The
+    // units are written into room for as many as the string says it has.
+    unsafe {
+        let attributed = class(c"NSAttributedString");
+        let text = if msg!(text, c"isKindOfClass:", attributed; Id => bool) {
+            msg!(text, c"string" => Id)
+        } else {
+            text
+        };
+        if !msg!(text, c"isKindOfClass:", class(c"NSString"); Id => bool) {
+            return String::new();
+        }
+        let length = msg!(text, c"length" => usize);
+        let mut units = vec![0u16; length];
+        msg!(
+            text,
+            c"getCharacters:range:",
+            units.as_mut_ptr(); *mut u16,
+            NSRange { location: 0, length }; NSRange
+            => ()
+        );
+        String::from_utf16_lossy(&units)
+    }
+}
+
+/// An autoreleased `NSString` of `text`, a NUL in it and all.
+pub fn string(text: &str) -> Id {
+    string_from(&text.encode_utf16().collect::<Vec<_>>())
+}
+
+/// An autoreleased `NSString` of UTF-16 code units, copied.
+pub fn string_from(units: &[u16]) -> Id {
+    // SAFETY: as many units as said are read, and copied.
+    unsafe {
+        msg!(
+            class(c"NSString"),
+            c"stringWithCharacters:length:",
+            units.as_ptr(); *const u16,
+            units.len(); usize
+            => Id
+        )
+    }
+}
+
 /// A class of this crate's own, made once: a subclass of `superclass` with
 /// one pointer-sized instance variable, `ivar`, and the methods given, each
 /// a selector, its function and its type encoding. Null if the runtime
@@ -171,6 +231,31 @@ pub unsafe fn make_class(
             std::ptr::null_mut()
         }
     }
+}
+
+/// Says `class` conforms to the protocol named `name`, if there are both.
+///
+/// # Safety
+///
+/// `class` is null or a class this crate made.
+pub unsafe fn conform(class: Id, name: &CStr) {
+    // SAFETY: the class is live, as the caller says, and the name
+    // NUL-terminated.
+    unsafe {
+        let protocol = objc_getProtocol(name.as_ptr());
+        if !class.is_null() && !protocol.is_null() {
+            class_addProtocol(class, protocol);
+        }
+    }
+}
+
+/// A selector's name; empty for none.
+pub fn name_of(sel: Sel) -> &'static CStr {
+    if sel.is_null() {
+        return c"";
+    }
+    // SAFETY: a selector's name is the runtime's, for the process's life.
+    unsafe { CStr::from_ptr(sel_getName(sel)) }
 }
 
 /// Where the pointer-sized instance variable `ivar` of `class` is in each

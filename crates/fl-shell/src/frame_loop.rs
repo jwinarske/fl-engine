@@ -308,6 +308,25 @@ impl Wake {
         }
     }
 
+    /// What the input method did outside a key, told to the text field that
+    /// has the keyboard, if one has. From any thread; a key's own is part of
+    /// the key's answer.
+    pub fn text_events(&self, events: &[fl_input::text::ImEvent]) {
+        let messages = fl_ui::text_input::im_events(events);
+        let mut p = self.inner.lock();
+        if p.closed || messages.is_empty() {
+            return;
+        }
+        p.outbound.extend(messages.into_iter().map(|data| Outbound {
+            channel: TEXT_INPUT_CHANNEL.to_owned(),
+            data: Some(data),
+            respond: None,
+        }));
+        p.idle = false;
+        drop(p);
+        self.inner.changed.notify_one();
+    }
+
     /// Pointer motion dropped so far, with more than [`INPUT_LIMIT`] events
     /// waiting.
     pub fn input_dropped(&self) -> u64 {

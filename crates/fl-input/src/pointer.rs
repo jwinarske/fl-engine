@@ -399,6 +399,109 @@ impl Scrolling {
     }
 }
 
+/// What two fingers on a Mac's trackpad do, each of them a gesture of its
+/// own that begins and ends by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gesture {
+    Pan,
+    Zoom,
+    Rotate,
+}
+
+/// A gesture's step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Step {
+    Began,
+    /// By this since the last: for [`Gesture::Pan`] physical pixels, the way
+    /// the content goes; for [`Gesture::Zoom`] AppKit's magnification, of
+    /// which one is twice as far apart; for [`Gesture::Rotate`] radians,
+    /// clockwise. The last two are the first number.
+    Changed(f64, f64),
+    /// Ended, or called off.
+    Ended,
+}
+
+/// A Mac's trackpad, as `FlutterViewController.mm` tells it: the gestures
+/// there are at once are one pan-zoom to the framework, from the first to
+/// begin to the last to end.
+#[derive(Debug, Clone, Default)]
+pub struct Trackpad {
+    view_id: i64,
+    /// Told, and not yet ended.
+    started: bool,
+    /// Which gestures are under way, by [`Gesture`].
+    active: [bool; 3],
+    pan: (f64, f64),
+    zoom: f64,
+    rotation: f64,
+}
+
+impl Trackpad {
+    pub fn new(view_id: i64) -> Trackpad {
+        Trackpad {
+            view_id,
+            ..Trackpad::default()
+        }
+    }
+
+    fn event(&self, phase: PointerPhase, time: Duration, (x, y): (f64, f64)) -> PointerEvent {
+        PointerEvent {
+            device: PAN_ZOOM_DEVICE,
+            view_id: self.view_id,
+            ..PointerEvent::new(phase, PointerDeviceKind::Trackpad, time, x, y)
+        }
+    }
+
+    fn start(&mut self, time: Duration, at: (f64, f64), out: &mut Vec<PointerEvent>) {
+        if !self.started {
+            self.started = true;
+            out.push(self.event(PointerPhase::PanZoomStart, time, at));
+        }
+    }
+
+    /// A step of `gesture` with the pointer `at`, in physical pixels. One
+    /// that changes without having begun has begun; one that ends without is
+    /// nothing, as AppKit calls off gestures it did not tell of.
+    pub fn step(
+        &mut self,
+        time: Duration,
+        at: (f64, f64),
+        gesture: Gesture,
+        step: Step,
+        out: &mut Vec<PointerEvent>,
+    ) {
+        match step {
+            Step::Began => {
+                self.active[gesture as usize] = true;
+                self.start(time, at, out);
+            }
+            Step::Changed(a, b) => {
+                self.active[gesture as usize] = true;
+                self.start(time, at, out);
+                match gesture {
+                    Gesture::Pan => self.pan = (self.pan.0 + a, self.pan.1 + b),
+                    Gesture::Zoom => self.zoom += a,
+                    Gesture::Rotate => self.rotation += a,
+                }
+                out.push(PointerEvent {
+                    pan_x: self.pan.0,
+                    pan_y: self.pan.1,
+                    scale: self.zoom.exp2(),
+                    rotation: self.rotation,
+                    ..self.event(PointerPhase::PanZoomUpdate, time, at)
+                });
+            }
+            Step::Ended => {
+                self.active[gesture as usize] = false;
+                if self.started && self.active == [false; 3] {
+                    out.push(self.event(PointerPhase::PanZoomEnd, time, at));
+                    *self = Trackpad::new(self.view_id);
+                }
+            }
+        }
+    }
+}
+
 /// What a finger on a touch screen did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TouchAction {

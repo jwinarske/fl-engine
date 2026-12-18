@@ -118,6 +118,8 @@ fn check_updates(updates: &[Update]) {
             }
             // The field's action, whatever the framework named it.
             Update::Action { .. } => continue,
+            // An input method's commands, by name.
+            Update::Selectors { .. } => continue,
         };
         let units = text.encode_utf16().count() as i64;
         assert!(
