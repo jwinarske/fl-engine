@@ -70,6 +70,8 @@ use fl_ui::key::{KEY_DATA_CHANNEL, KEY_EVENT_CHANNEL};
 use fl_ui::pointer::{Converter, PointerData};
 use fl_ui::text_input::TEXT_INPUT_CHANNEL;
 
+use crate::Recent;
+
 /// `Animator`'s `kNotifyIdleTaskWaitTime`: a tad more than three frames at
 /// 60 Hz with none asked for before the loop counts itself idle.
 const IDLE_AFTER: Duration = Duration::from_millis(51);
@@ -519,16 +521,17 @@ pub fn frame_begun() -> Option<Instant> {
     *FRAME_BEGUN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What a [`run`] did.
+/// What a [`run`] did. Its figures are of the last [`crate::RECENT`] frames,
+/// with the number and the largest of them all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
     /// The time each frame was begun with, in microseconds of the loop's
     /// clock: its vsync tick, not when the frame happened to start.
-    pub frame_times_us: Vec<i64>,
+    pub frame_times_us: Recent<i64>,
     /// For each frame that input asked for, the time from the oldest event
     /// it shows to the end of its `_drawFrame`, the scene rendered, in
     /// microseconds: input latency on the UI thread (brief M4 §15).
-    pub input_latency_us: Vec<u64>,
+    pub input_latency_us: Recent<u64>,
     /// The loop ended because the app asked to leave ([`Wake::request_exit`]).
     pub exited: bool,
 }
@@ -719,7 +722,8 @@ fn run_steps(
                 last_tick = Some(tick);
                 let us = clock.micros(tick);
                 report.frame_times_us.push(us);
-                let n = report.frame_times_us.len() as i64;
+                // The frame's number: of them all, not of those kept.
+                let n = i64::try_from(report.frame_times_us.count()).unwrap_or(i64::MAX);
                 isolate.with(|s| frame(s, us, n))?;
                 if let Some(since) = undrawn_input.take() {
                     let latency = inner.epoch.elapsed().saturating_sub(since);

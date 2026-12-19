@@ -9,8 +9,10 @@
 //! frame at each vsync the framework asks for.
 
 mod frame_loop;
+mod recent;
 
 pub use frame_loop::{frame_begun, run, Input, KeyCounts, Report, Wake, INPUT_LIMIT};
+pub use recent::{Recent, RECENT};
 
 use fl_dart_vm::{DartError, HandleScope, IsolateConfig};
 
