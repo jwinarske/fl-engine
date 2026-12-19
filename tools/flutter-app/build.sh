@@ -12,6 +12,16 @@
 #           none for riscv64, so the Dart SDK's x64-to-target one, the same
 #           VM revision, is used instead)
 #           | aarch64-apple-darwin (default on a Mac, and built on one)
+#           | x86_64-pc-windows-msvc | aarch64-pc-windows-msvc (the host's
+#           the default on Windows, built there under Git Bash)
+#
+# On Windows the snapshot is an ELF as on Linux, which fl-dart loads
+# itself (Dart_LoadELF_Memory), from the release gen_snapshot of the
+# target's architecture: Flutter's windows-<arch>-release one, where the
+# cache has it, or FL_GEN_SNAPSHOT=<path>, the stock Dart SDK's
+# bin/utils/gen_snapshot.exe of the target's architecture and the pinned
+# version, which is the same VM. Its asset platform is windows-<arch>, and
+# its code assets go to native_assets/windows/.
 #
 # For macOS the snapshot is a Mach-O dylib, from the release gen_snapshot
 # `flutter build macos` uses, which dyld opens; Flutter's own macOS build
@@ -51,11 +61,40 @@
 # <out-dir>/<app>.so.
 set -euo pipefail
 
-flutter_root="$(cd "$1" && pwd)"
-app="$(cd "$2" && pwd)"
-out="$(mkdir -p "$3" && cd "$3" && pwd)"
+# Windows, under Git Bash: paths are given to Windows programs as C:/...,
+# which bash takes too, and programs are .exe.
+windows=
+exe=
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) windows=1; exe=.exe ;;
+esac
+# A path as a Windows program takes it, and bash too. An empty one, from a
+# cd or a mkdir that failed in the argument, fails here, so that the
+# assignment it is in stops the script.
+native_path() {
+  [[ -n "$1" ]] || return 1
+  if [[ -n "$windows" ]]; then cygpath -m "$1"; else printf '%s' "$1"; fi
+}
+flutter_root="$(native_path "$(cd "$1" && pwd)")"
+app="$(native_path "$(cd "$2" && pwd)")"
+out="$(native_path "$(mkdir -p "$3" && cd "$3" && pwd)")"
 # What the host's flutter tool precaches, and the target built by default.
-if [[ "$(uname -s)" == Darwin ]]; then
+if [[ -n "$windows" ]]; then
+  precache=--windows
+  # The machine's, not the shell's, which may be x64 emulated on an Arm64
+  # machine and told AMD64: the processor's own name says. FL_APP_ARCH
+  # (arm64 or x64) names another: an x64 fl-dart's on an Arm64 machine, for
+  # the snapshot and code assets it loads.
+  case "${FL_APP_ARCH:-${PROCESSOR_IDENTIFIER:-}}" in
+    arm64 | ARM*) machine=arm64 ;;
+    *) machine=x64 ;;
+  esac
+  if [[ "$machine" == arm64 ]]; then
+    target="${4:-aarch64-pc-windows-msvc}"
+  else
+    target="${4:-x86_64-pc-windows-msvc}"
+  fi
+elif [[ "$(uname -s)" == Darwin ]]; then
   # Apple silicon alone: fl-dart has no VM for an Intel Mac, whose
   # KosmicKrisp does not run there either.
   [[ "$(uname -m)" == arm64 ]] \
@@ -76,35 +115,65 @@ case "$target" in
   aarch64-apple-darwin)
     [[ "$precache" == --macos ]] || { echo "build.sh: $target is built on a Mac" >&2; exit 1; }
     engine=darwin-x64-release; platform=darwin; apple=1 ;;
+  x86_64-pc-windows-msvc | aarch64-pc-windows-msvc)
+    [[ -n "$windows" ]] || { echo "build.sh: $target is built on Windows" >&2; exit 1; }
+    arch="${target%%-*}"
+    [[ "$arch" == x86_64 ]] && arch=x64 || arch=arm64
+    engine="windows-$arch-release"; platform="windows-$arch" ;;
   # The kernel's code assets are the host's: it is run there.
-  kernel) engine=; if [[ "$precache" == --macos ]]; then platform=darwin; else platform=linux-x64; fi ;;
+  kernel)
+    engine=
+    case "$precache" in
+      --macos) platform=darwin ;;
+      --windows) platform="windows-$machine" ;;
+      *) platform=linux-x64 ;;
+    esac ;;
   *) echo "build.sh: unsupported target $target" >&2; exit 1 ;;
 esac
 
 cache="$flutter_root/bin/cache"
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+repo="$(native_path "$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)")"
 
 # fl-shader, as the host's impellerc. A host tool: built without the
 # caller's target, flags or toolchain (this runs under `cargo test`, and
 # under a cross or sanitizer build), in a target directory of its own.
 install_fl_shader() {
-  local host shader dir
+  local hosts=() shader dir
   # A Mac's host artifacts are in darwin-x64 on either architecture.
-  case "$(uname -s)/$(uname -m)" in
-    Linux/x86_64) host=linux-x64 ;;
-    Linux/aarch64) host=linux-arm64 ;;
-    Darwin/*) host=darwin-x64 ;;
-    *) echo "build.sh: no Flutter host artifacts for $(uname -s) $(uname -m)" >&2; exit 1 ;;
-  esac
+  # Windows's are the architecture of the Dart the flutter tool runs on,
+  # which may be x64 on an Arm64 machine: each the cache has is given it.
+  if [[ -n "$windows" ]]; then
+    # Where the tool has an impellerc, or had one this script moved aside
+    # and kept the stock copy of.
+    for dir in windows-arm64 windows-x64; do
+      [[ -f "$cache/artifacts/engine/$dir/impellerc.exe" || -f "$cache/artifacts/engine/$dir/impellerc.stock.exe" ]] \
+        && hosts+=("$dir")
+    done
+    [[ ${#hosts[@]} -gt 0 ]] || { echo "build.sh: no impellerc.exe in $cache/artifacts/engine; run 'flutter precache $precache' at $flutter_root" >&2; exit 1; }
+  else
+    case "$(uname -s)/$(uname -m)" in
+      Linux/x86_64) hosts=(linux-x64) ;;
+      Linux/aarch64) hosts=(linux-arm64) ;;
+      Darwin/*) hosts=(darwin-x64) ;;
+      *) echo "build.sh: no Flutter host artifacts for $(uname -s) $(uname -m)" >&2; exit 1 ;;
+    esac
+  fi
   shader="${FL_SHADER:-}"
   if [[ -z "$shader" ]]; then
     (cd "$repo" && env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS -u RUSTUP_TOOLCHAIN \
       -u CARGO_BUILD_TARGET -u CARGO_TARGET_DIR \
       cargo build --quiet --release -p fl-shader --target-dir "$repo/target/fl-shader")
-    shader="$repo/target/fl-shader/release/fl-shader"
+    shader="$repo/target/fl-shader/release/fl-shader$exe"
   fi
   [[ -x "$shader" ]] || { echo "build.sh: no fl-shader at $shader" >&2; exit 1; }
-  dir="$cache/artifacts/engine/$host"
+  for dir in "${hosts[@]}"; do
+    install_fl_shader_in "$shader" "$cache/artifacts/engine/$dir"
+  done
+}
+
+# `install_fl_shader`'s fl-shader as the impellerc in one host's artifacts.
+install_fl_shader_in() {
+  local shader="$1" dir="$2"
   [[ -d "$dir" ]] || { echo "build.sh: $dir missing; run 'flutter precache $precache' at $flutter_root" >&2; exit 1; }
   # The stock impellerc kept beside it, from whichever stock one is in place:
   # the first install's, or one a Flutter upgrade or `flutter precache` has
@@ -113,20 +182,41 @@ install_fl_shader() {
   # engine's runs need back. The copy is what is checked, and is not run:
   # a check of the file in place could see fl-shader another build has just
   # put there, or one that fails to run, and keep it as the stock one. By
-  # rename, as below.
-  if [[ -f "$dir/impellerc" ]] && ! cmp -s "$shader" "$dir/impellerc"; then
-    cp -p "$dir/impellerc" "$dir/impellerc.stock.part.$$"
-    if grep -qa fl-shader "$dir/impellerc.stock.part.$$"; then
-      rm -f "$dir/impellerc.stock.part.$$"
+  # rename, as below. Windows's are .exe, the stock one impellerc.stock.exe.
+  local impellerc="$dir/impellerc$exe" stock="$dir/impellerc.stock$exe"
+  if [[ -f "$impellerc" ]] && ! cmp -s "$shader" "$impellerc"; then
+    cp -p "$impellerc" "$stock.part.$$"
+    if grep -qa fl-shader "$stock.part.$$"; then
+      rm -f "$stock.part.$$"
     else
-      mv -f "$dir/impellerc.stock.part.$$" "$dir/impellerc.stock"
+      mv -f "$stock.part.$$" "$stock"
     fi
   fi
   # In place by rename, so a build running the old one keeps it whole.
-  if ! cmp -s "$shader" "$dir/impellerc"; then
-    cp "$shader" "$dir/impellerc.part.$$"
-    chmod 0755 "$dir/impellerc.part.$$"
-    mv -f "$dir/impellerc.part.$$" "$dir/impellerc"
+  # Windows refuses to replace a program that is running, but renames it:
+  # one another build runs is moved aside first, and left for a later
+  # build to remove.
+  if ! cmp -s "$shader" "$impellerc"; then
+    cp "$shader" "$impellerc.part.$$"
+    chmod 0755 "$impellerc.part.$$"
+    if ! mv -f "$impellerc.part.$$" "$impellerc" 2>/dev/null; then
+      [[ -n "$windows" ]] || { echo "build.sh: could not put fl-shader at $impellerc" >&2; exit 1; }
+      mv -f "$impellerc" "$impellerc.old.$$"
+      if ! mv -f "$impellerc.part.$$" "$impellerc" 2>/dev/null; then
+        rm -f "$impellerc.part.$$"
+        # Another build's fl-shader, put there meanwhile, is this one. With
+        # none there, the old is put back, so the directory has one.
+        if ! cmp -s "$shader" "$impellerc"; then
+          [[ -e "$impellerc" ]] || mv -f "$impellerc.old.$$" "$impellerc" || true
+          echo "build.sh: could not put fl-shader at $impellerc" >&2
+          exit 1
+        fi
+      fi
+    fi
+  fi
+  # What was moved aside before, once one is in place again.
+  if [[ -n "$windows" && -f "$impellerc" ]]; then
+    rm -f "$impellerc".old.* 2>/dev/null || true
   fi
   local lib="$repo/crates/fl-shader/shader_lib/flutter/runtime_effect.glsl"
   if ! cmp -s "$lib" "$dir/shader_lib/flutter/runtime_effect.glsl"; then
@@ -137,7 +227,7 @@ install_fl_shader() {
 }
 install_fl_shader
 
-dart="$cache/dart-sdk/bin/dartaotruntime"
+dart="$cache/dart-sdk/bin/dartaotruntime$exe"
 fes="$cache/dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot"
 (cd "$app" && "$flutter_root/bin/flutter" pub get >/dev/null)
 # The package config pub wrote: for a member of a pub workspace
@@ -149,7 +239,10 @@ packages="$app/.dart_tool/package_config.json"
 workspace_ref="$app/.dart_tool/pub/workspace_ref.json"
 if [[ -f "$workspace_ref" ]]; then
   workspace_root="$(sed -n 's/.*"workspaceRoot"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$workspace_ref")"
-  packages="$(cd "$app/.dart_tool/pub/$workspace_root" && pwd)/.dart_tool/package_config.json"
+  # Pub writes it with Windows's separators there, escaped for JSON.
+  workspace_root="${workspace_root//\\\\//}"
+  workspace_root="${workspace_root//\\//}"
+  packages="$(native_path "$(cd "$app/.dart_tool/pub/$workspace_root" && pwd)")/.dart_tool/package_config.json"
 fi
 [[ -f "$packages" ]] || { echo "build.sh: no package config at $packages after pub get" >&2; exit 1; }
 
@@ -168,11 +261,16 @@ flutter_bundle() {
   snapshot="$repo/target/flutter-app/bundle-$key.dill"
   if [[ ! -f "$snapshot" ]]; then
     mkdir -p "$repo/target/flutter-app"
-    "$cache/dart-sdk/bin/dart" --packages="$tools" --snapshot="$snapshot.part.$$" \
+    "$cache/dart-sdk/bin/dart$exe" --packages="$tools" --snapshot="$snapshot.part.$$" \
       --snapshot-kind=kernel "$source" || { rm -f "$snapshot.part.$$"; return 1; }
-    mv -f "$snapshot.part.$$" "$snapshot"
+    # One another build compiled meanwhile is the same, its key being the
+    # same, and Windows will not replace it while that build runs it.
+    if ! mv -f "$snapshot.part.$$" "$snapshot" 2>/dev/null; then
+      [[ -f "$snapshot" ]] || { echo "build.sh: could not keep $snapshot" >&2; rm -f "$snapshot.part.$$"; return 1; }
+      rm -f "$snapshot.part.$$"
+    fi
   fi
-  FLUTTER_ROOT="$flutter_root" "$cache/dart-sdk/bin/dart" --packages="$tools" "$snapshot" \
+  FLUTTER_ROOT="$flutter_root" "$cache/dart-sdk/bin/dart$exe" --packages="$tools" "$snapshot" \
     build bundle "$@"
 }
 
@@ -218,7 +316,11 @@ bundle() {
     done
     return
   fi
-  for asset in "$out/$name.assets/native_assets/linux/"*; do
+  # Windows finds a bare name beside the program, not in lib/: there they
+  # are for a fl-dart copied into lib/ or found by a full path.
+  local kind=linux
+  [[ "$platform" == windows-* ]] && kind=windows
+  for asset in "$out/$name.assets/native_assets/$kind/"*; do
     [[ -f "$asset" ]] || continue
     ln -f "$asset" "$out/$name/lib/" 2>/dev/null || cp -f "$asset" "$out/$name/lib/"
   done
@@ -232,9 +334,12 @@ bundle() {
 registrant="$app/.dart_tool/flutter_build/dart_plugin_registrant.dart"
 plugins=()
 if [[ -f "$registrant" ]]; then
-  plugins=(--source "file://$registrant"
+  # file:///C:/... on Windows.
+  url="file://$registrant"
+  [[ -z "$windows" ]] || url="file:///$registrant"
+  plugins=(--source "$url"
     --source package:flutter/src/dart_plugin_registrant.dart
-    "-Dflutter.dart_plugin_registrant=file://$registrant")
+    "-Dflutter.dart_plugin_registrant=$url")
 fi
 
 if [[ "$target" == kernel ]]; then
@@ -255,11 +360,20 @@ if [[ "$target" == kernel ]]; then
   exit 0
 fi
 
-work="$(mktemp -d)"
+work="$(native_path "$(mktemp -d)")"
 trap 'rm -rf "$work"' EXIT
 
 sdk_root="$cache/artifacts/engine/common/flutter_patched_sdk_product"
-gen_snapshot="$cache/artifacts/engine/$engine/gen_snapshot"
+gen_snapshot="$cache/artifacts/engine/$engine/gen_snapshot$exe"
+# Windows's for the target's architecture, which the cache has only for the
+# host's: the stock Dart SDK's, named, where it is not.
+if [[ -n "$windows" && -n "${FL_GEN_SNAPSHOT:-}" ]]; then
+  gen_snapshot="$(native_path "$FL_GEN_SNAPSHOT")"
+fi
+if [[ -n "$windows" && ! -e "$gen_snapshot" ]]; then
+  echo "build.sh: no $gen_snapshot; run 'flutter precache --windows' on an $arch machine, or set FL_GEN_SNAPSHOT to the pinned Dart SDK's bin/utils/gen_snapshot.exe for $arch" >&2
+  exit 1
+fi
 # A Mac's is named for the architecture it compiles for, as flutter_tools
 # runs it; the binary itself is universal.
 [[ -z "$apple" ]] || gen_snapshot="$cache/artifacts/engine/$engine/gen_snapshot_arm64"
