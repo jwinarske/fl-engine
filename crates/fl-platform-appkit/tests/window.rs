@@ -805,7 +805,23 @@ mod tests {
     /// TEMPORARY, to be taken out: the ticks of 60 new windows' links.
     fn measure_ticks() {
         std::env::set_var("FL_TICKS", "1");
+        // From the 30th on with the processor kept busy, for 30 s at most.
+        let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         for i in 0..60 {
+            if i == 30 {
+                for _ in 0..3 * cores {
+                    let busy = std::sync::Arc::clone(&busy);
+                    std::thread::spawn(move || {
+                        let until = Instant::now() + Duration::from_secs(30);
+                        while busy.load(std::sync::atomic::Ordering::Relaxed)
+                            && Instant::now() < until
+                        {
+                            std::hint::spin_loop();
+                        }
+                    });
+                }
+            }
             eprintln!("WINDOW {i}");
             let window = open(160, 100);
             tell(&window, c"orderBack:");
@@ -814,6 +830,7 @@ mod tests {
                 break;
             }
         }
+        busy.store(false, std::sync::atomic::Ordering::Relaxed);
         std::env::remove_var("FL_TICKS");
     }
 
