@@ -42,10 +42,14 @@ use crate::{Device, Offscreen, RasterError, Target};
 /// physical pixels, or `None` while it has none to draw to (minimized).
 type Client = Box<dyn Fn() -> Option<(u32, u32)> + Send>;
 
+/// What is to be done once a first frame is presented.
+type Shown = Box<dyn FnOnce() + Send>;
+
 /// A window to draw to, as the platform that made it names it.
 pub struct Handles {
     on: On,
     client: Client,
+    shown: Option<Shown>,
 }
 
 /// What the surface is made on.
@@ -85,7 +89,16 @@ impl Handles {
         Handles {
             on: On::Window(display, window),
             client: Box::new(client),
+            shown: None,
         }
+    }
+
+    /// `shown` is called on the raster thread once the window's first frame
+    /// has been presented.
+    #[must_use]
+    pub fn when_shown(mut self, shown: impl FnOnce() + Send + 'static) -> Handles {
+        self.shown = Some(Box::new(shown));
+        self
     }
 
     /// A window by the `CAMetalLayer` its content is, `client` being as in
@@ -105,6 +118,7 @@ impl Handles {
         Handles {
             on: On::Layer(layer),
             client: Box::new(client),
+            shown: None,
         }
     }
 }
@@ -119,6 +133,7 @@ pub(crate) struct Window {
     /// after a frame that could not be shown.
     target: Option<SwapchainTarget>,
     client: Client,
+    shown: Option<Shown>,
     /// Frames in a row that could not be shown, the window having an area.
     unshown: u32,
     /// [`crate::Rastered::unshown`].
@@ -189,6 +204,7 @@ impl Window {
             mode: present_mode(&handles.on),
             target: None,
             client: handles.client,
+            shown: handles.shown,
             unshown: 0,
             unshown_all: 0,
             unmade: None,
@@ -346,6 +362,17 @@ impl Window {
         match self.show(client) {
             Ok(()) => {
                 self.unshown = 0;
+                // A swapchain out of date takes a frame and shows none.
+                if self.shown.is_some()
+                    && self
+                        .target
+                        .as_ref()
+                        .is_some_and(|t| t.presented_frames() > 0)
+                {
+                    if let Some(shown) = self.shown.take() {
+                        shown();
+                    }
+                }
                 Ok(())
             }
             Err(Error::DeviceLost) => Err(Error::DeviceLost.into()),
@@ -489,6 +516,7 @@ impl Window {
             mode: PresentMode::Fifo,
             target: None,
             client: Box::new(|| None),
+            shown: None,
             unshown: 0,
             unshown_all: 0,
             unmade: None,
