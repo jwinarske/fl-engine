@@ -444,7 +444,7 @@ mod tests {
     }
 
     pub fn main() {
-        let tests: [(&str, fn()); 17] = [
+        let tests: [(&str, fn()); 18] = [
             (
                 "the_cursor_is_the_app_s_over_the_content_alone",
                 the_cursor_is_the_app_s_over_the_content_alone,
@@ -469,6 +469,7 @@ mod tests {
                 "a_shown_window_s_blanks_are_whole_periods_apart",
                 a_shown_window_s_blanks_are_whole_periods_apart,
             ),
+            ("measure_ticks", measure_ticks),
             (
                 "a_windows_state_and_events_are_read_on_another_thread",
                 a_windows_state_and_events_are_read_on_another_thread,
@@ -799,6 +800,21 @@ mod tests {
             off.push(periods);
         }
         panic!("no round on one grid, in periods after its first: {off:.3?}");
+    }
+
+    /// TEMPORARY, to be taken out: the ticks of 60 new windows' links.
+    fn measure_ticks() {
+        std::env::set_var("FL_TICKS", "1");
+        for i in 0..60 {
+            eprintln!("WINDOW {i}");
+            let window = open(160, 100);
+            tell(&window, c"orderBack:");
+            if eight_blanks(&window).is_none() {
+                eprintln!("skipping: the display tells no blanks");
+                break;
+            }
+        }
+        std::env::remove_var("FL_TICKS");
     }
 
     /// Eight blanks of the window's display, each asked for once. `None` if it
