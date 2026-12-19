@@ -138,6 +138,8 @@ pub(crate) struct Window {
     unshown: u32,
     /// [`crate::Rastered::unshown`].
     unshown_all: u64,
+    /// Frames presented, each shown.
+    presented: u64,
     /// A size the texture could not be made at: not tried again until the
     /// window is another.
     unmade: Option<(u32, u32)>,
@@ -207,6 +209,7 @@ impl Window {
             shown: handles.shown,
             unshown: 0,
             unshown_all: 0,
+            presented: 0,
             unmade: None,
         };
         let vk = vulkan(&mut window.offscreen.device.ctx)?;
@@ -428,6 +431,7 @@ impl Window {
         if target.extent() != client {
             target.reconfigure(vk, client)?;
         }
+        let before = target.presented_frames();
         let begun = Instant::now();
         // Waits for an image, which the presentation engine gives at the
         // display's rate: what paces the thread.
@@ -443,6 +447,10 @@ impl Window {
         canvas.draw_rect(whole, &Paint::image(0, whole).with_anti_alias(false))?;
         target.submit_recording(vk, &canvas.finish(), &[texture])?;
         target.present(vk)?;
+        // A swapchain out of date takes a frame and shows none.
+        if target.presented_frames() > before {
+            self.presented += 1;
+        }
         stages.show.add(begun);
         Ok(())
     }
@@ -519,6 +527,7 @@ impl Window {
             shown: None,
             unshown: 0,
             unshown_all: 0,
+            presented: 0,
             unmade: None,
         }
     }
@@ -556,6 +565,10 @@ impl Target for Window {
 
     fn unshown(&self) -> u64 {
         self.unshown_all
+    }
+
+    fn presented(&self) -> Option<u64> {
+        Some(self.presented)
     }
 }
 
