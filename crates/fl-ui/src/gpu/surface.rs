@@ -180,7 +180,11 @@ impl Surface {
             );
             return None;
         }
-        let (spec, layout) = texture::describe(&self.device, &asked(self.format, self.size))?;
+        let asked = asked(self.format, self.size);
+        let Some((spec, layout)) = texture::describe(&self.device, &asked) else {
+            texture::say_past_the_device(&self.device, &asked);
+            return None;
+        };
         let texture = texture::make(&self.device, spec, layout)?;
         let image = texture::as_image(&texture)?;
         let record = Record {
