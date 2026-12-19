@@ -12,3 +12,8 @@ tools/dart-prebuilt/** text eol=lf
 # for byte: a CRLF checkout (Git for Windows' default, and the Windows
 # runners') fails it on every line.
 crates/fl-shader/tests/bundles/flutter_scene.reflection.txt text eol=lf
+
+# The apps' test references (test/*.txt) and text assets are compared with,
+# or counted by, what is written with LF: a CRLF checkout fails them. Binary
+# files are left as they are.
+apps/** text=auto eol=lf

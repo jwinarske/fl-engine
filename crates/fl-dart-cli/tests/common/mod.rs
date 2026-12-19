@@ -173,6 +173,9 @@ pub fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// Where output nobody reads goes: `--png` to it is drawn and dropped.
+pub const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 /// Builds `apps/<name>` once per test process, as this build of fl-dart
 /// runs it (AOT `libapp.so`, JIT kernel): tests run in parallel, and two
 /// builds of one app would write the same file at once.

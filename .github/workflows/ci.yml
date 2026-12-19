@@ -149,13 +149,19 @@ jobs:
   windows:
     name: L2 ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # The app tests build each app with the pinned Flutter release.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
           - { target: x86_64-pc-windows-msvc, os: windows-2022, sdk: x64, mesa: x64, mesa_sha256: edbf9dc491e346f725730a7cc264e16baba1a7e8df9789153bbd38fb26ab9d3d }
           - { target: aarch64-pc-windows-msvc, os: windows-11-arm, sdk: arm64, mesa: arm64, mesa_sha256: bbf2deb5e5e3ea5a1e117a60ca6ed49c155e0dc62eed9c72db32ca2d201ccec1 }
+    env:
+      FLUTTER_VERSION: 3.50.2
+      FLUTTER_COMMIT: 7ba05ddf9b7af365a5d690bd7c42718d74a17a75
+      # Inside the workspace: actions/cache refuses paths with "..".
+      FLUTTER_ROOT: ${{ github.workspace }}/.flutter
     defaults:
       run:
         shell: bash
@@ -252,10 +258,55 @@ jobs:
             exit 1
           fi
       # The raster thread's tests that draw, as the `app` lane runs them on
-      # Linux's lavapipe; not the glyph tests, which shape with the pinned
-      # Flutter's fonts (FLUTTER_ROOT), not on this lane.
+      # Linux's lavapipe; the glyph tests, which shape with the pinned
+      # Flutter's fonts, run once it is fetched, below.
       - name: Drawing tests, on lavapipe
         run: ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --lib -- --ignored --skip "glyphs::tests"
+      # The pinned Flutter release the apps are built with, as the `app`
+      # lane has it: a clone at its tag, checked against the commit, with
+      # the Windows artifacts precached. Its launcher hands off to
+      # flutter.bat under Git Bash.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.FLUTTER_ROOT }}
+            ~/AppData/Local/Pub/Cache
+          key: flutter-${{ env.FLUTTER_VERSION }}-${{ env.FLUTTER_COMMIT }}-${{ matrix.target }}
+      - name: Pinned Flutter release
+        run: |
+          if [[ ! -x "$FLUTTER_ROOT/bin/flutter" ]]; then
+            git clone -q --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$FLUTTER_ROOT"
+          fi
+          head="$(git -C "$FLUTTER_ROOT" rev-parse HEAD)"
+          [[ "$head" == "$FLUTTER_COMMIT" ]] || { echo "Flutter is at $head, not $FLUTTER_COMMIT"; exit 1; }
+          "$FLUTTER_ROOT/bin/flutter" --disable-analytics >/dev/null
+          "$FLUTTER_ROOT/bin/flutter" precache --windows --no-android --no-ios --no-web --no-macos --no-linux --no-fuchsia
+          "$FLUTTER_ROOT/bin/flutter" --version 2>&1 | grep -F "Dart 3.14.2" \
+            || { echo "Flutter's Dart is not the pinned 3.14.2"; exit 1; }
+      - name: Glyph tests, on lavapipe
+        run: ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --lib -- --ignored glyphs::tests
+      # Flutter framework apps, each built by tools/flutter-app/build.sh and
+      # drawn on lavapipe, as the `app` lane runs them on Linux. The release
+      # gen_snapshot is Flutter's where its cache has one for the lane's
+      # architecture, else the pinned SDK's: the cache has one only for the
+      # host its own Dart is. Not the code asset test, whose package's hook
+      # builds for Linux and macOS.
+      - name: Apps, on lavapipe
+        env:
+          FL_DART_SDK_BIN: ${{ github.workspace }}/dart-sdk/bin/dart.exe
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! -e "$FLUTTER_ROOT/bin/cache/artifacts/engine/windows-${{ matrix.sdk }}-release/gen_snapshot.exe" ]]; then
+            export FL_GEN_SNAPSHOT="$GITHUB_WORKSPACE/dart-sdk/bin/utils/gen_snapshot.exe"
+            echo "Flutter's cache has no windows-${{ matrix.sdk }} gen_snapshot: the pinned SDK's"
+          fi
+          ci/annotate-on-fail.sh cargo test -p fl-dart-cli --features window --test app -- --ignored \
+            --skip a_code_asset_is_bound_through_the_bundles_manifest \
+            --skip ticker_animates_at_vsync --skip frame_order_follows_the_engines_sequence
+          # The tests of frames' timing, alone and one at a time: lavapipe
+          # draws on the runner's CPU, which the other tests use at once.
+          ci/annotate-on-fail.sh cargo test -p fl-dart-cli --features window --test app -- --ignored \
+            --exact --test-threads=1 ticker_animates_at_vsync frame_order_follows_the_engines_sequence
 
   # The L2 suite and the crates' own tests on Apple silicon (#192): the
   # macOS aot archive linked with Apple's linker, and snapshots the stock

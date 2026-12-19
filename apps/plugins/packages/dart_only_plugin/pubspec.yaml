@@ -16,3 +16,5 @@ flutter:
         dartPluginClass: DartOnlyPlugin
       macos:
         dartPluginClass: DartOnlyPlugin
+      windows:
+        dartPluginClass: DartOnlyPlugin
