@@ -1069,7 +1069,7 @@ fn flutter_gpu_s_buffers_go_with_the_app() {
             "3".as_ref(),
             "64x64".as_ref(),
             "--png".as_ref(),
-            "/dev/null".as_ref(),
+            common::NULL_DEVICE.as_ref(),
         ])
         .output()
         .unwrap();
@@ -1174,7 +1174,7 @@ fn flutter_gpu_s_textures_go_with_the_app() {
             "3".as_ref(),
             "64x64".as_ref(),
             "--png".as_ref(),
-            "/dev/null".as_ref(),
+            common::NULL_DEVICE.as_ref(),
         ])
         .output()
         .unwrap();
@@ -1460,7 +1460,7 @@ fn flutter_gpu_s_pipelines_go_with_the_app() {
         "3".as_ref(),
         "64x64".as_ref(),
         "--png".as_ref(),
-        "/dev/null".as_ref(),
+        common::NULL_DEVICE.as_ref(),
     ]);
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
@@ -1735,7 +1735,8 @@ fn require_macos_goldens(app: &str, names: &[&str]) {
 /// The counter's `--font` arguments: Roboto and MaterialIcons from the
 /// Flutter cache, as its golden test loads them. On macOS, Material's text
 /// asks for `.AppleSystemUIFont`, which the golden test there is given as
-/// the same Roboto, and so is this.
+/// the same Roboto, and so is this. On Windows it asks for `Segoe UI`,
+/// given the same Roboto, which the shared golden was drawn with.
 fn counter_fonts() -> Vec<String> {
     let root = std::env::var("FLUTTER_ROOT").unwrap();
     let fonts = format!("{root}/bin/cache/artifacts/material_fonts");
@@ -1748,6 +1749,10 @@ fn counter_fonts() -> Vec<String> {
     if cfg!(target_os = "macos") {
         args.push("--font".to_owned());
         args.push(format!(".AppleSystemUIFont={fonts}/Roboto-Regular.ttf"));
+    }
+    if cfg!(windows) {
+        args.push("--font".to_owned());
+        args.push(format!("Segoe UI={fonts}/Roboto-Regular.ttf"));
     }
     args
 }
@@ -1897,7 +1902,7 @@ fn every_native_is_called_by_an_app() {
         ("to_image", &["1600x1200@2", "--frames", "1"]),
         (
             "to_byte_data",
-            &["64x64", "--frames", "1", "--png", "/dev/null"],
+            &["64x64", "--frames", "1", "--png", common::NULL_DEVICE],
         ),
         ("shader_filters", &["1600x1200@2", "--frames", "1"]),
         ("matrix_filters", &["1600x1200@2", "--frames", "1"]),
@@ -3139,7 +3144,8 @@ fn to_image_matches_its_golden() {
 fn a_signal_ends_a_run_with_its_report() {
     let app = build_app("ticker");
     let png = common::out_dir().join("apps/ticker-signaled.png");
-    let child = common::fl_dart_cmd()
+    let mut command = common::fl_dart_cmd();
+    command
         .args([
             "run-app".as_ref(),
             app.as_os_str(),
@@ -3149,22 +3155,129 @@ fn a_signal_ends_a_run_with_its_report() {
             "--times".as_ref(),
         ])
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(3));
-    let killed = std::process::Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
-    let o = child.wait_with_output().unwrap();
-    let out = String::from_utf8_lossy(&o.stdout);
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(o.status.success(), "{o:?}");
+        .stderr(std::process::Stdio::piped());
+    // On Windows a console's Ctrl+Break is the signal, sent to a process
+    // group: the child is given its own, so this one is not sent it too.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    // Ctrl+Break reaches the child through a console this process shares:
+    // one is made where there is none, as under a runner with no terminal.
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleWindow() -> *mut std::ffi::c_void;
+            fn AllocConsole() -> i32;
+        }
+        // SAFETY: plain calls; a console made is this process's until it ends.
+        unsafe {
+            if GetConsoleWindow().is_null() {
+                AllocConsole();
+            }
+        }
+    }
+    let mut child = command.spawn().unwrap();
+    // Both pipes are read throughout, so a run that says much is never held
+    // up writing; whatever their bytes.
+    let drain = |pipe: Box<dyn std::io::Read + Send>,
+                 first: Option<std::sync::mpsc::Sender<()>>| {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut pipe = std::io::BufReader::new(pipe);
+            let mut out = String::new();
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match pipe.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let text = String::from_utf8_lossy(&line);
+                if text.starts_with("frame ") {
+                    if let Some(first) = &first {
+                        let _ = first.send(());
+                    }
+                }
+                out.push_str(&text);
+            }
+            out
+        })
+    };
+    // Signaled once it draws, by which time its handler is in: before it,
+    // the system's would end it with no report.
+    let (first, drawn) = std::sync::mpsc::channel();
+    let stdout = drain(Box::new(child.stdout.take().unwrap()), Some(first));
+    let stderr = drain(Box::new(child.stderr.take().unwrap()), None);
+    // A run that never draws, or is never ended by the signal, is ended
+    // here, with what it said: the test fails rather than waiting forever.
+    type Drain = std::thread::JoinHandle<String>;
+    let fail = |mut child: std::process::Child, stdout: Drain, stderr: Drain, why: &str| -> ! {
+        let _ = child.kill();
+        let status = child.wait().unwrap();
+        let out = stdout.join().unwrap_or_default();
+        let err = stderr.join().unwrap_or_default();
+        panic!("{why}: {status:?}\n{out}\n{err}");
+    };
+    if drawn
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .is_err()
+    {
+        fail(child, stdout, stderr, "no frame drawn");
+    }
+    if let Err(e) = signal(child.id()) {
+        fail(child, stdout, stderr, &format!("not signaled: {e}"));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            fail(child, stdout, stderr, "the signal did not end the run");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let status = child.wait().unwrap();
+    let out = stdout.join().unwrap();
+    let err = stderr.join().unwrap();
+    assert!(status.success(), "{status:?} {out} {err}");
     assert!(err.contains("fl-dart: signaled; ending the run"), "{err}");
     assert!(out.contains("\nbuild: frames="), "{out}");
     assert!(out.contains("\nraster: frames="), "{out}");
+}
+
+/// Ends the run `pid` is as a terminal would: SIGTERM, or on Windows
+/// Ctrl+Break to its process group, which is its id. That reaches it only
+/// through a console this process shares, as a terminal's test run has.
+fn signal(pid: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let killed = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if killed.success() {
+            Ok(())
+        } else {
+            Err(format!("kill: {killed}"))
+        }
+    }
+    #[cfg(windows)]
+    {
+        const CTRL_BREAK_EVENT: u32 = 1;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+        }
+        // SAFETY: a plain call; with no such group, or no console, it fails
+        // and says why.
+        if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) } != 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
+    }
 }
 
 /// `--window` on a Mac (#192), where the main thread is AppKit's and the
