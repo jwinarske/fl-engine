@@ -711,11 +711,12 @@ impl Offscreen {
     /// `pvr`, or what `FL_CANVAS_SAMPLES` sets), with and without a clip,
     /// for solid colors, gradients and glyphs, for rounded rectangles and
     /// shadows, and for images and layers; and a clip's mask.
-    /// On a device without advanced blending, those three again blending in
+    /// On a device without advanced blending, those all again blending in
     /// the shader, for the advanced modes: on a Pi 4 with Mesa's shader cache
     /// empty about 630 ms each a format, which the first such draw paid,
     /// taking `prepare` from 2.9 s to 8.6 s once and leaving it at 150 ms
-    /// once the pipelines are kept. Otherwise the first frame builds them: on a Pi 5 with Mesa's shader
+    /// once the pipelines are kept (timed before gradients had a shader of
+    /// their own, which is one more of each). Otherwise the first frame builds them: on a Pi 5 with Mesa's shader
     /// cache empty 57 ms a sample count since emblema#247, which compiles
     /// the core variant of its shader, 1.8 s before (m3-status.md,
     /// first-use compiles). For `fl-dart prepare`, which
@@ -750,6 +751,7 @@ impl Offscreen {
             if in_shader {
                 for material in [
                     MaterialVariant::Core,
+                    MaterialVariant::Gradient,
                     MaterialVariant::Shape,
                     MaterialVariant::Image,
                 ] {
