@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::{logical_key, physical_key, state, XkbKey};
+use super::{logical_key, physical_key, state, XkbKey, GTK_PLANE};
 use crate::{KeyData, KeyEventType};
 
 /// A modifier whose state bit is checked against the keys sent as down
@@ -120,7 +120,14 @@ impl Tracker {
         let logical = if specified_logical != 0 {
             specified_logical
         } else {
-            logical_key(key.keyval)
+            match logical_key(key.keyval) {
+                // A key its keymap has no symbol for. Zero is no key down
+                // here, and the key would go down and never come up: it is
+                // named by its place instead, as a physical key no table has
+                // is. The embedder's stays down.
+                0 => u64::from(key.keycode) | GTK_PLANE,
+                logical => logical,
+            }
         };
         let physical = corrected_modifier_physical_key(physical_key(key.keycode), logical);
 

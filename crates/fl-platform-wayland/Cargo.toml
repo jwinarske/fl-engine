@@ -10,6 +10,8 @@ license.workspace = true
 # Every dependency is Linux's, and the crate is empty elsewhere (lib.rs), as
 # fl-platform-kms is.
 [target.'cfg(target_os = "linux")'.dependencies]
+# What the window's keys and cursor are told as.
+fl-input = { workspace = true }
 # The system's libwayland, which a Vulkan driver makes its surface with and
 # so must be the one connected through. Loaded when a window is opened, not
 # linked: a build needs none, and nor does a run with no window.
@@ -20,6 +22,11 @@ wayland-protocols = { workspace = true }
 # (protocols/), made as the crate is compiled.
 wayland-scanner = { workspace = true }
 rustix = { workspace = true }
+# The system's libxkbcommon, loaded as libwayland is, for the keymap the
+# compositor gives. fl-platform-kms links it; a window need not.
+xkbcommon-dl = { workspace = true }
+# A cursor theme's images, for a compositor that takes no cursor by name.
+xcursor = { workspace = true }
 
 # The compositor the tests run the window against.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

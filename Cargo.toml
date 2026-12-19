@@ -49,6 +49,10 @@ wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-scanner = "0.31.11"
 wayland-server = "0.31.14"
+# A Wayland keyboard's keymap: the system's libxkbcommon, loaded when there is
+# a keyboard. And the cursor themes' files, read in Rust. MIT.
+xkbcommon-dl = "0.4.2"
+xcursor = "0.3.12"
 trybuild = "1"
 # Boolean operations on polygons, for dart:ui's `Path.combine` (fl-ui's
 # path_op): the paths flattened, the result's edges lines. Pure Rust, MIT or

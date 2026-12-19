@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rustix::event::{eventfd, poll, EventfdFlags, PollFd, PollFlags, Timespec};
+use fl_input::xkb::XkbKey;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::time::{clock_gettime, ClockId};
 use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
 use wayland_client::protocol::{
@@ -38,10 +39,13 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base::{self, XdgWmBase},
 };
 
+use crate::cursor::{Asks, Cursor};
+use crate::keymap::Layout;
 use crate::protocols::agl::agl_shell::{self, AglShell, Edge};
 use crate::protocols::ivi::ivi_application::IviApplication;
 use crate::protocols::ivi::ivi_surface::{self, IviSurface};
 use crate::protocols::simple::wl_simple_shell::{self, WlSimpleShell};
+use crate::seat::{Pinch, Seats, Touch};
 use crate::shell::{choose, Area, Offered, Role, Shell};
 
 /// The most physical pixels a side of a window is taken as: what every
@@ -60,7 +64,10 @@ const ANSWER: Duration = Duration::from_secs(5);
 const BLANK_EVERY: Duration = Duration::from_secs(1);
 
 /// What the window was told, in the order it was told.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// Positions on it are in physical pixels, from its top left. They can be
+/// outside it while a button or a finger is held.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// It is now this many physical pixels: the user's drag, a maximize,
     /// the compositor's layout, or a move to a display of another scale.
@@ -75,6 +82,50 @@ pub enum Event {
     ScaleChanged { scale: f64 },
     /// A frame of it was shown at this blank of its display.
     Vblank(Vblank),
+    /// The mouse is at this position, having moved or come over the window.
+    MouseMoved { x: f64, y: f64 },
+    /// A button went down or came up, by GDK's number of it
+    /// ([`fl_input::pointer::button`]). One held as the mouse is taken from
+    /// the window is told up first.
+    MouseButton {
+        button: u32,
+        pressed: bool,
+        x: f64,
+        y: f64,
+    },
+    /// The mouse is no longer over it.
+    MouseLeft,
+    /// A wheel or two fingers scrolled, as GDK counts: a wheel's notch is 1,
+    /// and down the page and to its right are positive.
+    Scroll {
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+        /// By two fingers, until [`Event::ScrollEnded`].
+        touchpad: bool,
+    },
+    /// The two fingers that scrolled have lifted.
+    ScrollEnded { x: f64, y: f64 },
+    /// Two fingers on a touchpad pinch or turn, with the mouse here.
+    Pinch { pinch: Pinch, x: f64, y: f64 },
+    /// A finger on a touch screen. `id` is its own from its down to its up.
+    Touch {
+        id: u32,
+        touch: Touch,
+        x: f64,
+        y: f64,
+    },
+    /// A key went down or came up, or is held and repeats, which is another
+    /// down; resolved by the compositor's keymap, and with no time. One held
+    /// as the window loses the keyboard is told up.
+    Key(XkbKey),
+    /// The modifiers and locks now in effect, as [`fl_input::xkb::state`]
+    /// has them: after each key that changes them, and as the window is
+    /// given the keyboard and loses it.
+    Modifiers { state: u32 },
+    /// The keys after this are of a keymap with these keysyms.
+    LayoutChanged(Layout),
     /// The user asked it to close. It stays until the [`Window`] is
     /// dropped; whether to close is the holder's to decide.
     CloseRequested,
@@ -215,8 +266,8 @@ pub struct Window {
     hz: Option<f64>,
     display: NonNull<std::ffi::c_void>,
     surface: NonNull<std::ffi::c_void>,
-    /// Written to have the thread end.
-    end: Arc<OwnedFd>,
+    /// What its thread is asked.
+    asks: Arc<Asks>,
     thread: Option<JoinHandle<()>>,
     /// Kept for the pointers' sake: the last of it disconnects.
     connection: Connection,
@@ -245,14 +296,11 @@ impl Window {
         let display = pointer(connection.backend().display_ptr().cast(), "display")?;
         let surface = pointer(app.surface.id().as_ptr().cast(), "surface")?;
         let (shared, shell, hz) = (Arc::clone(&app.shared), app.shell, app.hz());
-        let end = Arc::new(
-            eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-                .map_err(|e| WindowError(format!("an eventfd: {e}")))?,
-        );
-        let (ended, reads) = (Arc::clone(&end), connection.clone());
+        let asks = Arc::new(Asks::new().map_err(|e| WindowError(format!("an eventfd: {e}")))?);
+        let (asked, reads) = (Arc::clone(&asks), connection.clone());
         let thread = std::thread::Builder::new()
             .name("fl-window".into())
-            .spawn(move || app.run(queue, &reads, &ended))
+            .spawn(move || app.run(queue, &reads, &asked))
             .map_err(|e| WindowError(format!("the window's thread: {e}")))?;
         Ok(Window {
             shared,
@@ -261,7 +309,7 @@ impl Window {
             hz,
             display,
             surface,
-            end,
+            asks,
             thread: Some(thread),
             connection,
         })
@@ -310,6 +358,11 @@ impl Window {
         std::mem::replace(&mut self.events, channel().1)
     }
 
+    /// The mouse's cursor over it, for another thread.
+    pub fn cursor(&self) -> Cursor {
+        Cursor(Arc::clone(&self.asks))
+    }
+
     /// What it is now, for another thread.
     pub fn state(&self) -> State {
         State(Arc::clone(&self.shared))
@@ -318,8 +371,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        // It cannot fail but by a count at its most, which is as good.
-        let _ = rustix::io::write(&self.end, &1u64.to_ne_bytes());
+        self.asks.end();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -367,15 +419,17 @@ enum Held {
 }
 
 /// What the window's thread knows and does.
-struct App {
+pub(crate) struct App {
     shared: Arc<Shared>,
     events: Sender<Event>,
     handle: QueueHandle<App>,
     shell: Shell,
     role: Role,
     app_id: String,
-    surface: WlSurface,
+    pub(crate) surface: WlSurface,
     held: Held,
+    /// The mice, keyboards and touch screens.
+    pub(crate) seats: Seats,
     outputs: Vec<Output>,
     /// The output it was opened for.
     opened: Option<WlOutput>,
@@ -481,9 +535,9 @@ impl App {
                 .map_err(|_| missing("wl_simple_shell"))?;
         }
         let surface = compositor.create_surface(&handle, ());
-        let viewport = globals
-            .bind::<WpViewporter, _, _>(&handle, 1..=1, ())
-            .ok()
+        let viewporter: Option<WpViewporter> = globals.bind(&handle, 1..=1, ()).ok();
+        let viewport = viewporter
+            .as_ref()
             .map(|v| v.get_viewport(&surface, &handle, ()));
         // Only a viewport can show a fraction.
         let fractional = viewport.as_ref().and_then(|_| {
@@ -493,6 +547,7 @@ impl App {
             Some(manager.get_fractional_scale(&surface, &handle, ()))
         });
         let presentation = globals.bind(&handle, 1..=1, ()).ok();
+        let seats = Seats::new(&globals, &handle, compositor, viewporter, events.clone());
         let mut app = App {
             shared: Arc::new(Shared {
                 size: AtomicU64::new(0),
@@ -506,6 +561,7 @@ impl App {
             app_id: options.app_id.clone(),
             surface,
             held: Held::Nothing,
+            seats,
             outputs: Vec::new(),
             opened: None,
             viewport,
@@ -737,20 +793,25 @@ impl App {
     }
 
     /// The window's thread, until the window is dropped or lost.
-    fn run(mut self, mut queue: EventQueue<App>, connection: &Connection, end: &OwnedFd) {
+    fn run(mut self, mut queue: EventQueue<App>, connection: &Connection, asks: &Asks) {
         loop {
-            if self
-                .ask_at
-                .is_some_and(|at| at.saturating_duration_since(Instant::now()).is_zero())
-            {
+            let now = Instant::now();
+            if self.ask_at.is_some_and(|at| at <= now) {
                 self.ask_blank();
             }
-            let wait = self.ask_at.map_or(Duration::from_secs(3600), |at| {
+            if self.seats.due().is_some_and(|at| at <= now) {
+                self.seats.tick(now, connection);
+            }
+            let due = [self.ask_at, self.seats.due()].into_iter().flatten().min();
+            let wait = due.map_or(Duration::from_secs(3600), |at| {
                 at.saturating_duration_since(Instant::now())
             });
-            match step(&mut queue, &mut self, connection, Some(end), wait) {
+            match step(&mut queue, &mut self, connection, Some(asks.fd()), wait) {
                 Ok(false) => {}
-                Ok(true) => break,
+                Ok(true) => match asks.take() {
+                    Some(cursor) => self.seats.set_cursor(cursor),
+                    None => break,
+                },
                 Err(e) => {
                     eprintln!(
                         "fl-platform-wayland: the window is lost: {}",
@@ -767,6 +828,7 @@ impl App {
 
     /// The role given up, and then the surface.
     fn close(&mut self) {
+        self.seats.close();
         if let Some(f) = self.fractional.take() {
             f.destroy();
         }
@@ -916,6 +978,7 @@ impl App {
         }
         self.shared.set_size(size);
         self.shared.scale.store(self.scale, Ordering::Release);
+        self.seats.set_scale(self.scale);
         if let Some(viewport) = &self.viewport {
             // Whatever the buffer, it fills the window: one still at the
             // size before is stretched, for a frame.
@@ -964,13 +1027,13 @@ impl App {
     }
 }
 
-/// Waits up to `wait` for something from the compositor, or for `end`, and
-/// answers it. Whether it was `end`.
+/// Waits up to `wait` for something from the compositor, or for `woken` to be
+/// readable, and answers the first. Whether the second is.
 fn step(
     queue: &mut EventQueue<App>,
     app: &mut App,
     connection: &Connection,
-    end: Option<&OwnedFd>,
+    woken: Option<&OwnedFd>,
     wait: Duration,
 ) -> Result<bool, String> {
     if queue.dispatch_pending(app).map_err(|e| e.to_string())? > 0 {
@@ -1004,8 +1067,8 @@ fn step(
         on |= PollFlags::OUT;
     }
     let mut fds = vec![PollFd::new(&fd, on)];
-    if let Some(end) = end {
-        fds.push(PollFd::from_borrowed_fd(end.as_fd(), PollFlags::IN));
+    if let Some(woken) = woken {
+        fds.push(PollFd::from_borrowed_fd(woken.as_fd(), PollFlags::IN));
     }
     let wait = Timespec {
         tv_sec: wait.as_secs() as _,
@@ -1015,7 +1078,7 @@ fn step(
         Ok(_) | Err(rustix::io::Errno::INTR) => {}
         Err(e) => return Err(e.to_string()),
     }
-    let ended = fds.get(1).is_some_and(|fd| !fd.revents().is_empty());
+    let woken = fds.get(1).is_some_and(|fd| !fd.revents().is_empty());
     let readable = fds.first().is_some_and(|fd| {
         fd.revents()
             .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
@@ -1030,7 +1093,7 @@ fn step(
         }
     }
     queue.dispatch_pending(app).map_err(|e| e.to_string())?;
-    Ok(ended)
+    Ok(woken)
 }
 
 /// Why the connection ended: what the compositor said, if it did.
@@ -1077,8 +1140,13 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for App {
                 name,
                 interface,
                 version,
-            } if interface == "wl_output" => app.output(registry, name, version),
+            } => match interface.as_str() {
+                "wl_output" => app.output(registry, name, version),
+                "wl_seat" => app.seats.add(registry, name, version),
+                _ => {}
+            },
             wl_registry::Event::GlobalRemove { name } => {
+                app.seats.remove(name);
                 if let Some(i) = app.outputs.iter().position(|o| o.global == name) {
                     let gone = app.outputs.remove(i);
                     if gone.output.version() >= 3 {
