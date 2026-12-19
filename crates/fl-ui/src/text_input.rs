@@ -10,7 +10,8 @@
 use std::sync::{Mutex, MutexGuard};
 
 use fl_input::text::{
-    EditingDelta, EditingState, ImEvent, InputMethod, InputType, TextInput, Update,
+    Capitals, Content, EditingDelta, EditingState, ImEvent, InputMethod, InputType, Purpose,
+    TextInput, Update,
 };
 use fl_input::xkb::XkbKey;
 
@@ -61,6 +62,7 @@ pub fn im_events(events: &[ImEvent]) -> Vec<Vec<u8>> {
             for event in events {
                 input.im_event(event, &mut updates);
             }
+            input.im_events_told();
         }
     }
     updates.iter().map(encode_update).collect()
@@ -93,6 +95,7 @@ pub fn handle_call(message: Option<&[u8]>) -> Option<Vec<u8>> {
         }
         "TextInput.setEditableSizeAndTransform" => set_editable_transform(input, &args),
         "TextInput.setMarkedTextRect" => set_marked_text_rect(input, &args),
+        "TextInput.setCaretRect" => set_caret_rect(input, &args),
         _ => return None,
     };
     Some(match result {
@@ -123,15 +126,49 @@ fn update_config(input: &mut TextInput, config: &Json) -> Result<(), &'static st
         .get("inputType")
         .and_then(|t| t.get("name"))
         .and_then(Json::as_str);
+    input.set_content(content(config, name));
     let input_type = match name {
         Some("TextInputType.multiline") => InputType::Multiline,
         Some("TextInputType.none") => InputType::None,
-        // The rest differ in GTK's input purpose and hints, which are an
-        // on-screen keyboard's.
+        // The rest differ in what an input method is told (`content`).
         _ => InputType::Text,
     };
     input.configure(action, deltas, input_type);
     Ok(())
+}
+
+/// What a field's configuration says it is for.
+fn content(config: &Json, name: Option<&str>) -> Content {
+    let is = |key: &str| config.get(key).and_then(Json::as_bool);
+    let number = |key: &str| {
+        let of = config.get("inputType").and_then(|t| t.get(key));
+        of.and_then(Json::as_bool).unwrap_or(false)
+    };
+    let capitals = config.get("textCapitalization").and_then(Json::as_str);
+    Content {
+        purpose: match name.and_then(|n| n.strip_prefix("TextInputType.")) {
+            Some("number") if number("signed") || number("decimal") => Purpose::Number,
+            Some("number") => Purpose::Digits,
+            Some("phone") => Purpose::Phone,
+            Some("datetime") => Purpose::DateTime,
+            Some("emailAddress") => Purpose::Email,
+            Some("url") => Purpose::Url,
+            Some("name") => Purpose::Name,
+            _ => Purpose::Text,
+        },
+        capitals: match capitals {
+            Some("TextCapitalization.words") => Capitals::Words,
+            Some("TextCapitalization.sentences") => Capitals::Sentences,
+            Some("TextCapitalization.characters") => Capitals::All,
+            _ => Capitals::None,
+        },
+        multiline: name == Some("TextInputType.multiline"),
+        // A password shown is one too, and not to be learned from.
+        obscured: is("obscureText").unwrap_or(false)
+            || name == Some("TextInputType.visiblePassword"),
+        autocorrect: is("autocorrect").unwrap_or(true),
+        suggestions: is("enableSuggestions").unwrap_or(true),
+    }
 }
 
 fn set_editing_state(input: &mut TextInput, args: &Json) -> Result<(), &'static str> {
@@ -168,6 +205,12 @@ fn set_editable_transform(input: &mut TextInput, args: &Json) -> Result<(), &'st
 fn set_marked_text_rect(input: &mut TextInput, args: &Json) -> Result<(), &'static str> {
     let side = |key: &str| args.get(key).and_then(Json::as_f64).unwrap_or(0.0);
     input.set_marked_text_rect(side("x"), side("y"), side("width"), side("height"));
+    Ok(())
+}
+
+fn set_caret_rect(input: &mut TextInput, args: &Json) -> Result<(), &'static str> {
+    let side = |key: &str| args.get(key).and_then(Json::as_f64).unwrap_or(0.0);
+    input.set_caret_rect(side("x"), side("y"), side("width"), side("height"));
     Ok(())
 }
 

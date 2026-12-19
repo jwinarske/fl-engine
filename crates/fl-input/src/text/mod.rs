@@ -16,7 +16,7 @@ mod model;
 pub use clipboard::{Clipboard, MemoryClipboard};
 pub use compose::{compose_locale, Composer, Fed, Sequences};
 pub use handler::{
-    typed_character, Direct, EditingDelta, EditingState, ImEvent, InputMethod, InputType,
-    Surrounding, TextInput, Update, CLIENT_UNSET,
+    typed_character, Capitals, Content, Direct, EditedBy, EditingDelta, EditingState, ImEvent,
+    InputMethod, InputType, Purpose, Surrounding, TextInput, Update, CLIENT_UNSET,
 };
 pub use model::{TextInputModel, TextRange};

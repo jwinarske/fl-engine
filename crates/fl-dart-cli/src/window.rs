@@ -33,7 +33,7 @@
 //! And on Linux, by every seat's devices ([`crate::window_seat`]): the mouse
 //! and its cursor, the touchpad, the touch screen, and the keys by the
 //! compositor's keymap. Text input is offered the keys as on Windows, with
-//! dead keys and compose sequences, and no input method yet (#200).
+//! dead keys and compose sequences, and the compositor's input methods.
 //!
 //! AppKit's windows are the main thread's. So on macOS a command given
 //! `--window` runs on a thread of its own, the app's UI thread with it, and
@@ -102,7 +102,11 @@ struct Shown {
     /// which is after the run, and the process ends after that. On macOS
     /// the main thread keeps it.
     #[cfg(any(windows, target_os = "linux"))]
-    _window: Window,
+    #[cfg_attr(windows, allow(dead_code))]
+    window: Window,
+    /// The view's scale, if it was given.
+    #[cfg(target_os = "linux")]
+    dpr: Option<f64>,
     attached: Attached,
     view: View,
     /// Frames are begun at the display's blanks: [`pace`] tells them, or on
@@ -295,6 +299,23 @@ static CURSOR: Mutex<Option<fl_platform_appkit::Cursor>> = Mutex::new(None);
 static CURSOR: Mutex<Option<fl_platform_win32::Cursor>> = Mutex::new(None);
 #[cfg(target_os = "linux")]
 static CURSOR: Mutex<Option<fl_platform_wayland::Cursor>> = Mutex::new(None);
+
+/// The window's input methods and on-screen keyboards, with `keys` for the
+/// keys they do not take.
+#[cfg(target_os = "linux")]
+pub(crate) fn typing(
+    keys: Box<dyn fl_input::text::InputMethod>,
+) -> Box<dyn fl_input::text::InputMethod> {
+    let shown = lock(&SHOWN);
+    let Some(shown) = shown.as_ref() else {
+        return keys;
+    };
+    let typing = shown.window.typing(keys);
+    Box::new(match shown.dpr {
+        Some(dpr) => typing.at_scale(dpr),
+        None => typing,
+    })
+}
 
 /// The clipboard of the window's seats, for each run's engine.
 #[cfg(target_os = "linux")]
@@ -561,7 +582,9 @@ pub(crate) fn open(
     }
     *lock(&SHOWN) = Some(Shown {
         #[cfg(any(windows, target_os = "linux"))]
-        _window: opened.window,
+        window: opened.window,
+        #[cfg(target_os = "linux")]
+        dpr: dpr_given.then_some(view.device_pixel_ratio),
         attached,
         view: shared,
         paced: !hz_given,
@@ -727,7 +750,6 @@ fn watch(
                         keyboard
                             .handle(&event, to.map(|(id, input)| (id, input as &dyn EventSink)));
                     }
-                    #[cfg(not(target_os = "linux"))]
                     Event::Text(events) => {
                         if let Some(Run {
                             wake,

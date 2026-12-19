@@ -38,6 +38,12 @@ impl Layout {
             .get(usize::from(keycode))
             .map_or(0, |key| key[group * LEVELS as usize + level])
     }
+
+    /// The first key that has a keysym.
+    pub(crate) fn keycode(&self, keyval: u32) -> Option<u16> {
+        let at = self.0.iter().position(|key| key.contains(&keyval))?;
+        u16::try_from(at).ok().filter(|_| keyval != 0)
+    }
 }
 
 impl fmt::Debug for Layout {
@@ -104,6 +110,18 @@ const UNMAPPED: [(u16, u32); 54] = [
     (125, 0xffeb), // Super_L
     (126, 0xffec), // Super_R
 ];
+
+/// The key that has a keysym on a US keyboard, of those that type none.
+pub(crate) fn keycode_of(keyval: u32) -> Option<u16> {
+    let of = UNMAPPED.iter().find(|(_, keysym)| *keysym == keyval);
+    of.map(|(evdev, _)| evdev + 8)
+}
+
+/// A keysym's character, or 0.
+pub(crate) fn character(keyval: u32) -> u32 {
+    // SAFETY: it looks the number up.
+    ffi::xkbcommon_option().map_or(0, |xkb| unsafe { (xkb.xkb_keysym_to_utf32)(keyval) })
+}
 
 /// A key where there is no keymap: what it is on a US keyboard, with the
 /// modifiers that `held`, the keys down before it, are.

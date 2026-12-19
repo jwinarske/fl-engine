@@ -311,7 +311,7 @@ fn channels_answer_every_mutation() {
     // The corpus's own calls, unchanged: each is answered by its channel.
     for call in &CORPUS[..14] {
         let bytes = call.as_bytes();
-        let known = !call.contains("setCaretRect") && !call.contains("setStyle");
+        let known = !call.contains("setStyle");
         let reply =
             text_input::handle_call(Some(bytes)).or_else(|| clipboard::handle_call(Some(bytes)));
         assert_eq!(reply.is_some(), known, "{call}");

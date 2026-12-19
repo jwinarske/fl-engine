@@ -43,9 +43,60 @@ pub enum InputType {
     None,
 }
 
+/// What is to be typed into a field, for an input method or an on-screen
+/// keyboard to fit itself to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Purpose {
+    #[default]
+    Text,
+    /// Digits alone, or with a sign or a decimal point too.
+    Digits,
+    Number,
+    Phone,
+    Url,
+    Email,
+    Name,
+    DateTime,
+}
+
+/// How a field has its letters capitalized (`TextCapitalization`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Capitals {
+    #[default]
+    None,
+    Sentences,
+    Words,
+    All,
+}
+
+/// What a field says of its content (`TextInputConfiguration`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Content {
+    pub purpose: Purpose,
+    pub capitals: Capitals,
+    pub multiline: bool,
+    /// Its text is not shown: a password's.
+    pub obscured: bool,
+    pub autocorrect: bool,
+    pub suggestions: bool,
+}
+
+/// What changed a field's text ([`InputMethod::edited`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditedBy {
+    Framework,
+    Key,
+    /// Its own events.
+    InputMethod,
+}
+
 /// What an input method makes of a key: GTK's `GtkIMContext` signals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImEvent {
+    /// What follows, until the next of these, is for the field its input
+    /// method numbers so: nothing, if that is not the one there is
+    /// ([`InputMethod::holds`]).
+    For(u64),
     /// Composing began (`preedit-start`).
     PreeditStart,
     /// The text being composed is now this, the caret `cursor` UTF-16
@@ -53,6 +104,9 @@ pub enum ImEvent {
     PreeditChanged { text: String, cursor: usize },
     /// Composing ended (`preedit-end`).
     PreeditEnd,
+    /// Composing ended with this left of what was composed. Where nothing is
+    /// composed any more, the app having changed the field, nothing is left.
+    PreeditSettled(String),
     /// Text to put at the caret (`commit`).
     Commit(String),
     /// `count` characters to delete, starting `offset` characters from
@@ -93,6 +147,23 @@ pub trait InputMethod: Send {
 
     /// Whatever is being composed is abandoned (`gtk_im_context_reset`).
     fn reset(&mut self) {}
+
+    /// Another text field has the keyboard, which wants input once there is
+    /// a [`InputMethod::focus_in`] (`TextInput.setClient`).
+    fn client_set(&mut self) {}
+
+    /// What the field is for: told as it has the keyboard, and as it changes.
+    fn set_content(&mut self, _content: Content) {}
+
+    /// The field may have been changed, and `field` says what it is now, for
+    /// an input method that tells it on. Told after the edit, where
+    /// [`InputMethod::set_surrounding`] is before.
+    fn edited(&mut self, _by: EditedBy, _field: &dyn Fn() -> Option<Surrounding>) {}
+
+    /// Whether the field it numbers so is the one that has the keyboard.
+    fn holds(&self, _field: u64) -> bool {
+        true
+    }
 
     /// No text field has the keyboard any more (`TextInput.clearClient`).
     fn client_cleared(&mut self) {}
@@ -224,6 +295,17 @@ fn index(n: i64) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
 }
 
+/// The field an input method is told, if there is one.
+fn field(client: i64, model: &TextInputModel) -> Option<Surrounding> {
+    let range = |r: TextRange| (r.start(), r.end());
+    let composing = model.composing_range();
+    (client != CLIENT_UNSET).then(|| Surrounding {
+        text: model.text(),
+        selection: range(model.selection()),
+        composing: (model.composing() && !composing.collapsed()).then(|| range(composing)),
+    })
+}
+
 /// The text input handler: one for the engine.
 pub struct TextInput {
     client: i64,
@@ -237,6 +319,10 @@ pub struct TextInput {
     /// The composing text's rect, or the caret's, in `EditableText`'s
     /// coordinates: x, y, width, height.
     composing_rect: [i32; 4],
+    /// The caret's, once told.
+    caret_rect: Option<[i32; 4]>,
+    /// The input method's events are for a field that is not this one.
+    passed: bool,
 }
 
 impl Default for TextInput {
@@ -259,6 +345,8 @@ impl TextInput {
             model: TextInputModel::new(),
             transform: [0.0; 16],
             composing_rect: [0; 4],
+            caret_rect: None,
+            passed: false,
         }
     }
 
@@ -274,7 +362,10 @@ impl TextInput {
         self.model = TextInputModel::new();
         self.transform = [0.0; 16];
         self.composing_rect = [0; 4];
+        self.caret_rect = None;
+        self.passed = false;
         self.tell_surrounding(true);
+        self.tell_edited(EditedBy::Framework);
     }
 
     /// Tells an input method that reads it what the field is.
@@ -282,17 +373,20 @@ impl TextInput {
         if !self.im.reads_surrounding() {
             return;
         }
-        let field = (self.client != CLIENT_UNSET).then(|| {
-            let range = |r: TextRange| (r.start(), r.end());
-            let composing = self.model.composing_range();
-            Surrounding {
-                text: self.model.text(),
-                selection: range(self.model.selection()),
-                composing: (self.model.composing() && !composing.collapsed())
-                    .then(|| range(composing)),
-            }
-        });
+        let field = field(self.client, &self.model);
         self.im.set_surrounding(field, framework);
+    }
+
+    fn tell_edited(&mut self, by: EditedBy) {
+        let (client, model) = (self.client, &self.model);
+        self.im.edited(by, &|| field(client, model));
+    }
+
+    /// The input method's events outside a key have all been told
+    /// ([`TextInput::im_event`]).
+    pub fn im_events_told(&mut self) {
+        self.passed = false;
+        self.tell_edited(EditedBy::InputMethod);
     }
 
     /// The text field that has the keyboard, or [`CLIENT_UNSET`].
@@ -308,6 +402,14 @@ impl TextInput {
     /// `TextInput.setClient`'s first half: the field's id.
     pub fn set_client(&mut self, client: i64) {
         self.client = client;
+        self.caret_rect = None;
+        self.im.client_set();
+    }
+
+    /// What `TextInput.setClient` and `TextInput.updateConfig` say the field
+    /// is for.
+    pub fn set_content(&mut self, content: Content) {
+        self.im.set_content(content);
     }
 
     /// `TextInput.setClient`'s second half, and `TextInput.updateConfig`.
@@ -364,6 +466,7 @@ impl TextInput {
             self.model.set_composing_range(range, cursor_offset);
         }
         self.tell_surrounding(true);
+        self.tell_edited(EditedBy::Framework);
     }
 
     /// `TextInput.clearClient`.
@@ -371,6 +474,7 @@ impl TextInput {
         self.client = CLIENT_UNSET;
         self.im.client_cleared();
         self.tell_surrounding(true);
+        self.tell_edited(EditedBy::Framework);
     }
 
     /// `TextInput.setEditableSizeAndTransform`: `EditableText`'s
@@ -388,10 +492,19 @@ impl TextInput {
         self.update_im_cursor_position();
     }
 
+    /// `TextInput.setCaretRect`: where the caret is, in `EditableText`'s
+    /// coordinates. With nothing composed the marked text's is where the text
+    /// begins.
+    pub fn set_caret_rect(&mut self, x: f64, y: f64, width: f64, height: f64) {
+        self.caret_rect = Some([x as i32, y as i32, width as i32, height as i32]);
+        self.update_im_cursor_position();
+    }
+
     /// Tells the input method where the composing text ends, in the view
     /// (`update_im_cursor_position`).
     fn update_im_cursor_position(&mut self) {
-        let [x, y, width, height] = self.composing_rect.map(f64::from);
+        let caret = self.caret_rect.filter(|_| !self.model.composing());
+        let [x, y, width, height] = caret.unwrap_or(self.composing_rect).map(f64::from);
         let t = &self.transform;
         self.im.set_caret_rect([
             x * t[0] + y * t[4] + t[12],
@@ -417,7 +530,12 @@ impl TextInput {
         if self.client == CLIENT_UNSET {
             return false;
         }
+        let taken = self.key(key, updates);
+        self.tell_edited(EditedBy::Key);
+        taken
+    }
 
+    fn key(&mut self, key: &XkbKey, updates: &mut Vec<Update>) -> bool {
         self.tell_surrounding(false);
         let mut events = Vec::new();
         let filtered = self.im.filter_key(key, &mut events);
@@ -488,7 +606,14 @@ impl TextInput {
     /// One of the input method's events, outside a key: an input method
     /// that composes on its own time delivers them here.
     pub fn im_event(&mut self, event: &ImEvent, updates: &mut Vec<Update>) {
+        if let ImEvent::For(field) = event {
+            self.passed = !self.im.holds(*field);
+        }
+        if self.passed {
+            return;
+        }
         match event {
+            ImEvent::For(_) => {}
             ImEvent::Select { start, end } => {
                 if !self.model.composing() {
                     self.model.set_selection(TextRange::new(*start, *end));
@@ -544,6 +669,11 @@ impl TextInput {
                     selection_before
                 };
                 self.update(Change::replace(text_before, replaced, text), updates);
+            }
+            ImEvent::PreeditSettled(_) if !self.model.composing() => {}
+            ImEvent::PreeditSettled(text) => {
+                self.im_event(&ImEvent::Commit(text.clone()), updates);
+                self.im_event(&ImEvent::PreeditEnd, updates);
             }
             // Nothing being composed, as for a field given the keyboard
             // after composing ended elsewhere: nothing to tell.

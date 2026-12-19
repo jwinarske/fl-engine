@@ -914,10 +914,11 @@ fn app_once(
         if let Some(clipboard) = window::clipboard() {
             fl_ui::set_clipboard(Box::new(clipboard));
         }
-        compose_by(
+        let keys = compose_by(
             app.compose.as_deref(),
             fl_platform_wayland::Compose::from_locale,
         )?;
+        fl_ui::text_input::set_input_method(window::typing(keys));
     }
     let rendered = Arc::new(Mutex::new(0u64));
     let builds = Arc::new(Mutex::new(fl_shell::Recent::default()));
@@ -1144,30 +1145,29 @@ fn keys_line(keys: fl_shell::KeyCounts) -> String {
 fn compose_by<C, E>(
     locale: Option<&str>,
     from_locale: impl Fn(&str) -> Result<C, E>,
-) -> Result<(), Failure>
+) -> Result<Box<dyn fl_input::text::InputMethod>, Failure>
 where
     C: fl_input::text::InputMethod + 'static,
     E: std::fmt::Display,
 {
     let environment = fl_input::text::compose_locale();
-    let im: Box<dyn fl_input::text::InputMethod> =
-        match (from_locale(locale.unwrap_or(&environment)), locale) {
-            (Ok(compose), _) => Box::new(compose),
-            (Err(e), Some(_)) => return Err(Failure::Other(format!("--compose: {e}"))),
-            (Err(e), None) => {
-                eprintln!("fl-dart: {e}; keys type with no dead keys or compose sequences");
-                Box::new(fl_input::text::Direct)
-            }
-        };
-    fl_ui::text_input::set_input_method(im);
-    Ok(())
+    match (from_locale(locale.unwrap_or(&environment)), locale) {
+        (Ok(compose), _) => Ok(Box::new(compose)),
+        (Err(e), Some(_)) => Err(Failure::Other(format!("--compose: {e}"))),
+        (Err(e), None) => {
+            eprintln!("fl-dart: {e}; keys type with no dead keys or compose sequences");
+            Ok(Box::new(fl_input::text::Direct))
+        }
+    }
 }
 
 /// The input method a script's or a board's keys type through
 /// ([`compose_by`]).
 #[cfg(feature = "kms")]
 fn set_input_method(locale: Option<&str>) -> Result<(), Failure> {
-    compose_by(locale, fl_platform_kms::Compose::from_locale)
+    let compose = compose_by(locale, fl_platform_kms::Compose::from_locale)?;
+    fl_ui::text_input::set_input_method(compose);
+    Ok(())
 }
 
 /// Without the KMS platform there are no keys to type with: `keymap_for`
