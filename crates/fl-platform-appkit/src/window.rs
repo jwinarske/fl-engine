@@ -794,7 +794,31 @@ fn inner<'a>(this: Id) -> Option<&'a Inner> {
 /// another display may be as good as new.
 extern "C" fn blanked(this: Id, _: Sel, link: Id) {
     let Some(inner) = inner(this) else { return };
-    if !inner.fired.swap(true, Ordering::Relaxed) {
+    let second = inner.fired.swap(true, Ordering::Relaxed);
+    // TEMPORARY, to be taken out: what each tick says, in microseconds.
+    if std::env::var_os("FL_TICKS").is_some() {
+        let before = Instant::now();
+        // SAFETY: as below.
+        let (timestamp, target, duration, host_now) = unsafe {
+            (
+                msg!(link, c"timestamp" => f64),
+                msg!(link, c"targetTimestamp" => f64),
+                msg!(link, c"duration" => f64),
+                CACurrentMediaTime(),
+            )
+        };
+        let gap = before.elapsed();
+        eprintln!(
+            "TICK {} ts={:.1} target={:.1} duration={:.1} late={:.1} gap={:.1}",
+            if second { "told" } else { "left" },
+            timestamp * 1e6,
+            target * 1e6,
+            duration * 1e6,
+            (host_now - timestamp) * 1e6,
+            gap.as_secs_f64() * 1e6,
+        );
+    }
+    if !second {
         return;
     }
     inner.fired.store(false, Ordering::Relaxed);
