@@ -23,11 +23,18 @@ use emblema::Context;
 
 /// Where a user's pipelines are kept: `fl-engine/pipelines` under
 /// `$XDG_CACHE_HOME` where that is set, on any system; else under
-/// `$HOME/.cache` on Unix and under `%LOCALAPPDATA%` on Windows, the part of
-/// a user's profile that stays on the machine. None with neither.
+/// `$HOME/Library/Caches` on macOS, `$HOME/.cache` on any other Unix and
+/// `%LOCALAPPDATA%` on Windows, the part of a user's profile that stays on
+/// the machine. None with neither.
 pub fn default_path() -> Option<PathBuf> {
     path_from(|name| std::env::var_os(name))
 }
+
+/// Where a system keeps its users' caches, under a home directory.
+#[cfg(target_os = "macos")]
+const UNDER_HOME: &str = "Library/Caches";
+#[cfg(not(any(windows, target_os = "macos")))]
+const UNDER_HOME: &str = ".cache";
 
 /// [`default_path`] of an environment read through `var`. A value that is
 /// not an absolute path is as good as unset.
@@ -36,7 +43,7 @@ fn path_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     // Windows has no `.cache` under a home directory, and a shell there may
     // set HOME all the same (Git Bash does): it is not looked at.
     #[cfg(not(windows))]
-    let fallback = || absolute("HOME").map(|h| h.join(".cache"));
+    let fallback = || absolute("HOME").map(|h| h.join(UNDER_HOME));
     #[cfg(windows)]
     let fallback = || absolute("LOCALAPPDATA");
     let cache = absolute("XDG_CACHE_HOME").or_else(fallback)?;
@@ -166,15 +173,20 @@ mod tests {
     #[test]
     fn the_cache_is_xdgs_or_under_home() {
         let kept = |dir: &str| Some(PathBuf::from(dir).join("fl-engine").join("pipelines"));
+        let under_home = if cfg!(target_os = "macos") {
+            "/h/Library/Caches"
+        } else {
+            "/h/.cache"
+        };
         assert_eq!(
             path_with(&[("XDG_CACHE_HOME", "/x"), ("HOME", "/h")]),
             kept("/x")
         );
-        assert_eq!(path_with(&[("HOME", "/h")]), kept("/h/.cache"));
+        assert_eq!(path_with(&[("HOME", "/h")]), kept(under_home));
         // A relative one is not one, and Windows's is not looked at.
         assert_eq!(
             path_with(&[("XDG_CACHE_HOME", "x"), ("HOME", "/h")]),
-            kept("/h/.cache")
+            kept(under_home)
         );
         assert_eq!(path_with(&[("HOME", "h")]), None);
         assert_eq!(path_with(&[("LOCALAPPDATA", "/l")]), None);
