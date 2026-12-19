@@ -7,6 +7,11 @@ pub trait Clipboard: Send {
     /// Puts `text` on the clipboard, in place of what was there.
     fn set_text(&mut self, text: &str);
 
+    /// Takes what was there off the clipboard, and puts nothing on it.
+    fn clear(&mut self) {
+        self.set_text("");
+    }
+
     /// The clipboard's text, if it has any.
     fn text(&mut self) -> Option<String>;
 
@@ -29,6 +34,10 @@ impl Clipboard for MemoryClipboard {
         self.text = Some(text.to_owned());
     }
 
+    fn clear(&mut self) {
+        self.text = None;
+    }
+
     fn text(&mut self) -> Option<String> {
         self.text.clone()
     }
@@ -47,5 +56,7 @@ mod tests {
         assert_eq!(clipboard.text().as_deref(), Some("a😄"));
         clipboard.set_text("");
         assert_eq!(clipboard.text().as_deref(), Some(""));
+        clipboard.clear();
+        assert_eq!(clipboard.text(), None);
     }
 }
