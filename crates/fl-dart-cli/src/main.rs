@@ -886,6 +886,12 @@ fn app_once(
             set_input_method(app.compose.as_deref())?;
             Some(app.keymap.clone())
         }
+        #[cfg(feature = "kms")]
+        None if app.kms => {
+            // The seat's keyboards type through it as a script's keys do.
+            set_input_method(app.compose.as_deref())?;
+            None
+        }
         _ => None,
     };
     // A window's keys, which no script's are beside.
@@ -908,6 +914,10 @@ fn app_once(
         if let Some(clipboard) = window::clipboard() {
             fl_ui::set_clipboard(Box::new(clipboard));
         }
+        compose_by(
+            app.compose.as_deref(),
+            fl_platform_wayland::Compose::from_locale,
+        )?;
     }
     let rendered = Arc::new(Mutex::new(0u64));
     let builds = Arc::new(Mutex::new(fl_shell::Recent::default()));
@@ -1126,28 +1136,38 @@ fn keys_line(keys: fl_shell::KeyCounts) -> String {
     )
 }
 
-/// The input method a script's keys type through: xkbcommon's compose
-/// table for `--compose`'s locale, or the environment's (brief M4 D6). A
+/// The input method keys type through: the compose table for `--compose`'s
+/// locale, or the environment's (brief M4 D6), which `from_locale` reads. A
 /// locale named and not to be had is no run; the environment's is done
 /// without, with a word on stderr, and dead keys then compose nothing.
+#[cfg(any(feature = "kms", all(feature = "window", target_os = "linux")))]
+fn compose_by<C, E>(
+    locale: Option<&str>,
+    from_locale: impl Fn(&str) -> Result<C, E>,
+) -> Result<(), Failure>
+where
+    C: fl_input::text::InputMethod + 'static,
+    E: std::fmt::Display,
+{
+    let environment = fl_input::text::compose_locale();
+    let im: Box<dyn fl_input::text::InputMethod> =
+        match (from_locale(locale.unwrap_or(&environment)), locale) {
+            (Ok(compose), _) => Box::new(compose),
+            (Err(e), Some(_)) => return Err(Failure::Other(format!("--compose: {e}"))),
+            (Err(e), None) => {
+                eprintln!("fl-dart: {e}; keys type with no dead keys or compose sequences");
+                Box::new(fl_input::text::Direct)
+            }
+        };
+    fl_ui::text_input::set_input_method(im);
+    Ok(())
+}
+
+/// The input method a script's or a board's keys type through
+/// ([`compose_by`]).
 #[cfg(feature = "kms")]
 fn set_input_method(locale: Option<&str>) -> Result<(), Failure> {
-    use fl_platform_kms::Compose;
-    let compose = match locale {
-        Some(locale) => {
-            Compose::from_locale(locale).map_err(|e| Failure::Other(format!("--compose: {e}")))?
-        }
-        None => match Compose::from_locale(&Compose::locale_from_env()) {
-            Ok(compose) => compose,
-            Err(e) => {
-                eprintln!("fl-dart: {e}; keys type with no dead keys or compose sequences");
-                fl_ui::text_input::set_input_method(Box::new(fl_input::text::Direct));
-                return Ok(());
-            }
-        },
-    };
-    fl_ui::text_input::set_input_method(Box::new(compose));
-    Ok(())
+    compose_by(locale, fl_platform_kms::Compose::from_locale)
 }
 
 /// Without the KMS platform there are no keys to type with: `keymap_for`
@@ -1780,8 +1800,9 @@ struct AppArgs {
     /// `--keymap`: the XKB layout and variant a script's keys are resolved
     /// against.
     keymap: Option<(String, String)>,
-    /// `--compose`: the locale whose compose table the script's keys
-    /// compose by; the environment's if not given.
+    /// `--compose`: the locale whose compose table the keys compose by, a
+    /// script's, a board's or a Wayland window's; the environment's if not
+    /// given.
     compose: Option<String>,
     frames: Option<u64>,
     /// `--kms`: frames go to a display, not offscreen.

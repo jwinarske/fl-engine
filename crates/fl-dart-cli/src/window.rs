@@ -33,7 +33,7 @@
 //! And on Linux, by every seat's devices ([`crate::window_seat`]): the mouse
 //! and its cursor, the touchpad, the touch screen, and the keys by the
 //! compositor's keymap. Text input is offered the keys as on Windows, with
-//! no input method and no compose sequences yet (#200).
+//! dead keys and compose sequences, and no input method yet (#200).
 //!
 //! AppKit's windows are the main thread's. So on macOS a command given
 //! `--window` runs on a thread of its own, the app's UI thread with it, and

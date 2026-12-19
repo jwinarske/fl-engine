@@ -16,7 +16,8 @@
 //! and the keyboard by the compositor's own keymap, told among the events in
 //! the terms of fl-input's converters. The cursor is the compositor's by
 //! name, or the system's theme's ([`Window::cursor`]), and the clipboard the
-//! seats' ([`Window::clipboard`]).
+//! seats' ([`Window::clipboard`]). Dead keys and compose sequences are made
+//! into text here ([`Compose`]).
 //!
 //! What a swapchain needs of the window is its two pointers
 //! ([`Window::display`], [`Window::surface`]), which name it to
@@ -29,6 +30,7 @@
 #![cfg(target_os = "linux")]
 
 mod clipboard;
+mod compose;
 mod cursor;
 mod keymap;
 mod protocols;
@@ -40,6 +42,7 @@ mod window;
 mod tests;
 
 pub use clipboard::Clipboard;
+pub use compose::{Compose, ComposeError};
 pub use cursor::Cursor;
 pub use keymap::Layout;
 pub use seat::{Pinch, Touch};
