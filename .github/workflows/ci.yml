@@ -152,8 +152,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { target: x86_64-pc-windows-msvc, os: windows-2022, sdk: x64 }
-          - { target: aarch64-pc-windows-msvc, os: windows-11-arm, sdk: arm64 }
+          - { target: x86_64-pc-windows-msvc, os: windows-2022, sdk: x64, mesa: x64, mesa_sha256: edbf9dc491e346f725730a7cc264e16baba1a7e8df9789153bbd38fb26ab9d3d }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm, sdk: arm64, mesa: arm64, mesa_sha256: bbf2deb5e5e3ea5a1e117a60ca6ed49c155e0dc62eed9c72db32ca2d201ccec1 }
     defaults:
       run:
         shell: bash
@@ -205,14 +205,55 @@ jobs:
       - name: Crate tests
         run: ci/annotate-on-fail.sh cargo test -p fl-text -p fl-image -p fl-assets -p fl-input -p fl-input-script -p fl-shader -p fl-platform-win32
       # dart:ui's, the raster thread's and the shell's unit tests, as the
-      # `app` lane runs them on Linux. They link the VM and make no device:
-      # the tests that draw are marked ignored, and there is no Vulkan here.
+      # `app` lane runs them on Linux. The tests that draw are marked
+      # ignored, and run on lavapipe below.
       - name: dart:ui and shell unit tests
         run: ci/annotate-on-fail.sh cargo test -p fl-dart-ffi -p fl-ui -p fl-raster -p fl-shell --features aot --lib
-      # The raster thread's window target. It passes over itself with no
-      # Vulkan device, as here; what this step holds is that it builds.
-      - name: Window target
-        run: ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --test window
+      # lavapipe, Mesa's CPU Vulkan driver, as emblema's own Windows CI has
+      # it: the loader from LunarG's SDK, and a pinned Mesa build registered
+      # in the registry, as an elevated runner's loader ignores
+      # VK_DRIVER_FILES.
+      # Pinned by commit, being another's: v1.8.1, as emblema's CI runs it,
+      # on windows-11-arm too.
+      - name: Install the Vulkan loader
+        uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+        with:
+          vulkan_version: 1.4.363.1
+          install_runtime: true
+      - name: Install and register lavapipe
+        shell: pwsh
+        run: |
+          $ver = '26.3.1'
+          $dir = Join-Path $env:RUNNER_TEMP 'lavapipe'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $url = "https://github.com/mmozeiko/build-mesa/releases/download/$ver/mesa-lavapipe-${{ matrix.mesa }}-$ver.7z"
+          Invoke-WebRequest -Uri $url -OutFile (Join-Path $dir 'lvp.7z')
+          # The release's published digest, checked before the driver is
+          # registered and loaded into every test.
+          $hash = (Get-FileHash -Algorithm SHA256 (Join-Path $dir 'lvp.7z')).Hash.ToLower()
+          if ($hash -ne '${{ matrix.mesa_sha256 }}') { throw "lavapipe archive is $hash, not the pinned ${{ matrix.mesa_sha256 }}" }
+          & 7z x -y "-o$dir" (Join-Path $dir 'lvp.7z') | Out-Null
+          $icd = Get-ChildItem -Path $dir -Filter 'lvp_icd.*.json' | Select-Object -First 1
+          if (-not $icd) { throw 'no lavapipe ICD in the archive' }
+          New-Item -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Force | Out-Null
+          New-ItemProperty -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Name $icd.FullName -PropertyType DWord -Value 0 -Force | Out-Null
+      # The window and its swapchain, and the raster thread's window target,
+      # drawn on lavapipe. Each passes over itself, saying so, with no
+      # device: here that is a failure, or the step would test nothing.
+      - name: Window, swapchain and window target, on lavapipe
+        run: |
+          set -o pipefail
+          ci/annotate-on-fail.sh cargo test -p fl-platform-win32 --test window -- --nocapture 2>&1 | tee window.txt
+          ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --test window -- --nocapture 2>&1 | tee target.txt
+          if grep -h '^skipping' window.txt target.txt; then
+            echo "::error::no Vulkan device: lavapipe did not register"
+            exit 1
+          fi
+      # The raster thread's tests that draw, as the `app` lane runs them on
+      # Linux's lavapipe; not the glyph tests, which shape with the pinned
+      # Flutter's fonts (FLUTTER_ROOT), not on this lane.
+      - name: Drawing tests, on lavapipe
+        run: ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --lib -- --ignored --skip "glyphs::tests"
 
   # The L2 suite and the crates' own tests on Apple silicon (#192): the
   # macOS aot archive linked with Apple's linker, and snapshots the stock
