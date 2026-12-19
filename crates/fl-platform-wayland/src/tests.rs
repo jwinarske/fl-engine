@@ -39,6 +39,10 @@ use wayland_protocols::xdg::shell::server::{
 use wayland_server::protocol::{
     wl_buffer::WlBuffer,
     wl_compositor::{self, WlCompositor},
+    wl_data_device::{self, WlDataDevice},
+    wl_data_device_manager::{self, WlDataDeviceManager},
+    wl_data_offer::{self, WlDataOffer},
+    wl_data_source::{self, WlDataSource},
     wl_keyboard::{self, WlKeyboard},
     wl_output::{self, WlOutput},
     wl_pointer::{self, WlPointer},
@@ -173,6 +177,17 @@ struct Server {
     pinch: Option<ZwpPointerGesturePinchV1>,
     keyboard: Option<WlKeyboard>,
     touch: Option<WlTouch>,
+    device: Option<WlDataDevice>,
+    /// What the window copied, and as what.
+    source: Option<WlDataSource>,
+    kinds: Vec<String>,
+    /// What it is pasted by another application: `None` for one that gives
+    /// nothing and keeps the pipe.
+    pasted: Option<&'static str>,
+    kept: Vec<std::os::fd::OwnedFd>,
+    /// What it does as the window copies, before it answers what is asked
+    /// after.
+    copying: Option<fn(&mut Server)>,
     serial: u32,
     configured: bool,
 }
@@ -239,6 +254,7 @@ impl Compositor {
                 seats.push(h.create_global::<Server, WlSeat, _>(version, ()));
                 h.create_global::<Server, ZwpPointerGesturesV1, _>(3, ());
                 h.create_global::<Server, WlShm, _>(1, ());
+                h.create_global::<Server, WlDataDeviceManager, _>(3, ());
                 if offers.shapes {
                     h.create_global::<Server, WpCursorShapeManagerV1, _>(1, ());
                 }
@@ -262,6 +278,12 @@ impl Compositor {
                 pinch: None,
                 keyboard: None,
                 touch: None,
+                device: None,
+                source: None,
+                kinds: Vec::new(),
+                pasted: None,
+                kept: Vec::new(),
+                copying: None,
                 serial: 0,
                 configured: false,
             };
@@ -424,6 +446,7 @@ global!(WlSeat, (), |s, _h, o, _w| {
     s.seat = Some(o);
 });
 global!(WlShm, (), |_s, _h, _o, _w| ());
+global!(WlDataDeviceManager, (), |_s, _h, _o, _w| ());
 global!(ZwpPointerGesturesV1, (), |_s, _h, _o, _w| ());
 global!(WpCursorShapeManagerV1, (), |_s, _h, _o, _w| ());
 
@@ -434,6 +457,50 @@ requests!(WlSeat, |s, _o, r, i| match r {
         s.touch = Some(i.init(id, ()));
         s.say("devices");
     }
+    _ => {}
+});
+requests!(WlDataDeviceManager, |s, _o, r, i| match r {
+    wl_data_device_manager::Request::GetDataDevice { id, .. } => s.device = Some(i.init(id, ())),
+    wl_data_device_manager::Request::CreateDataSource { id } => {
+        i.init(id, ());
+        s.kinds.clear();
+    }
+    _ => {}
+});
+requests!(WlDataDevice, |s, _o, r, _i| match r {
+    wl_data_device::Request::SetSelection { source, serial } => {
+        if let Some(before) = s.source.take() {
+            before.cancelled();
+        }
+        s.say(match &source {
+            Some(_) => format!("copied {serial}"),
+            None => format!("cleared {serial}"),
+        });
+        s.source = source;
+        if let Some(then) = s.copying {
+            then(s);
+        }
+    }
+    wl_data_device::Request::Release => s.say("data device released"),
+    _ => {}
+});
+requests!(WlDataSource, |s, _o, r, _i| match r {
+    wl_data_source::Request::Offer { mime_type } => s.kinds.push(mime_type),
+    wl_data_source::Request::Destroy => s.say("source destroyed"),
+    _ => {}
+});
+requests!(WlDataOffer, |s, _o, r, _i| match r {
+    wl_data_offer::Request::Receive { mime_type, fd } => {
+        s.say(format!("asked {mime_type}"));
+        match s.pasted {
+            Some(text) => {
+                use std::io::Write;
+                std::fs::File::from(fd).write_all(text.as_bytes()).unwrap();
+            }
+            None => s.kept.push(fd),
+        }
+    }
+    wl_data_offer::Request::Destroy => s.say("offer destroyed"),
     _ => {}
 });
 requests!(WlPointer, |s, _o, r, _i| match r {
@@ -1699,4 +1766,279 @@ fn a_keyboard_beside_the_one_in_use_does_not_change_its_layout() {
     assert_ne!(french, american);
     assert_eq!(next(&window), Event::Modifiers { state: 0 });
     assert_eq!(key(&window).0, 0x61);
+}
+
+// The clipboard.
+
+impl Server {
+    /// The selection is this, as a client with the keyboard is told it.
+    fn selects(&mut self, kinds: &[&str]) -> WlDataOffer {
+        let device = self.device.as_ref().unwrap();
+        let client = device.client().unwrap();
+        let offer = client
+            .create_resource::<WlDataOffer, (), Server>(&self.display, device.version(), ())
+            .unwrap();
+        device.data_offer(&offer);
+        for kind in kinds {
+            offer.offer((*kind).into());
+        }
+        offer
+    }
+
+    fn selected(&mut self, kinds: &[&str]) {
+        let offer = self.selects(kinds);
+        self.device.as_ref().unwrap().selection(Some(&offer));
+    }
+
+    /// What the window gives who pastes what it copied, as `kind`.
+    fn pastes(&self, kind: &str) -> std::fs::File {
+        use std::os::fd::AsFd;
+        let (from, to) = std::io::pipe().unwrap();
+        self.source.as_ref().unwrap().send(kind.into(), to.as_fd());
+        std::os::fd::OwnedFd::from(from).into()
+    }
+}
+
+/// Has the compositor do it, and waits until the window has been told.
+fn told(compositor: &Compositor, window: &Window, what: impl FnOnce(&mut Server) + Send + 'static) {
+    compositor.say(what);
+    // Where nothing else puts the mouse.
+    compositor.say(|s| s.mouse_enters(90, 90.0, 90.0));
+    while !matches!(next(window), Event::MouseMoved { x, .. } if x == 90.0) {}
+}
+
+use fl_input::text::Clipboard as _;
+
+#[test]
+fn what_another_application_copied_is_pasted() {
+    let (compositor, window) = seated(5, xdg());
+    let mut clipboard = window.clipboard();
+    assert!(!clipboard.has_text());
+    assert_eq!(clipboard.text(), None);
+
+    told(&compositor, &window, |s| {
+        s.pasted = Some("a 😄\n");
+        s.selected(&["text/html", "text/plain", "TEXT/PLAIN;charset=UTF-8"]);
+    });
+    // Known without asking for it.
+    assert!(clipboard.has_text());
+    assert_eq!(clipboard.text().as_deref(), Some("a 😄\n"));
+    // As the type it is sure of, by the name it was given.
+    compositor.until("asked TEXT/PLAIN;charset=UTF-8");
+
+    // One that has no text, after it: the one before is let go of.
+    told(&compositor, &window, |s| s.selected(&["image/png"]));
+    compositor.until("offer destroyed");
+    assert!(!clipboard.has_text());
+    assert_eq!(clipboard.text(), None);
+
+    // What is dragged over the window is not the clipboard.
+    told(&compositor, &window, |s| s.selected(&["UTF8_STRING"]));
+    told(&compositor, &window, |s| {
+        let offer = s.selects(&["image/png"]);
+        let surface = s.surface.clone().unwrap();
+        let device = s.device.as_ref().unwrap();
+        device.enter(8, &surface, 1.0, 1.0, Some(&offer));
+    });
+    assert!(clipboard.has_text());
+    // Nor is it let go of while it is there, which would end the drag.
+    compositor.say(|s| s.say("dragged on"));
+    let asked = compositor.until("dragged on");
+    assert_eq!(asked.iter().filter(|a| *a == "offer destroyed").count(), 1);
+    compositor.say(|s| s.device.as_ref().unwrap().leave());
+    compositor.until("offer destroyed");
+    told(&compositor, &window, |s| {
+        s.device.as_ref().unwrap().selection(None)
+    });
+    assert!(!clipboard.has_text());
+}
+
+#[test]
+fn what_is_copied_is_given_to_who_pastes() {
+    use std::io::Read;
+    let (compositor, window) = seated(5, xdg());
+    let mut clipboard = window.clipboard();
+    // Before the user has done anything the compositor would take none.
+    clipboard.set_text("early");
+    assert_eq!(clipboard.text().as_deref(), Some("early"));
+
+    told(&compositor, &window, |s| {
+        s.mouse_enters(5, 1.0, 1.0);
+        let pointer = s.pointer.as_ref().unwrap();
+        pointer.button(33, 1, LEFT, wl_pointer::ButtonState::Pressed);
+    });
+    // More than a pipe holds, to one who reads it late.
+    let text = "fl 😄 ".repeat(40_000);
+    clipboard.set_text(&text);
+    compositor.until("copied 33");
+    let (give, given) = channel();
+    compositor.say(move |s| {
+        let pasted = [s.pastes("UTF8_STRING"), s.pastes("image/png")];
+        give.send((pasted, s.kinds.clone())).unwrap();
+    });
+    let ([mut as_text, mut as_picture], kinds) = given.recv().unwrap();
+    assert_eq!(
+        kinds[..3],
+        ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    let mut got = String::new();
+    as_text.read_to_string(&mut got).unwrap();
+    assert!(got == text, "{} bytes of {}", got.len(), text.len());
+    // What it is not is nothing.
+    assert_eq!(as_picture.read(&mut [0]).unwrap(), 0);
+
+    // The compositor tells the window its own: nothing is asked of it.
+    told(&compositor, &window, |s| {
+        let kinds = s.kinds.clone();
+        s.selected(&kinds.iter().map(String::as_str).collect::<Vec<_>>());
+    });
+    assert!(clipboard.text() == Some(text));
+
+    // Another application copies: the window's is gone.
+    told(&compositor, &window, |s| {
+        s.source.take().unwrap().cancelled();
+        s.pasted = Some("theirs");
+        s.selected(&["text/plain"]);
+    });
+    let asked = compositor.until("source destroyed");
+    assert!(!asked.iter().any(|a| a.starts_with("asked")), "{asked:?}");
+    assert_eq!(clipboard.text().as_deref(), Some("theirs"));
+    clipboard.clear();
+    compositor.until("cleared 33");
+    assert_eq!(clipboard.text(), None);
+}
+
+/// Two copies, the first of which the window is told of after the second is
+/// made. The second is the clipboard, and the first is let go of, whether
+/// or not the compositor says it is no longer wanted.
+#[test]
+fn a_copy_told_of_late_does_not_end_the_next() {
+    let (compositor, window) = seated(5, xdg());
+    let mut clipboard = window.clipboard();
+    told(&compositor, &window, |s| {
+        s.keyboard_enters(0);
+        s.key(KEY_A, true);
+    });
+    clipboard.set_text("first");
+    clipboard.set_text("second");
+    let asked = compositor.until("source destroyed");
+    assert_eq!(asked.iter().filter(|a| *a == "copied 1").count(), 1);
+    compositor.until("copied 1");
+    let selects = |s: &mut Server| {
+        let kinds = s.kinds.clone();
+        s.selected(&kinds.iter().map(String::as_str).collect::<Vec<_>>());
+    };
+    told(&compositor, &window, selects);
+    assert_eq!(clipboard.text().as_deref(), Some("second"));
+
+    // Another's, with the keyboard elsewhere: what it is is not told, and
+    // the window's own is no longer it.
+    told(&compositor, &window, |s| {
+        s.source.take().unwrap().cancelled()
+    });
+    assert!(!clipboard.has_text());
+    assert_eq!(clipboard.text(), None);
+}
+
+/// GNOME's clipboard manager puts back what was copied when it goes, and what
+/// another application copied may be on its way as the window copies: what is
+/// said before the compositor has the window's does not end it.
+#[test]
+fn what_was_said_before_a_copy_does_not_end_it() {
+    let (compositor, window) = seated(5, xdg());
+    let mut clipboard = window.clipboard();
+    let pressed = |serial| {
+        move |s: &mut Server| {
+            s.mouse_enters(5, 1.0, 1.0);
+            let pointer = s.pointer.as_ref().unwrap();
+            pointer.button(serial, 1, LEFT, wl_pointer::ButtonState::Pressed);
+        }
+    };
+    told(&compositor, &window, pressed(33));
+    told(&compositor, &window, |s| {
+        s.pasted = Some("put back");
+        s.copying = Some(|s| {
+            s.selected(&["text/plain"]);
+            let kinds = s.kinds.clone();
+            s.selected(&kinds.iter().map(String::as_str).collect::<Vec<_>>());
+        });
+    });
+    clipboard.set_text("first");
+    compositor.until("copied 33");
+    told(&compositor, &window, pressed(34));
+    clipboard.set_text("second");
+    // There is one throughout: the first goes once there is the second.
+    let asked = compositor.until("copied 34");
+    assert!(!asked.iter().any(|a| a == "source destroyed"), "{asked:?}");
+    compositor.until("source destroyed");
+    told(&compositor, &window, |s| s.say("told"));
+    let asked = compositor.until("told");
+    assert!(!asked.iter().any(|a| a == "source destroyed"), "{asked:?}");
+    assert_eq!(clipboard.text().as_deref(), Some("second"));
+
+    // Refused at once: the text is the app's still, until there is another's.
+    told(&compositor, &window, pressed(35));
+    told(&compositor, &window, |s| {
+        s.copying = Some(|s| s.source.take().unwrap().cancelled());
+    });
+    clipboard.set_text("refused");
+    compositor.until("copied 35");
+    told(&compositor, &window, |_| ());
+    assert_eq!(clipboard.text().as_deref(), Some("refused"));
+    told(&compositor, &window, |s| s.selected(&["text/plain"]));
+    assert_eq!(clipboard.text().as_deref(), Some("put back"));
+}
+
+/// A compositor need not say that it did not take the window's, its number
+/// being too old: what it says the clipboard is after that is.
+#[test]
+fn a_copy_that_was_not_taken_gives_way() {
+    let (compositor, window) = seated(5, xdg());
+    let mut clipboard = window.clipboard();
+    told(&compositor, &window, |s| {
+        s.keyboard_enters(0);
+        s.key(KEY_A, true);
+    });
+    clipboard.set_text("mine");
+    compositor.until("copied 1");
+    told(&compositor, &window, |s| {
+        s.pasted = Some("theirs");
+        s.selected(&["text/plain"]);
+    });
+    assert_eq!(clipboard.text().as_deref(), Some("theirs"));
+}
+
+/// The app's thread waits for a paste, and so not for long.
+#[test]
+fn an_application_that_gives_nothing_is_not_waited_for() {
+    let (compositor, window) = seated(5, xdg());
+    let mut clipboard = window.clipboard();
+    told(&compositor, &window, |s| s.selected(&["text/plain"]));
+    let begun = Instant::now();
+    assert_eq!(clipboard.text(), None);
+    let waited = begun.elapsed();
+    assert!(waited >= Duration::from_millis(900), "{waited:?}");
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+}
+
+#[test]
+fn the_clipboard_outlives_the_window_as_the_app_s_own() {
+    let (compositor, window) = seated(5, xdg());
+    let mut clipboard = window.clipboard();
+    told(&compositor, &window, |s| {
+        s.keyboard_enters(0);
+        s.key(KEY_A, true);
+    });
+    clipboard.set_text("kept");
+    compositor.until("copied 1");
+    drop(window);
+    // No one is left to answer for it.
+    let asked = compositor.until("surface destroyed");
+    for gone in ["data device released", "source destroyed"] {
+        assert!(asked.iter().any(|a| a == gone), "{gone}: {asked:?}");
+    }
+    assert_eq!(clipboard.text().as_deref(), Some("kept"));
+    clipboard.set_text("after");
+    assert_eq!(clipboard.text().as_deref(), Some("after"));
 }

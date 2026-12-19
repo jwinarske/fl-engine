@@ -132,6 +132,8 @@ struct Opened {
     cursor: Option<fl_platform_win32::Cursor>,
     #[cfg(target_os = "linux")]
     cursor: Option<fl_platform_wayland::Cursor>,
+    #[cfg(target_os = "linux")]
+    clipboard: fl_platform_wayland::Clipboard,
     #[cfg(any(windows, target_os = "linux"))]
     window: Window,
 }
@@ -200,6 +202,7 @@ fn open_window(options: Options, _paced: bool) -> Result<Opened, String> {
         events: window.take_events(),
         hz: window.refresh_rate(),
         cursor: Some(window.cursor()),
+        clipboard: window.clipboard(),
         window,
     })
 }
@@ -292,6 +295,15 @@ static CURSOR: Mutex<Option<fl_platform_appkit::Cursor>> = Mutex::new(None);
 static CURSOR: Mutex<Option<fl_platform_win32::Cursor>> = Mutex::new(None);
 #[cfg(target_os = "linux")]
 static CURSOR: Mutex<Option<fl_platform_wayland::Cursor>> = Mutex::new(None);
+
+/// The clipboard of the window's seats, for each run's engine.
+#[cfg(target_os = "linux")]
+static CLIPBOARD: Mutex<Option<fl_platform_wayland::Clipboard>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn clipboard() -> Option<fl_platform_wayland::Clipboard> {
+    lock(&CLIPBOARD).clone()
+}
 
 pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
     Some(Box::new(lock(&CURSOR).clone()?))
@@ -532,6 +544,10 @@ pub(crate) fn open(
         *lock(&TYPING) = typing;
     }
     *lock(&CURSOR) = opened.cursor;
+    #[cfg(target_os = "linux")]
+    {
+        *lock(&CLIPBOARD) = Some(opened.clipboard);
+    }
     // While a run is attached, each resize is held until a frame of its
     // size is shown; one that none comes for in time has the last drawn at
     // it, as with no run.

@@ -901,6 +901,12 @@ fn app_once(
         }
         fl_ui::set_clipboard(Box::new(fl_platform_win32::Clipboard::new()));
     }
+    #[cfg(all(feature = "window", target_os = "linux"))]
+    if app.window && script.is_none() {
+        if let Some(clipboard) = window::clipboard() {
+            fl_ui::set_clipboard(Box::new(clipboard));
+        }
+    }
     let rendered = Arc::new(Mutex::new(0u64));
     let builds = Arc::new(Mutex::new(fl_shell::Recent::default()));
     let sink_raster = raster.map(Arc::clone);

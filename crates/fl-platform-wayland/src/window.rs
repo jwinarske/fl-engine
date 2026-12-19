@@ -39,6 +39,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base::{self, XdgWmBase},
 };
 
+use crate::clipboard::Clipboard;
 use crate::cursor::{Asks, Cursor};
 use crate::keymap::Layout;
 use crate::protocols::agl::agl_shell::{self, AglShell, Edge};
@@ -266,6 +267,7 @@ pub struct Window {
     hz: Option<f64>,
     display: NonNull<std::ffi::c_void>,
     surface: NonNull<std::ffi::c_void>,
+    clipboard: Clipboard,
     /// What its thread is asked.
     asks: Arc<Asks>,
     thread: Option<JoinHandle<()>>,
@@ -296,6 +298,7 @@ impl Window {
         let display = pointer(connection.backend().display_ptr().cast(), "display")?;
         let surface = pointer(app.surface.id().as_ptr().cast(), "surface")?;
         let (shared, shell, hz) = (Arc::clone(&app.shared), app.shell, app.hz());
+        let clipboard = app.seats.clipboard.clone();
         let asks = Arc::new(Asks::new().map_err(|e| WindowError(format!("an eventfd: {e}")))?);
         let (asked, reads) = (Arc::clone(&asks), connection.clone());
         let thread = std::thread::Builder::new()
@@ -309,6 +312,7 @@ impl Window {
             hz,
             display,
             surface,
+            clipboard,
             asks,
             thread: Some(thread),
             connection,
@@ -361,6 +365,12 @@ impl Window {
     /// The mouse's cursor over it, for another thread.
     pub fn cursor(&self) -> Cursor {
         Cursor(Arc::clone(&self.asks))
+    }
+
+    /// The clipboard, for another thread. It may outlive the window, and then
+    /// is the app's alone.
+    pub fn clipboard(&self) -> Clipboard {
+        self.clipboard.clone()
     }
 
     /// To be called once a first frame has been presented on the surface, on
@@ -557,7 +567,14 @@ impl App {
             Some(manager.get_fractional_scale(&surface, &handle, ()))
         });
         let presentation = globals.bind(&handle, 1..=1, ()).ok();
-        let seats = Seats::new(&globals, &handle, compositor, viewporter, events.clone());
+        let seats = Seats::new(
+            &globals,
+            connection,
+            &handle,
+            compositor,
+            viewporter,
+            events.clone(),
+        );
         let mut app = App {
             shared: Arc::new(Shared {
                 size: AtomicU64::new(0),
@@ -828,6 +845,7 @@ impl App {
                         "fl-platform-wayland: the window is lost: {}",
                         said(connection, &e)
                     );
+                    self.seats.clipboard.close();
                     self.tell(Event::Lost);
                     return;
                 }
