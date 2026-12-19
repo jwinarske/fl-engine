@@ -326,6 +326,7 @@ Built from dart-lang/sdk at a pinned revision, consumed as a prebuilt static arc
 * [docs/m4-status.md](docs/m4-status.md) - milestone 4 progress and findings
 * [docs/m4-exit.md](docs/m4-exit.md) - milestone 4 exit criteria and their evidence
 * [docs/wonderous.md](docs/wonderous.md) - running Wonderous: what stopped it, and what is next
+* [docs/ihs-plugins.md](docs/ihs-plugins.md) - design draft, not agreed: hosting ivi-homescreen's plugins (nav_map, ihs_wl_server and others)
 * [docs/m1-exit.md](docs/m1-exit.md) - milestone 1 exit criteria and their evidence
 * [docs/m1-status.md](docs/m1-status.md) - decisions and findings since the brief. Newer where they disagree
 * [docs/m1-s15-findings.md](docs/m1-s15-findings.md) - open embedding questions, answered from Dart and Flutter source
