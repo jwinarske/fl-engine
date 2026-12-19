@@ -25,7 +25,7 @@ use emblema_present_drm::{
     CommitRequest, DmaBufPlanes, FbHandle, Mode, OutputEvent, ScanoutOutput,
 };
 
-use crate::lease::Leased;
+use crate::lease::{Connector, Leased};
 use crate::seat::{Activity, Seat, SeatError};
 
 /// Why there is no display.
@@ -170,7 +170,12 @@ impl Source {
             }
             Source::Lease(leased) => {
                 let (fd, connector) = leased.take()?;
-                Pipeline::open(fd, Which::Id(connector), wanted, events)
+                let which = match &connector {
+                    Connector::Id(id) => Which::Id(*id),
+                    Connector::Named(Some(name)) => Which::Named(name),
+                    Connector::Named(None) => Which::Any,
+                };
+                Pipeline::open(fd, which, wanted, events)
             }
         }
     }
@@ -465,7 +470,15 @@ impl Display {
         let taken_at = activity.resumes();
         let source = Source::Lease(Arc::clone(leased));
         let pipeline = source.open(mode, &events)?.ok_or_else(|| {
-            DisplayError::NoDisplay("the leased card has no atomic modesetting".into())
+            DisplayError::NoDisplay(match leased.take() {
+                Ok((_, Connector::Named(Some(name)))) => {
+                    format!("the lease has no connector {name}, or the card no atomic modesetting")
+                }
+                Ok((_, Connector::Named(None))) => {
+                    "no connector of the lease has a display with a mode, or the card has no atomic modesetting".into()
+                }
+                _ => "the leased card has no atomic modesetting".into(),
+            })
         })?;
         let path = leased.path();
         Ok(Display::on(
@@ -765,6 +778,12 @@ impl ScanoutOutput for Display {
     }
 
     fn release_framebuffer(&mut self, fb: FbHandle) {
+        // A leased display that is another's now may still show it, until
+        // that one draws: taken out, it would leave the display blank. It
+        // goes with the card's descriptor, or as the card is taken again.
+        if matches!(self.source, Source::Lease(_)) && !self.activity.is_active() {
+            return;
+        }
         // One of a card since lost is not in the table: it went with it.
         let Some(entry) = self.framebuffers.remove(&fb.0) else {
             return;

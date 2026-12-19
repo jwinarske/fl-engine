@@ -1,5 +1,5 @@
 //! A display another DRM master has leased to this process (#200): a
-//! Wayland compositor's, usually. Its card comes with no seat, as a
+//! Wayland compositor, or AGL's lease manager ([`crate::Managed`]). Its card comes with no seat, as a
 //! descriptor that shows what was leased and nothing else, and goes and
 //! comes back, which is to a display what its session's going and coming
 //! back is.
@@ -48,10 +48,18 @@ struct Held {
     card: Mutex<Card>,
 }
 
+/// Which of a leased card's displays is meant.
+#[derive(Debug, Clone)]
+pub(crate) enum Connector {
+    Id(u32),
+    /// By name, or the first with a display.
+    Named(Option<String>),
+}
+
 #[derive(Debug)]
 struct Card {
     fd: OwnedFd,
-    connector: u32,
+    connector: Connector,
     /// Which of the lessor's leases this is.
     number: u64,
     /// The lessor has said that it took it back.
@@ -71,12 +79,21 @@ impl Leased {
         number: u64,
         ended: impl Fn(u64) + Send + 'static,
     ) -> Result<Leased, SeatError> {
-        Leased::asking(card, connector, number, ended, asked)
+        Leased::asking(card, Connector::Id(connector), number, ended, asked)
+    }
+
+    /// A card whose lessor says nothing of its displays.
+    pub(crate) fn managed(
+        card: OwnedFd,
+        connector: Option<String>,
+        ended: impl Fn(u64) + Send + 'static,
+    ) -> Result<Leased, SeatError> {
+        Leased::asking(card, Connector::Named(connector), 1, ended, asked)
     }
 
     fn asking(
         card: OwnedFd,
-        connector: u32,
+        connector: Connector,
         number: u64,
         over: impl Fn(u64) + Send + 'static,
         ask: fn(&OwnedFd) -> Says,
@@ -121,7 +138,7 @@ impl Leased {
         let mut held = self.held.lock();
         *held = Card {
             fd: card,
-            connector,
+            connector: Connector::Id(connector),
             number,
             revoked: false,
             away: false,
@@ -152,10 +169,10 @@ impl Leased {
     }
 
     /// The card as it is now, and the display's connector.
-    pub(crate) fn take(&self) -> Result<(OwnedFd, u32), SeatError> {
+    pub(crate) fn take(&self) -> Result<(OwnedFd, Connector), SeatError> {
         let card = self.held.lock();
         rustix::io::fcntl_dupfd_cloexec(&card.fd, 3)
-            .map(|fd| (fd, card.connector))
+            .map(|fd| (fd, card.connector.clone()))
             .map_err(|e| SeatError::Seat(format!("the leased card: {e}")))
     }
 
@@ -243,10 +260,10 @@ mod tests {
     #[test]
     fn a_card_leased_again_is_the_one_taken() {
         let ((first, a), (second, b)) = (file("a"), file("b"));
-        let leased = Leased::asking(first, 7, 1, |_| (), |_| Says::Ours).unwrap();
+        let leased = Leased::asking(first, Connector::Id(7), 1, |_| (), |_| Says::Ours).unwrap();
         let (activity, told) = (leased.activity(), told(&leased));
         assert_eq!(leased.path(), a);
-        assert_eq!(leased.take().unwrap().1, 7);
+        assert!(matches!(leased.take().unwrap().1, Connector::Id(7)));
         leased.revoked();
         // Its lessor is the card's master still, which makes it no more ours.
         std::thread::sleep(LOOK * 2);
@@ -256,7 +273,7 @@ mod tests {
         assert!(activity.is_active());
         assert_eq!((activity.resumes(), told.load(Ordering::Relaxed)), (1, 1));
         assert_eq!(leased.path(), b);
-        assert_eq!(leased.take().unwrap().1, 9);
+        assert!(matches!(leased.take().unwrap().1, Connector::Id(9)));
         for path in [a, b] {
             std::fs::remove_file(path).unwrap();
         }
@@ -273,7 +290,8 @@ mod tests {
             ends.fetch_add(1, Ordering::Relaxed);
         };
         let (card, path) = file("c");
-        let leased = Leased::asking(card, 7, 3, over, |_| *SAYS.lock().unwrap()).unwrap();
+        let leased =
+            Leased::asking(card, Connector::Id(7), 3, over, |_| *SAYS.lock().unwrap()).unwrap();
         let (activity, told) = (leased.activity(), told(&leased));
         let until = |active: bool| {
             let begun = Instant::now();
