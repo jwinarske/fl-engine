@@ -841,14 +841,23 @@ fn agl_s_background_fills_its_output_before_the_screen_is_shown() {
     );
     let window = window.unwrap();
     assert_eq!(window.size(), (1920, 1080));
-    let asked = compositor.until("agl ready");
+    // Not before it has a frame: AGL's compositor ends on a background with
+    // none. What is acknowledged here is configured once the window is open.
+    compositor.act(Do::Configure((1920, 1080), vec![]));
+    let mut asked = compositor.until("ack 2");
+    assert!(!asked.iter().any(|a| a == "agl ready"), "{asked:?}");
+    window.drawn()();
+    asked.extend(compositor.until("agl ready"));
+    window.drawn()();
     let of = |what: &str| asked.iter().position(|a| a == what).unwrap();
     // The role first, then what is behind what; ready when it has its size.
     assert!(of("commit") < of("background of 0"));
     assert!(of("background of 0") < of("area 0,80 1920x900"));
     assert!(of("area 0,80 1920x900") < of("ack 1"));
     drop(window);
-    compositor.until("agl destroyed");
+    // Once alone.
+    let after = compositor.until("agl destroyed");
+    assert!(!after.iter().any(|a| a == "agl ready"), "{after:?}");
 
     let (compositor, window) = open(
         offers,

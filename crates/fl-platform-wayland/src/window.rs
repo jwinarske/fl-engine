@@ -363,6 +363,14 @@ impl Window {
         Cursor(Arc::clone(&self.asks))
     }
 
+    /// To be called once a first frame has been presented on the surface, on
+    /// any thread. On AGL's shell it must be: the screen is black until it is,
+    /// and no other application's window is shown.
+    pub fn drawn(&self) -> impl Fn() + Send + 'static {
+        let asks = Arc::clone(&self.asks);
+        move || asks.draw()
+    }
+
     /// What it is now, for another thread.
     pub fn state(&self) -> State {
         State(Arc::clone(&self.shared))
@@ -458,6 +466,8 @@ pub(crate) struct App {
     pending: Option<Pending>,
     /// The role is the surface's, and a frame may be shown.
     ready: bool,
+    /// A frame has been shown on it.
+    shown: bool,
     /// Whether AGL's shell is ours to use, once it has said.
     bound: Option<bool>,
 }
@@ -577,6 +587,7 @@ impl App {
             wanted: (1, 1),
             pending: None,
             ready: false,
+            shown: false,
             bound: None,
         };
         for global in globals.contents().clone_list() {
@@ -780,11 +791,6 @@ impl App {
             .roundtrip(self)
             .map_err(|e| lost(said(connection, &e.to_string())))?;
         self.wait(queue, connection, |app| app.ready)?;
-        // The compositor's screen is black until this, with its size known
-        // and the surface behind everything set.
-        if let Held::Xdg { agl: Some(agl), .. } = &self.held {
-            agl.ready();
-        }
         // Told as the window's state, not as events, so far.
         self.ask_blank();
         connection
@@ -809,7 +815,12 @@ impl App {
             match step(&mut queue, &mut self, connection, Some(asks.fd()), wait) {
                 Ok(false) => {}
                 Ok(true) => match asks.take() {
-                    Some(cursor) => self.seats.set_cursor(cursor),
+                    Some(cursor) => {
+                        self.seats.set_cursor(cursor);
+                        if asks.drawn() {
+                            self.drawn();
+                        }
+                    }
                     None => break,
                 },
                 Err(e) => {
@@ -824,6 +835,19 @@ impl App {
         }
         self.close();
         let _ = connection.flush();
+    }
+
+    /// The window has its first frame: AGL's screen, black until it is told
+    /// so, may show it. Not before: its compositor puts up the background and
+    /// the panels as it is told, and ends on a background with no picture.
+    /// The other applications' windows wait for it too.
+    fn drawn(&mut self) {
+        if std::mem::replace(&mut self.shown, true) {
+            return;
+        }
+        if let Held::Xdg { agl: Some(agl), .. } = &self.held {
+            agl.ready();
+        }
     }
 
     /// The role given up, and then the surface.

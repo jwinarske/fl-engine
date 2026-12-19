@@ -191,7 +191,8 @@ fn open_window(options: Options, _paced: bool) -> Result<Opened, String> {
             RawWindowHandle::Wayland(WaylandWindowHandle::new(window.surface())),
             move || (!state.minimized()).then(|| state.size()),
         )
-    };
+    }
+    .when_shown(window.drawn());
     Ok(Opened {
         size: window.size(),
         scale: window.scale(),

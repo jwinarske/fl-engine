@@ -23,6 +23,7 @@ use crate::window::App;
 pub(crate) struct Asks {
     /// The cursor's name in a theme, or `none`.
     cursor: Mutex<String>,
+    drawn: AtomicBool,
     ended: AtomicBool,
     wake: OwnedFd,
 }
@@ -31,6 +32,7 @@ impl Asks {
     pub(crate) fn new() -> std::io::Result<Asks> {
         Ok(Asks {
             cursor: Mutex::new(fl_input::FALLBACK_CURSOR.into()),
+            drawn: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             wake: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
         })
@@ -47,14 +49,25 @@ impl Asks {
         let _ = rustix::io::write(&self.wake, &1u64.to_ne_bytes());
     }
 
+    /// The window has a frame.
+    pub(crate) fn draw(&self) {
+        self.drawn.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    pub(crate) fn drawn(&self) -> bool {
+        self.drawn.load(Ordering::Acquire)
+    }
+
     /// The window's thread is to end.
     pub(crate) fn end(&self) {
         self.ended.store(true, Ordering::Release);
         self.wake();
     }
 
-    /// What is asked now: the cursor to show, or `None` to end. The thread
-    /// is woken again by what is asked after this.
+    /// What is asked now: the cursor to show, or `None` to end; whether the
+    /// window has a frame is [`Asks::drawn`]'s. The thread is woken again by
+    /// what is asked after this.
     pub(crate) fn take(&self) -> Option<String> {
         let mut count = [0; 8];
         let _ = rustix::io::read(&self.wake, &mut count);
