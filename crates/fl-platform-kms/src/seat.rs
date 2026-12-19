@@ -67,6 +67,37 @@ impl std::fmt::Debug for Activity {
 }
 
 impl Activity {
+    pub(crate) fn new() -> Activity {
+        Activity {
+            active: AtomicBool::new(true),
+            resumes: AtomicU64::new(0),
+            resumed: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn pause(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn resume(&self) {
+        // Counted first: whoever sees it active sees the count that says
+        // its devices are new.
+        self.resumes.fetch_add(1, Ordering::AcqRel);
+        self.active.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn on_resume(&self, f: impl Fn() + Send + 'static) {
+        *self.resumed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+
+    /// Tells who asked that it has come back.
+    pub(crate) fn tell(&self) {
+        let resumed = self.resumed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = resumed.as_ref() {
+            f();
+        }
+    }
+
     /// False between a switch away from this terminal and the switch back.
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
@@ -111,11 +142,7 @@ impl Seat {
             eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
                 .map_err(|e| SeatError::Seat(format!("eventfd: {e}")))?,
         );
-        let activity = Arc::new(Activity {
-            active: AtomicBool::new(true),
-            resumes: AtomicU64::new(0),
-            resumed: Mutex::new(None),
-        });
+        let activity = Arc::new(Activity::new());
         let (thread_wake, thread_active) = (Arc::clone(&wake), Arc::clone(&activity));
         let thread = std::thread::Builder::new()
             .name("fl-seat".into())
@@ -157,11 +184,7 @@ impl Seat {
     /// only when something changes has to be drawn again then. `f` must
     /// not wait on the seat.
     pub fn on_resume(&self, f: impl Fn() + Send + 'static) {
-        *self
-            .activity
-            .resumed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+        self.activity.on_resume(f);
     }
 
     /// What says whether the session has its devices, for a thread that
@@ -320,30 +343,24 @@ fn seat_main(
             let dispatched = session.borrow_mut().dispatch(0);
             if dispatched.is_err() {
                 // The connection is gone, and the devices with it.
-                activity.active.store(false, Ordering::Release);
+                activity.pause();
                 return;
             }
             loop {
                 let event = session.borrow_mut().next_event();
                 match event {
                     Some(SessionEvent::Paused) => {
-                        activity.active.store(false, Ordering::Release);
+                        activity.pause();
                         if let Some(d) = devices.as_mut() {
                             d.pause();
                         }
                     }
                     Some(SessionEvent::Resumed { .. }) => {
-                        // Counted first: whoever sees it active sees the
-                        // count that says its devices are new.
-                        activity.resumes.fetch_add(1, Ordering::AcqRel);
-                        activity.active.store(true, Ordering::Release);
+                        activity.resume();
                         if let Some(d) = devices.as_mut() {
                             d.resume();
                         }
-                        let resumed = activity.resumed.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(f) = resumed.as_ref() {
-                            f();
-                        }
+                        activity.tell();
                     }
                     Some(_) => {}
                     None => break,

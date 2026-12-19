@@ -6,7 +6,8 @@
 //! the seat, so a switch to another terminal takes it: frames committed
 //! meanwhile are dropped, and on the switch back the card is taken again
 //! and the output says everything is to be rebuilt, since every object made
-//! on the old descriptor went with it.
+//! on the old descriptor went with it. A card leased from a compositor goes
+//! and comes back the same way ([`Leased`]).
 
 use std::collections::HashMap;
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -24,6 +25,7 @@ use emblema_present_drm::{
     CommitRequest, DmaBufPlanes, FbHandle, Mode, OutputEvent, ScanoutOutput,
 };
 
+use crate::lease::Leased;
 use crate::seat::{Activity, Seat, SeatError};
 
 /// Why there is no display.
@@ -130,6 +132,54 @@ fn pick_mode(modes: &[(u32, u32, u32)], wanted: WantedMode) -> Option<usize> {
         .map(|(i, _)| i)
 }
 
+/// Which of a card's connectors is meant.
+#[derive(Debug, Clone, Copy)]
+enum Which<'a> {
+    /// The first with a display.
+    Any,
+    /// `HDMI-A-1`.
+    Named(&'a str),
+    Id(u32),
+}
+
+/// What a display's card is had from, each time it is.
+enum Source {
+    Seat {
+        seat: Arc<Seat>,
+        path: PathBuf,
+        connector: Option<String>,
+    },
+    Lease(Arc<Leased>),
+}
+
+impl Source {
+    /// The card as it is now, with the display on it.
+    fn open(
+        &self,
+        wanted: Option<WantedMode>,
+        events: &Arc<Mutex<Vec<PageFlipEvent>>>,
+    ) -> Result<Option<Pipeline>, DisplayError> {
+        match self {
+            Source::Seat {
+                seat,
+                path,
+                connector,
+            } => {
+                let which = connector.as_deref().map_or(Which::Any, Which::Named);
+                Pipeline::open(seat.take_device(path)?, which, wanted, events)
+            }
+            Source::Lease(leased) => {
+                let (fd, connector) = leased.take()?;
+                Pipeline::open(fd, Which::Id(connector), wanted, events)
+            }
+        }
+    }
+}
+
+/// How long a lessor may take to say that it has taken a card back, which
+/// then refuses a commit.
+const REVOKES: Duration = Duration::from_secs(1);
+
 /// One connector's pipeline on an open card: what a commit names.
 struct Pipeline {
     device: Device,
@@ -168,12 +218,11 @@ fn backend(what: &str, e: impl std::fmt::Display) -> Error {
 }
 
 impl Pipeline {
-    /// The pipeline of `connector` (`HDMI-A-1`), or of the first connector
-    /// with a display, on the card `fd` is. `Ok(None)` if this card has no
+    /// The pipeline of a connector on the card `fd` is. `Ok(None)` if this card has no
     /// such connector: another may.
     fn open(
         fd: OwnedFd,
-        connector: Option<&str>,
+        which: Which<'_>,
         wanted: Option<WantedMode>,
         events: &Arc<Mutex<Vec<PageFlipEvent>>>,
     ) -> Result<Option<Pipeline>, DisplayError> {
@@ -183,8 +232,8 @@ impl Pipeline {
         if device.enable_universal_planes().is_err() || device.enable_atomic().is_err() {
             return Ok(None);
         }
-        let found = match connector {
-            Some(name) => {
+        let found = match which {
+            Which::Named(name) => {
                 let all = query_connector_modes(&device, Probe::Force)
                     .map_err(|e| card("connectors", e))?;
                 let Some(c) = all.iter().find(|c| c.name() == name) else {
@@ -192,13 +241,16 @@ impl Pipeline {
                 };
                 ScanoutTarget::discover_connector(&device, c.connector_id)
             }
-            None => ScanoutTarget::discover(&device),
+            Which::Id(id) => ScanoutTarget::discover_connector(&device, id),
+            Which::Any => ScanoutTarget::discover(&device),
         }
         .map_err(|e| card("discovery", e))?;
         let mut target = match found {
             Ok(t) => t,
             // Named, and here, but not to be driven: say why.
-            Err(e) if connector.is_some() => return Err(DisplayError::NoDisplay(e.to_string())),
+            Err(e) if !matches!(which, Which::Any) => {
+                return Err(DisplayError::NoDisplay(e.to_string()))
+            }
             Err(_) => return Ok(None),
         };
         // Its preferred mode, unless another of its own is asked for.
@@ -334,12 +386,12 @@ struct Framebuffer {
     buffers: Vec<drm::buffer::Handle>,
 }
 
-/// A connector of a card held through the seat, as emblema's output.
+/// A connector of a card held through the seat, or leased, as emblema's
+/// output.
 pub struct Display {
-    seat: Arc<Seat>,
+    source: Source,
     activity: Arc<Activity>,
     path: PathBuf,
-    connector: Option<String>,
     /// The mode asked for, for the card opened again after a switch.
     wanted: Option<WantedMode>,
     pipeline: Pipeline,
@@ -385,30 +437,67 @@ impl Display {
             let Ok(fd) = seat.take_device(&path) else {
                 continue;
             };
-            if let Some(pipeline) = Pipeline::open(fd, connector, mode, &events)? {
-                return Ok(Display {
+            let which = connector.map_or(Which::Any, Which::Named);
+            let activity = seat.activity();
+            let taken_at = activity.resumes();
+            if let Some(pipeline) = Pipeline::open(fd, which, mode, &events)? {
+                let source = Source::Seat {
                     seat: Arc::clone(seat),
-                    activity: seat.activity(),
-                    path,
+                    path: path.clone(),
                     connector: connector.map(str::to_owned),
-                    wanted: mode,
-                    pipeline,
-                    framebuffers: HashMap::new(),
-                    in_flight: None,
-                    lost: None,
-                    taken_at: seat.activity().resumes(),
-                    modeset: false,
-                    events,
-                    pending: Vec::new(),
-                    on_flip: None,
-                    pacing: Arc::new(Pacing::default()),
-                });
+                };
+                return Ok(Display::on(
+                    source, activity, taken_at, path, mode, pipeline, events,
+                ));
             }
         }
         Err(DisplayError::NoDisplay(match connector {
             Some(name) => format!("no card has a connector {name}"),
             None => "no connector of any card has a display with a mode".into(),
         }))
+    }
+
+    /// The display that was leased, at `mode`, one of its own, or at its
+    /// preferred mode.
+    pub fn leased(leased: &Arc<Leased>, mode: Option<WantedMode>) -> Result<Display, DisplayError> {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let activity = leased.activity();
+        let taken_at = activity.resumes();
+        let source = Source::Lease(Arc::clone(leased));
+        let pipeline = source.open(mode, &events)?.ok_or_else(|| {
+            DisplayError::NoDisplay("the leased card has no atomic modesetting".into())
+        })?;
+        let path = leased.path();
+        Ok(Display::on(
+            source, activity, taken_at, path, mode, pipeline, events,
+        ))
+    }
+
+    fn on(
+        source: Source,
+        activity: Arc<Activity>,
+        taken_at: u64,
+        path: PathBuf,
+        wanted: Option<WantedMode>,
+        pipeline: Pipeline,
+        events: Arc<Mutex<Vec<PageFlipEvent>>>,
+    ) -> Display {
+        Display {
+            source,
+            activity,
+            path,
+            wanted,
+            pipeline,
+            framebuffers: HashMap::new(),
+            in_flight: None,
+            lost: None,
+            taken_at,
+            modeset: false,
+            events,
+            pending: Vec::new(),
+            on_flip: None,
+            pacing: Arc::new(Pacing::default()),
+        }
     }
 
     /// The card's node.
@@ -448,12 +537,29 @@ impl Display {
 
     /// The card is another session's from now, until this one is back.
     fn lose(&mut self) {
+        // Since it was taken, not since now: it may be back already.
         if self.lost.is_none() {
-            self.lost = Some(self.activity.resumes());
+            self.lost = Some(self.taken_at);
         }
         // Its flip is not coming.
         if let Some(fb) = self.in_flight.take() {
             self.pending.push(OutputEvent::FlipComplete { fb });
+        }
+    }
+
+    /// Whether a leased card that refused a commit did so for having been
+    /// taken back, which its lessor says only after: waited for, for a
+    /// bounded time.
+    fn taken_back(&self) -> bool {
+        let until = Instant::now() + REVOKES;
+        loop {
+            if !self.activity.is_active() || self.activity.resumes() != self.taken_at {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -509,21 +615,24 @@ impl Display {
     /// for it now. Nothing made on the old one is left.
     fn retake(&mut self) {
         let now = self.activity.resumes();
-        let again = self
-            .seat
-            .take_device(&self.path)
-            .map_err(DisplayError::from)
-            .and_then(|fd| {
-                Pipeline::open(fd, self.connector.as_deref(), self.wanted, &self.events)
-            });
+        let again = self.source.open(self.wanted, &self.events);
         // Not back yet, or its display gone meanwhile: tried again at the
         // next frame.
         let Ok(Some(pipeline)) = again else {
             return;
         };
         self.taken_at = now;
+        // A leased card may be the same one as before, which keeps what is
+        // not given back.
+        let device = &self.pipeline.device;
+        for (_, entry) in self.framebuffers.drain() {
+            let _ = device.destroy_framebuffer(entry.fb);
+            for buffer in entry.buffers {
+                let _ = device.close_buffer(buffer);
+            }
+        }
+        let _ = device.destroy_property_blob(self.pipeline.mode_blob);
         self.pipeline = pipeline;
-        self.framebuffers.clear();
         self.in_flight = None;
         self.events
             .lock()
@@ -729,11 +838,28 @@ impl ScanoutOutput for Display {
                 .add_property(object, property, value)
                 .map_err(|e| backend("a commit", e))?;
         }
-        let mut flags = AtomicCommitFlags::PAGE_FLIP_EVENT | AtomicCommitFlags::NONBLOCK;
+        let mut flags = AtomicCommitFlags::PAGE_FLIP_EVENT;
         if modeset {
             flags |= AtomicCommitFlags::ALLOW_MODESET;
         }
+        // Setting a mode may take in the card's other displays, which a
+        // lessor keeps busy: waited for, where a seat has no such neighbor.
+        if !(modeset && matches!(self.source, Source::Lease(_))) {
+            flags |= AtomicCommitFlags::NONBLOCK;
+        }
         if let Err(e) = atomic.commit(&pipe.device, flags) {
+            if let Source::Lease(leased) = &self.source {
+                if matches!(e, CoreError::NotMaster) {
+                    leased.refused();
+                } else if !self.taken_back() {
+                    return Err(backend("a commit", e));
+                }
+                self.drain();
+                self.pacing.dropped.fetch_add(1, Ordering::Relaxed);
+                self.pending
+                    .push(OutputEvent::FlipComplete { fb: request.fb });
+                return Ok(());
+            }
             // Refused as the session left, ahead of the seat's saying so.
             if matches!(e, CoreError::NotMaster) || !self.activity.is_active() {
                 if self.activity.is_active() && self.pacing.flips() == 0 {

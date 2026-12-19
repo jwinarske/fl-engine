@@ -382,20 +382,22 @@ impl Scanout {
     /// Draws `scene`, or with `commits` commits what was drawn of it; and
     /// where that failed because the output's buffers went, with the card,
     /// while the session was switched away, does it again over a ring made
-    /// again, into which the frame is drawn again first.
+    /// again, into which the frame is drawn again first. The card may go
+    /// again meanwhile, but not time after time.
     fn rebuilt_if_need_be(&mut self, scene: &Scene, commits: bool) -> Result<(), RasterError> {
-        let done = if commits {
+        let mut done = if commits {
             self.commit()
         } else {
             self.prepare(scene)
         };
-        if done.is_err() && self.reconfigured.load(Ordering::Acquire) {
-            self.build()?;
-            self.prepare(scene)?;
-            if commits {
-                self.commit()?;
+        for _ in 0..4 {
+            if done.is_ok() || !self.reconfigured.load(Ordering::Acquire) {
+                break;
             }
-            return Ok(());
+            done = self.build().and_then(|()| self.prepare(scene));
+            if commits {
+                done = done.and_then(|()| self.commit());
+            }
         }
         done
     }
@@ -536,7 +538,7 @@ impl Drop for Scanout {
 
 #[cfg(test)]
 mod tests {
-    use super::{Flip, OutputEvent};
+    use super::{patiently, Flip, OutputEvent};
     use emblema::drm::FbHandle;
 
     /// What the raster loop reads reaches the ring, in order and once, and a
