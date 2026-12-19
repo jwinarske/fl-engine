@@ -742,6 +742,8 @@ fn native_assets(
         .into_iter()
         .chain([if cfg!(target_os = "macos") {
             bundle.root().join("native_assets")
+        } else if cfg!(windows) {
+            bundle.root().join("native_assets").join("windows")
         } else {
             bundle.root().join("native_assets").join("linux")
         }])

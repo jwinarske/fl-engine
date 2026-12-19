@@ -348,12 +348,19 @@ pub type NativeAssetMap = std::collections::HashMap<String, Vec<String>>;
 
 /// The manifest's name for the platform this is built for, `linux_x64` and
 /// the like (the engine's `kTarget`, `assets/native_assets.cc`); on macOS
-/// `macos_arm64` or `macos_x64`.
+/// `macos_arm64` or `macos_x64`; on Windows `windows_x64` or
+/// `windows_arm64`.
 pub const NATIVE_ASSETS_TARGET: &str = if cfg!(target_os = "macos") {
     if cfg!(target_arch = "aarch64") {
         "macos_arm64"
     } else {
         "macos_x64"
+    }
+} else if cfg!(windows) {
+    if cfg!(target_arch = "aarch64") {
+        "windows_arm64"
+    } else {
+        "windows_x64"
     }
 } else if cfg!(target_arch = "x86_64") {
     "linux_x64"

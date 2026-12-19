@@ -193,6 +193,32 @@ pub fn build_app(name: &str) -> PathBuf {
     so
 }
 
+/// Git for Windows's bash, which build.sh is written for: `FL_BASH`, or the
+/// one beside the git on PATH (`<git>/<mingw64 or clangarm64>/libexec/
+/// git-core`, its bash in `<git>/bin`). Not a bare `bash`, which Windows
+/// finds in System32 first, WSL's.
+fn git_bash() -> PathBuf {
+    if let Some(bash) = std::env::var_os("FL_BASH") {
+        return PathBuf::from(bash);
+    }
+    let exec = Command::new("git")
+        .arg("--exec-path")
+        .output()
+        .expect("git, for the Git Bash build.sh runs in");
+    let exec = PathBuf::from(String::from_utf8_lossy(&exec.stdout).trim());
+    let bash = exec
+        .ancestors()
+        .nth(3)
+        .map(|git| git.join("bin").join("bash.exe"))
+        .filter(|bash| bash.is_file());
+    bash.unwrap_or_else(|| {
+        panic!(
+            "no Git Bash beside git ({}): set FL_BASH to its bash.exe",
+            exec.display()
+        )
+    })
+}
+
 fn build_app_now(name: &str) -> PathBuf {
     let flutter = std::env::var_os("FLUTTER_ROOT")
         .expect("FLUTTER_ROOT must name the pinned Flutter release");
@@ -210,7 +236,24 @@ fn build_app_now(name: &str) -> PathBuf {
     } else {
         (None, format!("{stem}.so"))
     };
-    let st = Command::new(repo.join("tools/flutter-app/build.sh"))
+    // On Windows through Git Bash, for this fl-dart's architecture, which
+    // may not be the machine's.
+    let mut command = if cfg!(windows) {
+        let mut bash = Command::new(git_bash());
+        bash.arg(repo.join("tools/flutter-app/build.sh"));
+        bash.env(
+            "FL_APP_ARCH",
+            if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "x64"
+            },
+        );
+        bash
+    } else {
+        Command::new(repo.join("tools/flutter-app/build.sh"))
+    };
+    let st = command
         .arg(&flutter)
         .arg(repo.join("apps").join(name))
         .arg(&out)
