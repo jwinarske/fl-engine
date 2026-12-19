@@ -28,4 +28,4 @@ mod window;
 
 pub use keymap::{keycode, Locks, Modifiers, Win32Keymap};
 pub use vsync::{vblank, Vblank};
-pub use window::{Button, Event, Options, State, Window, WindowError};
+pub use window::{Button, Cursor, Event, Options, State, Window, WindowError};

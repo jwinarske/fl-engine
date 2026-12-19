@@ -333,11 +333,20 @@ fn events_and_state_are_had_on_other_threads() {
     assert!((scale - window.scale()).abs() < 1e-9);
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, process: *mut u32) -> u32;
     fn GetKeyboardLayout(thread: u32) -> isize;
+    fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetCursor() -> isize;
+    fn LoadCursorW(instance: isize, name: *const u16) -> isize;
+    fn AttachThreadInput(attach: u32, to: u32, on: i32) -> i32;
 }
 
 /// A mouse message for the window, as the system would send it: `x` and
@@ -578,4 +587,65 @@ fn keys_are_told() {
             layout: 0x0409_0409
         }
     );
+}
+
+/// The app's cursor is the window's over its client area, the system's
+/// over its frame, and none when the app asks for none. Read through the
+/// window thread's input state, shared with this one, so the mouse is not
+/// moved.
+#[test]
+fn the_apps_cursor_is_shown_over_the_client_area() {
+    use fl_input::MouseCursor;
+    const WM_SETCURSOR: u32 = 0x0020;
+    const WM_MOUSEMOVE: isize = 0x0200;
+    const HTCLIENT: isize = 1;
+    const HTCAPTION: isize = 2;
+    let window = open(320, 200);
+    // SAFETY: plain calls, for a live window and this thread.
+    let (window_thread, this) = unsafe {
+        (
+            GetWindowThreadProcessId(window.hwnd(), std::ptr::null_mut()),
+            GetCurrentThreadId(),
+        )
+    };
+    // SAFETY: two live threads' input, joined until the end of the test.
+    assert_ne!(unsafe { AttachThreadInput(this, window_thread, 1) }, 0);
+    // SAFETY: a null module and a system cursor's id.
+    let system = |id: usize| unsafe { LoadCursorW(0, id as *const u16) };
+    // The window asked to set it over `hit`, as when the mouse moves:
+    // whether it did, and the cursor now.
+    let over = |hit: isize| {
+        // SAFETY: a live window; the message's own arguments.
+        let set = unsafe {
+            SendMessageW(
+                window.hwnd(),
+                WM_SETCURSOR,
+                window.hwnd() as usize,
+                hit | (WM_MOUSEMOVE << 16),
+            )
+        };
+        // SAFETY: a plain call, of the shared input state.
+        (set, unsafe { GetCursor() })
+    };
+
+    assert_eq!(over(HTCLIENT), (1, system(32512)), "the arrow at first");
+    let mut cursor = window.cursor();
+    cursor.activate("text");
+    assert_eq!(over(HTCLIENT), (1, system(32513)));
+    cursor.activate("pointer");
+    assert_eq!(over(HTCLIENT), (1, system(32649)));
+    cursor.activate("nwse-resize");
+    assert_eq!(over(HTCLIENT), (1, system(32642)));
+    // The frame's is the system's.
+    assert_eq!(over(HTCAPTION).1, system(32512));
+    cursor.activate("none");
+    assert_eq!(over(HTCLIENT), (1, 0));
+    // One Windows has no cursor for: the arrow.
+    cursor.activate("zoom-in");
+    assert_eq!(over(HTCLIENT), (1, system(32512)));
+    // SAFETY: as above.
+    unsafe { AttachThreadInput(this, window_thread, 0) };
+    // A cursor kept after its window is gone does nothing.
+    drop(window);
+    cursor.activate("text");
 }

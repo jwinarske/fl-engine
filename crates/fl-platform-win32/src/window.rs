@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -181,6 +181,66 @@ struct Shared {
     size: AtomicU64,
     dpi: AtomicU32,
     minimized: AtomicBool,
+    /// The cursor shown over the client area: a system cursor's handle, or
+    /// none, hidden.
+    cursor: AtomicIsize,
+    /// The window is gone, and its handle may name another's: nothing is
+    /// posted to it.
+    destroyed: AtomicBool,
+}
+
+/// The mouse's cursor over a window's client area, for the engine of the
+/// app it shows ([`Window::cursor`]). The window keeps the last asked for,
+/// and shows it whenever the mouse is over its client area. One kept after
+/// its window is gone does nothing.
+#[derive(Clone)]
+pub struct Cursor {
+    hwnd: isize,
+    shared: Arc<Shared>,
+}
+
+impl fl_input::MouseCursor for Cursor {
+    fn activate(&mut self, name: &str) {
+        self.shared
+            .cursor
+            .store(cursor_for(name), Ordering::Release);
+        // The window's thread sets `destroyed` before the handle is freed,
+        // so one seen live may only be gone by the time the message
+        // arrives, when it is refused, as in `Window::resize`.
+        if self.shared.destroyed.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: as in `Window::resize`.
+        unsafe {
+            PostMessageW(self.hwnd, WM_FL_CURSOR, 0, 0);
+        }
+    }
+}
+
+/// The system cursor for a cursor theme's name: the stock Windows
+/// embedder's table (`cursor_handler.cc`), by fl-input's names for the
+/// framework's kinds; none for `none`, and the arrow for one Windows has
+/// no cursor for.
+fn cursor_for(name: &str) -> isize {
+    let id: u16 = match name {
+        "none" => return 0,
+        "all-scroll" | "move" => IDC_SIZEALL,
+        "pointer" => IDC_HAND,
+        "not-allowed" | "no-drop" => IDC_NO,
+        "help" => IDC_HELP,
+        "crosshair" => IDC_CROSS,
+        "progress" => IDC_APPSTARTING,
+        "text" | "vertical-text" => IDC_IBEAM,
+        "col-resize" | "ew-resize" | "w-resize" | "e-resize" => IDC_SIZEWE,
+        "row-resize" | "ns-resize" | "n-resize" | "s-resize" => IDC_SIZENS,
+        "nesw-resize" | "sw-resize" | "ne-resize" => IDC_SIZENESW,
+        "nwse-resize" | "se-resize" | "nw-resize" => IDC_SIZENWSE,
+        "wait" => IDC_WAIT,
+        _ => IDC_ARROW_ID,
+    };
+    // SAFETY: a null module and a system cursor's id name a shared cursor,
+    // never freed, which any thread may load.
+    unsafe { LoadCursorW(0, usize::from(id) as *const u16) }
 }
 
 /// A top-level window, open until this is dropped.
@@ -218,6 +278,8 @@ impl Window {
             size: AtomicU64::new(0),
             dpi: AtomicU32::new(DEFAULT_DPI),
             minimized: AtomicBool::new(false),
+            cursor: AtomicIsize::new(cursor_for(fl_input::FALLBACK_CURSOR)),
+            destroyed: AtomicBool::new(false),
         });
         let on_thread = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -299,6 +361,15 @@ impl Window {
     /// for any thread: what a raster thread asks before each frame.
     pub fn state(&self) -> State {
         State(Arc::clone(&self.shared))
+    }
+
+    /// The mouse's cursor over the client area, which an app's engine sets
+    /// from any thread: the arrow until it does.
+    pub fn cursor(&self) -> Cursor {
+        Cursor {
+            hwnd: self.hwnd,
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// Asks for a client area of `width` by `height` physical pixels, each
@@ -991,12 +1062,29 @@ unsafe extern "system" fn window_proc(
             unsafe { client_size(hwnd, wparam as u32, lparam as u32) };
             0
         }
+        // The cursor the app asked for, shown now if the mouse is over the
+        // client area; otherwise when it gets there.
+        WM_FL_CURSOR => {
+            if proc.inside.get() {
+                // SAFETY: a system cursor's handle, or none.
+                unsafe { SetCursor(proc.shared.cursor.load(Ordering::Acquire)) };
+            }
+            0
+        }
+        // Over the client area the cursor is the app's; over the frame and
+        // its edges, the system's.
+        WM_SETCURSOR if lparam & 0xffff == HTCLIENT => {
+            // SAFETY: a system cursor's handle, or none.
+            unsafe { SetCursor(proc.shared.cursor.load(Ordering::Acquire)) };
+            1
+        }
         WM_FL_END => {
             // SAFETY: the window is this thread's.
             unsafe { DestroyWindow(hwnd) };
             0
         }
         WM_DESTROY => {
+            proc.shared.destroyed.store(true, Ordering::Release);
             // SAFETY: ends this thread's loop.
             unsafe { PostQuitMessage(0) };
             0
@@ -1137,6 +1225,24 @@ const WM_APP: u32 = 0x8000;
 const WM_FL_RESIZE: u32 = WM_APP + 1;
 /// The [`Window`] was dropped.
 const WM_FL_END: u32 = WM_APP + 2;
+/// The app's cursor changed ([`Cursor`]).
+const WM_FL_CURSOR: u32 = WM_APP + 3;
+const WM_SETCURSOR: u32 = 0x0020;
+/// `WM_SETCURSOR`'s hit test: the client area.
+const HTCLIENT: isize = 1;
+const IDC_ARROW_ID: u16 = 32512;
+const IDC_IBEAM: u16 = 32513;
+const IDC_WAIT: u16 = 32514;
+const IDC_CROSS: u16 = 32515;
+const IDC_SIZENWSE: u16 = 32642;
+const IDC_SIZENESW: u16 = 32643;
+const IDC_SIZEWE: u16 = 32644;
+const IDC_SIZENS: u16 = 32645;
+const IDC_SIZEALL: u16 = 32646;
+const IDC_NO: u16 = 32648;
+const IDC_HAND: u16 = 32649;
+const IDC_APPSTARTING: u16 = 32650;
+const IDC_HELP: u16 = 32651;
 
 const SIZE_MINIMIZED: usize = 1;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
@@ -1296,6 +1402,7 @@ extern "system" {
 extern "system" {
     fn RegisterClassExW(class: *const WndClassExW) -> u16;
     fn LoadCursorW(instance: isize, name: *const u16) -> isize;
+    fn SetCursor(cursor: isize) -> isize;
     fn CreateWindowExW(
         ex_style: u32,
         class: *const u16,
