@@ -27,6 +27,14 @@ use wayland_protocols::wp::presentation_time::server::{
     wp_presentation::{self, WpPresentation},
     wp_presentation_feedback::WpPresentationFeedback,
 };
+use wayland_protocols::wp::text_input::zv1::server::{
+    zwp_text_input_manager_v1::{self, ZwpTextInputManagerV1},
+    zwp_text_input_v1::{self, ZwpTextInputV1},
+};
+use wayland_protocols::wp::text_input::zv3::server::{
+    zwp_text_input_manager_v3::{self, ZwpTextInputManagerV3},
+    zwp_text_input_v3::{self, ZwpTextInputV3},
+};
 use wayland_protocols::wp::viewporter::server::{
     wp_viewport::{self, WpViewport},
     wp_viewporter::{self, WpViewporter},
@@ -118,6 +126,8 @@ struct Offers {
     seat: Option<u32>,
     /// It takes a cursor by name.
     shapes: bool,
+    /// The versions of the text input protocol it has.
+    text: &'static [u32],
     /// The size its first configure says, zero for the window's to say.
     configure: (i32, i32),
 }
@@ -136,6 +146,7 @@ impl Default for Offers {
             turned: false,
             seat: None,
             shapes: true,
+            text: &[],
             configure: (0, 0),
         }
     }
@@ -188,6 +199,8 @@ struct Server {
     /// What it does as the window copies, before it answers what is asked
     /// after.
     copying: Option<fn(&mut Server)>,
+    v3: Option<ZwpTextInputV3>,
+    v1: Option<ZwpTextInputV1>,
     serial: u32,
     configured: bool,
 }
@@ -255,6 +268,12 @@ impl Compositor {
                 h.create_global::<Server, ZwpPointerGesturesV1, _>(3, ());
                 h.create_global::<Server, WlShm, _>(1, ());
                 h.create_global::<Server, WlDataDeviceManager, _>(3, ());
+                if offers.text.contains(&3) {
+                    h.create_global::<Server, ZwpTextInputManagerV3, _>(1, ());
+                }
+                if offers.text.contains(&1) {
+                    h.create_global::<Server, ZwpTextInputManagerV1, _>(1, ());
+                }
                 if offers.shapes {
                     h.create_global::<Server, WpCursorShapeManagerV1, _>(1, ());
                 }
@@ -284,6 +303,8 @@ impl Compositor {
                 pasted: None,
                 kept: Vec::new(),
                 copying: None,
+                v3: None,
+                v1: None,
                 serial: 0,
                 configured: false,
             };
@@ -449,6 +470,73 @@ global!(WlShm, (), |_s, _h, _o, _w| ());
 global!(WlDataDeviceManager, (), |_s, _h, _o, _w| ());
 global!(ZwpPointerGesturesV1, (), |_s, _h, _o, _w| ());
 global!(WpCursorShapeManagerV1, (), |_s, _h, _o, _w| ());
+
+global!(ZwpTextInputManagerV3, (), |_s, _h, _o, _w| ());
+global!(ZwpTextInputManagerV1, (), |_s, _h, _o, _w| ());
+
+requests!(ZwpTextInputManagerV3, |s, _o, r, i| {
+    if let zwp_text_input_manager_v3::Request::GetTextInput { id, .. } = r {
+        s.v3 = Some(i.init(id, ()));
+    }
+});
+requests!(ZwpTextInputManagerV1, |s, _o, r, i| {
+    let zwp_text_input_manager_v1::Request::CreateTextInput { id } = r else {
+        return;
+    };
+    s.v1 = Some(i.init(id, ()));
+});
+requests!(ZwpTextInputV3, |s, _o, r, _i| {
+    use zwp_text_input_v3::Request as R;
+    s.say(match r {
+        R::Enable => "enable".into(),
+        R::Disable => "disable".into(),
+        R::SetSurroundingText {
+            text,
+            cursor,
+            anchor,
+        } => format!("around {text:?} {cursor} {anchor}"),
+        R::SetTextChangeCause { cause } => format!("cause {:?}", cause.into_result().unwrap()),
+        R::SetContentType { hint, purpose } => {
+            let (hint, purpose) = (hint.into_result().unwrap(), purpose.into_result().unwrap());
+            format!("content {hint:?} {purpose:?}")
+        }
+        R::SetCursorRectangle {
+            x,
+            y,
+            width,
+            height,
+        } => format!("caret {x} {y} {width} {height}"),
+        R::Commit => "told".into(),
+        _ => "text input destroyed".to_owned(),
+    })
+});
+requests!(ZwpTextInputV1, |s, _o, r, _i| {
+    use zwp_text_input_v1::Request as R;
+    s.say(match r {
+        R::Activate { .. } => "activate".into(),
+        R::Deactivate { .. } => "deactivate".into(),
+        R::ShowInputPanel => "keyboard shown".into(),
+        R::HideInputPanel => "keyboard hidden".into(),
+        R::Reset => "reset".into(),
+        R::SetSurroundingText {
+            text,
+            cursor,
+            anchor,
+        } => format!("around {text:?} {cursor} {anchor}"),
+        R::SetContentType { hint, purpose } => {
+            let (hint, purpose) = (hint.into_result().unwrap(), purpose.into_result().unwrap());
+            format!("content {hint:?} {purpose:?}")
+        }
+        R::SetCursorRectangle {
+            x,
+            y,
+            width,
+            height,
+        } => format!("caret {x} {y} {width} {height}"),
+        R::CommitState { serial } => format!("told {serial}"),
+        _ => "another request".to_owned(),
+    })
+});
 
 requests!(WlSeat, |s, _o, r, i| match r {
     wl_seat::Request::GetPointer { id } => s.pointer = Some(i.init(id, ())),
@@ -2043,4 +2131,484 @@ fn the_clipboard_outlives_the_window_as_the_app_s_own() {
     assert_eq!(clipboard.text().as_deref(), Some("kept"));
     clipboard.set_text("after");
     assert_eq!(clipboard.text().as_deref(), Some("after"));
+}
+
+// Input methods, through the app's text input.
+
+use fl_input::text::{Content, Direct, ImEvent, Purpose, TextInput};
+use fl_input::xkb::state;
+
+/// A field of the app's, and the window's text input under it.
+struct Typed(TextInput);
+
+impl Typed {
+    fn new(window: &Window) -> Typed {
+        Typed(TextInput::new(Box::new(window.typing(Box::new(Direct)))))
+    }
+
+    /// A field is given the keyboard, with a text and the caret at its end.
+    fn field(&mut self, client: i64, text: &str, content: Content) {
+        self.0.set_client(client);
+        self.0.set_content(content);
+        let mut same = [0.0; 16];
+        (same[0], same[5], same[10], same[15]) = (1.0, 1.0, 1.0, 1.0);
+        self.0.set_editable_transform(same);
+        self.0.set_marked_text_rect(10.0, 20.0, 2.0, 16.0);
+        let end = text.encode_utf16().count() as i64;
+        self.0.set_editing_state(text, end, end, -1, -1);
+        self.0.show();
+    }
+
+    /// The window's next event, which is of text, done to the field: without
+    /// which field it is for.
+    fn takes(&mut self, window: &Window) -> Vec<ImEvent> {
+        let Event::Text(mut events) = next(window) else {
+            panic!("not text");
+        };
+        for event in &events {
+            self.0.im_event(event, &mut Vec::new());
+        }
+        self.0.im_events_told();
+        assert!(matches!(events.remove(0), ImEvent::For(_)));
+        events
+    }
+
+    fn text(&self) -> String {
+        self.0.model().text()
+    }
+}
+
+fn plain() -> Content {
+    Content {
+        autocorrect: true,
+        suggestions: true,
+        ..Content::default()
+    }
+}
+
+fn preedit(text: &str, cursor: usize) -> ImEvent {
+    ImEvent::PreeditChanged {
+        text: text.into(),
+        cursor,
+    }
+}
+
+fn by(version: &'static [u32]) -> Offers {
+    Offers {
+        text: version,
+        ..xdg()
+    }
+}
+
+#[test]
+fn an_input_method_composes_in_the_field() {
+    // v3, where there are both.
+    let (compositor, window) = seated(5, by(&[1, 3]));
+    let mut typed = Typed::new(&window);
+    typed.field(1, "a😄", plain());
+    compositor.say(|s| {
+        let surface = s.surface.clone().unwrap();
+        s.v3.as_ref().unwrap().enter(&surface);
+    });
+    let asked = compositor.until("told");
+    let asked: Vec<_> = asked.iter().skip_while(|a| *a != "enable").collect();
+    assert_eq!(
+        asked,
+        [
+            "enable",
+            "content ContentHint(Completion | Spellcheck) Normal",
+            "caret 10 20 2 16",
+            "around \"a😄\" 5 5",
+            "told"
+        ]
+    );
+
+    compositor.say(|s| {
+        let v3 = s.v3.as_ref().unwrap();
+        v3.preedit_string(Some("かん".into()), 3, 3);
+        v3.done(1);
+    });
+    assert_eq!(
+        typed.takes(&window),
+        [ImEvent::PreeditStart, preedit("かん", 1)]
+    );
+    assert_eq!(typed.text(), "a😄かん");
+    // Committed, with the next begun, and what is before the caret deleted:
+    // in characters, whatever their width.
+    compositor.say(|s| {
+        let v3 = s.v3.as_ref().unwrap();
+        v3.commit_string(Some("漢".into()));
+        v3.preedit_string(Some("じ".into()), -1, -1);
+        v3.done(1);
+    });
+    assert_eq!(
+        typed.takes(&window),
+        [ImEvent::Commit("漢".into()), preedit("じ", 1)]
+    );
+    assert_eq!(typed.text(), "a😄漢じ");
+    // It is told its own doing, with no cause but itself, and what it
+    // composes is none of the text.
+    let asked = compositor.until("told");
+    assert_eq!(asked, ["around \"a😄漢\" 8 8", "told"]);
+    compositor.say(|s| {
+        let v3 = s.v3.as_ref().unwrap();
+        v3.delete_surrounding_text(7, 0);
+        v3.commit_string(Some("!".into()));
+        v3.done(2);
+    });
+    typed.takes(&window);
+    assert_eq!(typed.text(), "a!");
+    assert_eq!(compositor.until("told"), ["around \"a!\" 2 2", "told"]);
+
+    // The caret's own place, where nothing is composed.
+    typed.0.set_caret_rect(30.0, 20.0, 2.0, 16.0);
+    assert_eq!(compositor.until("told"), ["caret 30 20 2 16", "told"]);
+
+    // Changed by the app, and then given up.
+    typed.0.set_editing_state("b", 1, 1, -1, -1);
+    let asked = compositor.until("told");
+    assert_eq!(asked, ["around \"b\" 1 1", "cause Other", "told"]);
+    compositor.say(|s| {
+        let v3 = s.v3.as_ref().unwrap();
+        v3.preedit_string(Some("か".into()), 0, 0);
+        v3.done(5);
+    });
+    typed.takes(&window);
+    typed.0.hide();
+    assert_eq!(compositor.until("told"), ["disable", "told"]);
+    assert_eq!(
+        typed.takes(&window),
+        [preedit("", 0), ImEvent::PreeditEnd],
+        "what was composed goes"
+    );
+    assert_eq!(typed.text(), "b");
+    drop(window);
+    compositor.until("text input destroyed");
+}
+
+#[test]
+fn what_is_said_of_one_field_is_not_typed_in_the_next() {
+    let (compositor, window) = seated(5, by(&[3]));
+    let mut typed = Typed::new(&window);
+    compositor.say(|s| {
+        let surface = s.surface.clone().unwrap();
+        s.v3.as_ref().unwrap().enter(&surface);
+    });
+    typed.field(1, "", plain());
+    compositor.until("told");
+    // A password's text is told to no one, but for its length.
+    let password = Content {
+        obscured: true,
+        ..plain()
+    };
+    typed.field(2, "secret", password);
+    let mut asked = Vec::new();
+    // Off and on, or on at once, as the window's thread comes to it.
+    while !asked.iter().any(|a: &String| a.contains("Password")) {
+        asked.extend(compositor.until("told"));
+    }
+    assert!(!asked.iter().any(|a| a.contains("secret")), "{asked:?}");
+    assert!(asked.iter().any(|a| a == "around \"******\" 6 6"));
+    // Never from one to the next without the first's end.
+    let at = |what| asked.iter().position(|a| a == what);
+    assert!(at("disable").is_some() && at("disable") < at("enable"));
+    assert!(
+        asked.contains(&"content ContentHint(HiddenText | SensitiveData) Password".to_owned()),
+        "{asked:?}"
+    );
+    let states = 1 + asked.iter().filter(|a| *a == "told").count() as u32;
+    compositor.say(move |s| {
+        let v3 = s.v3.as_ref().unwrap();
+        v3.commit_string(Some("late".into()));
+        v3.done(1);
+        v3.commit_string(Some("x".into()));
+        v3.done(states);
+    });
+    assert_eq!(typed.takes(&window), [ImEvent::Commit("x".into())]);
+    assert_eq!(typed.text(), "secretx");
+    compositor.until("told");
+    compositor.say(move |s| {
+        let v3 = s.v3.as_ref().unwrap();
+        v3.delete_surrounding_text(1, 0);
+        v3.done(states);
+    });
+    typed.takes(&window);
+    assert_eq!(typed.text(), "secret");
+
+    // Another window has it: nothing said after is heard.
+    compositor.say(move |s| {
+        let surface = s.surface.clone().unwrap();
+        let v3 = s.v3.as_ref().unwrap();
+        v3.leave(&surface);
+        v3.commit_string(Some("not here".into()));
+        v3.done(states);
+    });
+    typed.0.set_client(3);
+    compositor.say(|s| {
+        s.pointer
+            .as_ref()
+            .unwrap()
+            .enter(9, s.surface.as_ref().unwrap(), 70.0, 1.0);
+    });
+    while let Ok(event) = window.events().recv_timeout(Duration::from_millis(200)) {
+        assert!(!matches!(event, Event::Text(_)), "{event:?}");
+    }
+}
+
+/// Cleared by the app, as a chat's field is when it sends, what was being
+/// composed in it does not come back.
+#[test]
+fn what_the_app_clears_as_it_is_composed_is_gone() {
+    for version in [&[3][..], &[1]] {
+        let (compositor, window) = seated(5, by(if version[0] == 3 { &[3] } else { &[1] }));
+        let mut typed = Typed::new(&window);
+        compositor.say(|s| {
+            let surface = s.surface.clone().unwrap();
+            match &s.v3 {
+                Some(v3) => v3.enter(&surface),
+                None => s.keyboard_enters(0),
+            }
+        });
+        typed.field(1, "", plain());
+        compositor.until(if version[0] == 3 { "told" } else { "told 1" });
+        let compose = |serial, text: &'static str| {
+            compositor.say(move |s| match &s.v3 {
+                Some(v3) => {
+                    v3.preedit_string(Some(text.into()), 0, 0);
+                    v3.done(serial);
+                }
+                None => {
+                    let v1 = s.v1.as_ref().unwrap();
+                    v1.preedit_string(serial, text.into(), text.into());
+                }
+            });
+        };
+        compose(1, "hello");
+        loop {
+            match next(&window) {
+                Event::Text(events) => {
+                    for event in &events {
+                        typed.0.im_event(event, &mut Vec::new());
+                    }
+                    break;
+                }
+                Event::Key(_) | Event::LayoutChanged(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(typed.text(), "hello");
+        // As it was told before: the text without what is composed.
+        typed.0.set_editing_state("", 0, 0, -1, -1);
+        if version[0] == 3 {
+            assert_eq!(compositor.until("told"), ["disable", "told"]);
+            let asked = compositor.until("told");
+            assert_eq!(asked[0], "enable", "{asked:?}");
+        } else {
+            let asked = compositor.until("told 2");
+            assert_eq!(asked[0], "reset", "{asked:?}");
+        }
+        // What it said by the time before is not heard.
+        compose(1, "hellox");
+        compose(if version[0] == 3 { 3 } else { 2 }, "y");
+        assert_eq!(typed.takes(&window), [preedit("", 0), ImEvent::PreeditEnd]);
+        typed.takes(&window);
+        assert_eq!(typed.text(), "y");
+    }
+}
+
+/// What was said of a field the app has left since is not the next one's.
+#[test]
+fn what_comes_late_is_not_the_next_field_s() {
+    let (compositor, window) = seated(5, by(&[3]));
+    let mut typed = Typed::new(&window);
+    typed.field(1, "", plain());
+    compositor.say(|s| {
+        let surface = s.surface.clone().unwrap();
+        s.v3.as_ref().unwrap().enter(&surface);
+    });
+    compositor.until("told");
+    compositor.say(|s| {
+        let v3 = s.v3.as_ref().unwrap();
+        v3.commit_string(Some("one".into()));
+        v3.done(1);
+    });
+    let Event::Text(late) = next(&window) else {
+        panic!("not text");
+    };
+    typed.field(2, "two", plain());
+    for event in &late {
+        typed.0.im_event(event, &mut Vec::new());
+    }
+    typed.0.im_events_told();
+    assert_eq!(typed.text(), "two");
+}
+
+#[test]
+fn a_keyboard_on_the_screen_types_by_the_first_protocol() {
+    let (compositor, window) = seated(5, by(&[1]));
+    let mut typed = Typed::new(&window);
+    let number = Content {
+        purpose: Purpose::Number,
+        ..Content::default()
+    };
+    typed.field(1, "12", number);
+    // No one is at the window yet, whose keyboard it would be.
+    told(&compositor, &window, |_| ());
+    let asked = compositor.until("shape 90");
+    assert!(!asked.iter().any(|a| a == "activate"), "{asked:?}");
+    compositor.say(|s| {
+        let (touch, surface) = (s.touch.as_ref().unwrap(), s.surface.as_ref().unwrap());
+        touch.down(3, 0, surface, 0, 1.0, 1.0);
+    });
+    assert!(matches!(next(&window), Event::Touch { .. }));
+    assert_eq!(
+        compositor.until("told"),
+        [
+            "activate",
+            "keyboard shown",
+            "content ContentHint(0x0) Number",
+            "caret 10 20 2 16",
+            "around \"12\" 2 2",
+            "told 1"
+        ]
+    );
+    compositor.say(|s| {
+        let v1 = s.v1.as_ref().unwrap();
+        v1.enter(s.surface.as_ref().unwrap());
+        v1.modifiers_map(b"Shift\0Control\0".to_vec());
+        v1.preedit_string(1, "34".into(), "34".into());
+        v1.commit_string(1, "34".into());
+    });
+    typed.takes(&window);
+    assert_eq!(
+        typed.takes(&window),
+        [ImEvent::Commit("34".into()), ImEvent::PreeditEnd]
+    );
+    assert_eq!(typed.text(), "1234");
+    assert_eq!(compositor.until("told"), ["around \"1234\" 4 4", "told 2"]);
+    // Its Backspace: by the text, counted from the caret or, as by some of
+    // Weston's, from the start, or as a key, which is let go with it.
+    compositor.say(|s| {
+        let v1 = s.v1.as_ref().unwrap();
+        v1.delete_surrounding_text(-1, 1);
+        v1.commit_string(2, String::new());
+    });
+    typed.takes(&window);
+    assert_eq!(typed.text(), "123");
+    compositor.until("told 3");
+    compositor.say(|s| {
+        let v1 = s.v1.as_ref().unwrap();
+        v1.delete_surrounding_text(2, 1);
+        v1.commit_string(3, String::new());
+    });
+    typed.takes(&window);
+    assert_eq!(typed.text(), "12");
+    compositor.until("told 4");
+    compositor.say(|s| {
+        let v1 = s.v1.as_ref().unwrap();
+        v1.keysym(0, 0, 0xff08, 1, 2);
+    });
+    let key = |window: &Window| loop {
+        match next(window) {
+            Event::Key(key) => return (key.pressed, key.keycode, key.keyval, key.state),
+            Event::LayoutChanged(_) => {}
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(key(&window), (true, 22, 0xff08, state::CONTROL));
+    typed.0.hide();
+    compositor.until("keyboard hidden");
+    compositor.until("deactivate");
+    assert_eq!(key(&window), (false, 22, 0xff08, state::CONTROL));
+}
+
+/// Where the first protocol's input method goes to another window, what it
+/// was composing stays, and it is not taken back unasked.
+#[test]
+fn a_keyboard_gone_to_another_window_is_left_there() {
+    let (compositor, window) = seated(5, by(&[1]));
+    let mut typed = Typed::new(&window);
+    typed.field(1, "", plain());
+    compositor.say(|s| {
+        let (touch, surface) = (s.touch.as_ref().unwrap(), s.surface.as_ref().unwrap());
+        touch.down(3, 0, surface, 0, 1.0, 1.0);
+    });
+    assert!(matches!(next(&window), Event::Touch { .. }));
+    compositor.until("told 1");
+    compositor.say(|s| {
+        let v1 = s.v1.as_ref().unwrap();
+        v1.enter(s.surface.as_ref().unwrap());
+        v1.preedit_string(1, "as".into(), "as".into());
+        v1.leave();
+    });
+    typed.takes(&window);
+    assert_eq!(typed.takes(&window), [ImEvent::PreeditSettled("as".into())]);
+    assert_eq!(typed.text(), "as");
+    typed.0.set_editing_state("changed", 7, 7, -1, -1);
+    told(&compositor, &window, |_| ());
+    let asked = compositor.until("shape 90");
+    let asks = [
+        "activate",
+        "deactivate",
+        "keyboard shown",
+        "keyboard hidden",
+    ];
+    assert!(
+        !asked.iter().any(|a| asks.contains(&a.as_str())),
+        "{asked:?}"
+    );
+}
+
+/// Cleared and closed at once, as by a chat's button, or first shown and then
+/// hidden, as a password may be.
+#[test]
+fn what_is_left_of_a_composition_is_for_the_field_that_has_it() {
+    let composed = |before: &'static str| {
+        let (compositor, window) = seated(5, by(&[1]));
+        let mut typed = Typed::new(&window);
+        typed.field(1, before, plain());
+        compositor.say(|s| {
+            let (touch, surface) = (s.touch.as_ref().unwrap(), s.surface.as_ref().unwrap());
+            touch.down(3, 0, surface, 0, 1.0, 1.0);
+        });
+        assert!(matches!(next(&window), Event::Touch { .. }));
+        compositor.until("told 1");
+        compositor.say(|s| {
+            let v1 = s.v1.as_ref().unwrap();
+            v1.enter(s.surface.as_ref().unwrap());
+            v1.preedit_string(1, "word".into(), "word".into());
+        });
+        typed.takes(&window);
+        (compositor, window, typed)
+    };
+    for hidden_first in [false, true] {
+        let (compositor, window, mut typed) = composed("");
+        if hidden_first {
+            typed.0.hide();
+        }
+        typed.0.set_editing_state("", 0, 0, -1, -1);
+        typed.0.hide();
+        compositor.until("deactivate");
+        typed.takes(&window);
+        assert_eq!(typed.text(), "");
+    }
+
+    let (compositor, window, mut typed) = composed("a😄");
+    typed.0.set_content(Content {
+        obscured: true,
+        ..plain()
+    });
+    typed.takes(&window);
+    assert_eq!(typed.text(), "a😄word");
+    let asked = compositor.until("around \"******\" 6 6");
+    let mut texts = asked.iter().filter(|a| a.starts_with("around"));
+    assert!(!texts.any(|a| a.contains("word")), "{asked:?}");
+    // Five at once, of which one is wider than it is told to be.
+    compositor.say(|s| {
+        let v1 = s.v1.as_ref().unwrap();
+        v1.delete_surrounding_text(-5, 5);
+        v1.commit_string(9, String::new());
+    });
+    typed.takes(&window);
+    assert_eq!(typed.text(), "a");
 }

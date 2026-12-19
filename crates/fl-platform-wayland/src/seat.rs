@@ -14,6 +14,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use fl_input::pointer::button;
+use fl_input::xkb::XkbKey;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
@@ -43,7 +44,8 @@ use wayland_protocols::wp::viewporter::client::{
 
 use crate::clipboard::Clipboard;
 use crate::cursor::{shape, Theme};
-use crate::keymap::{unmapped, Keymap, Layout};
+use crate::ime::Inputs;
+use crate::keymap::{character, keycode_of, unmapped, Keymap, Layout};
 use crate::window::{App, Event};
 
 /// The kernel's codes of a mouse's buttons, which the protocol says.
@@ -184,6 +186,7 @@ struct Seat {
 /// The window's seats, and what their cursors are shown with.
 pub(crate) struct Seats {
     pub(crate) clipboard: Clipboard,
+    pub(crate) inputs: Inputs,
     events: Sender<Event>,
     handle: QueueHandle<App>,
     compositor: WlCompositor,
@@ -211,6 +214,7 @@ impl Seats {
         handle: &QueueHandle<App>,
         compositor: WlCompositor,
         viewporter: Option<WpViewporter>,
+        surface: &WlSurface,
         events: Sender<Event>,
     ) -> Seats {
         let shapes: Option<WpCursorShapeManagerV1> = globals.bind(handle, 1..=1, ()).ok();
@@ -221,6 +225,7 @@ impl Seats {
         };
         let mut seats = Seats {
             clipboard: Clipboard::new(globals, handle, connection),
+            inputs: Inputs::new(globals, handle, surface.clone(), events.clone()),
             events,
             handle: handle.clone(),
             compositor,
@@ -246,6 +251,7 @@ impl Seats {
     pub(crate) fn add(&mut self, registry: &WlRegistry, global: u32, version: u32) {
         let seat: WlSeat = registry.bind(global, version.min(10), &self.handle, global);
         self.clipboard.add(global, &seat);
+        self.inputs.add(global, &seat);
         self.seats.push(Seat {
             global,
             seat,
@@ -262,6 +268,7 @@ impl Seats {
         };
         self.offers(global, wl_seat::Capability::empty());
         self.clipboard.remove(global);
+        self.inputs.remove(global);
         let seat = self.seats.swap_remove(at).seat;
         if seat.version() >= 5 {
             seat.release();
@@ -274,6 +281,7 @@ impl Seats {
             self.remove(global);
         }
         self.clipboard.close();
+        self.inputs.close();
     }
 
     fn tell(&self, event: Event) {
@@ -420,8 +428,11 @@ impl Seats {
             }
             return;
         }
-        if let E::Button { serial, .. } = event {
+        if let E::Button { serial, state, .. } = event {
             self.clipboard.done(global, *serial);
+            if *state == WEnum::Value(ButtonState::Pressed) {
+                self.inputs.at_window(global, true);
+            }
         }
         // Of a surface that is not the window's, or no longer.
         let Some(pointer) = self.pointer(global).filter(|p| p.over.is_some()) else {
@@ -627,6 +638,7 @@ impl Seats {
     pub(crate) fn set_scale(&mut self, scale: u32) {
         if self.scale != scale {
             self.scale = scale;
+            self.inputs.set_scale(scale);
             self.show_cursors();
         }
     }
@@ -752,6 +764,7 @@ impl Seats {
                     keyboard.keymap.as_ref().map_or(0, Keymap::state)
                 });
                 self.tell_layout(global);
+                self.inputs.at_window(global, true);
                 // Unless the compositor has said them already.
                 if state != 0 {
                     self.tell(Event::Modifiers { state });
@@ -871,6 +884,32 @@ impl Seats {
         self.tell(Event::Key(key));
     }
 
+    /// A key of an on-screen keyboard, by its keysym: the one that has it on
+    /// the seat's keyboard, or on a US one. A character on none is typed.
+    pub(crate) fn typed(&mut self, global: u32, keyval: u32, pressed: bool, state: u32) {
+        let layout = self.keyboard(global).map(|k| k.layout.clone());
+        let of = layout.as_ref().and_then(|layout| layout.keycode(keyval));
+        let unicode = character(keyval);
+        if let Some(keycode) = of.or_else(|| keycode_of(keyval)) {
+            self.tell_layout(global);
+            self.inputs.key(
+                global,
+                XkbKey {
+                    pressed,
+                    keycode,
+                    keyval,
+                    unicode,
+                    state,
+                    ..XkbKey::default()
+                },
+            );
+        } else if let (true, Some(c)) = (pressed, char::from_u32(unicode)) {
+            if !c.is_control() {
+                self.inputs.character(global, c);
+            }
+        }
+    }
+
     /// The window has the keyboard no more: the keys down are told up, the
     /// last first, as another is told when they are.
     fn keys_left(&mut self, global: u32) {
@@ -887,6 +926,7 @@ impl Seats {
                 keymap.let_go();
             }
         }
+        self.inputs.at_window(global, false);
         // And a modifier that was down before it had the keyboard.
         self.tell(Event::Modifiers { state: 0 });
     }
@@ -923,6 +963,9 @@ impl Seats {
         };
         if let E::Down { serial, .. } | E::Up { serial, .. } = event {
             self.clipboard.done(global, *serial);
+        }
+        if touch == Touch::Down {
+            self.inputs.at_window(global, true);
         }
         let at = at.map(|(x, y)| (finite(x), finite(y)));
         let next = self.fingers;

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use fl_input::text::ImEvent;
 use fl_input::xkb::XkbKey;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::time::{clock_gettime, ClockId};
@@ -41,6 +42,7 @@ use wayland_protocols::xdg::shell::client::{
 
 use crate::clipboard::Clipboard;
 use crate::cursor::{Asks, Cursor};
+use crate::ime::Typing;
 use crate::keymap::Layout;
 use crate::protocols::agl::agl_shell::{self, AglShell, Edge};
 use crate::protocols::ivi::ivi_application::IviApplication;
@@ -121,6 +123,10 @@ pub enum Event {
     /// down; resolved by the compositor's keymap, and with no time. One held
     /// as the window loses the keyboard is told up.
     Key(XkbKey),
+    /// What an input method or an on-screen keyboard composed or typed, all
+    /// at once: the app's text input's ([`Window::typing`]), in turn with the
+    /// keys.
+    Text(Vec<ImEvent>),
     /// The modifiers and locks now in effect, as [`fl_input::xkb::state`]
     /// has them: after each key that changes them, and as the window is
     /// given the keyboard and loses it.
@@ -367,6 +373,12 @@ impl Window {
         Cursor(Arc::clone(&self.asks))
     }
 
+    /// The app's text input, for another thread, with what the keys no input
+    /// method takes type through ([`crate::Compose`]).
+    pub fn typing(&self, keys: Box<dyn fl_input::text::InputMethod>) -> Typing {
+        Typing::new(Arc::clone(&self.asks), keys)
+    }
+
     /// The clipboard, for another thread. It may outlive the window, and then
     /// is the app's alone.
     pub fn clipboard(&self) -> Clipboard {
@@ -573,6 +585,7 @@ impl App {
             &handle,
             compositor,
             viewporter,
+            &surface,
             events.clone(),
         );
         let mut app = App {
@@ -834,6 +847,7 @@ impl App {
                 Ok(true) => match asks.take() {
                     Some(cursor) => {
                         self.seats.set_cursor(cursor);
+                        self.seats.inputs.set_field(asks.now());
                         if asks.drawn() {
                             self.drawn();
                         }

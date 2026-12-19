@@ -59,7 +59,7 @@ $ fl-dart run-app app.so --window --ivi-surface 10
 | `simple` | `wl_simple_shell` | RDK, on Westeros |
 | `auto` | | the default: the one that fits the compositor and the other options |
 
-The window's mouse, touchpad, touch screen and keyboard are the app's input, unless `--input` gives a script's. Its keys are the compositor's keymap's, read with the system's libxkbcommon, and dead keys and compose sequences are those of the user's `~/.XCompose`, or of the locale, `--compose`'s if given.
+The window's mouse, touchpad, touch screen and keyboard are the app's input, unless `--input` gives a script's. Its keys are the compositor's keymap's, read with the system's libxkbcommon, and dead keys and compose sequences are those of the user's `~/.XCompose`, or of the locale, `--compose`'s if given. Input methods and on-screen keyboards are the compositor's, through its text input protocol, v3 or v1.
 
 ## On a Pi 5
 
@@ -79,7 +79,7 @@ Left, the stock engine's golden; middle, fl-engine's frame; right, every pixel t
 
 ## Not yet
 
-* In a Wayland window: input methods, and a stylus
+* In a Wayland window: a stylus
 * X11, on purpose
 * Platform views, and so Wonderous's videos, which need a web view
 * `ImageFilter.shader` composed after another filter, which Impeller re-rasterizes; `ImageFilter.matrix` inside a composition, and at `FilterQuality.none`, drawn linear; `Isolate.spawnUri`

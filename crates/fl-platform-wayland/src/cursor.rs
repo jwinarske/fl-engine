@@ -17,12 +17,14 @@ use wayland_client::QueueHandle;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 use xcursor::parser::{parse_xcursor, Image as Picture};
 
+use crate::ime::Field;
 use crate::window::App;
 
 /// What other threads ask of the window's, and how they wake it.
 pub(crate) struct Asks {
     /// The cursor's name in a theme, or `none`.
     cursor: Mutex<String>,
+    field: Mutex<Field>,
     drawn: AtomicBool,
     ended: AtomicBool,
     wake: OwnedFd,
@@ -32,6 +34,7 @@ impl Asks {
     pub(crate) fn new() -> std::io::Result<Asks> {
         Ok(Asks {
             cursor: Mutex::new(fl_input::FALLBACK_CURSOR.into()),
+            field: Mutex::default(),
             drawn: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             wake: eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?,
@@ -75,6 +78,24 @@ impl Asks {
             return None;
         }
         Some(self.name().clone())
+    }
+
+    /// The app's text input has this to say of its field.
+    pub(crate) fn field(&self, says: impl FnOnce(&mut Field)) {
+        let mut field = self.field.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = field.clone();
+        says(&mut field);
+        let changed = *field != before;
+        drop(field);
+        if changed {
+            self.wake();
+        }
+    }
+
+    /// The field as it is now.
+    pub(crate) fn now(&self) -> Field {
+        let field = self.field.lock();
+        field.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn name(&self) -> std::sync::MutexGuard<'_, String> {

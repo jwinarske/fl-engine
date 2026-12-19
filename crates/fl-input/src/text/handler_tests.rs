@@ -340,6 +340,12 @@ fn set_marked_text_rect() {
     assert_eq!(take(), [(27, 32)]);
     input.set_marked_text_rect(1.0, 2.0, 3.0, f64::INFINITY);
     assert_eq!(take(), [(27, i32::MAX)], "a rect no int holds saturates");
+    // The caret's, where nothing is composed.
+    input.set_caret_rect(5.0, 2.0, 3.0, 4.0);
+    take();
+    signal(&mut input, &[ImEvent::PreeditEnd]);
+    input.set_editable_transform(transform);
+    assert_eq!(take(), []);
 }
 
 /// `TextEditingDelta`: the delta the embedder sends for Home.
