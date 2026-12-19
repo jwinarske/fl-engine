@@ -47,11 +47,11 @@ dictionary = ["fl-ui/dictionary"]
 # is built with it. Linux only: elsewhere emblema refuses the dma-buf its
 # `drm` feature turns on, before anything here compiles.
 kms = ["dep:fl-platform-kms", "fl-raster/scanout"]
-# `--window` (#191, #192): the app's frames in a window of its own, through
-# fl-platform-win32 or fl-platform-appkit and fl-raster's window target.
-# Windows and Apple silicon Macs only so far: elsewhere both crates are
-# empty and `--window` says so.
-window = ["dep:fl-platform-appkit", "dep:fl-platform-win32", "dep:raw-window-handle", "fl-raster/window"]
+# `--window` (#191, #192, #200): the app's frames in a window of its own,
+# through fl-platform-win32, fl-platform-appkit or fl-platform-wayland, and
+# fl-raster's window target. Each crate is empty but on its own system. On
+# Linux nothing more is linked: libwayland is loaded as a window is opened.
+window = ["dep:fl-platform-appkit", "dep:fl-platform-wayland", "dep:fl-platform-win32", "dep:raw-window-handle", "fl-raster/window"]
 
 [dependencies]
 fl-assets = { workspace = true }
@@ -60,6 +60,7 @@ fl-input = { workspace = true }
 fl-input-script = { workspace = true }
 fl-platform-kms = { workspace = true, optional = true }
 fl-platform-appkit = { workspace = true, optional = true }
+fl-platform-wayland = { workspace = true, optional = true }
 fl-platform-win32 = { workspace = true, optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 fl-shell = { workspace = true }

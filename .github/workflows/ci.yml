@@ -64,6 +64,8 @@ jobs:
       # The KMS platform's half of fl-dart. Checked, not linked: libxkbcommon
       # is the app lane's.
       - run: cargo clippy -p fl-dart-cli --features kms --all-targets -- -D warnings
+      # With a window too, a Wayland one: nothing of it is linked.
+      - run: cargo clippy -p fl-dart-cli --features window --all-targets -- -D warnings
       - run: cargo test -p fl-dart-vm --features aot --lib --test compile_fail
       - run: cargo test -p fl-raster --features aot --test compile_fail
       - run: cargo test -p fl-dart-ffi --features aot --test compile_fail
@@ -388,10 +390,12 @@ jobs:
       # resolved against (brief M4 D3): linked from the system, never built.
       # The compose tables its dead keys compose by are libX11's data (D6).
       # libseat is what the KMS platform holds its devices through.
-      - name: lavapipe, libxkbcommon and libseat
+      # Weston is the compositor `--window` is tested in, with no display,
+      # and brings the libwayland-client that is loaded for one.
+      - name: lavapipe, Weston, libxkbcommon and libseat
         run: |
           ci/apt-update.sh
-          sudo apt-get install -y -qq mesa-vulkan-drivers libxkbcommon-dev xkb-data libx11-data libseat-dev libinput-dev libudev-dev
+          sudo apt-get install -y -qq mesa-vulkan-drivers weston libxkbcommon-dev xkb-data libx11-data libseat-dev libinput-dev libudev-dev
       - name: Fetch the prebuilt VM
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -469,7 +473,7 @@ jobs:
           ci/annotate-on-fail.sh cargo test -p fl-dart-cli --test app -- --ignored keys_need_the_kms_feature
           # The dma-buf texture tests skip, saying so, until the runner's
           # lavapipe exports dma-bufs, as the scanout tests below do.
-          ci/annotate-on-fail.sh cargo test -p fl-dart-cli --features kms --test app -- --ignored
+          ci/annotate-on-fail.sh cargo test -p fl-dart-cli --features kms,window --test app -- --ignored
       # What the exit criteria look like, kept: each app's frame from the
       # tests above with its golden and diff, ticker's 30 frames and gif's 16.
       # After the AOT run and before the JIT one, which writes the same files.
@@ -515,6 +519,10 @@ jobs:
       # compose table of en_US.UTF-8.
       - name: Keymap and compose tests
         run: ci/annotate-on-fail.sh cargo test -p fl-platform-kms
+      # The window against a compositor of the tests' own, which offers the
+      # shells no packaged one does.
+      - name: Wayland window tests
+        run: ci/annotate-on-fail.sh cargo test -p fl-platform-wayland
       # Layout and the glyph cache in Roboto, from the Flutter release's cache.
       # The font fuzz target among them, a short run; the ASan lane runs it
       # long.

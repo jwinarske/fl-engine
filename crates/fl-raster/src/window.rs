@@ -114,6 +114,7 @@ pub(crate) struct Window {
     /// The device, and the texture each frame is drawn into.
     offscreen: Offscreen,
     surface: Option<ash::vk::SurfaceKHR>,
+    mode: PresentMode,
     /// `None` until one can be made: while the window has no area, and
     /// after a frame that could not be shown.
     target: Option<SwapchainTarget>,
@@ -185,6 +186,7 @@ impl Window {
                 _raster_thread: std::marker::PhantomData,
             },
             surface: None,
+            mode: present_mode(&handles.on),
             target: None,
             client: handles.client,
             unshown: 0,
@@ -206,7 +208,7 @@ impl Window {
         // None while the window has no area, opened minimized: the first
         // frame after it has one makes it. Any other failure is the run's.
         if let Some((w, h)) = (window.client)() {
-            window.target = match swapchain(vk, surface, Extent2D::new(w, h)) {
+            window.target = match swapchain(vk, surface, Extent2D::new(w, h), window.mode) {
                 Ok(target) => Some(target),
                 Err(e) if no_area(&e) => None,
                 Err(e) => {
@@ -389,7 +391,7 @@ impl Window {
             let surface = self
                 .surface
                 .ok_or(Error::Unsupported("a destroyed target"))?;
-            self.target = Some(swapchain(vk, surface, client)?);
+            self.target = Some(swapchain(vk, surface, client, self.mode)?);
         }
         let (Some(target), Some(Surface::Vulkan(texture))) =
             (self.target.as_mut(), self.offscreen.surface.as_ref())
@@ -419,15 +421,30 @@ impl Window {
     }
 }
 
-/// A swapchain on `surface` of `extent`, first in, first out: a frame is
-/// shown at the display's next refresh and none is dropped, as a display's
-/// ring shows them.
+/// How a window's frames are shown: first in, first out, each at the
+/// display's next refresh and none dropped, as a display's ring shows them.
+///
+/// Not a Wayland one's. A compositor takes no frame of a window nothing of
+/// which is shown, behind another or on another workspace, and few say so:
+/// the raster thread would wait for an image until it is seen again, with
+/// everything the application asks of it. There the newest frame is shown
+/// at each refresh, where the driver can. Frames are begun at the
+/// display's blanks all the same.
+fn present_mode(on: &On) -> PresentMode {
+    match on {
+        On::Window(RawDisplayHandle::Wayland(_), _) => PresentMode::Mailbox,
+        _ => PresentMode::Fifo,
+    }
+}
+
+/// A swapchain on `surface` of `extent`.
 fn swapchain(
     vk: &mut emblema::vulkan::VulkanContext,
     surface: ash::vk::SurfaceKHR,
     extent: Extent2D,
+    mode: PresentMode,
 ) -> Result<SwapchainTarget, Error> {
-    SwapchainTarget::new(vk, surface, extent, PresentMode::Fifo)
+    SwapchainTarget::new(vk, surface, extent, mode)
 }
 
 /// This thread told each display's own scale, where the system can: the
@@ -469,6 +486,7 @@ impl Window {
         Window {
             offscreen,
             surface: None,
+            mode: PresentMode::Fifo,
             target: None,
             client: Box::new(|| None),
             unshown: 0,

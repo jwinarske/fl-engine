@@ -1,0 +1,30 @@
+[package]
+name = "fl-platform-wayland"
+description = "fl-engine on Wayland: a window on a running compositor, through xdg-shell, AGL's shell, ivi-shell or RDK's simple shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# Every dependency is Linux's, and the crate is empty elsewhere (lib.rs), as
+# fl-platform-kms is.
+[target.'cfg(target_os = "linux")'.dependencies]
+# The system's libwayland, which a Vulkan driver makes its surface with and
+# so must be the one connected through. Loaded when a window is opened, not
+# linked: a build needs none, and nor does a run with no window.
+wayland-backend = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
+# The code of the shells' protocols that wayland-protocols has not
+# (protocols/), made as the crate is compiled.
+wayland-scanner = { workspace = true }
+rustix = { workspace = true }
+
+# The compositor the tests run the window against.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-server = { workspace = true }
+wayland-protocols = { workspace = true, features = ["server"] }
+
+[lints]
+workspace = true

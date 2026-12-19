@@ -1,6 +1,7 @@
 //! `--window`: the app's frames shown in a window of its own, on Windows
-//! (#191) through fl-platform-win32's window and on macOS (#192) through
-//! fl-platform-appkit's, and fl-raster's window target.
+//! (#191) through fl-platform-win32's window, on macOS (#192) through
+//! fl-platform-appkit's and on Linux (#200) through fl-platform-wayland's,
+//! and fl-raster's window target.
 //!
 //! The window is opened before the app runs, at the view's size, and the
 //! view is then what the system gave it: its client area, at its display's
@@ -46,11 +47,15 @@ use fl_input::xkb::{Keymap, Keys};
 use fl_input::{EventSink, PointerDeviceKind};
 #[cfg(target_os = "macos")]
 use fl_platform_appkit::{Event, Options, Vblank, Window};
+#[cfg(target_os = "linux")]
+use fl_platform_wayland::{Area, Event, Options, Role, Shell, Vblank, Window};
 #[cfg(windows)]
 use fl_platform_win32::{vblank, Button, Event, Locks, Options, Touch, Win32Keymap, Window};
 use fl_raster::window::Handles;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use fl_raster::window::{RawDisplayHandle, RawWindowHandle};
+#[cfg(target_os = "linux")]
+use raw_window_handle::{WaylandDisplayHandle, WaylandWindowHandle};
 #[cfg(windows)]
 use raw_window_handle::{Win32WindowHandle, WindowsDisplayHandle};
 
@@ -60,8 +65,16 @@ struct Run {
     wake: fl_shell::Wake,
     /// What the window's mouse is delivered through, which keeps the loop
     /// running: none with a script, which is the input then.
+    #[cfg_attr(
+        target_os = "linux",
+        expect(dead_code, reason = "its input is to come (#200)")
+    )]
     input: Option<fl_shell::Input>,
     /// Which run it is: the mouse is told to each from its start.
+    #[cfg_attr(
+        target_os = "linux",
+        expect(dead_code, reason = "its input is to come (#200)")
+    )]
     id: u64,
 }
 
@@ -70,6 +83,17 @@ type Attached = Arc<Mutex<Option<Run>>>;
 /// The window has been closed: a run attached after it, the app still
 /// loading when it was or an `app-cycle`'s next, ends at once.
 static CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// The window went with its compositor, not by a user's close.
+#[cfg(target_os = "linux")]
+static LOST: AtomicBool = AtomicBool::new(false);
+
+/// Whether the window was lost with its compositor: the run failed, and may
+/// be started again once there is one.
+#[cfg(target_os = "linux")]
+pub(crate) fn lost() -> bool {
+    LOST.load(Ordering::Acquire)
+}
 
 /// The view as the window makes it: its client area, and its display's
 /// scale unless one was given.
@@ -80,7 +104,7 @@ struct Shown {
     /// Never dropped: the raster thread draws to it until it is finished,
     /// which is after the run, and the process ends after that. On macOS
     /// the main thread keeps it.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     _window: Window,
     attached: Attached,
     view: View,
@@ -107,8 +131,74 @@ struct Opened {
     cursor: Option<fl_platform_appkit::Cursor>,
     #[cfg(windows)]
     cursor: Option<fl_platform_win32::Cursor>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     window: Window,
+}
+
+/// How a Wayland compositor is to show the window: the command line's.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub(crate) struct How {
+    pub(crate) fullscreen: bool,
+    shell: Shell,
+    role: Option<Role>,
+    ivi_id: Option<u32>,
+    activation_area: Option<Area>,
+    output: Option<String>,
+    app_id: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl How {
+    /// The option `name` given as `said`, or `None` if it is none of its.
+    pub(crate) fn take(&mut self, name: &str, said: &str) -> Option<()> {
+        match name {
+            "--shell" => self.shell = said.parse().ok()?,
+            "--shell-role" => self.role = Some(said.parse().ok()?),
+            "--ivi-surface" => self.ivi_id = Some(said.parse().ok()?),
+            "--activation-area" => {
+                let (at, size) = said.rsplit_once(',')?;
+                let (x, y) = at.split_once(',')?;
+                let (width, height) = size.split_once('x')?;
+                let side = |said: &str| said.parse().ok().filter(|s: &i32| *s > 0);
+                let from = |said: &str| said.parse().ok().filter(|s: &i32| *s >= 0);
+                self.activation_area = Some(Area {
+                    x: from(x)?,
+                    y: from(y)?,
+                    width: side(width)?,
+                    height: side(height)?,
+                });
+            }
+            "--output" => self.output = Some(said.to_owned()).filter(|s| !s.is_empty()),
+            "--app-id" => self.app_id = Some(said.to_owned()).filter(|s| !s.is_empty()),
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+/// Opens the window, which says when its display's blanks are in any case.
+#[cfg(target_os = "linux")]
+fn open_window(options: Options, _paced: bool) -> Result<Opened, String> {
+    let mut window = Window::open(options).map_err(|e| e.to_string())?;
+    let state = window.state();
+    // SAFETY: the handles are the window's, which is kept open until the
+    // process ends, and so outlives the raster thread.
+    let handles = unsafe {
+        Handles::new(
+            RawDisplayHandle::Wayland(WaylandDisplayHandle::new(window.display())),
+            RawWindowHandle::Wayland(WaylandWindowHandle::new(window.surface())),
+            move || (!state.minimized()).then(|| state.size()),
+        )
+    };
+    Ok(Opened {
+        size: window.size(),
+        scale: window.scale(),
+        handles,
+        events: window.take_events(),
+        hz: window.refresh_rate(),
+        window,
+    })
 }
 
 /// Opens the window. Whether its run is paced is the main thread's to know
@@ -156,12 +246,12 @@ struct Ask {
 static MAIN: Mutex<Option<std::sync::mpsc::Sender<Ask>>> = Mutex::new(None);
 
 /// The last blank the window told, for a run attached after it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 static BLANK: Mutex<Option<Vblank>> = Mutex::new(None);
 
 /// A blank of the window's display and its rate, or `None` before it has
 /// told one.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn vblank() -> Option<Vblank> {
     *lock(&BLANK)
 }
@@ -195,6 +285,12 @@ static CURSOR: Mutex<Option<fl_platform_appkit::Cursor>> = Mutex::new(None);
 #[cfg(windows)]
 static CURSOR: Mutex<Option<fl_platform_win32::Cursor>> = Mutex::new(None);
 
+#[cfg(target_os = "linux")]
+pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
     Some(Box::new(lock(&CURSOR).clone()?))
 }
@@ -328,6 +424,7 @@ pub(crate) fn open(
     view: &mut fl_shell::ViewConfig,
     dpr_given: bool,
     hz_given: bool,
+    #[cfg(target_os = "linux")] how: &How,
 ) -> Result<(Arc<fl_raster::RasterThread>, String), String> {
     let name = std::path::Path::new(app_path)
         .file_name()
@@ -343,7 +440,22 @@ pub(crate) fn open(
         title,
         width: view.width.round() as u32,
         height: view.height.round() as u32,
+        #[cfg(not(target_os = "linux"))]
         visible: true,
+        #[cfg(target_os = "linux")]
+        app_id: how.app_id.clone().unwrap_or_else(|| "fl-dart".into()),
+        #[cfg(target_os = "linux")]
+        shell: how.shell,
+        #[cfg(target_os = "linux")]
+        role: how.role,
+        #[cfg(target_os = "linux")]
+        ivi_id: how.ivi_id,
+        #[cfg(target_os = "linux")]
+        activation_area: how.activation_area,
+        #[cfg(target_os = "linux")]
+        output: how.output.clone(),
+        #[cfg(target_os = "linux")]
+        fullscreen: how.fullscreen,
     };
     let opened = open_window(options, !hz_given)?;
     let (width, height) = opened.size;
@@ -385,13 +497,16 @@ pub(crate) fn open(
     {
         *lock(&TYPING) = opened.typing;
     }
-    *lock(&CURSOR) = opened.cursor;
+    #[cfg(not(target_os = "linux"))]
+    {
+        *lock(&CURSOR) = opened.cursor;
+    }
     #[cfg(windows)]
     if !hz_given {
         pace(Arc::clone(&attached))?;
     }
     *lock(&SHOWN) = Some(Shown {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         _window: opened.window,
         attached,
         view: shared,
@@ -449,6 +564,7 @@ pub(crate) fn detach() {
 /// How often the display's blanks are asked for: their rate is exact, and
 /// a loop extrapolates from the last, so this is for a drift, a rate that
 /// changes, or a compositor gone idle and back.
+#[cfg(not(target_os = "linux"))]
 const PACE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The attached run's frames begun at the display's blanks, as a KMS
@@ -469,6 +585,19 @@ fn pace(attached: Attached) -> Result<(), String> {
         })
         .map(drop)
         .map_err(|e| e.to_string())
+}
+
+/// The window has been closed: the run attached ends, and any after it.
+fn close(attached: &Attached) {
+    let attached = lock(attached);
+    CLOSED.store(true, Ordering::Release);
+    // The loop, or the run's last frames after it, may be waiting for a
+    // slow device or for a pipeline being built, as for an interrupt. Left
+    // so: a run after this one ends at once too.
+    fl_ui::gpu::end_soon(true);
+    if let Some(run) = attached.as_ref() {
+        run.wake.request_exit();
+    }
 }
 
 /// The window's events, on a thread that ends with the window. `view` is
@@ -495,18 +624,13 @@ fn watch(
             let mut input = crate::window_input::Input::new(layout);
             for event in events {
                 match event {
-                    Event::CloseRequested => {
-                        let attached = lock(&attached);
-                        CLOSED.store(true, Ordering::Release);
-                        // The loop, or the run's last frames after it, may
-                        // be waiting for a slow device or for a pipeline
-                        // being built, as for an interrupt. Left so: a run
-                        // after this one ends at once too.
-                        fl_ui::gpu::end_soon(true);
-                        if let Some(run) = attached.as_ref() {
-                            run.wake.request_exit();
-                        }
+                    // Lost, it is closed, and the run has failed.
+                    #[cfg(target_os = "linux")]
+                    Event::Lost => {
+                        LOST.store(true, Ordering::Release);
+                        close(&attached);
                     }
+                    Event::CloseRequested => close(&attached),
                     #[cfg(windows)]
                     Event::MouseMoved { .. }
                     | Event::MouseButton { .. }
@@ -595,7 +719,7 @@ fn watch(
                         }
                         redraw();
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(not(windows))]
                     Event::ScaleChanged { scale } => {
                         if !dpr_given {
                             let attached = lock(&attached);
@@ -610,7 +734,7 @@ fn watch(
                     // Told to the run as a KMS display's flips are. The view
                     // is told the rate too once the window is on a display
                     // of another; what the system rounds is the same one.
-                    #[cfg(target_os = "macos")]
+                    #[cfg(not(windows))]
                     Event::Vblank(vblank) => {
                         let attached = lock(&attached);
                         *lock(&BLANK) = Some(vblank);
