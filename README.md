@@ -79,7 +79,7 @@ Left, the stock engine's golden; middle, fl-engine's frame; right, every pixel t
 
 ## Not yet
 
-* In a Wayland window: dead keys and compose sequences, input methods, the system's clipboard, and a stylus
+* In a Wayland window: dead keys and compose sequences, input methods, and a stylus
 * X11, on purpose
 * Platform views, and so Wonderous's videos, which need a web view
 * `ImageFilter.shader` composed after another filter, which Impeller re-rasterizes; `ImageFilter.matrix` inside a composition, and at `FilterQuality.none`, drawn linear; `Isolate.spawnUri`

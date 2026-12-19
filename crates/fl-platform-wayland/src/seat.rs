@@ -41,6 +41,7 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 
+use crate::clipboard::Clipboard;
 use crate::cursor::{shape, Theme};
 use crate::keymap::{unmapped, Keymap, Layout};
 use crate::window::{App, Event};
@@ -182,6 +183,7 @@ struct Seat {
 
 /// The window's seats, and what their cursors are shown with.
 pub(crate) struct Seats {
+    pub(crate) clipboard: Clipboard,
     events: Sender<Event>,
     handle: QueueHandle<App>,
     compositor: WlCompositor,
@@ -205,6 +207,7 @@ pub(crate) struct Seats {
 impl Seats {
     pub(crate) fn new(
         globals: &GlobalList,
+        connection: &Connection,
         handle: &QueueHandle<App>,
         compositor: WlCompositor,
         viewporter: Option<WpViewporter>,
@@ -217,6 +220,7 @@ impl Seats {
             None => globals.bind::<WlShm, _, _>(handle, 1..=1, ()).ok(),
         };
         let mut seats = Seats {
+            clipboard: Clipboard::new(globals, handle, connection),
             events,
             handle: handle.clone(),
             compositor,
@@ -240,9 +244,11 @@ impl Seats {
     }
 
     pub(crate) fn add(&mut self, registry: &WlRegistry, global: u32, version: u32) {
+        let seat: WlSeat = registry.bind(global, version.min(10), &self.handle, global);
+        self.clipboard.add(global, &seat);
         self.seats.push(Seat {
             global,
-            seat: registry.bind(global, version.min(10), &self.handle, global),
+            seat,
             pointer: None,
             keyboard: None,
             screen: None,
@@ -255,6 +261,7 @@ impl Seats {
             return;
         };
         self.offers(global, wl_seat::Capability::empty());
+        self.clipboard.remove(global);
         let seat = self.seats.swap_remove(at).seat;
         if seat.version() >= 5 {
             seat.release();
@@ -266,6 +273,7 @@ impl Seats {
         while let Some(global) = self.seats.first().map(|s| s.global) {
             self.remove(global);
         }
+        self.clipboard.close();
     }
 
     fn tell(&self, event: Event) {
@@ -411,6 +419,9 @@ impl Seats {
                 self.moved(global, *surface_x, *surface_y);
             }
             return;
+        }
+        if let E::Button { serial, .. } = event {
+            self.clipboard.done(global, *serial);
         }
         // Of a surface that is not the window's, or no longer.
         let Some(pointer) = self.pointer(global).filter(|p| p.over.is_some()) else {
@@ -747,7 +758,10 @@ impl Seats {
                 }
             }
             E::Leave { .. } => self.keys_left(global),
-            E::Key { key, state, .. } => {
+            E::Key {
+                serial, key, state, ..
+            } => {
+                self.clipboard.done(global, serial);
                 let Some(keycode) = key
                     .checked_add(EVDEV_OFFSET)
                     .and_then(|code| u16::try_from(code).ok())
@@ -907,6 +921,9 @@ impl Seats {
             E::Cancel => return self.touches_canceled(global),
             _ => return,
         };
+        if let E::Down { serial, .. } | E::Up { serial, .. } = event {
+            self.clipboard.done(global, *serial);
+        }
         let at = at.map(|(x, y)| (finite(x), finite(y)));
         let next = self.fingers;
         let Some(screen) = self.seat(global).and_then(|s| s.screen.as_mut()) else {

@@ -15,7 +15,8 @@
 //! Its input is every seat's: the mouse and the touchpad, the touch screen,
 //! and the keyboard by the compositor's own keymap, told among the events in
 //! the terms of fl-input's converters. The cursor is the compositor's by
-//! name, or the system's theme's ([`Window::cursor`]).
+//! name, or the system's theme's ([`Window::cursor`]), and the clipboard the
+//! seats' ([`Window::clipboard`]).
 //!
 //! What a swapchain needs of the window is its two pointers
 //! ([`Window::display`], [`Window::surface`]), which name it to
@@ -27,6 +28,7 @@
 
 #![cfg(target_os = "linux")]
 
+mod clipboard;
 mod cursor;
 mod keymap;
 mod protocols;
@@ -37,6 +39,7 @@ mod window;
 #[cfg(test)]
 mod tests;
 
+pub use clipboard::Clipboard;
 pub use cursor::Cursor;
 pub use keymap::Layout;
 pub use seat::{Pinch, Touch};
