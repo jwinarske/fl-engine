@@ -3,6 +3,8 @@
 use std::ffi::CString;
 use std::os::raw::c_char;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::Duration;
 
 use fl_dart_sys as sys;
 
@@ -150,6 +152,41 @@ impl Vm {
         // SAFETY: needs only an initialized VM, which `self` is; it enters
         // no isolate and takes the caches' own locks.
         unsafe { sys::Dart_NotifyLowMemory() }
+    }
+}
+
+impl Vm {
+    /// Cleans the VM up, as dropping it does, for `limit` at most. False if
+    /// that was not enough: a worker thread is in a call that does not return,
+    /// as a name lookup with no network does not for many seconds, and the
+    /// cleanup waits for it on a thread of its own. The process is then to end
+    /// with no exit handlers (`_exit`), which would run beside it: what those
+    /// would do, as writing out C's buffers, is to be done first.
+    pub fn clean_up_within(self, limit: Duration) -> bool {
+        struct Sent(Vm);
+        // SAFETY: the VM is the process's, and `Dart_Cleanup` may be called on
+        // any thread the VM did not make (dart_api.h) that has no current
+        // isolate, as a new one has none. `Vm` is of one thread for the
+        // isolates' sake, and none borrows this one, which is moved.
+        unsafe impl Send for Sent {}
+
+        let vm = Sent(self);
+        let (done, ended) = channel::<()>();
+        let cleaning = std::thread::Builder::new()
+            .name("fl-dart-cleanup".into())
+            .spawn(move || {
+                let Sent(vm) = { vm };
+                drop(vm);
+                drop(done);
+            });
+        match cleaning {
+            Ok(thread) => match ended.recv_timeout(limit) {
+                Err(RecvTimeoutError::Timeout) => false,
+                _ => thread.join().is_ok(),
+            },
+            // The closure, and the VM in it, was dropped here.
+            Err(_) => true,
+        }
     }
 }
 

@@ -1,0 +1,8 @@
+name: blocked_worker
+description: fl-engine test program. A worker thread of the VM's is busy as the app ends.
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
