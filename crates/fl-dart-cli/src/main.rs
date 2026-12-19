@@ -3,7 +3,7 @@
 //! ```text
 //! fl-dart run hello.dill [args...]       # JIT, dev hosts (--features jit)
 //! fl-dart run-aot hello.aot [args...]    # precompiled runtime, every target
-//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window]
+//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
 //!                                       # a Flutter app, through dart:ui (M2);
 //!                                       # JIT takes the app's kernel instead
 //! fl-dart app-cycle libapp.so <n> [run-app options]
@@ -27,7 +27,11 @@ mod process;
 mod stop;
 #[cfg(all(
     feature = "window",
-    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+    any(
+        windows,
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )
 ))]
 mod window;
 #[cfg(all(feature = "window", target_os = "macos", target_arch = "aarch64"))]
@@ -323,7 +327,7 @@ fn usage() -> u8 {
         "libapp.so"
     };
     eprintln!(
-        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
+        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
     );
     64
 }
@@ -956,7 +960,11 @@ fn app_once(
         }
         #[cfg(all(
             feature = "window",
-            any(windows, all(target_os = "macos", target_arch = "aarch64"))
+            any(
+                windows,
+                target_os = "linux",
+                all(target_os = "macos", target_arch = "aarch64")
+            )
         ))]
         if app.window && app.input.is_none() {
             fl_ui::set_mouse_cursor(window::cursor());
@@ -1235,7 +1243,11 @@ impl fl_input::MouseCursor for SaidCursor {
 fn attach_display(wake: &fl_shell::Wake, app: &AppArgs) -> Result<(), Failure> {
     #[cfg(all(
         feature = "window",
-        any(windows, all(target_os = "macos", target_arch = "aarch64"))
+        any(
+            windows,
+            target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64")
+        )
     ))]
     if app.window {
         // As a display's devices are read only without a script.
@@ -1337,7 +1349,11 @@ fn captures(
 fn detach_display() {
     #[cfg(all(
         feature = "window",
-        any(windows, all(target_os = "macos", target_arch = "aarch64"))
+        any(
+            windows,
+            target_os = "linux",
+            all(target_os = "macos", target_arch = "aarch64")
+        )
     ))]
     window::detach();
     #[cfg(feature = "kms")]
@@ -1353,11 +1369,22 @@ fn detach_display() {
 /// and a raster thread drawing to it.
 #[cfg(all(
     feature = "window",
-    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+    any(
+        windows,
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )
 ))]
 fn window_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
-    let (raster, what) = window::open(app_path, &mut app.view, app.dpr_given, app.hz_given)
-        .map_err(|e| Failure::Other(format!("--window: {e}")))?;
+    let opened = window::open(
+        app_path,
+        &mut app.view,
+        app.dpr_given,
+        app.hz_given,
+        #[cfg(target_os = "linux")]
+        &app.shell,
+    );
+    let (raster, what) = opened.map_err(|e| Failure::Other(format!("--window: {e}")))?;
     let screen = Screen {
         kind: "window",
         what,
@@ -1369,17 +1396,22 @@ fn window_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
 
 #[cfg(not(all(
     feature = "window",
-    any(windows, all(target_os = "macos", target_arch = "aarch64"))
+    any(
+        windows,
+        target_os = "linux",
+        all(target_os = "macos", target_arch = "aarch64")
+    )
 )))]
 fn window_for(_: &str, _: &mut AppArgs) -> Result<Raster, Failure> {
     Err(Failure::Other(
         if cfg!(any(
             windows,
+            target_os = "linux",
             all(target_os = "macos", target_arch = "aarch64")
         )) {
             "--window: build fl-dart with `--features window`".into()
         } else {
-            "--window: Windows and Apple silicon Macs only so far".into()
+            "--window: Linux, Windows and Apple silicon Macs only".into()
         },
     ))
 }
@@ -1488,7 +1520,17 @@ fn finish_raster(
             .map_err(|e| format!("{}: {e}", path.display())),
         None => Ok(()),
     };
-    if let Some(e) = r.error {
+    #[cfg(all(feature = "window", target_os = "linux"))]
+    let lost = window::lost();
+    #[cfg(not(all(feature = "window", target_os = "linux")))]
+    let lost = false;
+    // First: a frame that could not be shown then is of its making.
+    let error = if lost {
+        Some("the Wayland compositor is gone, and the window with it".to_owned())
+    } else {
+        r.error.clone()
+    };
+    if let Some(e) = error {
         if let Err(unwritten) = written {
             eprintln!("fl-dart: {unwritten}");
         }
@@ -1661,6 +1703,10 @@ struct AppArgs {
     kms: bool,
     /// `--window`: frames go to a window of their own, not offscreen.
     window: bool,
+    /// `--shell` and the options beside it: how a Wayland compositor is to
+    /// show the window.
+    #[cfg(all(feature = "window", target_os = "linux"))]
+    shell: window::How,
     /// A size given with `@dpr`: the view's scale is that, not the
     /// window's display's.
     dpr_given: bool,
@@ -1688,7 +1734,7 @@ struct AppArgs {
     io_concurrency: Option<usize>,
 }
 
-/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window]`,
+/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
 /// in any order; no size is the default view. Sizes are physical pixels.
 /// `--assets` names the app's asset bundle; without it, `<app>.assets` beside
 /// the program is used if it is there, as `tools/flutter-app/build.sh` puts
@@ -1727,7 +1773,12 @@ struct AppArgs {
 /// `--window` draws to a window of its own, opened at the size given and
 /// at its display's scale unless an `@dpr` says otherwise; without `--input` the app runs
 /// until `--frames` or until the window is closed, and closing it ends a run in any case (needs the `window`
-/// feature, and Windows or a Mac).
+/// feature). On Linux it is a Wayland compositor's, shown by the shell `--shell` names: `xdg`, `agl`,
+/// `ivi` or `simple`, or `auto`, the one that fits. `--fullscreen` is the whole of the output
+/// `--output` names, by name or by number, the first if not given; `--app-id` is what the compositor knows the app by.
+/// `--shell-role` makes it AGL's `background` or a panel, `panel-top`, `panel-bottom`, `panel-left` or `panel-right`,
+/// and `--activation-area X,Y,WxH` says where over a background apps are shown. `--ivi-surface` is
+/// the ID ivi-shell's controller knows it by. It has no input but a script's yet.
 fn app_args(args: &[&str]) -> Option<AppArgs> {
     let mut app = AppArgs::default();
     let mut it = args.iter();
@@ -1768,6 +1819,11 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
             }
             "--kms" => app.kms = true,
             "--window" => app.window = true,
+            #[cfg(all(feature = "window", target_os = "linux"))]
+            "--fullscreen" => app.shell.fullscreen = true,
+            #[cfg(all(feature = "window", target_os = "linux"))]
+            "--shell" | "--shell-role" | "--ivi-surface" | "--activation-area" | "--output"
+            | "--app-id" => app.shell.take(a, it.next()?)?,
             "--times" => app.times = true,
             "--record-gpu-pipelines" => {
                 app.gpu_pipelines = Some((std::path::PathBuf::from(it.next()?), Vec::new()));

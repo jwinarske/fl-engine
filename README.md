@@ -24,7 +24,7 @@ A Flutter engine in Rust, for embedded Linux. It runs the `libapp.so` the Flutte
 |---|---|
 | `fl-dart`, release, x86_64 | 10.4 MB; 7.35 MB without TLS, the image decoders and ICU's dictionaries |
 | On the target | No C++ runtime: the Dart VM, ICU, BoringSSL and libc++ are linked in |
-| Display | No display server: KMS, with seatd or a console login |
+| Display | No display server: KMS, with seatd or a console login. Or a window on a Wayland compositor |
 | First frame, Pi 5, empty shader caches | 272 ms; 9.3 ms after `fl-dart prepare`; 6.0 ms after `fl-dart prepare --assets` |
 | First frame, Pi 4, the same | 1.1 s; 37 ms after `fl-dart prepare`; 24 ms after `fl-dart prepare --assets` |
 
@@ -38,6 +38,26 @@ $ fl-dart prepare --assets app.assets --gpu-pipelines pipelines.txt
 ```
 
 The list has the pipelines that run drew with; another run with the same file adds its own. It is for one build of the app's shaders. On a Pi 5, flutter_scene's Dice Shadows shows its 3D only 4.5 minutes into its first run, when the driver has compiled two shaders; the rest of the app is drawn meanwhile. After a `prepare` there, from a list written on a workstation, its longest stop was 1.1 s. The `prepare` itself took five minutes, for the 35 pipelines of three examples. It helps where the driver keeps what it compiles, as Mesa's do.
+
+## On a Wayland compositor
+
+`fl-dart`, built with `--features window`, shows an app in a window:
+
+```console
+$ fl-dart run-app app.so 1280x720 --window
+$ fl-dart run-app app.so --window --fullscreen --output HDMI-A-1
+$ fl-dart run-app app.so --window --shell agl --activation-area 0,80,1920x900
+$ fl-dart run-app app.so 1920x80 --window --shell-role panel-top
+$ fl-dart run-app app.so --window --ivi-surface 10
+```
+
+| `--shell` | Protocol | Where |
+|---|---|---|
+| `xdg` | `xdg_wm_base` | desktops, kiosks, and an AGL application's window |
+| `agl` | `agl_shell` | Automotive Grade Linux: an output's background, or a panel |
+| `ivi` | `ivi_application` | Weston's ivi-shell, with the surface's ID |
+| `simple` | `wl_simple_shell` | RDK, on Westeros |
+| `auto` | | the default: the one that fits the compositor and the other options |
 
 ## On a Pi 5
 
@@ -57,7 +77,8 @@ Left, the stock engine's golden; middle, fl-engine's frame; right, every pixel t
 
 ## Not yet
 
-* A window: frames go to KMS or to a PNG, with no Wayland or X11 backend
+* Input in a Wayland window: the app is shown there, and has a script's input alone
+* X11, on purpose
 * Platform views, and so Wonderous's videos, which need a web view
 * `ImageFilter.shader` composed after another filter, which Impeller re-rasterizes; `ImageFilter.matrix` inside a composition, and at `FilterQuality.none`, drawn linear; `Isolate.spawnUri`
 * On purpose: an `ImageFilter.shader` layer under `Opacity` is drawn at that opacity, where Impeller drops it
@@ -273,6 +294,7 @@ On the board:
 * fl-input - the input boundary: events as data, what a source delivers them through, and the Linux embedder's pointer managers, key path and text input, with the platform's input method and clipboard behind traits
 * fl-input-script - scripted input source, for CI and tests
 * fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
+* fl-platform-wayland - a window on a Wayland compositor, shown through xdg-shell, AGL's shell, ivi-shell or RDK's simple shell (loads the system's libwayland-client when a window is opened)
 * fl-raster - dart:ui scenes drawn by emblema
 * fl-dart-cli - `fl-dart` binary
 * fl-shader - Flutter's shaders compiled as the engine's `impellerc` compiles them, in Rust on naga: a fragment shader to the IPLR runtime stage a `FragmentProgram` loads, and a Flutter GPU shader bundle, both the Vulkan stage fl-engine reads. Its uniform tables match impellerc's over Flutter's own FragmentProgram fixtures (`crates/fl-shader/tests/corpus`), and its bundles' reflection impellerc's over fl-engine's fixture bundles and flutter_scene's shaders (`crates/fl-shader/tests/bundles`); `tools/flutter-app/build.sh` installs it as the Flutter release's `impellerc`
@@ -322,6 +344,12 @@ what it derives from at its top, and the licenses are in
 | glslang | 3Dlabs, LunarG, Google, ARM | `fl-shader`'s error messages, in glslang's words as impellerc prints them | [LICENSE-glslang](LICENSES/LICENSE-glslang) |
 | flutter_scene | 2023 Brandon DeRosier | 14 of its shaders, and what they include, in `fl-shader`'s bundle corpus (`crates/fl-shader/tests/bundles`) | [LICENSE-flutter_scene](LICENSES/LICENSE-flutter_scene) |
 | Dart SDK | 2012, the Dart project authors | the embedding headers in `third_party/dart-prebuilt/<version>/include`, `fl-dart-sys`'s bindings generated from them, and the patches in `tools/dart-prebuilt/patches` | [LICENSE-dart](LICENSES/LICENSE-dart) |
+
+The Wayland protocols `fl-platform-wayland` is compiled from
+(`crates/fl-platform-wayland/protocols`) each have their license at the top:
+`agl-shell.xml` (Collabora) and `ivi-application.xml` (DENSO, BMW Car IT)
+are MIT, and `simple-shell.xml` is RDK Management's under Apache-2.0, with
+parts of Wayland's under its own permissive license.
 
 `fl-dart` links the Dart VM statically, and with it ICU, zlib, BoringSSL,
 libc++ and the VM's other dependencies. Their licenses come with the VM, in

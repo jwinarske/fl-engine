@@ -1,0 +1,33 @@
+//! fl-engine's Wayland platform (#200): a window on a running compositor
+//! for the raster thread to show frames in, through a Vulkan swapchain on
+//! its surface.
+//!
+//! A Wayland surface is shown only once it has a role, and which protocol
+//! gives one is the compositor's: xdg-shell on a desktop, with AGL's own
+//! shell beside it for the surface that is an output's background or a
+//! panel, ivi-shell in a vehicle's, RDK's simple shell on Westeros. Each is
+//! a [`Shell`], found among what the compositor offers or asked for.
+//!
+//! The window lives on a thread of its own, which reads what the compositor
+//! says and answers it. What the window has to say reaches the engine's
+//! threads as [`Event`]s.
+//!
+//! What a swapchain needs of the window is its two pointers
+//! ([`Window::display`], [`Window::surface`]), which name it to
+//! `VK_KHR_wayland_surface`; this crate does not name Vulkan or emblema.
+//! Nothing above `fl-input` names this crate.
+//!
+//! Linux only: elsewhere the crate is empty, so the workspace still checks
+//! there.
+
+#![cfg(target_os = "linux")]
+
+mod protocols;
+mod shell;
+mod window;
+
+#[cfg(test)]
+mod tests;
+
+pub use shell::{Area, Role, Shell};
+pub use window::{Event, Options, State, Vblank, Window, WindowError, MAX_SIDE};

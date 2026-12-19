@@ -3074,6 +3074,135 @@ fn an_app_is_shown_in_a_window_until_it_ends() {
     assert_eq!(o.status.code(), Some(255), "{o:?}");
 }
 
+/// A headless Weston of a test's own, stopped when it is dropped.
+#[cfg(all(feature = "window", target_os = "linux"))]
+struct Weston {
+    child: std::process::Child,
+    runtime: std::path::PathBuf,
+}
+
+#[cfg(all(feature = "window", target_os = "linux"))]
+impl Weston {
+    /// `None` where there is no Weston, but in CI, where there is to be.
+    fn start(name: &str, args: &[&str]) -> Option<Weston> {
+        use std::os::unix::fs::PermissionsExt;
+        const WESTON: &str = "/usr/bin/weston";
+        if !std::path::Path::new(WESTON).exists() {
+            assert!(std::env::var_os("CI").is_none(), "no {WESTON}");
+            eprintln!("skipping: no {WESTON}");
+            return None;
+        }
+        // Short, as a socket's path is at most 108 bytes.
+        let runtime = std::env::temp_dir().join(format!("fl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&runtime);
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let log = std::fs::File::create(runtime.join("log")).unwrap();
+        let child = std::process::Command::new(WESTON)
+            .args(["--backend=headless", "--renderer=pixman", "--no-config"])
+            .args(["--socket=fl", "--width=640", "--height=480"])
+            .args(args)
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .env_remove("WAYLAND_DISPLAY")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let mut weston = Weston { child, runtime };
+        let began = std::time::Instant::now();
+        while !weston.runtime.join("fl").exists() {
+            let ended = weston.child.try_wait().unwrap();
+            assert!(
+                ended.is_none() && began.elapsed() < std::time::Duration::from_secs(20),
+                "Weston did not start: {ended:?}\n{}",
+                std::fs::read_to_string(weston.runtime.join("log")).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Some(weston)
+    }
+
+    /// `run-app app 320x200 --window`, with `args` after it.
+    fn run(&self, app: &Path, args: &[&str]) -> std::process::Command {
+        let mut run = common::fl_dart_cmd();
+        run.env("XDG_RUNTIME_DIR", &self.runtime)
+            .env("WAYLAND_DISPLAY", "fl")
+            .arg("run-app")
+            .arg(app)
+            .args(["320x200", "--window"])
+            .args(args);
+        run
+    }
+}
+
+#[cfg(all(feature = "window", target_os = "linux"))]
+impl Drop for Weston {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.runtime);
+    }
+}
+
+/// `--window` on Linux (#200), in a compositor: the app is shown at the size
+/// asked, at the output's on a shell that has every window fill it, and
+/// under ivi-shell by its ID; a shell the compositor has not is said; and a
+/// compositor that goes ends the run, failed.
+#[cfg(all(feature = "window", target_os = "linux"))]
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn an_app_is_shown_in_a_wayland_window() {
+    let app = build_app("ticker");
+    let shown = |weston: &Weston, args: &[&str], size: &str| {
+        let o = weston
+            .run(&app, args)
+            .args(["--frames", "30", "--times"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success(), "{o:?}");
+        assert!(
+            out.contains(&format!("\nframe 30: view 0 {size} ")),
+            "{out}"
+        );
+        assert!(out.contains("\nraster: frames=30 "), "{out}");
+    };
+
+    let Some(mut desktop) = Weston::start("desktop", &["--shell=desktop-shell.so"]) else {
+        return;
+    };
+    shown(&desktop, &[], "320x200");
+    shown(&desktop, &["--fullscreen"], "640x480");
+    let o = desktop.run(&app, &["--shell", "agl"]).output().unwrap();
+    assert!(!o.status.success(), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("does not offer agl_shell"), "{err}");
+
+    let kiosk = Weston::start("kiosk", &["--shell=kiosk-shell.so"]).unwrap();
+    shown(&kiosk, &[], "640x480");
+
+    let ivi = Weston::start("ivi", &["--shell=ivi-shell.so"]).unwrap();
+    shown(&ivi, &["--ivi-surface", "7"], "320x200");
+
+    let mut child = desktop
+        .run(&app, &[])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Once it is shown: its output is read to the end, so that it is not
+    // held up by a full pipe.
+    let mut lines = std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap()));
+    let shown = lines.any(|line| line.unwrap().starts_with("frame 10:"));
+    let reads = std::thread::spawn(move || lines.count());
+    desktop.child.kill().unwrap();
+    let o = child.wait_with_output().unwrap();
+    reads.join().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(shown && !o.status.success(), "{o:?}");
+    assert!(err.contains("the Wayland compositor is gone"), "{err}");
+}
+
 /// A GPU device that is lost ends the run (#133): the ticker, which
 /// animates until stopped, is told after its fifth frame that the device
 /// is lost (`FL_RASTER_LOSE_DEVICE`), and exits by itself, failed and saying

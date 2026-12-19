@@ -42,6 +42,13 @@ drmkit-session = "0.1.6"
 drm = { version = "0.15", default-features = false }
 rustix = { version = "1.1", default-features = false, features = ["std", "event", "fs", "time"] }
 xkbcommon = { version = "0.9", default-features = false }
+# Wayland (#200), for fl-platform-wayland alone: the system's libwayland,
+# loaded when a window is opened. MIT.
+wayland-backend = { version = "0.3.17", features = ["client_system", "dlopen"] }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-scanner = "0.31.11"
+wayland-server = "0.31.14"
 trybuild = "1"
 # Boolean operations on polygons, for dart:ui's `Path.combine` (fl-ui's
 # path_op): the paths flattened, the result's edges lines. Pure Rust, MIT or
@@ -136,6 +143,7 @@ emblema = { version = "0.9.2", default-features = false }
 emblema-hal = { version = "0.9.2" }
 emblema-present-drm = { version = "0.9.2" }
 
+fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
 fl-dart-vm = { path = "crates/fl-dart-vm", version = "0.1.0", default-features = false }
 fl-dart-ffi = { path = "crates/fl-dart-ffi", version = "0.1.0", default-features = false }
