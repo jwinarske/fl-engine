@@ -3,7 +3,7 @@
 //! ```text
 //! fl-dart run hello.dill [args...]       # JIT, dev hosts (--features jit)
 //! fl-dart run-aot hello.aot [args...]    # precompiled runtime, every target
-//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
+//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE]] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
 //!                                       # a Flutter app, through dart:ui (M2);
 //!                                       # JIT takes the app's kernel instead
 //! fl-dart app-cycle libapp.so <n> [run-app options]
@@ -21,6 +21,8 @@
 #[cfg(target_os = "macos")]
 mod app_bundle;
 mod ffi;
+#[cfg(all(feature = "kms", feature = "window", target_os = "linux"))]
+mod lease;
 #[cfg(windows)]
 mod process;
 #[cfg(target_os = "macos")]
@@ -332,7 +334,7 @@ fn usage() -> u8 {
         "libapp.so"
     };
     eprintln!(
-        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
+        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE]] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
     );
     64
 }
@@ -1250,7 +1252,17 @@ fn raster_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
             "--kms and --window: frames go to one or the other".into(),
         ));
     }
+    if app.lease && !app.kms {
+        return Err(Failure::Other(
+            "--lease: a leased display is drawn to with --kms".into(),
+        ));
+    }
     if app.kms {
+        if app.lease && app.capture.is_some() {
+            return Err(Failure::Other(
+                "--capture: a leased display has no keyboard to press Print Screen on".into(),
+            ));
+        }
         if app.png.is_some() || app.frames_dir.is_some() {
             return Err(Failure::Other(
                 "--kms: a display's frames are not read back; drop --png and --frames-dir".into(),
@@ -1319,12 +1331,25 @@ impl Screen {
 /// while it runs.
 #[cfg(feature = "kms")]
 struct Kms {
-    seat: std::sync::Arc<fl_platform_kms::Seat>,
+    held: Held,
     wake: Option<fl_shell::Wake>,
     /// Where the display's cursor goes, and the cursor while devices are
     /// read.
     cursor_target: fl_platform_kms::CursorTarget,
     cursor: Option<fl_platform_kms::Cursor>,
+}
+
+/// What a display is held through.
+#[cfg(feature = "kms")]
+enum Held {
+    Seat(std::sync::Arc<fl_platform_kms::Seat>),
+    /// With what keeps the run going until it is stopped, where a seat's
+    /// devices would.
+    #[cfg(all(feature = "window", target_os = "linux"))]
+    Lease {
+        _lease: fl_platform_wayland::Lease,
+        input: Option<fl_shell::Input>,
+    },
 }
 
 #[cfg(feature = "kms")]
@@ -1363,6 +1388,20 @@ fn attach_display(wake: &fl_shell::Wake, app: &AppArgs) -> Result<(), Failure> {
             return Ok(());
         };
         kms.wake = Some(wake.clone());
+        // Without a window there is but the seat.
+        #[allow(clippy::infallible_destructuring_match)]
+        let seat = match &mut kms.held {
+            Held::Seat(seat) => seat,
+            #[cfg(all(feature = "window", target_os = "linux"))]
+            Held::Lease { input, .. } => {
+                *input = app.input.is_none().then(|| wake.input());
+                // Told under the lock held here: one or the other sees it.
+                if lease::lost() {
+                    wake.request_exit();
+                }
+                return Ok(());
+            }
+        };
         if app.input.is_none() {
             let (layout, variant) = app
                 .keymap
@@ -1371,7 +1410,7 @@ fn attach_display(wake: &fl_shell::Wake, app: &AppArgs) -> Result<(), Failure> {
             // A mouse's pointer is drawn where the card has a cursor and
             // the machine a cursor theme; without, the app runs the same.
             kms.cursor = match fl_platform_kms::Cursor::open(
-                &kms.seat,
+                seat,
                 &kms.cursor_target,
                 app.view.device_pixel_ratio,
             ) {
@@ -1397,10 +1436,9 @@ fn attach_display(wake: &fl_shell::Wake, app: &AppArgs) -> Result<(), Failure> {
                 print_screen: app
                     .capture
                     .clone()
-                    .map(|path| captures(&kms.seat, &kms.cursor_target, path)),
+                    .map(|path| captures(seat, &kms.cursor_target, path)),
             };
-            kms.seat
-                .read_devices(config, std::sync::Arc::new(wake.input()))
+            seat.read_devices(config, std::sync::Arc::new(wake.input()))
                 .map_err(|e| Failure::Other(format!("--kms: {e}")))?;
         }
     }
@@ -1461,7 +1499,11 @@ fn detach_display() {
     window::detach();
     #[cfg(feature = "kms")]
     if let Some(kms) = KMS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        kms.seat.release_devices();
+        match &mut kms.held {
+            Held::Seat(seat) => seat.release_devices(),
+            #[cfg(all(feature = "window", target_os = "linux"))]
+            Held::Lease { input, .. } => *input = None,
+        }
         fl_ui::set_mouse_cursor(None);
         kms.cursor = None;
         kms.wake = None;
@@ -1523,14 +1565,49 @@ fn window_for(_: &str, _: &mut AppArgs) -> Result<Raster, Failure> {
 fn screen_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
     use fl_platform_kms::{Display, Seat};
     let kms = |e: &dyn std::fmt::Display| Failure::Other(format!("--kms: {e}"));
+    let mode = app
+        .mode
+        .map(|(width, height, hz)| fl_platform_kms::WantedMode { width, height, hz });
+    if app.lease {
+        #[cfg(all(feature = "window", target_os = "linux"))]
+        {
+            let (lease, leased) =
+                lease::open(app).map_err(|e| Failure::Other(format!("--lease: {e}")))?;
+            let display = Display::leased(&leased, mode)
+                .map_err(|e| Failure::Other(format!("--lease: {}: {e}", lease.name())))?;
+            let held = Held::Lease {
+                _lease: lease,
+                input: None,
+            };
+            let again = move |f: Redraw| leased.on_return(f);
+            return drawn_to(app_path, app, display, held, again);
+        }
+        #[cfg(not(all(feature = "window", target_os = "linux")))]
+        return Err(Failure::Other(
+            "--lease: build fl-dart with `--features kms,window`".into(),
+        ));
+    }
     let seat = std::sync::Arc::new(Seat::open().map_err(|e| kms(&e))?);
-    let mut display = Display::open(
-        &seat,
-        app.connector.as_deref(),
-        app.mode
-            .map(|(width, height, hz)| fl_platform_kms::WantedMode { width, height, hz }),
-    )
-    .map_err(|e| kms(&e))?;
+    let display = Display::open(&seat, app.connector.as_deref(), mode).map_err(|e| kms(&e))?;
+    let held = Held::Seat(std::sync::Arc::clone(&seat));
+    drawn_to(app_path, app, display, held, move |f| seat.on_resume(f))
+}
+
+/// Has the last frame drawn again.
+#[cfg(feature = "kms")]
+type Redraw = Box<dyn Fn() + Send>;
+
+/// A raster thread drawing to `display`, whose size and rate the view's
+/// become. `again` is given what is to be done whenever the display comes
+/// back from having been another's.
+#[cfg(feature = "kms")]
+fn drawn_to(
+    app_path: &str,
+    app: &mut AppArgs,
+    mut display: fl_platform_kms::Display,
+    held: Held,
+    again: impl FnOnce(Redraw),
+) -> Result<Raster, Failure> {
     let (w, h) = display.size();
     let hz = display.refresh_hz();
     display.on_flip(|flip| {
@@ -1550,7 +1627,7 @@ fn screen_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
         app.view.refresh_rate = hz;
     }
     *KMS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Kms {
-        seat,
+        held,
         wake: None,
         cursor_target: display.cursor_target(),
         cursor: None,
@@ -1570,9 +1647,7 @@ fn screen_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
     // Back from another terminal, the display has nothing of ours on it,
     // and an app with nothing new to say draws nothing: its last frame is
     // shown again.
-    if let Some(kms) = KMS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        kms.seat.on_resume(raster.redrawer());
-    }
+    again(Box::new(raster.redrawer()));
     Ok((Some(std::sync::Arc::new(raster)), Some(screen)))
 }
 
@@ -1627,9 +1702,15 @@ fn finish_raster(
     let lost = window::lost();
     #[cfg(not(all(feature = "window", target_os = "linux")))]
     let lost = false;
+    #[cfg(all(feature = "kms", feature = "window", target_os = "linux"))]
+    let unleased = lease::lost();
+    #[cfg(not(all(feature = "kms", feature = "window", target_os = "linux")))]
+    let unleased = false;
     // First: a frame that could not be shown then is of its making.
     let error = if lost {
         Some("the Wayland compositor is gone, and the window with it".to_owned())
+    } else if unleased {
+        Some("the Wayland compositor is gone, and the leased display with it".to_owned())
     } else {
         r.error.clone()
     };
@@ -1819,6 +1900,10 @@ struct AppArgs {
     /// `--hz` given: frames are begun at that rate, not the window's
     /// display's.
     hz_given: bool,
+    /// `--lease`: the display is leased from the Wayland compositor.
+    lease: bool,
+    /// `--lease-device`: of the compositor's cards, the one by this node.
+    lease_device: Option<std::path::PathBuf>,
     /// `--connector`: which display, `HDMI-A-1`; the first with one if not
     /// given.
     connector: Option<String>,
@@ -1840,7 +1925,7 @@ struct AppArgs {
     io_concurrency: Option<usize>,
 }
 
-/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
+/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE]] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
 /// in any order; no size is the default view. Sizes are physical pixels.
 /// `--assets` names the app's asset bundle; without it, `<app>.assets` beside
 /// the program is used if it is there, as `tools/flutter-app/build.sh` puts
@@ -1875,7 +1960,10 @@ struct AppArgs {
 /// preferred mode is more than the board draws at (needs the `kms` feature). With `--kms` and no `--input` the seat's keyboards, mice and touch screens are
 /// the app's input, on `--keymap`'s layout, and the app runs until `--frames` or until it is
 /// stopped; `--capture` then makes Print Screen write what the display shows, the mouse's cursor
-/// with it, to a PNG, the first as named and those after numbered.
+/// with it, to a PNG, the first as named and those after numbered. `--lease` draws to a display
+/// the Wayland compositor leases out, not to one of the seat's, `--connector` naming it where
+/// there are several: the compositor keeps the seat, so it has no input but `--input`'s (needs
+/// the `window` feature too).
 /// `--window` draws to a window of its own, opened at the size given and
 /// at its display's scale unless an `@dpr` says otherwise; without `--input` the app runs
 /// until `--frames` or until the window is closed, and closing it ends a run in any case (needs the `window`
@@ -1924,6 +2012,11 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
                 app.hz_given = true;
             }
             "--kms" => app.kms = true,
+            "--lease" => app.lease = true,
+            "--lease-device" => {
+                app.lease = true;
+                app.lease_device = Some(std::path::PathBuf::from(it.next()?));
+            }
             "--window" => app.window = true,
             #[cfg(all(feature = "window", target_os = "linux"))]
             "--fullscreen" => app.shell.fullscreen = true,

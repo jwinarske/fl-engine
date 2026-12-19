@@ -40,6 +40,7 @@ drmkit-capture = "0.1.6"
 drmkit-planes = "0.1.6"
 drmkit-session = "0.1.6"
 drm = { version = "0.15", default-features = false }
+drm-ffi = "0.9.1"
 rustix = { version = "1.1", default-features = false, features = ["std", "event", "fs", "time"] }
 xkbcommon = { version = "0.9", default-features = false }
 # Wayland (#200), for fl-platform-wayland alone: the system's libwayland,

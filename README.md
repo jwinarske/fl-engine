@@ -190,6 +190,12 @@ With `--capture shot.png`, Print Screen writes what the display shows, the curso
 
     fl-dart run-app out/cursors.so --kms --capture shot.png
 
+Or to a display a Wayland compositor leases out (`wp_drm_lease_device_v1`), beside the compositor's own: an instrument cluster's, say. Built with `--features kms,window`, and needs no seat. `--connector` names the display where several are offered. A display the compositor takes back, as it may when it is switched away from, is drawn to again once it is to be had. The compositor keeps the keyboards, mice and touch screens, so the app has no input but a script's:
+
+    fl-dart run-app out/counter.so --kms --lease --connector HDMI-A-2
+
+Sway and others on wlroots lease out only a display that says it is not for a desktop, as a headset does; GNOME also one its monitor configuration sets aside for it. Weston and AGL's compositor lease none.
+
 With `--times`, a run ends by saying where its frames' time went: the UI thread's builds, and the raster thread's stages (the scene recorded, the wait for a buffer, the frame handed to the GPU, the frame committed or read back), each the median and the longest of the last 256 frames, in microseconds. A display's frame is not waited for: its fence goes with the commit for the kernel to wait on, and `fence_waits` counts the commits that took none, the thread waiting in the kernel's place. The first, which sets the mode, is always one. `pipelines=kept` says the pipelines a run before compiled were taken from `fl-engine/pipelines` under `$XDG_CACHE_HOME` (or `~/.cache`; on macOS `~/Library/Caches`, on Windows `%LOCALAPPDATA%`), where `--kms`, `--window` and `fl-dart prepare` keep them for a driver that keeps none itself; `new` that there were none to take:
 
     fl-dart run-app out/counter.so --kms --frames 600 --times
@@ -295,8 +301,8 @@ On the board:
 * fl-shell - embedder: views and the runtime hooks a framework isolate needs
 * fl-input - the input boundary: events as data, what a source delivers them through, and the Linux embedder's pointer managers, key path and text input, with the platform's input method and clipboard behind traits
 * fl-input-script - scripted input source, for CI and tests
-* fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
-* fl-platform-wayland - a window on a Wayland compositor, shown through xdg-shell, AGL's shell, ivi-shell or RDK's simple shell, its mouse, touchpad, touch screen and keyboard, and the mouse's cursor (loads the system's libwayland-client when a window is opened, and its libxkbcommon when there is a keyboard)
+* fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the card's or one leased from a compositor, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
+* fl-platform-wayland - a window on a Wayland compositor, shown through xdg-shell, AGL's shell, ivi-shell or RDK's simple shell, its mouse, touchpad, touch screen and keyboard, and the mouse's cursor; and a display leased from the compositor (loads the system's libwayland-client when a window is opened, and its libxkbcommon when there is a keyboard)
 * fl-raster - dart:ui scenes drawn by emblema
 * fl-dart-cli - `fl-dart` binary
 * fl-shader - Flutter's shaders compiled as the engine's `impellerc` compiles them, in Rust on naga: a fragment shader to the IPLR runtime stage a `FragmentProgram` loads, and a Flutter GPU shader bundle, both the Vulkan stage fl-engine reads. Its uniform tables match impellerc's over Flutter's own FragmentProgram fixtures (`crates/fl-shader/tests/corpus`), and its bundles' reflection impellerc's over fl-engine's fixture bundles and flutter_scene's shaders (`crates/fl-shader/tests/bundles`); `tools/flutter-app/build.sh` installs it as the Flutter release's `impellerc`

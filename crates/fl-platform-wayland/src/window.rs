@@ -1085,9 +1085,9 @@ impl App {
 
 /// Waits up to `wait` for something from the compositor, or for `woken` to be
 /// readable, and answers the first. Whether the second is.
-fn step(
-    queue: &mut EventQueue<App>,
-    app: &mut App,
+pub(crate) fn step<S>(
+    queue: &mut EventQueue<S>,
+    app: &mut S,
     connection: &Connection,
     woken: Option<&OwnedFd>,
     wait: Duration,
@@ -1153,7 +1153,7 @@ fn step(
 }
 
 /// Why the connection ended: what the compositor said, if it did.
-fn said(connection: &Connection, otherwise: &str) -> String {
+pub(crate) fn said(connection: &Connection, otherwise: &str) -> String {
     let Some(e) = connection.protocol_error() else {
         return otherwise.to_owned();
     };

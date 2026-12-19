@@ -20,6 +20,9 @@
 //! into text here ([`Compose`]), and input methods and on-screen keyboards
 //! are the compositor's ([`Window::typing`]).
 //!
+//! Beside the window, a display of the compositor's can be leased, to be
+//! driven by fl-platform-kms ([`Lease`]).
+//!
 //! What a swapchain needs of the window is its two pointers
 //! ([`Window::display`], [`Window::surface`]), which name it to
 //! `VK_KHR_wayland_surface`; this crate does not name Vulkan or emblema.
@@ -35,11 +38,14 @@ mod compose;
 mod cursor;
 mod ime;
 mod keymap;
+mod lease;
 mod protocols;
 mod seat;
 mod shell;
 mod window;
 
+#[cfg(test)]
+mod lease_tests;
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +54,7 @@ pub use compose::{Compose, ComposeError};
 pub use cursor::Cursor;
 pub use ime::Typing;
 pub use keymap::Layout;
+pub use lease::{Change, Granted, Lease, LeaseError, Wanted};
 pub use seat::{Pinch, Touch};
 pub use shell::{Area, Role, Shell};
 pub use window::{Event, Options, State, Vblank, Window, WindowError, MAX_SIDE};
