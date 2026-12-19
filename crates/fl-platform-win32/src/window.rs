@@ -5,13 +5,13 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crate::keymap::{keycode, Locks, Modifiers};
 
 /// What the window was told, in the order it was told.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     /// Its client area is now this many physical pixels: the user's drag,
     /// a maximize or a restore, [`Window::resize`], or a move to a display
@@ -84,7 +84,7 @@ pub enum Event {
     /// it may have gone down before the method was on.
     ///
     /// So is a character an input source gave as such (`VK_PACKET`),
-    /// which is no key's.
+    /// which is no key's: it is [`Event::Text`].
     ///
     /// `modifiers` are those Windows has down with it: one a keymap holds
     /// that Windows does not had its release go elsewhere, a menu's loop
@@ -106,6 +106,11 @@ pub enum Event {
     FocusLost,
     /// The user switched its keyboard layout to this one.
     LayoutChanged { layout: isize },
+    /// What an IME composed, in order: composing begun, changed, committed
+    /// and ended. So is a character an input source gave as such
+    /// (`VK_PACKET`), the touch keyboard's or the emoji panel's, as a
+    /// commit.
+    Text(Vec<fl_input::text::ImEvent>),
 }
 
 /// A mouse button, as [`Event::MouseButton`] names it.
@@ -190,19 +195,39 @@ impl State {
 }
 
 /// What the window's thread keeps current and any thread reads.
-struct Shared {
+pub(crate) struct Shared {
     /// The client area, its width in the high half and its height in the
     /// low: one value, so that no reader sees one of a size and the other
     /// of the next.
     size: AtomicU64,
-    dpi: AtomicU32,
+    pub(crate) dpi: AtomicU32,
     minimized: AtomicBool,
     /// The cursor shown over the client area: a system cursor's handle, or
     /// none, hidden.
     cursor: AtomicIsize,
     /// The window is gone, and its handle may name another's: nothing is
     /// posted to it.
-    destroyed: AtomicBool,
+    pub(crate) destroyed: AtomicBool,
+    /// Where the app's text field last said its caret, or its composing
+    /// text, is: x, y, width and height in logical pixels of the client
+    /// area, for an IME's windows; and the app's scale, if it is not the
+    /// display's.
+    pub(crate) caret: Mutex<([f64; 4], Option<f64>)>,
+}
+
+#[cfg(test)]
+impl Shared {
+    /// One of no window, at the default scale.
+    pub(crate) fn for_tests() -> Shared {
+        Shared {
+            size: AtomicU64::new(0),
+            dpi: AtomicU32::new(DEFAULT_DPI),
+            minimized: AtomicBool::new(false),
+            cursor: AtomicIsize::new(0),
+            destroyed: AtomicBool::new(true),
+            caret: Mutex::new(([0.0; 4], None)),
+        }
+    }
 }
 
 /// The mouse's cursor over a window's client area, for the engine of the
@@ -296,6 +321,7 @@ impl Window {
             minimized: AtomicBool::new(false),
             cursor: AtomicIsize::new(cursor_for(fl_input::FALLBACK_CURSOR)),
             destroyed: AtomicBool::new(false),
+            caret: Mutex::new(([0.0; 4], None)),
         });
         let on_thread = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -388,6 +414,16 @@ impl Window {
         }
     }
 
+    /// The app's text input, which an app's engine has for its input
+    /// method: what an IME composes in the window comes as [`Event::Text`].
+    pub fn typing(&self) -> crate::Typing {
+        crate::Typing {
+            hwnd: self.hwnd,
+            shared: Arc::clone(&self.shared),
+            scale: None,
+        }
+    }
+
     /// Asks for a client area of `width` by `height` physical pixels, each
     /// taken as 1 to 32767. The window's thread does it, and an
     /// [`Event::Resized`] says what it came to, if it changed. A maximized
@@ -448,6 +484,8 @@ struct Proc {
     inside: Cell<bool>,
     /// The layout the thread last had, and whether it has AltGr.
     altgr: Cell<(isize, bool)>,
+    /// What an IME is composing.
+    ime: crate::ime::State,
 }
 
 impl Proc {
@@ -695,6 +733,7 @@ fn run(
         tracking: Cell::new(false),
         inside: Cell::new(false),
         altgr: Cell::new((0, false)),
+        ime: crate::ime::State::default(),
     };
     // SAFETY: `proc` is on this thread's stack until the loop below has
     // ended, which is after the window that points to it is destroyed.
@@ -720,9 +759,14 @@ fn run(
     //
     // Not translated: a key's character is the layout's, asked of it
     // (`Win32Keymap`), and a translation would keep a dead key's state on
-    // this thread, which the next key's character would hang on.
+    // this thread, which the next key's character would hang on. A key an
+    // IME took, and a character given as such, are: the IME composes from
+    // the one, and the other is its character.
     unsafe {
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            if crate::ime::translated(msg.message, msg.wparam) {
+                TranslateMessage(&msg);
+            }
             DispatchMessageW(&msg);
         }
     }
@@ -934,6 +978,20 @@ unsafe extern "system" fn window_proc(
         // SAFETY: the system's own arguments, passed on.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
+    // SAFETY: on the window's thread, with its message.
+    if let Some(answer) = unsafe {
+        crate::ime::message(
+            &proc.ime,
+            &proc.shared,
+            &proc.events,
+            hwnd,
+            msg,
+            wparam,
+            lparam,
+        )
+    } {
+        return answer;
+    }
     match msg {
         WM_SIZE => {
             // The low and high words of `lparam`.
@@ -948,6 +1006,9 @@ unsafe extern "system" fn window_proc(
             if proc.live.load(Ordering::Acquire) {
                 let _ = proc.events.send(Event::ScaleChanged { dpi });
             }
+            // The IME's windows, by the field's caret at the new scale.
+            // SAFETY: a message to this thread's own window.
+            unsafe { PostMessageW(hwnd, crate::ime::WM_FL_IME_CARET, 0, 0) };
             // SAFETY: for WM_DPICHANGED `lparam` is a RECT, the window the
             // system suggests at the new scale: the same size to the eye.
             unsafe {
@@ -1206,7 +1267,7 @@ unsafe fn key_of(hwnd: isize, msg: u32, wparam: usize, lparam: isize, altgr: boo
 /// # Safety
 ///
 /// On the window's thread.
-unsafe fn locks_now() -> Locks {
+pub(crate) unsafe fn locks_now() -> Locks {
     // SAFETY: plain calls, for this thread's own input state.
     unsafe {
         Locks {
@@ -1472,6 +1533,7 @@ extern "system" {
     fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
     fn GetMessageW(msg: *mut Msg, hwnd: isize, first: u32, last: u32) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
+    fn TranslateMessage(msg: *const Msg) -> i32;
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     fn PostQuitMessage(code: i32);
     fn SetWindowPos(

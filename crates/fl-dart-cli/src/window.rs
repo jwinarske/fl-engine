@@ -127,6 +127,8 @@ struct Opened {
     #[cfg(target_os = "macos")]
     cursor: Option<fl_platform_appkit::Cursor>,
     #[cfg(windows)]
+    typing: Option<fl_platform_win32::Typing>,
+    #[cfg(windows)]
     cursor: Option<fl_platform_win32::Cursor>,
     #[cfg(target_os = "linux")]
     cursor: Option<fl_platform_wayland::Cursor>,
@@ -226,6 +228,7 @@ fn open_window(options: Options, _paced: bool) -> Result<Opened, String> {
         handles,
         events: window.take_events(),
         hz: vblank().map(|vblank| vblank.hz),
+        typing: Some(window.typing()),
         cursor: Some(window.cursor()),
         window,
     })
@@ -278,6 +281,8 @@ fn open_window(options: Options, paced: bool) -> Result<Opened, String> {
 /// The window's text input, until a run takes it ([`typing`]).
 #[cfg(target_os = "macos")]
 static TYPING: Mutex<Option<fl_platform_appkit::Typing>> = Mutex::new(None);
+#[cfg(windows)]
+static TYPING: Mutex<Option<fl_platform_win32::Typing>> = Mutex::new(None);
 
 /// The mouse's cursor over the window, for each run's engine.
 #[cfg(target_os = "macos")]
@@ -295,6 +300,10 @@ pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
 /// given once.
 #[cfg(target_os = "macos")]
 pub(crate) fn typing() -> Option<fl_platform_appkit::Typing> {
+    lock(&TYPING).take()
+}
+#[cfg(windows)]
+pub(crate) fn typing() -> Option<fl_platform_win32::Typing> {
     lock(&TYPING).take()
 }
 
@@ -489,9 +498,21 @@ pub(crate) fn open(
         #[cfg(target_os = "macos")]
         opened.layout,
     )?;
+    // An app laid out at `--dpr`'s scale says where its caret is at that
+    // scale, not the display's.
+    #[cfg(windows)]
+    let typing = opened.typing.map(|typing| {
+        if dpr_given {
+            typing.at_scale(view.device_pixel_ratio)
+        } else {
+            typing
+        }
+    });
     #[cfg(target_os = "macos")]
+    let typing = opened.typing;
+    #[cfg(not(target_os = "linux"))]
     {
-        *lock(&TYPING) = opened.typing;
+        *lock(&TYPING) = typing;
     }
     *lock(&CURSOR) = opened.cursor;
     #[cfg(windows)]
@@ -655,7 +676,7 @@ fn watch(
                         keyboard
                             .handle(&event, to.map(|(id, input)| (id, input as &dyn EventSink)));
                     }
-                    #[cfg(target_os = "macos")]
+                    #[cfg(not(target_os = "linux"))]
                     Event::Text(events) => {
                         if let Some(Run {
                             wake,
