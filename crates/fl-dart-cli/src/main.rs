@@ -63,8 +63,9 @@ fn main() -> ExitCode {
     // A driver still compiling a pipeline of an application's cannot be
     // interrupted, and takes minutes over a large one. Its exit handlers,
     // which a return from here runs, would run under it: they are passed
-    // over, and the system takes back what the process has.
-    if fl_ui::gpu::building() > 0 {
+    // over, and the system takes back what the process has. The same for a
+    // VM whose cleanup waits for a thread that does not return.
+    if fl_ui::gpu::building() > 0 || CLEANING_UP.load(std::sync::atomic::Ordering::SeqCst) {
         use std::io::Write;
         // The C library's, on Windows too.
         extern "C" {
@@ -379,6 +380,39 @@ fn start_vm(io_concurrency: Option<usize>) -> Result<Vm, Failure> {
     Ok(vm)
 }
 
+/// An app's VM, cleaned up when dropped for as long as [`CLEANUP_LIMIT`].
+struct AppVm(Option<Vm>);
+
+/// How long an app's end waits for the VM's worker threads. What one is
+/// writing is written, and one looking up a name with no network, which held
+/// the exit for 15 seconds, is left.
+const CLEANUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The VM's cleanup is still waiting, on a thread of its own.
+static CLEANING_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl std::ops::Deref for AppVm {
+    type Target = Vm;
+    fn deref(&self) -> &Vm {
+        self.0.as_ref().expect("taken only when dropped")
+    }
+}
+
+impl Drop for AppVm {
+    fn drop(&mut self) {
+        if let Some(vm) = self.0.take() {
+            if !vm.clean_up_within(CLEANUP_LIMIT) {
+                // What it was writing, if it was, is cut short.
+                eprintln!(
+                    "fl-dart: a thread of the Dart VM's did not return in {} s, and was left",
+                    CLEANUP_LIMIT.as_secs()
+                );
+                CLEANING_UP.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "jit")]
 fn run_kernel(path: &str, args: &[&str]) -> Result<(), Failure> {
     let dill = std::fs::read(path).map_err(|e| Failure::Other(format!("{path}: {e}")))?;
@@ -413,7 +447,7 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
     let program = load_app(path)?;
     let native_assets = set_assets(path, &app)?;
     fl_ui::set_style_report(app.styles);
-    let vm = start_vm(app.io_concurrency)?;
+    let vm = AppVm(Some(start_vm(app.io_concurrency)?));
     // Dropped before `vm`: no poster is in the VM when it is cleaned up.
     let _posters = ffi::Posters;
     let (raster, screen) = raster_for(path, &mut app)?;

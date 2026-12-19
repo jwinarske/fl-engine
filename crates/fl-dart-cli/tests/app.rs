@@ -2609,6 +2609,76 @@ fn an_exception_left_uncaught_does_not_end_the_app() {
     );
 }
 
+/// Cleaning the VM up waits for its worker threads: for what one is writing,
+/// but not for long, as one looking up a name with no network, or here opening
+/// a pipe no one writes to, would hold the exit.
+#[cfg(unix)]
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT"]
+fn an_app_s_end_waits_for_a_write_and_not_for_a_thread_that_does_not_return() {
+    let app = build_app("blocked_worker");
+    let dir = std::env::temp_dir().join(format!("fl-dart-blocked-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let pipe = |name: &str| {
+        let path = dir.join(name);
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a C string, live for the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        path
+    };
+    let run = |name: &str, file: &Path| {
+        let mut run = common::fl_dart_cmd()
+            .arg("run-app")
+            .arg(&app)
+            .args(["64x64", "--frames", "10"])
+            .env(name, file)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let ended = loop {
+            match run.try_wait().unwrap() {
+                Some(status) => break Some(status),
+                None if std::time::Instant::now() > until => break None,
+                None => std::thread::sleep(std::time::Duration::from_millis(20)),
+            }
+        };
+        let _ = run.kill();
+        let o = run.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        (ended.and_then(|s| s.code()), said)
+    };
+
+    let (blocked, said) = run("BLOCKED_WORKER", &pipe("blocked"));
+    // Read slowly, so that the app is past its last frame before the end of
+    // it: 4 MiB in half a second at the least.
+    let writing = pipe("writing");
+    let reader = std::thread::spawn({
+        let writing = writing.clone();
+        move || {
+            use std::io::Read;
+            let mut from = std::fs::File::open(writing).unwrap();
+            let (mut part, mut length) = (vec![0; 1 << 16], 0);
+            loop {
+                match from.read(&mut part).unwrap() {
+                    0 => break length,
+                    n => length += n,
+                }
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        }
+    });
+    let (wrote, nothing) = run("WRITING_WORKER", &writing);
+    let length = reader.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(blocked, Some(0), "{said}");
+    assert!(said.contains("did not return in 2 s"), "{said}");
+    assert_eq!((wrote, length), (Some(0), 4 << 20), "{nothing}");
+    assert!(!nothing.contains("did not return"), "{nothing}");
+}
+
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn messages_are_answered_every_way() {
