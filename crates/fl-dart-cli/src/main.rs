@@ -919,7 +919,10 @@ fn app_once(
         if app.input.is_some() {
             fl_ui::set_mouse_cursor(Some(Box::new(SaidCursor)));
         }
-        #[cfg(all(feature = "window", target_os = "macos", target_arch = "aarch64"))]
+        #[cfg(all(
+            feature = "window",
+            any(windows, all(target_os = "macos", target_arch = "aarch64"))
+        ))]
         if app.window && app.input.is_none() {
             fl_ui::set_mouse_cursor(window::cursor());
         }

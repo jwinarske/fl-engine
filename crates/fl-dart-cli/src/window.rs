@@ -106,6 +106,8 @@ struct Opened {
     #[cfg(target_os = "macos")]
     cursor: Option<fl_platform_appkit::Cursor>,
     #[cfg(windows)]
+    cursor: Option<fl_platform_win32::Cursor>,
+    #[cfg(windows)]
     window: Window,
 }
 
@@ -134,6 +136,7 @@ fn open_window(options: Options, _paced: bool) -> Result<Opened, String> {
         handles,
         events: window.take_events(),
         hz: vblank().map(|vblank| vblank.hz),
+        cursor: Some(window.cursor()),
         window,
     })
 }
@@ -189,8 +192,9 @@ static TYPING: Mutex<Option<fl_platform_appkit::Typing>> = Mutex::new(None);
 /// The mouse's cursor over the window, for each run's engine.
 #[cfg(target_os = "macos")]
 static CURSOR: Mutex<Option<fl_platform_appkit::Cursor>> = Mutex::new(None);
+#[cfg(windows)]
+static CURSOR: Mutex<Option<fl_platform_win32::Cursor>> = Mutex::new(None);
 
-#[cfg(target_os = "macos")]
 pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
     Some(Box::new(lock(&CURSOR).clone()?))
 }
@@ -361,8 +365,8 @@ pub(crate) fn open(
     #[cfg(target_os = "macos")]
     {
         *lock(&TYPING) = opened.typing;
-        *lock(&CURSOR) = opened.cursor;
     }
+    *lock(&CURSOR) = opened.cursor;
     #[cfg(windows)]
     if !hz_given {
         pace(Arc::clone(&attached))?;
