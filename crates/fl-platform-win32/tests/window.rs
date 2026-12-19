@@ -347,6 +347,9 @@ extern "system" {
     fn GetCursor() -> isize;
     fn LoadCursorW(instance: isize, name: *const u16) -> isize;
     fn AttachThreadInput(attach: u32, to: u32, on: i32) -> i32;
+    fn OpenClipboard(owner: isize) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
 }
 
 /// A mouse message for the window, as the system would send it: `x` and
@@ -648,4 +651,55 @@ fn the_apps_cursor_is_shown_over_the_client_area() {
     // A cursor kept after its window is gone does nothing.
     drop(window);
     cursor.activate("text");
+}
+
+/// The system's clipboard: text put there is read back, any of Unicode's,
+/// and once the window is gone nothing more is put there. What was on the
+/// clipboard before, as text, is put back after.
+#[test]
+fn the_clipboard_is_the_systems() {
+    use fl_input::text::Clipboard;
+    // Some hosts deny a process the clipboard altogether, as a sandbox
+    // may: nothing to check there.
+    // SAFETY: plain calls, the clipboard opened and closed here.
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            eprintln!(
+                "skipped: the clipboard is not this process's to open ({})",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        CloseClipboard();
+    }
+    let window = open(320, 200);
+    let mut clipboard = window.clipboard();
+    let before = clipboard.text();
+
+    for text in ["fl-engine", "a😄 é\r\nb", ""] {
+        clipboard.set_text(text);
+        assert_eq!(clipboard.text().as_deref(), Some(text));
+    }
+    clipboard.set_text("kept");
+    assert!(clipboard.has_text());
+    // Another's handle to the same clipboard reads it.
+    assert_eq!(window.clipboard().text().as_deref(), Some("kept"));
+
+    drop(window);
+    clipboard.set_text("after");
+    assert_eq!(clipboard.text().as_deref(), Some("kept"));
+
+    match before {
+        Some(text) => {
+            let window = open(32, 32);
+            window.clipboard().set_text(&text);
+        }
+        // SAFETY: plain calls, the clipboard opened and closed here.
+        None => unsafe {
+            if OpenClipboard(0) != 0 {
+                EmptyClipboard();
+                CloseClipboard();
+            }
+        },
+    }
 }

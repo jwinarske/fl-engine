@@ -108,6 +108,8 @@ struct Opened {
     #[cfg(windows)]
     cursor: Option<fl_platform_win32::Cursor>,
     #[cfg(windows)]
+    clipboard: fl_platform_win32::Clipboard,
+    #[cfg(windows)]
     window: Window,
 }
 
@@ -137,6 +139,7 @@ fn open_window(options: Options, _paced: bool) -> Result<Opened, String> {
         events: window.take_events(),
         hz: vblank().map(|vblank| vblank.hz),
         cursor: Some(window.cursor()),
+        clipboard: window.clipboard(),
         window,
     })
 }
@@ -194,6 +197,15 @@ static TYPING: Mutex<Option<fl_platform_appkit::Typing>> = Mutex::new(None);
 static CURSOR: Mutex<Option<fl_platform_appkit::Cursor>> = Mutex::new(None);
 #[cfg(windows)]
 static CURSOR: Mutex<Option<fl_platform_win32::Cursor>> = Mutex::new(None);
+
+/// The system's clipboard, the window owning what the app puts on it.
+#[cfg(windows)]
+static CLIPBOARD: Mutex<Option<fl_platform_win32::Clipboard>> = Mutex::new(None);
+
+#[cfg(windows)]
+pub(crate) fn clipboard() -> Option<fl_platform_win32::Clipboard> {
+    lock(&CLIPBOARD).clone()
+}
 
 pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
     Some(Box::new(lock(&CURSOR).clone()?))
@@ -367,6 +379,10 @@ pub(crate) fn open(
         *lock(&TYPING) = opened.typing;
     }
     *lock(&CURSOR) = opened.cursor;
+    #[cfg(windows)]
+    {
+        *lock(&CLIPBOARD) = Some(opened.clipboard);
+    }
     #[cfg(windows)]
     if !hz_given {
         pace(Arc::clone(&attached))?;

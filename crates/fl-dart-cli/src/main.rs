@@ -806,6 +806,12 @@ fn app_once(
             fl_ui::set_clipboard(Box::new(fl_platform_appkit::Clipboard));
         }
     }
+    #[cfg(all(feature = "window", windows))]
+    if app.window && script.is_none() {
+        if let Some(clipboard) = window::clipboard() {
+            fl_ui::set_clipboard(Box::new(clipboard));
+        }
+    }
     let rendered = Arc::new(Mutex::new(0u64));
     let builds = Arc::new(Mutex::new(Vec::new()));
     let sink_raster = raster.map(Arc::clone);

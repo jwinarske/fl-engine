@@ -174,7 +174,7 @@ impl State {
 }
 
 /// What the window's thread keeps current and any thread reads.
-struct Shared {
+pub(crate) struct Shared {
     /// The client area, its width in the high half and its height in the
     /// low: one value, so that no reader sees one of a size and the other
     /// of the next.
@@ -185,8 +185,8 @@ struct Shared {
     /// none, hidden.
     cursor: AtomicIsize,
     /// The window is gone, and its handle may name another's: nothing is
-    /// posted to it.
-    destroyed: AtomicBool,
+    /// posted to it, nor does it own the clipboard.
+    pub(crate) destroyed: AtomicBool,
 }
 
 /// The mouse's cursor over a window's client area, for the engine of the
@@ -361,6 +361,14 @@ impl Window {
     /// for any thread: what a raster thread asks before each frame.
     pub fn state(&self) -> State {
         State(Arc::clone(&self.shared))
+    }
+
+    /// The system's clipboard, which the window owns what is put on.
+    pub fn clipboard(&self) -> crate::Clipboard {
+        crate::Clipboard {
+            hwnd: self.hwnd,
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// The mouse's cursor over the client area, which an app's engine sets
