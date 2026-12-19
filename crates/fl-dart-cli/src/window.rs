@@ -39,15 +39,15 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(windows)]
-use fl_input::pointer::{button, At, Mouse, Scroll, Scrolling};
+use fl_input::pointer::{button, At, Mouse, Scroll, Scrolling, TouchAction, Touches};
 #[cfg(windows)]
 use fl_input::xkb::{Keymap, Keys};
 #[cfg(windows)]
-use fl_input::EventSink;
+use fl_input::{EventSink, PointerDeviceKind};
 #[cfg(target_os = "macos")]
 use fl_platform_appkit::{Event, Options, Vblank, Window};
 #[cfg(windows)]
-use fl_platform_win32::{vblank, Button, Event, Locks, Options, Win32Keymap, Window};
+use fl_platform_win32::{vblank, Button, Event, Locks, Options, Touch, Win32Keymap, Window};
 use fl_raster::window::Handles;
 #[cfg(windows)]
 use fl_raster::window::{RawDisplayHandle, RawWindowHandle};
@@ -492,7 +492,10 @@ fn watch(
                     Event::MouseMoved { .. }
                     | Event::MouseButton { .. }
                     | Event::MouseLeft
-                    | Event::Wheel { .. } => {
+                    | Event::Wheel { .. }
+                    | Event::Touch { .. }
+                    | Event::Pen(_)
+                    | Event::PenLeft => {
                         if let Some(Run {
                             input: Some(input),
                             id,
@@ -704,6 +707,19 @@ struct Pointer {
     run: Option<u64>,
     mouse: Mouse,
     scrolling: Scrolling,
+    /// The mouse's buttons held, as GDK numbers them: what is let go if the
+    /// pen comes during a drag.
+    mouse_held: Vec<u32>,
+    /// A touch screen's fingers, each a pointer of its own, and the
+    /// system's ids of those down: a finger's message after it is up or
+    /// canceled, as the system can send, is not told again.
+    touches: Touches,
+    fingers: Vec<u32>,
+    /// The pen, a stylus to the framework, and what it last was while it
+    /// had the device; and whether it is in range at all, having it or not.
+    pen: Mouse,
+    pen_was: Option<fl_platform_win32::Pen>,
+    pen_near: bool,
     scale: f64,
     /// Where the mouse last was.
     last: (f64, f64),
@@ -717,6 +733,12 @@ impl Pointer {
             run: None,
             mouse: Mouse::new(0),
             scrolling: Scrolling::new(0),
+            mouse_held: Vec::new(),
+            touches: Touches::new(0),
+            fingers: Vec::new(),
+            pen: Mouse::new(0),
+            pen_was: None,
+            pen_near: false,
             scale,
             last: (0.0, 0.0),
             out: Vec::new(),
@@ -729,11 +751,20 @@ impl Pointer {
             self.run = Some(id);
             self.mouse = Mouse::new(0);
             self.scrolling = Scrolling::new(0);
+            self.mouse_held.clear();
+            self.touches = Touches::new(0);
+            self.fingers.clear();
+            self.pen = Mouse::new(0);
+            self.pen_was = None;
+            self.pen_near = false;
         }
         let time = sink.now();
         self.out.clear();
         match *event {
             Event::MouseMoved { x, y } => {
+                // The mouse and the pen are one device: the mouse moving
+                // takes it from the pen.
+                self.pen_left(time);
                 let (x, y) = (f64::from(x), f64::from(y));
                 self.last = (x, y);
                 self.scrolling.set_last_mouse_position(x, y);
@@ -755,10 +786,17 @@ impl Pointer {
                     Button::Forward => button::FORWARD,
                 };
                 if pressed {
+                    self.pen_left(time);
+                    if !self.mouse_held.contains(&which) {
+                        self.mouse_held.push(which);
+                    }
                     self.mouse.button_press(&at, which, &mut self.out);
-                } else {
+                } else if let Some(held) = self.mouse_held.iter().position(|&b| b == which) {
+                    self.mouse_held.swap_remove(held);
                     self.mouse.button_release(&at, which, &mut self.out);
                 }
+                // A button let go that is not held was let go as the pen
+                // came: nothing more, and the pen keeps the device.
             }
             Event::MouseLeft => {
                 // Where it left is not said: where it last was.
@@ -779,6 +817,7 @@ impl Pointer {
                 } else {
                     (0.0, -notches)
                 };
+                self.pen_left(time);
                 let (x, y) = (f64::from(x), f64::from(y));
                 // The window says the mouse is there before a wheel; this
                 // is for a run attached since.
@@ -799,14 +838,426 @@ impl Pointer {
                     &mut self.out,
                 );
             }
+            Event::Touch { id, touch, x, y } => {
+                let down = self.fingers.iter().position(|&f| f == id);
+                let action = match (touch, down) {
+                    (Touch::Down, None) => {
+                        self.fingers.push(id);
+                        TouchAction::Begin
+                    }
+                    (Touch::Down, Some(_)) | (Touch::Moved, Some(_)) => TouchAction::Update,
+                    (Touch::Up, Some(i)) => {
+                        self.fingers.swap_remove(i);
+                        TouchAction::End
+                    }
+                    (Touch::Canceled, Some(i)) => {
+                        self.fingers.swap_remove(i);
+                        TouchAction::Cancel
+                    }
+                    // Not down: already up, or canceled.
+                    (_, None) => return,
+                };
+                self.touches
+                    .touch(time, action, id, f64::from(x), f64::from(y), &mut self.out);
+            }
+            Event::Pen(pen) => self.pen(time, pen),
+            Event::PenLeft => {
+                self.pen_left(time);
+                self.pen_near = false;
+            }
             _ => {}
         }
         if !self.out.is_empty() {
             sink.pointer_events(&self.out);
         }
     }
+
+    /// Where the pen is, as a stylus: an inverted one for its eraser end.
+    fn stylus(time: std::time::Duration, pen: &fl_platform_win32::Pen) -> At {
+        At {
+            time,
+            kind: if pen.inverted {
+                PointerDeviceKind::InvertedStylus
+            } else {
+                PointerDeviceKind::Stylus
+            },
+            x: f64::from(pen.x),
+            y: f64::from(pen.y),
+            rotation: pen.rotation,
+            pressure: pen.pressure,
+        }
+    }
+
+    /// The pen as it now is. It and the mouse are one device to the
+    /// framework, as on Linux. The pen takes it as it comes, unless the
+    /// mouse is dragging, and as it touches; the mouse takes it back as it
+    /// moves, and then a pen only lying in range does not take it again.
+    /// The pen is told gone and come again as it turns over, as a stylus
+    /// does not change its kind.
+    fn pen(&mut self, time: std::time::Duration, pen: fl_platform_win32::Pen) {
+        let coming = !self.pen_near;
+        self.pen_near = true;
+        let at = Pointer::stylus(time, &pen);
+        match self.pen_was {
+            None => {
+                if !(pen.contact || coming && self.mouse_held.is_empty()) {
+                    return;
+                }
+                // The mouse's buttons are let go, as its drag cannot go on
+                // under the pen, and it is gone.
+                let mouse = At::mouse(time, self.last.0, self.last.1);
+                for which in self.mouse_held.drain(..) {
+                    self.mouse.button_release(&mouse, which, &mut self.out);
+                }
+                self.mouse.leave(&mouse, &mut self.out);
+            }
+            Some(was) if was.inverted != pen.inverted => self.pen_left(time),
+            Some(_) => {}
+        }
+        let was = self.pen_was.unwrap_or(fl_platform_win32::Pen {
+            contact: false,
+            barrel: false,
+            eraser_button: false,
+            ..pen
+        });
+        let mut changed = false;
+        // The tip is the stylus's contact, the barrel its primary button
+        // and an eraser button its secondary, as GDK's buttons map to them.
+        // The tip is pressed first and let go last, so a stroke's down and
+        // up are its contact's whatever else changed with it.
+        let states = [
+            (pen.contact, was.contact, button::PRIMARY),
+            (pen.barrel, was.barrel, button::SECONDARY),
+            (pen.eraser_button, was.eraser_button, button::MIDDLE),
+        ];
+        for &(now, before, which) in &states {
+            if now && !before {
+                changed = true;
+                self.pen.button_press(&at, which, &mut self.out);
+            }
+        }
+        for &(now, before, which) in states.iter().rev() {
+            if !now && before {
+                changed = true;
+                self.pen.button_release(&at, which, &mut self.out);
+            }
+        }
+        if !changed {
+            self.pen.motion(&at, &mut self.out);
+        }
+        self.pen_was = Some(pen);
+    }
+
+    /// The pen is gone: what of it was held comes up, and it leaves.
+    fn pen_left(&mut self, time: std::time::Duration) {
+        let Some(was) = self.pen_was.take() else {
+            return;
+        };
+        let at = Pointer::stylus(time, &was);
+        // Its tip let go last, as the stroke's up.
+        if was.barrel {
+            self.pen
+                .button_release(&at, button::SECONDARY, &mut self.out);
+        }
+        if was.eraser_button {
+            self.pen.button_release(&at, button::MIDDLE, &mut self.out);
+        }
+        if was.contact {
+            self.pen.button_release(&at, button::PRIMARY, &mut self.out);
+        }
+        self.pen.leave(&at, &mut self.out);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use fl_input::pointer::stylus_button;
+    use fl_input::{KeyEvent, PointerEvent, PointerPhase};
+    use fl_platform_win32::Pen;
+
+    /// What the framework would be told, in order.
+    #[derive(Default)]
+    struct Told(Mutex<Vec<PointerEvent>>);
+
+    impl EventSink for Told {
+        fn now(&self) -> std::time::Duration {
+            std::time::Duration::ZERO
+        }
+        fn pointer_events(&self, events: &[PointerEvent]) {
+            lock(&self.0).extend_from_slice(events);
+        }
+        fn key_event(&self, _: KeyEvent) {}
+        fn wait_idle(&self) -> bool {
+            true
+        }
+        fn is_closed(&self) -> bool {
+            false
+        }
+    }
+
+    impl Told {
+        /// What was told since last asked: each event's phase, kind and
+        /// buttons.
+        fn take(&self) -> Vec<(PointerPhase, PointerDeviceKind, i64)> {
+            lock(&self.0)
+                .drain(..)
+                .map(|e| (e.phase, e.device_kind, e.buttons))
+                .collect()
+        }
+    }
+
+    fn pen(contact: bool, barrel: bool, inverted: bool) -> Event {
+        Event::Pen(Pen {
+            x: 10,
+            y: 20,
+            contact,
+            barrel,
+            eraser_button: false,
+            inverted,
+            pressure: if contact { 0.5 } else { 0.0 },
+            rotation: 0.0,
+        })
+    }
+
+    /// The pen is a stylus: hovering, its tip and barrel its buttons, its
+    /// eraser an inverted one, gone when it leaves. The mouse it comes after
+    /// is told gone first, as they are one device to the framework.
+    #[test]
+    fn the_pen_is_a_stylus() {
+        use PointerDeviceKind::{InvertedStylus, Mouse as M, Stylus};
+        use PointerPhase::*;
+        let told = Told::default();
+        let mut pointer = Pointer::new(1.0);
+        pointer.deliver(1, &Event::MouseMoved { x: 1, y: 2 }, &told);
+        assert_eq!(told.take(), [(Add, M, 0), (Hover, M, 0)]);
+
+        pointer.deliver(1, &pen(false, false, false), &told);
+        assert_eq!(
+            told.take(),
+            [(Remove, M, 0), (Add, Stylus, 0), (Hover, Stylus, 0)]
+        );
+        pointer.deliver(1, &pen(true, false, false), &told);
+        assert_eq!(told.take(), [(Down, Stylus, stylus_button::CONTACT)]);
+        pointer.deliver(1, &pen(true, false, false), &told);
+        assert_eq!(told.take(), [(Move, Stylus, stylus_button::CONTACT)]);
+        let both = stylus_button::CONTACT | stylus_button::PRIMARY;
+        pointer.deliver(1, &pen(true, true, false), &told);
+        assert_eq!(told.take(), [(Move, Stylus, both)]);
+        pointer.deliver(1, &pen(false, true, false), &told);
+        assert_eq!(told.take(), [(Move, Stylus, stylus_button::PRIMARY)]);
+        // Leaving with its barrel held: released, then gone.
+        pointer.deliver(1, &Event::PenLeft, &told);
+        assert_eq!(told.take(), [(Up, Stylus, 0), (Remove, Stylus, 0)]);
+        pointer.deliver(1, &Event::PenLeft, &told);
+        assert_eq!(told.take(), []);
+
+        // Turned over while hovering: gone as one kind, come as the other.
+        pointer.deliver(1, &pen(false, false, false), &told);
+        assert_eq!(told.take(), [(Add, Stylus, 0), (Hover, Stylus, 0)]);
+        pointer.deliver(1, &pen(false, false, true), &told);
+        assert_eq!(
+            told.take(),
+            [
+                (Remove, Stylus, 0),
+                (Add, InvertedStylus, 0),
+                (Hover, InvertedStylus, 0)
+            ]
+        );
+        // Lifted away while touching: its tip comes up first.
+        pointer.deliver(1, &pen(true, false, true), &told);
+        assert_eq!(
+            told.take(),
+            [(Down, InvertedStylus, stylus_button::CONTACT)]
+        );
+        pointer.deliver(1, &Event::PenLeft, &told);
+        assert_eq!(
+            told.take(),
+            [(Up, InvertedStylus, 0), (Remove, InvertedStylus, 0)]
+        );
+    }
+
+    /// The pen coming during a mouse drag lets the mouse's button go first;
+    /// the drag's own release, later, is nothing. The mouse moving while
+    /// the pen is in range takes the device back.
+    #[test]
+    fn the_mouse_and_the_pen_take_turns() {
+        use PointerDeviceKind::{Mouse as M, Stylus};
+        use PointerPhase::*;
+        let told = Told::default();
+        let mut pointer = Pointer::new(1.0);
+        let left = |pressed| Event::MouseButton {
+            button: Button::Left,
+            pressed,
+            x: 1,
+            y: 2,
+        };
+        pointer.deliver(1, &left(true), &told);
+        assert_eq!(
+            told.take(),
+            [(Add, M, 0), (Down, M, fl_input::mouse_button::PRIMARY)]
+        );
+        // Coming in range during the drag, hovering: the drag goes on.
+        pointer.deliver(1, &pen(false, false, false), &told);
+        assert_eq!(told.take(), []);
+        // Touching: the drag is let go, and the pen has the device.
+        pointer.deliver(1, &pen(true, false, false), &told);
+        assert_eq!(
+            told.take(),
+            [
+                (Up, M, 0),
+                (Remove, M, 0),
+                (Add, Stylus, 0),
+                (Down, Stylus, stylus_button::CONTACT)
+            ]
+        );
+        pointer.deliver(1, &left(false), &told);
+        assert_eq!(told.take(), []);
+        pointer.deliver(1, &pen(false, false, false), &told);
+        told.take();
+        // The mouse moving takes it back; the pen lying in range does not
+        // take it again, but touching does.
+        pointer.deliver(1, &Event::MouseMoved { x: 3, y: 4 }, &told);
+        assert_eq!(
+            told.take(),
+            [(Remove, Stylus, 0), (Add, M, 0), (Hover, M, 0)]
+        );
+        pointer.deliver(1, &pen(false, false, false), &told);
+        assert_eq!(told.take(), []);
+        pointer.deliver(1, &pen(true, false, false), &told);
+        assert_eq!(
+            told.take(),
+            [
+                (Remove, M, 0),
+                (Add, Stylus, 0),
+                (Down, Stylus, stylus_button::CONTACT)
+            ]
+        );
+    }
+
+    /// A pen landing with its barrel held is a stroke: its down is the
+    /// contact's, and so is its up.
+    #[test]
+    fn a_stroke_is_its_contacts() {
+        use PointerDeviceKind::Stylus;
+        use PointerPhase::*;
+        let told = Told::default();
+        let mut pointer = Pointer::new(1.0);
+        pointer.deliver(1, &pen(false, false, false), &told);
+        told.take();
+        pointer.deliver(1, &pen(true, true, false), &told);
+        let both = stylus_button::CONTACT | stylus_button::PRIMARY;
+        assert_eq!(
+            told.take(),
+            [(Down, Stylus, stylus_button::CONTACT), (Move, Stylus, both)]
+        );
+        pointer.deliver(1, &pen(false, false, false), &told);
+        assert_eq!(
+            told.take(),
+            [(Move, Stylus, stylus_button::CONTACT), (Up, Stylus, 0)]
+        );
+    }
+
+    /// A pen's eraser button is a button of the stylus, not its other end:
+    /// pressed during a stroke, the stroke goes on.
+    #[test]
+    fn the_eraser_button_is_a_button() {
+        use PointerDeviceKind::Stylus;
+        use PointerPhase::*;
+        let told = Told::default();
+        let mut pointer = Pointer::new(1.0);
+        let stroke = |eraser_button| {
+            Event::Pen(Pen {
+                x: 0,
+                y: 0,
+                contact: true,
+                barrel: false,
+                eraser_button,
+                inverted: false,
+                pressure: 0.5,
+                rotation: 0.0,
+            })
+        };
+        pointer.deliver(1, &stroke(false), &told);
+        told.take();
+        pointer.deliver(1, &stroke(true), &told);
+        let both = stylus_button::CONTACT | stylus_button::SECONDARY;
+        assert_eq!(told.take(), [(Move, Stylus, both)]);
+        pointer.deliver(1, &Event::PenLeft, &told);
+        assert_eq!(
+            told.take(),
+            [
+                (Move, Stylus, stylus_button::CONTACT),
+                (Up, Stylus, 0),
+                (Remove, Stylus, 0)
+            ]
+        );
+    }
+
+    /// A finger's messages after it is up or canceled, which the system
+    /// sends, are not a new finger's.
+    #[test]
+    fn a_finger_up_is_told_once() {
+        use fl_platform_win32::Touch as T;
+        let told = Told::default();
+        let mut pointer = Pointer::new(1.0);
+        let finger = |t| Event::Touch {
+            id: 4,
+            touch: t,
+            x: 0,
+            y: 0,
+        };
+        pointer.deliver(1, &finger(T::Down), &told);
+        pointer.deliver(1, &finger(T::Canceled), &told);
+        told.take();
+        for t in [T::Canceled, T::Up, T::Moved] {
+            pointer.deliver(1, &finger(t), &told);
+        }
+        assert_eq!(told.take(), []);
+    }
+
+    /// Each finger is a pointer of its own, added as it goes down and
+    /// removed as it comes up or is canceled.
+    #[test]
+    fn each_finger_is_a_pointer() {
+        use fl_platform_win32::Touch as T;
+        use PointerPhase::*;
+        let touch = PointerDeviceKind::Touch;
+        let told = Told::default();
+        let mut pointer = Pointer::new(1.0);
+        let finger = |id, t| Event::Touch {
+            id,
+            touch: t,
+            x: 5,
+            y: 6,
+        };
+        pointer.deliver(1, &finger(7, T::Down), &told);
+        pointer.deliver(1, &finger(9, T::Down), &told);
+        pointer.deliver(1, &finger(7, T::Moved), &told);
+        pointer.deliver(1, &finger(7, T::Up), &told);
+        pointer.deliver(1, &finger(9, T::Canceled), &told);
+        let events: Vec<_> = lock(&told.0).drain(..).collect();
+        let phases: Vec<_> = events.iter().map(|e| (e.phase, e.device_kind)).collect();
+        assert_eq!(
+            phases,
+            [
+                (Add, touch),
+                (Down, touch),
+                (Add, touch),
+                (Down, touch),
+                (Move, touch),
+                (Up, touch),
+                (Remove, touch),
+                (Cancel, touch),
+                (Remove, touch),
+            ]
+        );
+        // Two fingers at once are two devices; the first's are its own.
+        assert_ne!(events[0].device, events[2].device);
+        assert_eq!(events[0].device, events[4].device);
+    }
 }

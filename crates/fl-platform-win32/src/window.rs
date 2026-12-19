@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use crate::keymap::{keycode, Locks, Modifiers};
 
 /// What the window was told, in the order it was told.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
     /// Its client area is now this many physical pixels: the user's drag,
     /// a maximize or a restore, [`Window::resize`], or a move to a display
@@ -59,6 +59,22 @@ pub enum Event {
         delta: i32,
         horizontal: bool,
     },
+    /// A finger on a touch screen, over the client area when it went down:
+    /// `id` is the system's for it, the same from its going down to its
+    /// coming up, and the position is in physical pixels of the client
+    /// area. Not told as the mouse as well.
+    Touch {
+        id: u32,
+        touch: crate::Touch,
+        x: i32,
+        y: i32,
+    },
+    /// A pen in range over the client area, or touching it: each time it
+    /// moves, or something of it changes. Not told as the mouse as well.
+    Pen(crate::Pen),
+    /// The pen went out of range or off the client area, or the system took
+    /// it: the next [`Event::Pen`] is as one newly come.
+    PenLeft,
     /// A key went down, again while held, or came up, with the window
     /// having the keyboard: its XKB keycode ([`crate::keycode`]), which a
     /// [`crate::Win32Keymap`] resolves. AltGr is Right Alt alone: the Left
@@ -951,6 +967,14 @@ unsafe extern "system" fn window_proc(
         }
         // Painted by the swapchain, so there is nothing to erase.
         WM_ERASEBKGND => 1,
+        // The mouse's messages the system makes of a pen's or a finger's,
+        // which are told as themselves: nothing, as the stock embedder does.
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+        | WM_MBUTTONDOWN | WM_MBUTTONUP
+            if crate::pointer::made_of_pointer() =>
+        {
+            0
+        }
         WM_MOUSEMOVE => {
             let (x, y) = position(lparam);
             // SAFETY: on the window's thread.
@@ -992,6 +1016,27 @@ unsafe extern "system" fn window_proc(
         WM_MOUSELEAVE => {
             proc.mouse_left();
             0
+        }
+        // A finger's or a pen's: taken, and so not made into the mouse's
+        // too. A mouse's and a touchpad's are the system's, which sends
+        // them as the mouse's.
+        crate::pointer::WM_POINTERDOWN
+        | crate::pointer::WM_POINTERUPDATE
+        | crate::pointer::WM_POINTERUP
+        | crate::pointer::WM_POINTERENTER
+        | crate::pointer::WM_POINTERLEAVE
+        | crate::pointer::WM_POINTERCAPTURECHANGED => {
+            // SAFETY: on the window's thread, with its message.
+            match unsafe { crate::pointer::read(hwnd, msg, wparam, lparam) } {
+                Some(event) => {
+                    if let Some(event) = event {
+                        proc.send(event);
+                    }
+                    0
+                }
+                // SAFETY: the system's own arguments, passed on.
+                None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
         }
         WM_CAPTURECHANGED => {
             // `lparam` is the window gaining the mouse: not this one, once
@@ -1283,18 +1328,18 @@ struct WndClassExW {
 
 #[repr(C)]
 #[derive(Default)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
+pub(crate) struct Rect {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
 }
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct Point {
-    x: i32,
-    y: i32,
+pub(crate) struct Point {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
 }
 
 /// `TRACKMOUSEEVENT`.
@@ -1451,6 +1496,6 @@ extern "system" {
     fn TrackMouseEvent(track: *mut TrackMouseEventInfo) -> i32;
     fn ScreenToClient(hwnd: isize, point: *mut Point) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
-    fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
+    pub(crate) fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
 
 }
