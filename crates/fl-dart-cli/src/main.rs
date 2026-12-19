@@ -14,7 +14,9 @@
 //! ```
 //!
 //! Exit codes follow the standalone `dart` tool: 0 on success, 254 when the
-//! program cannot be loaded, 255 when it throws or the VM fails.
+//! program cannot be loaded, 255 when it throws or the VM fails. An app that
+//! throws goes on, as on the stock engine: 255 at its end with no display,
+//! unless its `PlatformDispatcher.onError` handled it, and 0 on one.
 
 #[cfg(target_os = "macos")]
 mod app_bundle;
@@ -464,7 +466,23 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
         }
     }
     report_unresolved();
-    Ok(())
+    uncaught(path, &app, run.report.uncaught)
+}
+
+/// The exceptions an app with no frame to show for them is given, at least,
+/// where `--frames` would have it run on.
+const UNCAUGHT_LIMIT: u64 = 100;
+
+/// The failure of a run that left exceptions uncaught. On a display the app
+/// was kept going for who looks at it, and that is no failure of the run's; a
+/// run with none is asked whether the app works.
+fn uncaught(path: &str, app: &AppArgs, count: u64) -> Result<(), Failure> {
+    if count == 0 || app.window || app.kms {
+        return Ok(());
+    }
+    Err(Failure::Other(format!(
+        "{path}: {count} exception(s) left uncaught"
+    )))
 }
 
 /// The dart:ui natives the app called that fl-engine does not have, on
@@ -533,6 +551,9 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
             Ok(run) => run,
             Err(e) => return Err(finish_failed(raster, &app, e)),
         };
+        if let Err(e) = uncaught(path, &app, run.report.uncaught) {
+            return Err(finish_failed(raster, &app, e));
+        }
         frames += run.rendered;
         builds.extend(run.builds_us.iter());
         latency.extend(run.report.input_latency_us.iter());
@@ -983,8 +1004,15 @@ fn app_once(
                 None => eprintln!("fl-dart: --open-urls: no xdg-open on the PATH"),
             }
         }
+        // With no display, an app that throws in every frame and renders none
+        // would never come to `--frames`.
+        let counted = !(app.window || app.kms);
         let report = fl_shell::run(&mut scope, &wake, period, || {
-            limit.is_some_and(|l| *rendered.lock().unwrap_or_else(|e| e.into_inner()) >= l)
+            let thrown = if counted { fl_shell::uncaught() } else { 0 };
+            let rendered = *rendered.lock().unwrap_or_else(|e| e.into_inner());
+            limit.is_some_and(|l| {
+                rendered >= l || (rendered == 0 && thrown >= l.max(UNCAUGHT_LIMIT))
+            })
         });
         detach_display();
         fl_ui::set_mouse_cursor(None);
