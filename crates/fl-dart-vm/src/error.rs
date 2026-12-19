@@ -1,9 +1,71 @@
 //! Errors, and the one place a `Dart_Handle` error becomes a Rust value.
 
+use std::cell::RefCell;
 use std::ffi::CStr;
 use std::os::raw::c_char;
 
 use fl_dart_sys as sys;
+
+thread_local! {
+    /// The exception and the stack trace of the last error made of one, while
+    /// [`keeping`] asks for them.
+    static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+}
+
+/// What [`keeping`] keeps, as persistent handles.
+#[derive(Default)]
+struct Kept(Option<[sys::Dart_PersistentHandle; 2]>);
+
+/// `run`, and with the [`DartError::UnhandledException`] it ends in, the
+/// exception itself and its stack trace, as handles of the scope open now.
+///
+/// # Safety
+/// There is a current isolate with an active API scope, the same when `run`
+/// returns.
+pub(crate) unsafe fn keeping<T>(
+    run: impl FnOnce() -> Result<T, DartError>,
+) -> Result<T, (DartError, Option<[sys::Dart_Handle; 2]>)> {
+    let before = KEPT.replace(Some(Kept::default()));
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    let kept = KEPT.replace(before).and_then(|kept| kept.0);
+    let handles = kept.map(|kept| {
+        kept.map(|p| {
+            // SAFETY: `keep` made it in this isolate, and it is deleted here
+            // alone; the scope open is the caller's.
+            unsafe {
+                let h = sys::Dart_HandleFromPersistent(p);
+                sys::Dart_DeletePersistentHandle(p);
+                h
+            }
+        })
+    });
+    match done {
+        Ok(Ok(t)) => Ok(t),
+        // What was kept may be of an error before this one, got over.
+        Ok(Err(e)) => {
+            let of = matches!(e, DartError::UnhandledException { .. });
+            Err((e, handles.filter(|_| of)))
+        }
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// # Safety
+/// As [`check`], for both.
+unsafe fn keep(exception: sys::Dart_Handle, stack: sys::Dart_Handle) {
+    KEPT.with_borrow_mut(|kept| {
+        let Some(kept) = kept else { return };
+        // SAFETY: per this function's contract; those let go were made here.
+        unsafe {
+            for p in kept.0.take().into_iter().flatten() {
+                sys::Dart_DeletePersistentHandle(p);
+            }
+            if !sys::Dart_IsError(exception) && !sys::Dart_IsError(stack) {
+                kept.0 = Some([exception, stack].map(|h| sys::Dart_NewPersistentHandle(h)));
+            }
+        }
+    });
+}
 
 /// Something the VM reported about Dart code or the embedding calls that ran it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -113,6 +175,7 @@ unsafe fn classify(h: sys::Dart_Handle) -> DartError {
         if sys::Dart_IsUnhandledExceptionError(h) {
             let exc = sys::Dart_ErrorGetException(h);
             let st = sys::Dart_ErrorGetStackTrace(h);
+            keep(exc, st);
             let message = to_string(exc).unwrap_or(message);
             let stacktrace = to_string(st).unwrap_or_default();
             return DartError::UnhandledException {

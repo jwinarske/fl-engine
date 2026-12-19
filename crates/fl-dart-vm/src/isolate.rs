@@ -574,6 +574,49 @@ impl<'s> HandleScope<'s> {
         self.wrap(unsafe { sys::Dart_HandleMessage() }).map(drop)
     }
 
+    /// `run`, where an exception Dart code leaves uncaught does not end it all:
+    /// `uncaught` is given the error, the exception and its stack trace, and
+    /// the answer is `None`, or the error `uncaught` ends in. Any other error
+    /// is the caller's.
+    pub fn guard<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> Result<T, DartError>,
+        uncaught: impl FnOnce(&mut Self, &DartError, Handle<'s>, Handle<'s>) -> Result<(), DartError>,
+    ) -> Result<Option<T>, DartError> {
+        // SAFETY: this scope is open on the current isolate, and `run`, given
+        // it, can neither close it nor leave the isolate.
+        match unsafe { crate::error::keeping(|| run(self)) } {
+            Ok(t) => Ok(Some(t)),
+            Err((e, Some([exception, stack]))) => {
+                let (exception, stack) = (self.wrap(exception)?, self.wrap(stack)?);
+                uncaught(self, &e, exception, stack)?;
+                Ok(None)
+            }
+            Err((e, None)) => Err(e),
+        }
+    }
+
+    /// The answer of a call into the VM made beside this scope, checked.
+    ///
+    /// # Safety
+    /// `raw` was made in this scope's isolate, in this scope or one it
+    /// is inside.
+    pub unsafe fn check(&mut self, raw: sys::Dart_Handle) -> Result<Handle<'s>, DartError> {
+        self.wrap(raw)
+    }
+
+    /// Whether `h` is the object `true`.
+    pub fn is_true(&mut self, h: Handle<'s>) -> bool {
+        let mut value = false;
+        // SAFETY: a handle of this scope, whose isolate is current; what is
+        // no Boolean is refused, and leaves `value`.
+        unsafe {
+            sys::Dart_IsBoolean(h.raw)
+                && !sys::Dart_IsError(sys::Dart_BooleanValue(h.raw, &mut value))
+                && value
+        }
+    }
+
     /// Whether the isolate still has an open receive port: a pending timer,
     /// a listening `ReceivePort`. With none, no message can arrive, and a
     /// loop waiting for one would wait forever.

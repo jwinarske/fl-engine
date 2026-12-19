@@ -2536,6 +2536,79 @@ fn frame_order_follows_the_engines_sequence() {
 /// framework's bytes, with none, with null; when a listener is set later
 /// for a message its channel kept; with null as `ChannelBuffers` drops one
 /// for a newer one; and with null when the loop ends first.
+/// As on the stock engine: each is the app's `PlatformDispatcher.onError`'s,
+/// said if that leaves it, and the app goes on. A run with no display, which
+/// is a test's, fails at its end.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT"]
+fn an_exception_left_uncaught_does_not_end_the_app() {
+    let app = build_app("uncaught");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "64x64".as_ref(),
+        "--frames".as_ref(),
+        "20".as_ref(),
+        "--message".as_ref(),
+        "fl/throws=x".as_ref(),
+    ]);
+    let (out, err) = (
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr),
+    );
+    assert!(out.contains("\nframe 20: "), "{out}\n{err}");
+    for said in [
+        "in a plugin",
+        "in main",
+        "in a message",
+        "in a frame",
+        "in a microtask of a frame",
+        "in a timer",
+        "in a reply",
+        "not handled",
+        "twice",
+    ] {
+        let said = format!("fl-shell: unhandled exception: Bad state: {said}\n#0 ");
+        assert_eq!(err.matches(&said).count(), 1, "{said}: {err}");
+    }
+    assert!(!err.contains("Bad state: handled"), "{err}");
+    assert!(
+        err.contains("PlatformDispatcher.onError: unhandled exception: onError itself"),
+        "{err}"
+    );
+    assert!(
+        out.contains("onError: Bad state: handled StateError true\n"),
+        "{out}"
+    );
+    assert!(out.contains("onError: Bad state: not handled StateError true\n"));
+    // What was queued after one that threw is run, when it would have been.
+    for said in [
+        "microtask after it, drawn: 1\n",
+        "microtask after the timer's, frame 3\n",
+    ] {
+        assert_eq!(out.matches(said).count(), 1, "{said}: {out}");
+    }
+    assert_eq!(out.matches("microtask of onError\n").count(), 2, "{out}");
+    assert_eq!(o.status.code(), Some(255), "{o:?}");
+    assert!(err.contains(": 9 exception(s) left uncaught"), "{err}");
+
+    // One that throws in every frame and renders none is not run for ever.
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "32x32".as_ref(),
+        "--frames".as_ref(),
+        "3".as_ref(),
+    ]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(255), "{o:?}");
+    assert_eq!(
+        err.matches("Bad state: in every frame").count(),
+        99,
+        "{err}"
+    );
+}
+
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT"]
 fn messages_are_answered_every_way() {

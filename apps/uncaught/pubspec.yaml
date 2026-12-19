@@ -1,0 +1,8 @@
+name: uncaught
+description: fl-engine test program. Exceptions an app leaves uncaught, from each way the engine calls it.
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter

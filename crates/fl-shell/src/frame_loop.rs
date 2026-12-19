@@ -59,11 +59,12 @@
 //! empties its cache of heap pages. None is sent while the app is in
 //! dart:ui's latency performance mode, as upstream sends none.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use fl_dart_vm::{DartError, HandleScope, IsolateScope, MessageNotify};
+use fl_dart_vm::{DartError, Handle, HandleScope, IsolateScope, MessageNotify};
 use fl_input::xkb::XkbKey;
 use fl_input::{EventSink, KeyEvent, PointerEvent};
 use fl_ui::key::{KEY_DATA_CHANNEL, KEY_EVENT_CHANNEL};
@@ -534,11 +535,16 @@ pub struct Report {
     pub input_latency_us: Recent<u64>,
     /// The loop ended because the app asked to leave ([`Wake::request_exit`]).
     pub exited: bool,
+    /// The exceptions the app left uncaught, and its
+    /// `PlatformDispatcher.onError` unhandled.
+    pub uncaught: u64,
 }
 
 /// Runs the isolate until `stop` says so, until the app asks to leave, or
-/// until it can receive nothing more and has no frame to draw. `stop` is asked between steps, so a
-/// frame count it checks is never overshot by more than the step in hand.
+/// until it can receive nothing more and has no frame to draw. An exception
+/// the app leaves uncaught does not end it ([`Report::uncaught`]). `stop` is
+/// asked between steps, so a frame count it checks is never overshot by more
+/// than the step in hand.
 ///
 /// Installs `wake` as dart:ui's frame scheduler for the process. The
 /// isolate must have been made with [`crate::isolate_config`] for the same
@@ -556,6 +562,11 @@ pub fn run(
     fl_ui::set_response_sink(|_, _| {});
     wake.inner.close();
     report
+}
+
+/// For a new isolate, which has left no exception uncaught.
+pub(crate) fn forget_uncaught() {
+    UNCAUGHT.set(0);
 }
 
 /// Points fl-ui's frame requests and reply wakes at `wake`. Done when the
@@ -675,13 +686,29 @@ fn run_steps(
                 report.exited = true;
                 break;
             }
-            Step::Message => isolate.with(|s| s.handle_message())?,
+            Step::Message => isolate.with(|s| {
+                // A message runs its own microtasks, up to one that throws.
+                if guarded(s, |s| s.handle_message())? {
+                    microtasks(s)?;
+                }
+                Ok(())
+            })?,
             Step::View(view) => isolate.with(|s| crate::update_view(s, &view))?,
             Step::Replies => isolate.with(|s| {
+                let mut ended = Ok(());
                 // SAFETY: inside `with`, this isolate is current with a scope
-                // open, and it is the isolate whose natives queued them.
-                unsafe { fl_ui::deliver_replies() }.map_err(DartError::Api)?;
-                s.run_microtasks()
+                // open, and it is the isolate whose natives queued them; an
+                // error is checked in that scope.
+                unsafe {
+                    fl_ui::deliver_replies(|error| {
+                        let said = guarded(s, |s| s.check(error).map(drop)).map(drop);
+                        if ended.is_ok() {
+                            ended = said;
+                        }
+                    });
+                }
+                ended?;
+                microtasks(s)
             })?,
             Step::Dispatch(m) => {
                 let id = m.respond.map_or(0, |r| inner.await_response(r));
@@ -791,6 +818,7 @@ fn run_steps(
             }
         }
     }
+    report.uncaught = UNCAUGHT.get();
     Ok(report)
 }
 
@@ -835,8 +863,7 @@ fn dispatch(
         None => s.null(),
     };
     let id = s.new_int(response_id);
-    s.invoke(ui, "_dispatchPlatformMessage", &[name, data, id])?;
-    s.run_microtasks()
+    call(s, ui, "_dispatchPlatformMessage", &[name, data, id])
 }
 
 /// Every message waiting for the framework, now, oldest first: what a
@@ -997,8 +1024,7 @@ fn dispatch_key(
 fn dispatch_pointers(s: &mut HandleScope<'_>, packet: &[u8]) -> Result<(), DartError> {
     let ui = s.lookup_library("dart:ui")?;
     let data = s.new_byte_data(packet)?;
-    s.invoke(ui, "_dispatchPointerDataPacket", &[data])?;
-    s.run_microtasks()
+    call(s, ui, "_dispatchPointerDataPacket", &[data])
 }
 
 /// One frame, as the engine runs it.
@@ -1007,10 +1033,66 @@ fn frame(s: &mut HandleScope<'_>, time_us: i64, number: i64) -> Result<(), DartE
     let ui = s.lookup_library("dart:ui")?;
     let t = s.new_int(time_us);
     let n = s.new_int(number);
-    s.invoke(ui, "_beginFrame", &[t, n])?;
-    s.run_microtasks()?;
-    s.invoke(ui, "_drawFrame", &[])?;
-    s.run_microtasks()
+    call(s, ui, "_beginFrame", &[t, n])?;
+    call(s, ui, "_drawFrame", &[])
+}
+
+/// Calls dart:ui's `name`, and runs the microtasks it queued.
+pub(crate) fn call<'s>(
+    s: &mut HandleScope<'s>,
+    ui: Handle<'s>,
+    name: &str,
+    args: &[Handle<'s>],
+) -> Result<(), DartError> {
+    guarded(s, |s| s.invoke(ui, name, args).map(drop))?;
+    microtasks(s)
+}
+
+/// Runs the microtasks queued, all of them: one that throws leaves those
+/// after it for another call, as the engine's `DartMicrotaskQueue` goes on to
+/// its next.
+fn microtasks(s: &mut HandleScope<'_>) -> Result<(), DartError> {
+    while guarded(s, |s| s.run_microtasks())? {}
+    Ok(())
+}
+
+thread_local! {
+    /// The exceptions left uncaught in this thread's run.
+    static UNCAUGHT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The exceptions the app has left uncaught so far, as [`Report::uncaught`]
+/// has them: for the thread [`run`] is called on, and what it asks to stop.
+pub fn uncaught() -> u64 {
+    UNCAUGHT.get()
+}
+
+/// `run`, with an exception it leaves uncaught told of as the engine's
+/// `UIDartState::ReportUnhandledException` does, and the application going on:
+/// it is the application's own `PlatformDispatcher.onError`'s, and is said on
+/// stderr unless that answers that it has been handled. Whether there was
+/// one: the microtasks it kept from running, or that `onError` queued, are to
+/// be run.
+pub(crate) fn guarded<'s>(
+    s: &mut HandleScope<'s>,
+    run: impl FnOnce(&mut HandleScope<'s>) -> Result<(), DartError>,
+) -> Result<bool, DartError> {
+    let uncaught = |s: &mut HandleScope<'s>, e: &DartError, exception, stack| {
+        let ui = s.lookup_library("dart:ui")?;
+        match s.invoke(ui, "_onError", &[exception, stack]) {
+            Ok(answer) if s.is_true(answer) => return Ok(()),
+            Ok(_) => {}
+            Err(own @ DartError::UnhandledException { .. }) => {
+                eprintln!("fl-shell: PlatformDispatcher.onError: {own}");
+            }
+            // The isolate is ending.
+            Err(fatal) => return Err(fatal),
+        }
+        UNCAUGHT.set(UNCAUGHT.get() + 1);
+        eprintln!("fl-shell: {e}");
+        Ok(())
+    };
+    s.guard(run, uncaught).map(|done| done.is_none())
 }
 
 /// Ticks `period` apart, one of them at `phase`; times are told from

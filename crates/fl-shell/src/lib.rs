@@ -11,7 +11,7 @@
 mod frame_loop;
 mod recent;
 
-pub use frame_loop::{frame_begun, run, Input, KeyCounts, Report, Wake, INPUT_LIMIT};
+pub use frame_loop::{frame_begun, run, uncaught, Input, KeyCounts, Report, Wake, INPUT_LIMIT};
 pub use recent::{Recent, RECENT};
 
 use fl_dart_vm::{DartError, HandleScope, IsolateConfig};
@@ -49,6 +49,7 @@ pub const DISPLAY_ID: i64 = 0;
 /// `main` on.
 pub fn isolate_config(script_uri: &str, wake: &Wake) -> IsolateConfig {
     frame_loop::connect(wake);
+    frame_loop::forget_uncaught();
     IsolateConfig {
         script_uri: script_uri.to_owned(),
         natives: Some(fl_ui::resolve),
@@ -95,9 +96,8 @@ pub fn prepare(s: &mut HandleScope<'_>, view: &ViewConfig) -> Result<(), DartErr
 
     // Last, as the engine binds the plugins in `RunFromLibrary`, the view
     // and settings already given, just before it runs `main`
-    // (dart_isolate.cc).
-    s.register_dart_plugins()?;
-    Ok(())
+    // (dart_isolate.cc). The app goes on without one that throws.
+    frame_loop::guarded(s, |s| s.register_dart_plugins().map(drop)).map(drop)
 }
 
 /// `_updateDisplays`: the one display, the view's size, scale and rate.
@@ -122,8 +122,7 @@ pub(crate) fn update_view(s: &mut HandleScope<'_>, view: &ViewConfig) -> Result<
     update_displays(s, view)?;
     let ui = s.lookup_library("dart:ui")?;
     let args = view_args(s, view)?;
-    s.invoke(ui, "_updateWindowMetrics", &args)?;
-    s.run_microtasks()
+    frame_loop::call(s, ui, "_updateWindowMetrics", &args)
 }
 
 /// `_addView`, all 29 arguments (hooks.dart:8-38; the engine's order is

@@ -420,16 +420,15 @@ pub fn has_pending_replies() -> bool {
 
 /// Calls each waiting reply's response callback with its data, in the order
 /// the messages were sent. The microtasks that completes are the caller's
-/// to run. An exception a callback leaves uncaught is the error; the replies
-/// after it are still delivered.
+/// to run. `failed` is given the error a callback ends in; the replies after
+/// it are still delivered.
 ///
 /// # Safety
 /// The isolate that sent the messages is current on this thread, with an API
 /// scope open.
-pub unsafe fn deliver_replies() -> Result<(), String> {
+pub unsafe fn deliver_replies(mut failed: impl FnMut(sys::Dart_Handle)) {
     crate::image::take_done();
     let replies = std::mem::take(&mut *REPLIES.lock().unwrap_or_else(|e| e.into_inner()));
-    let mut first_error = None;
     for r in replies {
         // SAFETY: per this function's contract; the handle was made by
         // Persistent::new in this isolate and is deleted only here.
@@ -483,30 +482,11 @@ pub unsafe fn deliver_replies() -> Result<(), String> {
                 (_, None) => sys::Dart_InvokeClosure(callback, 3, args3.as_mut_ptr()),
             };
             sys::Dart_DeletePersistentHandle(r.callback.0);
-            // A submission's callback is the application's own closure,
-            // called with nothing between: what it throws is said, as the
-            // engine says it, and is no reason to end the run.
-            if sys::Dart_IsError(result) && matches!(r.arg, ReplyArg::Bool(_)) {
-                let msg = sys::Dart_GetError(result);
-                if !msg.is_null() {
-                    eprintln!(
-                        "fl-ui: a Flutter GPU completion callback: {}",
-                        std::ffi::CStr::from_ptr(msg).to_string_lossy()
-                    );
-                }
-                continue;
-            }
-            if sys::Dart_IsError(result) && first_error.is_none() {
-                let msg = sys::Dart_GetError(result);
-                first_error = Some(if msg.is_null() {
-                    "a platform message reply callback failed".to_owned()
-                } else {
-                    std::ffi::CStr::from_ptr(msg).to_string_lossy().into_owned()
-                });
+            if sys::Dart_IsError(result) {
+                failed(result);
             }
         }
     }
-    first_error.map_or(Ok(()), Err)
 }
 
 /// A Dart String of `s`.
