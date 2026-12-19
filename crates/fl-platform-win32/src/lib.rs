@@ -24,10 +24,12 @@
 
 mod clipboard;
 mod keymap;
+mod pointer;
 mod vsync;
 mod window;
 
 pub use clipboard::Clipboard;
 pub use keymap::{keycode, Locks, Modifiers, Win32Keymap};
+pub use pointer::{Pen, Touch};
 pub use vsync::{vblank, Vblank};
 pub use window::{Button, Cursor, Event, Options, State, Window, WindowError};
