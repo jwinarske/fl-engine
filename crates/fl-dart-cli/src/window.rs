@@ -30,6 +30,11 @@
 //! system's text input, which has the input methods and the key bindings
 //! ([`typing`]).
 //!
+//! And on Linux, by every seat's devices ([`crate::window_seat`]): the mouse
+//! and its cursor, the touchpad, the touch screen, and the keys by the
+//! compositor's keymap. Text input is offered the keys as on Windows, with
+//! no input method and no compose sequences yet (#200).
+//!
 //! AppKit's windows are the main thread's. So on macOS a command given
 //! `--window` runs on a thread of its own, the app's UI thread with it, and
 //! the main thread opens the window when the command asks and then has
@@ -65,16 +70,8 @@ struct Run {
     wake: fl_shell::Wake,
     /// What the window's mouse is delivered through, which keeps the loop
     /// running: none with a script, which is the input then.
-    #[cfg_attr(
-        target_os = "linux",
-        expect(dead_code, reason = "its input is to come (#200)")
-    )]
     input: Option<fl_shell::Input>,
     /// Which run it is: the mouse is told to each from its start.
-    #[cfg_attr(
-        target_os = "linux",
-        expect(dead_code, reason = "its input is to come (#200)")
-    )]
     id: u64,
 }
 
@@ -131,6 +128,8 @@ struct Opened {
     cursor: Option<fl_platform_appkit::Cursor>,
     #[cfg(windows)]
     cursor: Option<fl_platform_win32::Cursor>,
+    #[cfg(target_os = "linux")]
+    cursor: Option<fl_platform_wayland::Cursor>,
     #[cfg(any(windows, target_os = "linux"))]
     window: Window,
 }
@@ -197,6 +196,7 @@ fn open_window(options: Options, _paced: bool) -> Result<Opened, String> {
         handles,
         events: window.take_events(),
         hz: window.refresh_rate(),
+        cursor: Some(window.cursor()),
         window,
     })
 }
@@ -284,13 +284,9 @@ static TYPING: Mutex<Option<fl_platform_appkit::Typing>> = Mutex::new(None);
 static CURSOR: Mutex<Option<fl_platform_appkit::Cursor>> = Mutex::new(None);
 #[cfg(windows)]
 static CURSOR: Mutex<Option<fl_platform_win32::Cursor>> = Mutex::new(None);
-
 #[cfg(target_os = "linux")]
-pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
-    None
-}
+static CURSOR: Mutex<Option<fl_platform_wayland::Cursor>> = Mutex::new(None);
 
-#[cfg(not(target_os = "linux"))]
 pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
     Some(Box::new(lock(&CURSOR).clone()?))
 }
@@ -497,10 +493,7 @@ pub(crate) fn open(
     {
         *lock(&TYPING) = opened.typing;
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        *lock(&CURSOR) = opened.cursor;
-    }
+    *lock(&CURSOR) = opened.cursor;
     #[cfg(windows)]
     if !hz_given {
         pace(Arc::clone(&attached))?;
@@ -622,6 +615,8 @@ fn watch(
             let mut keyboard = Keyboard::new();
             #[cfg(target_os = "macos")]
             let mut input = crate::window_input::Input::new(layout);
+            #[cfg(target_os = "linux")]
+            let mut input = crate::window_seat::Input::default();
             for event in events {
                 match event {
                     // Lost, it is closed, and the run has failed.
@@ -680,6 +675,24 @@ fn watch(
                     | Event::Key(_)
                     | Event::Focused { .. }
                     | Event::FocusLost
+                    | Event::LayoutChanged(_) => {
+                        let attached = lock(&attached);
+                        let scale = lock(&view).device_pixel_ratio;
+                        let to = attached.as_ref().and_then(|run| {
+                            Some((run.id, run.input.as_ref()? as &dyn fl_input::EventSink))
+                        });
+                        input.handle(&event, scale, to);
+                    }
+                    #[cfg(target_os = "linux")]
+                    Event::MouseMoved { .. }
+                    | Event::MouseButton { .. }
+                    | Event::MouseLeft
+                    | Event::Scroll { .. }
+                    | Event::ScrollEnded { .. }
+                    | Event::Pinch { .. }
+                    | Event::Touch { .. }
+                    | Event::Key(_)
+                    | Event::Modifiers { .. }
                     | Event::LayoutChanged(_) => {
                         let attached = lock(&attached);
                         let scale = lock(&view).device_pixel_ratio;

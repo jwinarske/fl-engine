@@ -391,11 +391,12 @@ jobs:
       # The compose tables its dead keys compose by are libX11's data (D6).
       # libseat is what the KMS platform holds its devices through.
       # Weston is the compositor `--window` is tested in, with no display,
-      # and brings the libwayland-client that is loaded for one.
+      # and brings the libwayland-client that is loaded for one. The window's
+      # cursor is a theme's where a compositor takes none by name.
       - name: lavapipe, Weston, libxkbcommon and libseat
         run: |
           ci/apt-update.sh
-          sudo apt-get install -y -qq mesa-vulkan-drivers weston libxkbcommon-dev xkb-data libx11-data libseat-dev libinput-dev libudev-dev
+          sudo apt-get install -y -qq mesa-vulkan-drivers weston adwaita-icon-theme libxkbcommon-dev xkb-data libx11-data libseat-dev libinput-dev libudev-dev
       - name: Fetch the prebuilt VM
         env:
           GITHUB_TOKEN: ${{ github.token }}

@@ -12,6 +12,11 @@
 //! says and answers it. What the window has to say reaches the engine's
 //! threads as [`Event`]s.
 //!
+//! Its input is every seat's: the mouse and the touchpad, the touch screen,
+//! and the keyboard by the compositor's own keymap, told among the events in
+//! the terms of fl-input's converters. The cursor is the compositor's by
+//! name, or the system's theme's ([`Window::cursor`]).
+//!
 //! What a swapchain needs of the window is its two pointers
 //! ([`Window::display`], [`Window::surface`]), which name it to
 //! `VK_KHR_wayland_surface`; this crate does not name Vulkan or emblema.
@@ -22,12 +27,18 @@
 
 #![cfg(target_os = "linux")]
 
+mod cursor;
+mod keymap;
 mod protocols;
+mod seat;
 mod shell;
 mod window;
 
 #[cfg(test)]
 mod tests;
 
+pub use cursor::Cursor;
+pub use keymap::Layout;
+pub use seat::{Pinch, Touch};
 pub use shell::{Area, Role, Shell};
 pub use window::{Event, Options, State, Vblank, Window, WindowError, MAX_SIDE};

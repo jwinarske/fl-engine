@@ -11,9 +11,17 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use wayland_protocols::wp::cursor_shape::v1::server::{
+    wp_cursor_shape_device_v1::{self, WpCursorShapeDeviceV1},
+    wp_cursor_shape_manager_v1::{self, WpCursorShapeManagerV1},
+};
 use wayland_protocols::wp::fractional_scale::v1::server::{
     wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
     wp_fractional_scale_v1::WpFractionalScaleV1,
+};
+use wayland_protocols::wp::pointer_gestures::zv1::server::{
+    zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1,
+    zwp_pointer_gestures_v1::{self, ZwpPointerGesturesV1},
 };
 use wayland_protocols::wp::presentation_time::server::{
     wp_presentation::{self, WpPresentation},
@@ -29,16 +37,23 @@ use wayland_protocols::xdg::shell::server::{
     xdg_wm_base::{self, XdgWmBase},
 };
 use wayland_server::protocol::{
+    wl_buffer::WlBuffer,
     wl_compositor::{self, WlCompositor},
+    wl_keyboard::{self, WlKeyboard},
     wl_output::{self, WlOutput},
+    wl_pointer::{self, WlPointer},
+    wl_seat::{self, WlSeat},
+    wl_shm::{self, WlShm},
+    wl_shm_pool::{self, WlShmPool},
     wl_surface::{self, WlSurface},
+    wl_touch::{self, WlTouch},
 };
 use wayland_server::{
     backend::ClientData, Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New,
     Resource,
 };
 
-use crate::{Area, Event, Options, Role, Shell, Window};
+use crate::{Area, Event, Options, Pinch, Role, Shell, Touch, Window};
 
 /// The shells' protocols, as a compositor has them.
 #[allow(non_camel_case_types, non_upper_case_globals, unused, clippy::all)]
@@ -95,6 +110,10 @@ struct Offers {
     outputs: Vec<(&'static str, i32, (i32, i32))>,
     /// Every output is turned on its side.
     turned: bool,
+    /// The version of its seat, which has every device, if there is one.
+    seat: Option<u32>,
+    /// It takes a cursor by name.
+    shapes: bool,
     /// The size its first configure says, zero for the window's to say.
     configure: (i32, i32),
 }
@@ -111,6 +130,8 @@ impl Default for Offers {
             presentation: false,
             outputs: vec![("A-1", 1, (1920, 1080))],
             turned: false,
+            seat: None,
+            shapes: true,
             configure: (0, 0),
         }
     }
@@ -129,9 +150,13 @@ enum Do {
     Show,
     /// The client is refused, as for a protocol error.
     Refuse,
+    /// What its devices say, or anything else.
+    Say(Box<dyn FnOnce(&mut Server) + Send>),
 }
 
 struct Server {
+    display: DisplayHandle,
+    seats: Vec<wayland_server::backend::GlobalId>,
     offers: Offers,
     said: Sender<String>,
     surface: Option<WlSurface>,
@@ -143,6 +168,11 @@ struct Server {
     globals: Vec<wayland_server::backend::GlobalId>,
     feedback: Vec<WpPresentationFeedback>,
     simple: Option<WlSimpleShell>,
+    seat: Option<WlSeat>,
+    pointer: Option<WlPointer>,
+    pinch: Option<ZwpPointerGesturePinchV1>,
+    keyboard: Option<WlKeyboard>,
+    touch: Option<WlTouch>,
     serial: u32,
     configured: bool,
 }
@@ -204,7 +234,18 @@ impl Compositor {
             if offers.ivi {
                 h.create_global::<Server, IviApplication, _>(1, ());
             }
+            let mut seats = Vec::new();
+            if let Some(version) = offers.seat {
+                seats.push(h.create_global::<Server, WlSeat, _>(version, ()));
+                h.create_global::<Server, ZwpPointerGesturesV1, _>(3, ());
+                h.create_global::<Server, WlShm, _>(1, ());
+                if offers.shapes {
+                    h.create_global::<Server, WpCursorShapeManagerV1, _>(1, ());
+                }
+            }
             let mut server = Server {
+                display: h.clone(),
+                seats,
                 offers,
                 said: tell,
                 surface: None,
@@ -216,6 +257,11 @@ impl Compositor {
                 globals,
                 feedback: Vec::new(),
                 simple: None,
+                seat: None,
+                pointer: None,
+                pinch: None,
+                keyboard: None,
+                touch: None,
                 serial: 0,
                 configured: false,
             };
@@ -241,6 +287,10 @@ impl Compositor {
 
     fn act(&self, what: Do) {
         self.does.send(what).unwrap();
+    }
+
+    fn say(&self, what: impl FnOnce(&mut Server) + Send + 'static) {
+        self.act(Do::Say(Box::new(what)));
     }
 
     /// What it has been asked up to and with `last`.
@@ -283,6 +333,7 @@ fn act(server: &mut Server, client: &Client, handle: &DisplayHandle, what: Do) {
                 );
             }
         }
+        Do::Say(what) => what(server),
         Do::Refuse => {
             let base = server.surface.as_ref().unwrap();
             base.post_error(wl_surface::Error::InvalidSize, "no such size");
@@ -366,6 +417,84 @@ global!(WlOutput, usize, |s, _h, o, i| {
     s.outputs.insert(*i, o);
 });
 
+global!(WlSeat, (), |s, _h, o, _w| {
+    o.capabilities(
+        wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard | wl_seat::Capability::Touch,
+    );
+    s.seat = Some(o);
+});
+global!(WlShm, (), |_s, _h, _o, _w| ());
+global!(ZwpPointerGesturesV1, (), |_s, _h, _o, _w| ());
+global!(WpCursorShapeManagerV1, (), |_s, _h, _o, _w| ());
+
+requests!(WlSeat, |s, _o, r, i| match r {
+    wl_seat::Request::GetPointer { id } => s.pointer = Some(i.init(id, ())),
+    wl_seat::Request::GetKeyboard { id } => s.keyboard = Some(i.init(id, ())),
+    wl_seat::Request::GetTouch { id } => {
+        s.touch = Some(i.init(id, ()));
+        s.say("devices");
+    }
+    _ => {}
+});
+requests!(WlPointer, |s, _o, r, _i| match r {
+    wl_pointer::Request::SetCursor {
+        serial,
+        surface,
+        hotspot_x,
+        hotspot_y,
+    } => s.say(match surface {
+        Some(_) => format!("cursor {serial} at {hotspot_x},{hotspot_y}"),
+        None => format!("no cursor {serial}"),
+    }),
+    wl_pointer::Request::Release => s.say("pointer released"),
+    _ => {}
+});
+requests!(WlKeyboard, |s, _o, r, _i| {
+    if let wl_keyboard::Request::Release = r {
+        s.say("keyboard released");
+    }
+});
+requests!(WlTouch, |s, _o, r, _i| {
+    if let wl_touch::Request::Release = r {
+        s.say("touch released");
+    }
+});
+requests!(ZwpPointerGesturesV1, |s, _o, r, i| {
+    if let zwp_pointer_gestures_v1::Request::GetPinchGesture { id, .. } = r {
+        s.pinch = Some(i.init(id, ()));
+    }
+});
+requests!(ZwpPointerGesturePinchV1, |_s, _o, _r, _i| ());
+requests!(WpCursorShapeManagerV1, |_s, _o, r, i| {
+    if let wp_cursor_shape_manager_v1::Request::GetPointer {
+        cursor_shape_device,
+        ..
+    } = r
+    {
+        i.init(cursor_shape_device, ());
+    }
+});
+requests!(WpCursorShapeDeviceV1, |s, _o, r, _i| {
+    if let wp_cursor_shape_device_v1::Request::SetShape { serial, shape } = r {
+        s.say(format!("shape {serial} {shape:?}"));
+    }
+});
+requests!(WlShm, |_s, _o, r, i| {
+    if let wl_shm::Request::CreatePool { id, .. } = r {
+        i.init(id, ());
+    }
+});
+requests!(WlShmPool, |s, _o, r, i| {
+    if let wl_shm_pool::Request::CreateBuffer {
+        id, width, height, ..
+    } = r
+    {
+        i.init(id, ());
+        s.say(format!("picture {width}x{height}"));
+    }
+});
+requests!(WlBuffer, |_s, _o, _r, _i| ());
+
 requests!(WlOutput, |_s, _o, _r, _i| ());
 requests!(WlCompositor, |s, _o, r, i| {
     if let wl_compositor::Request::CreateSurface { id } = r {
@@ -373,7 +502,12 @@ requests!(WlCompositor, |s, _o, r, i| {
         if let Some(simple) = &s.simple {
             simple.surface_id(&surface, 42);
         }
-        s.surface = Some(surface);
+        // The first is the window's, and one after it a cursor's.
+        if s.surface.is_none() {
+            s.surface = Some(surface);
+        } else {
+            s.say("another surface");
+        }
     }
 });
 requests!(WlSurface, |s, o, r, _i| match r {
@@ -905,4 +1039,655 @@ fn a_shell_that_is_not_there_is_said() {
         ..self::options()
     };
     assert!(why(xdg(), options).contains("for a fullscreen window"));
+}
+
+// Input.
+
+/// A window on a compositor with a seat of this version, once its devices
+/// have been taken.
+fn seated(version: u32, offers: Offers) -> (Compositor, Window) {
+    let (compositor, window) = open(
+        Offers {
+            seat: Some(version),
+            ..offers
+        },
+        options(),
+    );
+    compositor.until("devices");
+    (compositor, window.unwrap())
+}
+
+impl Server {
+    fn mouse_enters(&self, serial: u32, x: f64, y: f64) {
+        let surface = self.surface.as_ref().unwrap();
+        self.pointer.as_ref().unwrap().enter(serial, surface, x, y);
+    }
+
+    fn keyboard_enters(&self, modifiers: u32) {
+        let keyboard = self.keyboard.as_ref().unwrap();
+        keyboard.enter(1, self.surface.as_ref().unwrap(), Vec::new());
+        keyboard.modifiers(1, modifiers, 0, 0, 0);
+    }
+
+    fn keymap(&self, text: &[u8]) {
+        use std::io::{Seek, Write};
+        use std::os::fd::AsFd;
+        let mut file = std::fs::File::from(
+            rustix::fs::memfd_create("keymap", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+        );
+        file.write_all(text).unwrap();
+        // Read to its end by another, as one file sent to many is.
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        self.keyboard.as_ref().unwrap().keymap(
+            wl_keyboard::KeymapFormat::XkbV1,
+            file.as_fd(),
+            text.len() as u32,
+        );
+    }
+
+    fn key(&self, code: u32, pressed: bool) {
+        self.keyboard.as_ref().unwrap().key(
+            1,
+            1,
+            code,
+            if pressed {
+                wl_keyboard::KeyState::Pressed
+            } else {
+                wl_keyboard::KeyState::Released
+            },
+        );
+    }
+}
+
+const LEFT: u32 = 0x110;
+const KEY_A: u32 = 30;
+const KEY_LEFTSHIFT: u32 = 42;
+
+fn button(pressed: bool, x: f64, y: f64) -> Event {
+    Event::MouseButton {
+        button: 1,
+        pressed,
+        x,
+        y,
+    }
+}
+
+#[test]
+fn the_mouse_is_told_in_the_window_s_pixels_and_let_go_as_it_leaves() {
+    let (compositor, window) = seated(
+        9,
+        Offers {
+            fractional: Some(180),
+            ..xdg()
+        },
+    );
+    compositor.say(|s| {
+        s.mouse_enters(5, 10.0, 20.0);
+        let pointer = s.pointer.as_ref().unwrap();
+        pointer.frame();
+        pointer.motion(1, 11.0, 20.5);
+        pointer.button(6, 1, LEFT, wl_pointer::ButtonState::Pressed);
+        // A button there is no name for.
+        pointer.button(6, 1, 0x11f, wl_pointer::ButtonState::Pressed);
+        pointer.frame();
+        pointer.leave(7, s.surface.as_ref().unwrap());
+        pointer.frame();
+        // Not over it: nobody's.
+        pointer.motion(1, 1.0, 1.0);
+    });
+    assert_eq!(next(&window), Event::MouseMoved { x: 15.0, y: 30.0 });
+    assert_eq!(next(&window), Event::MouseMoved { x: 16.5, y: 30.75 });
+    assert_eq!(next(&window), button(true, 16.5, 30.75));
+    assert_eq!(next(&window), button(false, 16.5, 30.75));
+    assert_eq!(next(&window), Event::MouseLeft);
+    compositor.act(Do::Close);
+    assert_eq!(next(&window), Event::CloseRequested);
+}
+
+#[test]
+fn a_wheel_s_notches_and_two_fingers_are_told_by_the_frame() {
+    use wl_pointer::{Axis, AxisSource};
+    let scrolled = |delta_x, delta_y, touchpad| Event::Scroll {
+        x: 1.0,
+        y: 2.0,
+        delta_x,
+        delta_y,
+        touchpad,
+    };
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(|s| {
+        s.mouse_enters(5, 1.0, 2.0);
+        let pointer = s.pointer.as_ref().unwrap();
+        // Half a notch, whatever the distance is said to be.
+        pointer.axis_source(AxisSource::Wheel);
+        pointer.axis_value120(Axis::VerticalScroll, 60);
+        pointer.axis(1, Axis::VerticalScroll, 7.5);
+        pointer.frame();
+        for (x, y) in [(0.0, 20.0), (5.0, 10.0)] {
+            pointer.axis_source(AxisSource::Finger);
+            pointer.axis(1, Axis::HorizontalScroll, x);
+            pointer.axis(1, Axis::VerticalScroll, y);
+            pointer.frame();
+        }
+        pointer.axis_source(AxisSource::Finger);
+        pointer.axis_stop(1, Axis::VerticalScroll);
+        pointer.axis_stop(1, Axis::HorizontalScroll);
+        pointer.frame();
+        // Again, with none under way, and one cut off by the mouse leaving.
+        pointer.axis_source(AxisSource::Finger);
+        pointer.axis_stop(1, Axis::VerticalScroll);
+        pointer.frame();
+        pointer.axis_source(AxisSource::Finger);
+        pointer.axis(1, Axis::VerticalScroll, 10.0);
+        pointer.frame();
+        pointer.leave(6, s.surface.as_ref().unwrap());
+    });
+    let ended = Event::ScrollEnded { x: 1.0, y: 2.0 };
+    for event in [
+        Event::MouseMoved { x: 1.0, y: 2.0 },
+        scrolled(0.0, 0.5, false),
+        scrolled(0.0, 2.0, true),
+        scrolled(0.5, 1.0, true),
+        ended.clone(),
+        scrolled(0.0, 1.0, true),
+        ended,
+        Event::MouseLeft,
+    ] {
+        assert_eq!(next(&window), event);
+    }
+
+    // A seat from before frames: each is told as it comes.
+    let (compositor, window) = seated(4, xdg());
+    compositor.say(|s| {
+        s.mouse_enters(5, 1.0, 2.0);
+        let pointer = s.pointer.as_ref().unwrap();
+        pointer.axis(1, Axis::VerticalScroll, 10.0);
+    });
+    assert_eq!(next(&window), Event::MouseMoved { x: 1.0, y: 2.0 });
+    assert_eq!(next(&window), scrolled(0.0, 1.0, false));
+}
+
+fn pinched(pinch: Pinch) -> Event {
+    Event::Pinch {
+        pinch,
+        x: 1.0,
+        y: 2.0,
+    }
+}
+
+#[test]
+fn a_pinch_is_told_and_ends_with_the_mouse() {
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(|s| {
+        s.mouse_enters(5, 1.0, 2.0);
+        let (pinch, surface) = (s.pinch.as_ref().unwrap(), s.surface.as_ref().unwrap());
+        pinch.begin(6, 1, surface, 2);
+        pinch.update(1, 0.0, 0.0, 1.5, 180.0);
+        pinch.end(6, 1, 0);
+        pinch.begin(6, 1, surface, 2);
+        s.pointer.as_ref().unwrap().leave(7, surface);
+        pinch.update(1, 0.0, 0.0, 1.5, 180.0);
+        pinch.end(6, 1, 1);
+    });
+    for event in [
+        Event::MouseMoved { x: 1.0, y: 2.0 },
+        pinched(Pinch::Began),
+        pinched(Pinch::Changed {
+            scale: 1.5,
+            turned: std::f64::consts::PI,
+        }),
+        pinched(Pinch::Ended),
+        pinched(Pinch::Began),
+        pinched(Pinch::Ended),
+        Event::MouseLeft,
+    ] {
+        assert_eq!(next(&window), event);
+    }
+}
+
+#[test]
+fn each_finger_is_told_from_its_down_to_its_up() {
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(|s| {
+        let (touch, surface) = (s.touch.as_ref().unwrap(), s.surface.as_ref().unwrap());
+        // Never down here.
+        touch.motion(1, 4, 9.0, 9.0);
+        touch.up(1, 1, 4);
+        touch.down(1, 1, surface, 0, 1.0, 2.0);
+        touch.down(1, 1, surface, 1, 3.0, 4.0);
+        touch.motion(1, 0, 5.0, 6.0);
+        touch.frame();
+        touch.up(1, 1, 0);
+        touch.frame();
+        // The compositor's number again is another finger.
+        touch.down(1, 1, surface, 0, 7.0, 8.0);
+        touch.cancel();
+        touch.motion(1, 0, 9.0, 9.0);
+    });
+    let finger = |id, touch, x, y| Event::Touch { id, touch, x, y };
+    for event in [
+        finger(0, Touch::Down, 1.0, 2.0),
+        finger(1, Touch::Down, 3.0, 4.0),
+        finger(0, Touch::Moved, 5.0, 6.0),
+        finger(0, Touch::Up, 5.0, 6.0),
+        finger(2, Touch::Down, 7.0, 8.0),
+        finger(1, Touch::Canceled, 3.0, 4.0),
+        finger(2, Touch::Canceled, 7.0, 8.0),
+    ] {
+        assert_eq!(next(&window), event);
+    }
+    compositor.act(Do::Close);
+    assert_eq!(next(&window), Event::CloseRequested);
+}
+
+/// The next key told: its keysym, whether it went down, and the state.
+fn key(window: &Window) -> (u32, bool, u32) {
+    match next(window) {
+        Event::Key(key) => (key.keyval, key.pressed, key.state),
+        other => panic!("not a key: {other:?}"),
+    }
+}
+
+#[test]
+fn keys_are_the_compositor_s_keymap_s_and_come_up_with_the_focus() {
+    let Some(text) = crate::keymap::tests::text("fr", "") else {
+        return;
+    };
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(move |s| {
+        s.keyboard.as_ref().unwrap().repeat_info(0, 0);
+        s.keymap(&text);
+        // Before it has the keyboard, none.
+        s.key(KEY_A, true);
+        // With Shift down already.
+        s.keyboard_enters(1);
+        s.key(KEY_LEFTSHIFT, false);
+        s.keyboard.as_ref().unwrap().modifiers(2, 0, 0, 0, 0);
+        s.key(KEY_A, true);
+        s.key(KEY_A, false);
+        s.key(KEY_LEFTSHIFT, true);
+        s.keyboard.as_ref().unwrap().modifiers(3, 1, 0, 0, 0);
+        s.key(KEY_A, true);
+        s.keyboard
+            .as_ref()
+            .unwrap()
+            .leave(4, s.surface.as_ref().unwrap());
+        s.key(KEY_A, false);
+    });
+    let Event::LayoutChanged(layout) = next(&window) else {
+        panic!("not a layout");
+    };
+    let keycode = (KEY_A + 8) as u16;
+    assert_eq!(
+        [layout.lookup(keycode, 0, 0), layout.lookup(keycode, 0, 1)],
+        [0x71, 0x51]
+    );
+    const SHIFT: u32 = 0xffe1;
+    assert_eq!(next(&window), Event::Modifiers { state: 1 });
+    assert_eq!(key(&window), (SHIFT, false, 1));
+    assert_eq!(next(&window), Event::Modifiers { state: 0 });
+    assert_eq!(key(&window), (0x71, true, 0));
+    assert_eq!(key(&window), (0x71, false, 0));
+    assert_eq!(key(&window), (SHIFT, true, 0));
+    assert_eq!(next(&window), Event::Modifiers { state: 1 });
+    assert_eq!(key(&window), (0x51, true, 1));
+    // The last down first, and no modifier left.
+    assert_eq!(key(&window), (0x51, false, 1));
+    assert_eq!(key(&window), (SHIFT, false, 1));
+    assert_eq!(next(&window), Event::Modifiers { state: 0 });
+    compositor.act(Do::Close);
+    assert_eq!(next(&window), Event::CloseRequested);
+}
+
+#[test]
+fn a_key_held_repeats_until_it_is_up() {
+    let Some(text) = crate::keymap::tests::text("us", "") else {
+        return;
+    };
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(move |s| {
+        s.keyboard.as_ref().unwrap().repeat_info(200, 20);
+        s.keymap(&text);
+        s.keyboard_enters(0);
+        s.key(KEY_LEFTSHIFT, true);
+        s.key(KEY_A, true);
+    });
+    assert!(matches!(next(&window), Event::LayoutChanged(_)));
+    assert_eq!(next(&window), Event::Modifiers { state: 0 });
+    assert_eq!(key(&window).0, 0xffe1);
+    for _ in 0..4 {
+        assert_eq!(key(&window), (0x61, true, 0));
+    }
+    compositor.say(|s| s.key(KEY_A, false));
+    while key(&window).1 {}
+    // Up, it is not told again; and nor does Shift, still down, repeat.
+    std::thread::sleep(Duration::from_millis(60));
+    compositor.act(Do::Close);
+    assert_eq!(next(&window), Event::CloseRequested);
+}
+
+#[test]
+fn a_keymap_that_is_none_leaves_the_keys_their_places() {
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(|s| {
+        s.keymap(b"no keymap");
+        s.keyboard_enters(0);
+        s.key(KEY_A, true);
+    });
+    let Event::Key(key) = next(&window) else {
+        panic!("not a key");
+    };
+    assert_eq!((key.keycode, key.keyval, key.pressed), (38, 0, true));
+}
+
+#[test]
+fn a_seat_s_devices_gone_let_go_of_what_they_held() {
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(|s| {
+        s.mouse_enters(5, 1.0, 2.0);
+        let (pointer, surface) = (s.pointer.as_ref().unwrap(), s.surface.as_ref().unwrap());
+        pointer.button(6, 1, LEFT, wl_pointer::ButtonState::Pressed);
+        s.touch.as_ref().unwrap().down(1, 1, surface, 0, 3.0, 4.0);
+        s.keyboard_enters(0);
+        s.key(KEY_A, true);
+        s.seat
+            .as_ref()
+            .unwrap()
+            .capabilities(wl_seat::Capability::empty());
+    });
+    assert_eq!(next(&window), Event::MouseMoved { x: 1.0, y: 2.0 });
+    assert_eq!(next(&window), button(true, 1.0, 2.0));
+    assert!(matches!(next(&window), Event::Touch { .. }));
+    assert_eq!(key(&window), (0, true, 0));
+    assert_eq!(next(&window), button(false, 1.0, 2.0));
+    assert_eq!(next(&window), Event::MouseLeft);
+    assert_eq!(key(&window), (0, false, 0));
+    assert_eq!(next(&window), Event::Modifiers { state: 0 });
+    assert_eq!(
+        next(&window),
+        Event::Touch {
+            id: 0,
+            touch: Touch::Canceled,
+            x: 3.0,
+            y: 4.0
+        }
+    );
+    let asked = compositor.until("touch released");
+    for gone in ["pointer released", "keyboard released"] {
+        assert!(asked.iter().any(|a| a == gone), "{asked:?}");
+    }
+    // And back.
+    compositor.say(|s| {
+        s.seat
+            .as_ref()
+            .unwrap()
+            .capabilities(wl_seat::Capability::Touch);
+    });
+    compositor.until("devices");
+}
+
+#[test]
+fn the_cursor_is_asked_for_by_name() {
+    use fl_input::MouseCursor;
+    let (compositor, window) = seated(9, xdg());
+    let mut cursor = window.cursor();
+    // Chosen before the mouse is there: shown as it comes.
+    cursor.activate("text");
+    compositor.say(|s| s.mouse_enters(5, 1.0, 2.0));
+    let asked = compositor.until("shape 5 Value(Text)");
+    assert!(
+        asked
+            .iter()
+            .all(|a| !a.starts_with("shape") || a.contains("5")),
+        "{asked:?}"
+    );
+    cursor.activate("none");
+    compositor.until("no cursor 5");
+    cursor.activate("pointer");
+    compositor.until("shape 5 Value(Pointer)");
+    // Its serial is the last the mouse came by.
+    compositor.say(|s| {
+        s.pointer
+            .as_ref()
+            .unwrap()
+            .leave(6, s.surface.as_ref().unwrap());
+        s.mouse_enters(7, 1.0, 2.0);
+    });
+    compositor.until("shape 7 Value(Pointer)");
+    drop(window);
+    // To no window, and no harm.
+    cursor.activate("wait");
+}
+
+/// Where a compositor takes no cursor by name, it is drawn from a theme: of
+/// the window's scale, and shown at the size it is at one.
+#[test]
+fn the_cursor_is_the_theme_s_where_it_has_no_name() {
+    // `XCURSOR_THEME` and the rest are the process's: this reads whatever
+    // theme there is, and has nothing to say where there is none, but in CI,
+    // where there is to be one.
+    if xcursor::CursorTheme::load("Adwaita")
+        .load_icon("default")
+        .is_none()
+    {
+        assert!(std::env::var_os("CI").is_none(), "no cursor theme");
+        return;
+    }
+    let (compositor, window) = seated(
+        9,
+        Offers {
+            fractional: Some(240),
+            shapes: false,
+            ..xdg()
+        },
+    );
+    compositor.say(|s| s.mouse_enters(5, 1.0, 2.0));
+    let asked = compositor.until("cursor 5 at");
+    let side = |said: &str| -> u32 {
+        let said = asked.iter().rev().find(|a| a.starts_with(said)).unwrap();
+        let (_, size) = said.split_once(' ').unwrap();
+        size.split_once('x').unwrap().0.parse().unwrap()
+    };
+    assert!(asked.iter().any(|a| a == "another surface"), "{asked:?}");
+    assert!(side("picture") > side("shown"), "{asked:?}");
+    drop(window);
+}
+
+#[test]
+fn what_is_still_is_told_where_it_is_at_the_scale_there_is_now() {
+    let (compositor, window) = seated(
+        9,
+        Offers {
+            fractional: Some(120),
+            ..xdg()
+        },
+    );
+    compositor.say(|s| {
+        s.mouse_enters(5, 100.0, 50.0);
+        let (touch, surface) = (s.touch.as_ref().unwrap(), s.surface.as_ref().unwrap());
+        touch.down(1, 1, surface, 0, 10.0, 20.0);
+        s.scale.as_ref().unwrap().preferred_scale(240);
+        s.pointer
+            .as_ref()
+            .unwrap()
+            .button(6, 1, LEFT, wl_pointer::ButtonState::Pressed);
+        touch.up(1, 1, 0);
+    });
+    assert_eq!(next(&window), Event::MouseMoved { x: 100.0, y: 50.0 });
+    assert!(matches!(next(&window), Event::Touch { x: 10.0, .. }));
+    assert_eq!(next(&window), Event::ScaleChanged { scale: 2.0 });
+    assert!(matches!(next(&window), Event::Resized { .. }));
+    assert_eq!(next(&window), button(true, 200.0, 100.0));
+    let up = Event::Touch {
+        id: 0,
+        touch: Touch::Up,
+        x: 20.0,
+        y: 40.0,
+    };
+    assert_eq!(next(&window), up);
+}
+
+/// A key's release the compositor sends late, but before it is asked whether
+/// the key is still down: no repeat is made of the time between.
+#[test]
+fn a_release_on_its_way_stops_the_repeat() {
+    let Some(text) = crate::keymap::tests::text("us", "") else {
+        return;
+    };
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(move |s| {
+        s.keyboard.as_ref().unwrap().repeat_info(100, 20);
+        s.keymap(&text);
+        s.keyboard_enters(0);
+        s.key(KEY_A, true);
+    });
+    // Held up as the repeat comes due, with the key let go meanwhile.
+    compositor.say(|s| {
+        std::thread::sleep(Duration::from_millis(200));
+        s.key(KEY_A, false);
+    });
+    assert!(matches!(next(&window), Event::LayoutChanged(_)));
+    assert_eq!(next(&window), Event::Modifiers { state: 0 });
+    assert_eq!(key(&window), (0x61, true, 0));
+    assert_eq!(key(&window), (0x61, false, 0));
+}
+
+#[test]
+fn a_compositor_that_repeats_keys_itself_does() {
+    let (compositor, window) = seated(10, xdg());
+    compositor.say(|s| {
+        let keyboard = s.keyboard.as_ref().unwrap();
+        keyboard.repeat_info(0, 0);
+        s.keyboard_enters(0);
+        s.key(KEY_A, true);
+        keyboard.key(1, 1, KEY_A, wl_keyboard::KeyState::Repeated);
+        s.key(KEY_A, false);
+    });
+    for pressed in [true, true, false] {
+        assert_eq!(key(&window).1, pressed);
+    }
+}
+
+/// With no keymap a modifier is one still, and no key is left without a name.
+#[test]
+fn keys_with_no_keymap_are_a_us_keyboard_s() {
+    const ENTER: u32 = 28;
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(|s| {
+        s.keyboard_enters(0);
+        for code in [KEY_LEFTSHIFT, ENTER] {
+            s.key(code, true);
+        }
+        for code in [ENTER, KEY_LEFTSHIFT] {
+            s.key(code, false);
+        }
+    });
+    assert_eq!(key(&window), (0xffe1, true, 0));
+    assert_eq!(key(&window), (0xff0d, true, 1));
+    assert_eq!(key(&window), (0xff0d, false, 1));
+    assert_eq!(key(&window), (0xffe1, false, 1));
+}
+
+#[test]
+fn modifiers_said_before_the_keyboard_is_given_are_told_with_it() {
+    let Some(text) = crate::keymap::tests::text("us", "") else {
+        return;
+    };
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(move |s| {
+        s.keymap(&text);
+        let (keyboard, surface) = (s.keyboard.as_ref().unwrap(), s.surface.as_ref().unwrap());
+        keyboard.modifiers(1, 4, 0, 0, 0);
+        keyboard.enter(1, surface, Vec::new());
+        keyboard.leave(1, surface);
+        // Given back: what was held before is not held now.
+        keyboard.enter(1, surface, Vec::new());
+        s.key(KEY_A, true);
+    });
+    assert!(matches!(next(&window), Event::LayoutChanged(_)));
+    assert_eq!(next(&window), Event::Modifiers { state: 4 });
+    assert_eq!(next(&window), Event::Modifiers { state: 0 });
+    assert_eq!(key(&window), (0x61, true, 0));
+}
+
+#[test]
+fn a_keymap_shorter_than_it_is_said_to_be_is_read() {
+    use std::os::fd::AsFd;
+    let Some(text) = crate::keymap::tests::text("us", "") else {
+        return;
+    };
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(move |s| {
+        let file = tempfile(&text[..text.len() - 1]);
+        s.keyboard.as_ref().unwrap().keymap(
+            wl_keyboard::KeymapFormat::XkbV1,
+            file.as_fd(),
+            text.len() as u32,
+        );
+    });
+    assert!(matches!(next(&window), Event::LayoutChanged(_)));
+}
+
+fn tempfile(text: &[u8]) -> std::fs::File {
+    use std::io::Write;
+    let mut file = std::fs::File::from(
+        rustix::fs::memfd_create("keymap", rustix::fs::MemfdFlags::CLOEXEC).unwrap(),
+    );
+    file.write_all(text).unwrap();
+    file
+}
+
+/// Seats come and go, of the first version too, which has no release.
+#[test]
+fn a_seat_is_taken_as_it_comes_and_let_go_as_it_goes() {
+    let (compositor, window) = seated(1, xdg());
+    compositor.say(|s| {
+        s.mouse_enters(5, 1.0, 2.0);
+        let gone = s.seats.remove(0);
+        s.display.remove_global::<Server>(gone);
+    });
+    assert_eq!(next(&window), Event::MouseMoved { x: 1.0, y: 2.0 });
+    assert_eq!(next(&window), Event::MouseLeft);
+    compositor.say(|s| {
+        let new = s.display.create_global::<Server, WlSeat, _>(9, ());
+        s.seats.push(new);
+    });
+    compositor.until("devices");
+    compositor.say(|s| s.mouse_enters(6, 3.0, 4.0));
+    assert_eq!(next(&window), Event::MouseMoved { x: 3.0, y: 4.0 });
+    compositor.until("shape 6");
+}
+
+#[test]
+fn a_keyboard_beside_the_one_in_use_does_not_change_its_layout() {
+    let (Some(fr), Some(us)) = (
+        crate::keymap::tests::text("fr", ""),
+        crate::keymap::tests::text("us", ""),
+    ) else {
+        return;
+    };
+    let (compositor, window) = seated(9, xdg());
+    compositor.say(move |s| {
+        s.keymap(&fr);
+        s.keyboard_enters(0);
+        let new = s.display.create_global::<Server, WlSeat, _>(9, ());
+        s.seats.push(new);
+    });
+    compositor.until("devices");
+    let Event::LayoutChanged(french) = next(&window) else {
+        panic!("not a layout");
+    };
+    assert_eq!(next(&window), Event::Modifiers { state: 0 });
+    compositor.say(move |s| {
+        s.keymap(&us);
+        s.keyboard_enters(0);
+        s.key(KEY_A, true);
+    });
+    // Only as it is given the window.
+    let Event::LayoutChanged(american) = next(&window) else {
+        panic!("not a layout");
+    };
+    assert_ne!(french, american);
+    assert_eq!(next(&window), Event::Modifiers { state: 0 });
+    assert_eq!(key(&window).0, 0x61);
 }

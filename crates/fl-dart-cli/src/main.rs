@@ -36,6 +36,8 @@ mod stop;
 mod window;
 #[cfg(all(feature = "window", target_os = "macos", target_arch = "aarch64"))]
 mod window_input;
+#[cfg(all(feature = "window", target_os = "linux"))]
+mod window_seat;
 
 use std::process::ExitCode;
 

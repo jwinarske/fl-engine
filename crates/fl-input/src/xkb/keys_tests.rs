@@ -387,3 +387,25 @@ const FRENCH_3: [u32; 256] = [
     0x0000, 0xffff, 0xffff, 0xffff, 0xffff, 0x00b1, 0x00b1, 0xffff, // 0x78
     0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, // 0x7c
 ];
+
+/// Not the embedder's: there a key with no symbol is down as key 0, which is
+/// none, and so never comes up.
+#[test]
+fn a_key_with_no_symbol_comes_up_as_it_went_down() {
+    let mut keys = Keys::new();
+    let mut told = |pressed| {
+        let key = XkbKey {
+            pressed,
+            keycode: 0x24, // Enter, which no layout is asked for.
+            ..XkbKey::default()
+        };
+        let event = keys.handle(&key, |_, _, _| 0);
+        assert_eq!(event.data.len(), 1);
+        (event.data[0].kind, event.data[0].logical)
+    };
+    let named = GTK_PLANE | 0x24;
+    for _ in 0..2 {
+        assert_eq!(told(true), (KeyEventType::Down, named));
+        assert_eq!(told(false), (KeyEventType::Up, named));
+    }
+}

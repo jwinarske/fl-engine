@@ -59,6 +59,8 @@ $ fl-dart run-app app.so --window --ivi-surface 10
 | `simple` | `wl_simple_shell` | RDK, on Westeros |
 | `auto` | | the default: the one that fits the compositor and the other options |
 
+The window's mouse, touchpad, touch screen and keyboard are the app's input, unless `--input` gives a script's. Its keys are the compositor's keymap's, read with the system's libxkbcommon.
+
 ## On a Pi 5
 
 `apps/filter_showcase`: four fragment shaders as `ImageFilter.shader`, animated over one scene, on a Raspberry Pi 5's HDMI display over KMS (v3dv), captured by `fl-dart run-app --kms --capture`.
@@ -77,7 +79,7 @@ Left, the stock engine's golden; middle, fl-engine's frame; right, every pixel t
 
 ## Not yet
 
-* Input in a Wayland window: the app is shown there, and has a script's input alone
+* In a Wayland window: dead keys and compose sequences, input methods, the system's clipboard, and a stylus
 * X11, on purpose
 * Platform views, and so Wonderous's videos, which need a web view
 * `ImageFilter.shader` composed after another filter, which Impeller re-rasterizes; `ImageFilter.matrix` inside a composition, and at `FilterQuality.none`, drawn linear; `Isolate.spawnUri`
@@ -294,7 +296,7 @@ On the board:
 * fl-input - the input boundary: events as data, what a source delivers them through, and the Linux embedder's pointer managers, key path and text input, with the platform's input method and clipboard behind traits
 * fl-input-script - scripted input source, for CI and tests
 * fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
-* fl-platform-wayland - a window on a Wayland compositor, shown through xdg-shell, AGL's shell, ivi-shell or RDK's simple shell (loads the system's libwayland-client when a window is opened)
+* fl-platform-wayland - a window on a Wayland compositor, shown through xdg-shell, AGL's shell, ivi-shell or RDK's simple shell, its mouse, touchpad, touch screen and keyboard, and the mouse's cursor (loads the system's libwayland-client when a window is opened, and its libxkbcommon when there is a keyboard)
 * fl-raster - dart:ui scenes drawn by emblema
 * fl-dart-cli - `fl-dart` binary
 * fl-shader - Flutter's shaders compiled as the engine's `impellerc` compiles them, in Rust on naga: a fragment shader to the IPLR runtime stage a `FragmentProgram` loads, and a Flutter GPU shader bundle, both the Vulkan stage fl-engine reads. Its uniform tables match impellerc's over Flutter's own FragmentProgram fixtures (`crates/fl-shader/tests/corpus`), and its bundles' reflection impellerc's over fl-engine's fixture bundles and flutter_scene's shaders (`crates/fl-shader/tests/bundles`); `tools/flutter-app/build.sh` installs it as the Flutter release's `impellerc`
