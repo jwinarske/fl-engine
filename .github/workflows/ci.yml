@@ -299,7 +299,13 @@ jobs:
             echo "Flutter's cache has no windows-${{ matrix.sdk }} gen_snapshot: the pinned SDK's"
           fi
           ci/annotate-on-fail.sh cargo test -p fl-dart-cli --features window --test app -- --ignored \
-            --skip a_code_asset_is_bound_through_the_bundles_manifest
+            --skip a_code_asset_is_bound_through_the_bundles_manifest \
+            --skip ticker_animates_at_vsync --skip frame_order_follows_the_engines_sequence
+          # The tests of frames' timing, alone and one at a time: lavapipe
+          # draws on the runner's CPU, which the other tests drawing at once
+          # hold up for half a second at a time on the Arm64 runner.
+          ci/annotate-on-fail.sh cargo test -p fl-dart-cli --features window --test app -- --ignored \
+            --exact --test-threads=1 ticker_animates_at_vsync frame_order_follows_the_engines_sequence
 
   # The L2 suite and the crates' own tests on Apple silicon (#192): the
   # macOS aot archive linked with Apple's linker, and snapshots the stock
