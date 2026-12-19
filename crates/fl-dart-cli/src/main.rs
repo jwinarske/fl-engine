@@ -16,6 +16,8 @@
 //! Exit codes follow the standalone `dart` tool: 0 on success, 254 when the
 //! program cannot be loaded, 255 when it throws or the VM fails.
 
+#[cfg(target_os = "macos")]
+mod app_bundle;
 mod ffi;
 #[cfg(windows)]
 mod process;
@@ -71,15 +73,28 @@ fn main() -> ExitCode {
 /// Whether the command is an app's given `--window`.
 #[cfg(all(feature = "window", target_os = "macos", target_arch = "aarch64"))]
 fn asks_for_a_window() -> bool {
-    let mut args = std::env::args().skip(1);
-    matches!(args.next().as_deref(), Some("run-app" | "app-cycle")) && args.any(|a| a == "--window")
+    let args = arguments();
+    matches!(
+        args.first().map(String::as_str),
+        Some("run-app" | "app-cycle")
+    ) && args.iter().any(|a| a == "--window")
+}
+
+/// What the command line gives, or for a macOS app bundle the system opened,
+/// which is given nothing, its app's run in a window.
+fn arguments() -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    if let Some(app) = app_bundle::opened() {
+        return vec!["run-app".into(), app.into(), "--window".into()];
+    }
+    std::env::args().skip(1).collect()
 }
 
 fn command() -> u8 {
     // Touch the table so it is not discarded with the functions it holds.
     std::hint::black_box(&ffi::KEEP);
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = arguments();
     if args.first().map(String::as_str) == Some("prepare") {
         return match args.as_slice() {
             [_] => prepare(None, None),
@@ -601,18 +616,22 @@ type AppProgram = std::sync::Arc<fl_dart_vm::AotSnapshot>;
 type AppProgram = Vec<u8>;
 
 /// Sets the asset bundle the app reads: `--assets`, else a bundle's
-/// `data/flutter_assets`, else `<app>.assets` beside the program if it
-/// exists, else none (every asset not found). Returns the code assets its
-/// `NativeAssetsManifest.json` maps, for the app's isolate group.
+/// `data/flutter_assets` (a macOS one's, in its `App.framework`), else
+/// `<app>.assets` beside the program if it exists, else none (every asset
+/// not found). Returns the code assets its `NativeAssetsManifest.json` maps,
+/// for the app's isolate group.
 fn set_assets(
     path: &str,
     app: &AppArgs,
 ) -> Result<std::sync::Arc<fl_dart_vm::NativeAssets>, Failure> {
     let dir = app.assets.clone().or_else(|| {
-        let bundle = std::path::Path::new(path)
-            .join("data")
-            .join("flutter_assets");
-        let beside = std::path::Path::new(path).with_extension("assets");
+        let path = std::path::Path::new(path);
+        #[cfg(target_os = "macos")]
+        if let Some(assets) = app_bundle::assets(path) {
+            return Some(assets);
+        }
+        let bundle = path.join("data").join("flutter_assets");
+        let beside = path.with_extension("assets");
         [bundle, beside].into_iter().find(|d| d.is_dir())
     });
     let bundle = match dir {
@@ -653,9 +672,10 @@ fn native_assets(
         .native_assets(fl_assets::NATIVE_ASSETS_TARGET)
         .map_err(|e| Failure::Other(format!("assets: {e}")))?;
     let program = bundle_program(path);
-    let search = program
-        .parent()
-        .map(std::path::Path::to_path_buf)
+    let beside = program.parent().map(std::path::Path::to_path_buf);
+    #[cfg(target_os = "macos")]
+    let beside = app_bundle::frameworks(std::path::Path::new(path)).or(beside);
+    let search = beside
         .into_iter()
         .chain([if cfg!(target_os = "macos") {
             bundle.root().join("native_assets")
@@ -682,11 +702,16 @@ fn load_app(path: &str) -> Result<AppProgram, Failure> {
 /// The program an app path names: the path itself, or for a directory, a
 /// Linux bundle as `flutter build linux` lays one out and
 /// `tools/flutter-app/build.sh` makes one, its `lib/libapp.so` (its
-/// `lib/app.dill`, the kernel, for this build with the JIT VM).
+/// `lib/app.dill`, the kernel, for this build with the JIT VM), or a macOS
+/// app bundle's program (`app_bundle`).
 fn bundle_program(path: &str) -> std::path::PathBuf {
     let path = std::path::Path::new(path);
     if !path.is_dir() {
         return path.to_path_buf();
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(program) = app_bundle::program(path) {
+        return program;
     }
     #[cfg(feature = "aot")]
     let program = path.join("lib").join("libapp.so");
@@ -813,6 +838,12 @@ fn app_once(
     let rendered = Arc::new(Mutex::new(0u64));
     let builds = Arc::new(Mutex::new(Vec::new()));
     let sink_raster = raster.map(Arc::clone);
+    // One the system opened runs for as long as its user likes, with no one
+    // reading what each of its frames was.
+    #[cfg(target_os = "macos")]
+    let say_frames = echo && app_bundle::opened().is_none();
+    #[cfg(not(target_os = "macos"))]
+    let say_frames = echo;
     let (sink_count, sink_builds, ops) = (Arc::clone(&rendered), Arc::clone(&builds), app.ops);
     fl_ui::set_frame_sink(move |f| {
         // First, before printing or a full pipeline makes the scene wait.
@@ -825,7 +856,7 @@ fn app_once(
         }
         let mut n = sink_count.lock().unwrap_or_else(|e| e.into_inner());
         *n += 1;
-        if echo {
+        if say_frames {
             println!(
                 "frame {}: view {} {}x{} {}",
                 *n,

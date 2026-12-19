@@ -30,5 +30,6 @@ pub use clipboard::Clipboard;
 pub use keymap::Layout;
 pub use view::{Cursor, Typing};
 pub use window::{
-    pump_events, wake, Button, Event, Options, State, Vblank, Window, WindowError, MAX_SIDE,
+    main_scale, pump_events, wake, Button, Event, Options, State, Vblank, Window, WindowError,
+    MAX_SIDE,
 };

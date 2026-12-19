@@ -4,6 +4,9 @@
 //!   under `third_party/dart-prebuilt/<version>/include`. Needs the `bindgen`
 //!   CLI (`cargo install bindgen-cli --version 0.72.1 --locked`) and libclang.
 //! - `fetch-prebuilt` downloads and unpacks the pinned VM artifacts.
+//! - `bundle-macos` makes a macOS app bundle of a built app and fl-dart.
+
+mod bundle;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,7 +21,8 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("bindgen") => bindgen(),
         Some("fetch-prebuilt") => fetch_prebuilt(&args[1..]),
-        _ => Err("usage: cargo xtask bindgen\n       cargo xtask fetch-prebuilt [--target <triple>] [--mode jit|aot|aot-nossl|jit-asan|jit-tsan]".to_owned()),
+        Some("bundle-macos") => bundle::run(&args[1..], &root()),
+        _ => Err(format!("usage: cargo xtask bindgen\n       cargo xtask fetch-prebuilt [--target <triple>] [--mode jit|aot|aot-nossl|jit-asan|jit-tsan]\n       {}", bundle::USAGE)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

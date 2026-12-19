@@ -142,6 +142,23 @@ pub struct Options {
 /// The most physical pixels a side of a window's content is taken as.
 pub const MAX_SIDE: u32 = 16384;
 
+/// The scale of the display a window opens on: the one with the keyboard's
+/// window, or the first. 1 with none. For the main thread.
+pub fn main_scale() -> f64 {
+    let mut scale = 1.0;
+    autoreleased(|| {
+        // SAFETY: AppKit's own messages, with the types they are declared
+        // with; the screen is used before the pool it is in is let go.
+        unsafe {
+            let screen: Id = msg!(class(c"NSScreen"), c"mainScreen" => Id);
+            if !screen.is_null() {
+                scale = msg!(screen, c"backingScaleFactor" => f64);
+            }
+        }
+    });
+    scale
+}
+
 /// A window could not be made, and why.
 #[derive(Debug)]
 pub struct WindowError(String);
@@ -262,12 +279,7 @@ impl Window {
             // made here are retained by this window until it is dropped.
             unsafe {
                 let app = application(options.visible);
-                let screen: Id = msg!(class(c"NSScreen"), c"mainScreen" => Id);
-                let guess = if screen.is_null() {
-                    1.0
-                } else {
-                    msg!(screen, c"backingScaleFactor" => f64)
-                };
+                let guess = main_scale();
                 let rect = CGRect {
                     origin: CGPoint::default(),
                     size: points(width, height, guess),

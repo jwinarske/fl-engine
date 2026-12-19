@@ -148,6 +148,13 @@ bundle and run from there:
 
     cp fl-dart out/colored_box/ && out/colored_box/fl-dart run-app out/colored_box
 
+On a Mac, `bundle-macos` makes an app bundle that opens from the Finder, with the Vulkan loader and KosmicKrisp in it, so that a Mac with no Vulkan SDK runs it (macOS 26 on, Apple silicon). `VULKAN_SDK` names the SDK the two are taken from:
+
+    cargo build --release -p fl-dart-cli --features window
+    cargo xtask bundle-macos out/colored_box "out/Colored Box.app" --id org.example.colored-box
+
+`--icon` takes an `.icns` file and `--program` another `fl-dart`. The version is the pubspec's. The signature is ad hoc, which is for the Mac it was made on: an app others download needs a Developer ID (`--sign "Developer ID Application: ..."`, with `--entitlements` if it needs any), which signs everything in the bundle for the hardened runtime, and then Apple's notarization. That has not been tried here with a real identity. The loader's and KosmicKrisp's licenses go into the bundle; `xtask/assets/macos-bundle/README.md` says what to check before shipping them. Opened with no arguments, the program runs the bundle's app in a window; given arguments it is `fl-dart`, and `run-app` takes the `.app` too.
+
 Drawn by emblema offscreen (Vulkan; Mesa's lavapipe works) and written as a PNG:
 
     fl-dart run-app out/colored_box.so 800x600@2 --png frame.png
@@ -269,7 +276,7 @@ On the board:
 * fl-raster - dart:ui scenes drawn by emblema
 * fl-dart-cli - `fl-dart` binary
 * fl-shader - Flutter's shaders compiled as the engine's `impellerc` compiles them, in Rust on naga: a fragment shader to the IPLR runtime stage a `FragmentProgram` loads, and a Flutter GPU shader bundle, both the Vulkan stage fl-engine reads. Its uniform tables match impellerc's over Flutter's own FragmentProgram fixtures (`crates/fl-shader/tests/corpus`), and its bundles' reflection impellerc's over fl-engine's fixture bundles and flutter_scene's shaders (`crates/fl-shader/tests/bundles`); `tools/flutter-app/build.sh` installs it as the Flutter release's `impellerc`
-* xtask - `cargo xtask bindgen`, `cargo xtask fetch-prebuilt`
+* xtask - `cargo xtask bindgen`, `cargo xtask fetch-prebuilt`, `cargo xtask bundle-macos`
 
 Isolate thread affinity, enter/exit pairing and handle lifetime are compile errors when misused. See `crates/fl-dart-vm/tests/compile_fail`.
 
