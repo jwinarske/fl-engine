@@ -22,10 +22,12 @@
 
 #![cfg(windows)]
 
+mod clipboard;
 mod keymap;
 mod vsync;
 mod window;
 
+pub use clipboard::Clipboard;
 pub use keymap::{keycode, Locks, Modifiers, Win32Keymap};
 pub use vsync::{vblank, Vblank};
 pub use window::{Button, Cursor, Event, Options, State, Window, WindowError};

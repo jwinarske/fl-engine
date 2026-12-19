@@ -1308,7 +1308,7 @@ struct TrackMouseEventInfo {
 
 #[repr(C)]
 #[derive(Default)]
-struct Msg {
+pub(crate) struct Msg {
     hwnd: isize,
     message: u32,
     wparam: usize,
