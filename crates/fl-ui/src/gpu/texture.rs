@@ -227,6 +227,49 @@ pub(super) fn describe(device: &GpuDevice, asked: &Asked) -> Option<(TextureSpec
     ))
 }
 
+/// The size `asked`, if a side of it is past what `device` takes.
+fn past_the_device(device: &GpuDevice, asked: &Asked) -> Option<(i64, i64)> {
+    let most = i64::from(device.max_texture_size);
+    (asked.width > most || asked.height > most).then_some((asked.width, asked.height))
+}
+
+/// The most sizes [`say_past_the_device`] tells of in a process.
+const SIZES_SAID: usize = 16;
+
+/// Whether `size` is to be told of: not twice, as an application may ask
+/// for it every frame, and not once [`SIZES_SAID`] others were.
+fn first_asked(said: &mut Vec<(i64, i64)>, size: (i64, i64)) -> bool {
+    let first = said.len() < SIZES_SAID && !said.contains(&size);
+    if first {
+        said.push(size);
+    }
+    first
+}
+
+/// Says that a texture [`describe`] refused is larger than the device
+/// takes, if it is: the library's exception says only that it was not
+/// made.
+pub(super) fn say_past_the_device(device: &GpuDevice, asked: &Asked) {
+    static SAID: std::sync::Mutex<Vec<(i64, i64)>> = std::sync::Mutex::new(Vec::new());
+    let Some(size) = past_the_device(device, asked) else {
+        return;
+    };
+    let first = first_asked(
+        &mut SAID
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        size,
+    );
+    if first {
+        eprintln!(
+            "fl-ui: Flutter GPU: a texture of {}x{} is larger than this device takes, {most}x{most}",
+            size.0,
+            size.1,
+            most = device.max_texture_size
+        );
+    }
+}
+
 /// A texture's peer.
 pub(super) struct Texture {
     pub(super) id: u64,
@@ -659,6 +702,7 @@ pub extern "C" fn InternalFlutterGpu_Texture_Initialize(
             layer_count: i64::from(layer_count),
         };
         let Some((spec, layout)) = describe(&device, &asked) else {
+            say_past_the_device(&device, &asked);
             return false;
         };
         let spec = TextureSpec {
@@ -905,6 +949,38 @@ pub(super) mod tests {
             mip_level_count: 1,
             layer_count: 1,
         }
+    }
+
+    /// A side past the device's is what is said of a refusal, and a size
+    /// the device takes, or one that is no size, is not.
+    #[test]
+    fn a_size_past_the_device_is_told_from_other_refusals() {
+        let sized = |width, height| Asked {
+            width,
+            height,
+            ..asked()
+        };
+        for (width, height) in [(4097, 64), (64, 4097), (8192, 3072), (i64::MAX, 1)] {
+            let a = sized(width, height);
+            assert!(describe(&device(), &a).is_none());
+            assert_eq!(past_the_device(&device(), &a), Some((width, height)));
+        }
+        assert!(describe(&device(), &sized(4096, 4096)).is_some());
+        for (width, height) in [(4096, 4096), (0, 64), (-1, 64)] {
+            assert_eq!(past_the_device(&device(), &sized(width, height)), None);
+        }
+    }
+
+    #[test]
+    fn a_size_is_told_of_once_and_not_without_end() {
+        let mut said = Vec::new();
+        assert!(first_asked(&mut said, (8192, 3072)));
+        assert!(first_asked(&mut said, (9000, 64)));
+        // Two in turn, as two surfaces ask.
+        assert!(!first_asked(&mut said, (8192, 3072)));
+        assert!(!first_asked(&mut said, (9000, 64)));
+        let more = (0..100).filter(|n| first_asked(&mut said, (10_000 + n, 1)));
+        assert_eq!(more.count(), SIZES_SAID - 2);
     }
 
     fn made(change: impl FnOnce(&mut Asked)) -> bool {
