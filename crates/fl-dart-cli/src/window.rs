@@ -297,6 +297,22 @@ pub(crate) fn cursor() -> Option<Box<dyn fl_input::MouseCursor>> {
     Some(Box::new(lock(&CURSOR).clone()?))
 }
 
+/// What tells the window a frame has been shown in it, for its resizes to
+/// be held until one of the new size is.
+#[cfg(windows)]
+static PRESENTED: Mutex<Option<fl_platform_win32::Shown>> = Mutex::new(None);
+
+/// What the raster thread is to call once a frame `width` by `height`
+/// physical pixels, the size it was laid out at, has been shown in the
+/// window: the window's resize to that size, if one is held, is let go.
+#[cfg(windows)]
+pub(crate) fn then_shown(width: f64, height: f64) -> Option<fl_raster::Then> {
+    let shown = lock(&PRESENTED).clone()?;
+    // Laid out at the view's size, which is the window's whole pixels.
+    let (width, height) = (width.round() as u32, height.round() as u32);
+    Some(Box::new(move || shown.frame(width, height)))
+}
+
 /// The window's text input, for the engine, which keeps it from run to run:
 /// given once.
 #[cfg(target_os = "macos")]
@@ -516,6 +532,13 @@ pub(crate) fn open(
         *lock(&TYPING) = typing;
     }
     *lock(&CURSOR) = opened.cursor;
+    // While a run is attached, each resize is held until a frame of its
+    // size is shown; one that none comes for in time has the last drawn at
+    // it, as with no run.
+    #[cfg(windows)]
+    {
+        *lock(&PRESENTED) = Some(opened.window.shown(raster.redrawer()));
+    }
     #[cfg(windows)]
     if !hz_given {
         pace(Arc::clone(&attached))?;
@@ -549,6 +572,11 @@ pub(crate) fn attach(wake: &fl_shell::Wake, hold: bool, started: &fl_shell::View
             input: hold.then(|| wake.input()),
             id: RUNS.fetch_add(1, Ordering::Relaxed),
         });
+        // Its frames come at each size the window is resized to.
+        #[cfg(windows)]
+        if let Some(presented) = lock(&PRESENTED).as_ref() {
+            presented.hold(true);
+        }
         // Read under the lock a change is told under, as the close is.
         let now = *lock(&shown.view);
         if now != *started {
@@ -572,7 +600,13 @@ pub(crate) fn attach(wake: &fl_shell::Wake, hold: bool, started: &fl_shell::View
 /// The run's loop has ended: the window's close is told to none.
 pub(crate) fn detach() {
     if let Some(shown) = lock(&SHOWN).as_ref() {
-        lock(&shown.attached).take();
+        let mut attached = lock(&shown.attached);
+        // No frame comes now but the last drawn again.
+        #[cfg(windows)]
+        if let Some(presented) = lock(&PRESENTED).as_ref() {
+            presented.hold(false);
+        }
+        attached.take();
     }
 }
 
@@ -728,23 +762,31 @@ fn watch(
                     // the window's top left: nothing of it is kept by a
                     // window, and the raster thread's texture and swapchain
                     // are made again at the window's size as it is drawn.
+                    //
+                    // On Windows the window is held at the size it was
+                    // until a frame of the new one is shown, for a tenth of
+                    // a second at most: the last is drawn again only with
+                    // no run to lay one out, as drawn now it would be shown
+                    // cut off or over black while the window is held.
                     Event::Resized { width, height } => {
                         let attached = lock(&attached);
                         let mut now = lock(&view);
                         now.width = f64::from(width);
                         now.height = f64::from(height);
-                        if let Some(run) = attached.as_ref() {
-                            run.wake.set_view(*now);
-                        }
+                        let running = attached.as_ref().map(|run| run.wake.set_view(*now));
                         drop((now, attached));
-                        redraw();
+                        if !cfg!(windows) || running.is_none() {
+                            redraw();
+                        }
                     }
                     // Followed by the window's resizing, as the system
                     // suggests: the run is told both at once.
+                    // A run lays out a frame at the new scale, which the
+                    // resize after this is held for.
                     #[cfg(windows)]
                     Event::ScaleChanged { dpi } => {
+                        let attached = lock(&attached);
                         if !dpr_given {
-                            let attached = lock(&attached);
                             let mut now = lock(&view);
                             now.device_pixel_ratio = f64::from(dpi) / 96.0;
                             pointer.scale = now.device_pixel_ratio;
@@ -752,7 +794,11 @@ fn watch(
                                 run.wake.set_view(*now);
                             }
                         }
-                        redraw();
+                        let running = attached.is_some();
+                        drop(attached);
+                        if !running {
+                            redraw();
+                        }
                     }
                     #[cfg(not(windows))]
                     Event::ScaleChanged { scale } => {

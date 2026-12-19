@@ -646,6 +646,13 @@ trait Target {
     fn unshown(&self) -> u64 {
         0
     }
+    /// How many frames it has shown, if it says: a window's, presented. A
+    /// scene's [`RasterThread::submit_then`] is called only if one more has
+    /// been once it is drawn. One that does not say has its scene's called
+    /// once it is drawn.
+    fn presented(&self) -> Option<u64> {
+        None
+    }
     /// Draws `scene` as [`Target::draw`] does, and leaves it to
     /// [`Target::show`] to show, where showing waits on the frame before: a
     /// display's commit, which waits for the flip before it. The raster
@@ -1322,13 +1329,19 @@ struct Queued {
     scene: Arc<Scene>,
     /// The Flutter GPU textures it shows, found the first time it is asked.
     shows: OnceCell<Vec<u64>>,
+    /// What to call once it has been drawn ([`RasterThread::submit_then`]).
+    then: Option<Then>,
 }
+
+/// What [`RasterThread::submit_then`] calls once its scene is drawn.
+pub type Then = Box<dyn FnOnce() + Send>;
 
 impl Queued {
     fn new(scene: Arc<Scene>) -> Queued {
         Queued {
             scene,
             shows: OnceCell::new(),
+            then: None,
         }
     }
 
@@ -1727,6 +1740,14 @@ impl RasterThread {
     /// Queues `scene` to be drawn; waits while one is already queued. False
     /// if the thread has gone, which only a panic in it does.
     pub fn submit(&self, scene: Arc<Scene>) -> bool {
+        self.submit_then(scene, None)
+    }
+
+    /// [`RasterThread::submit`], and `then` is called on the raster thread
+    /// once the scene has been drawn, and presented if the target is a
+    /// window: not if it is not drawn, a newer having passed it, the drawing
+    /// failed, or a window did not show it, minimized or its present failing.
+    pub fn submit_then(&self, scene: Arc<Scene>, then: Option<Then>) -> bool {
         let Some(tx) = self.tx.as_ref() else {
             return false;
         };
@@ -1740,7 +1761,9 @@ impl RasterThread {
         }
         *n += 1;
         drop(n);
-        if tx.send(Work::Scene(Queued::new(scene))).is_ok() {
+        let mut queued = Queued::new(scene);
+        queued.then = then;
+        if tx.send(Work::Scene(queued)).is_ok() {
             true
         } else {
             self.scenes.done();
@@ -2358,6 +2381,8 @@ fn raster_main<T: Target>(
                 }
             }
         }
+        // What the scene drawn below asked to be called once it is.
+        let mut drawn_then = None;
         let scene = match work {
             Work::Built(scene) => {
                 while let Ok(next) = rx.try_recv() {
@@ -2378,6 +2403,7 @@ fn raster_main<T: Target>(
                     in_flight.done();
                     continue;
                 }
+                drawn_then = queued.then;
                 let s = queued.scene;
                 if keeps {
                     last_scene = Some(Arc::clone(&s));
@@ -2459,6 +2485,7 @@ fn raster_main<T: Target>(
                 continue;
             }
         };
+        let presented = target.presented();
         let drawn = if r.error.is_some() {
             None
         } else {
@@ -2477,6 +2504,15 @@ fn raster_main<T: Target>(
         };
         match drawn {
             Ok(pixels) => {
+                // Only once it has been shown, where the target says: a
+                // frame drawn and not presented is not one to have shown.
+                let shown = match (presented, target.presented()) {
+                    (Some(before), Some(now)) => now > before,
+                    _ => true,
+                };
+                if let (Some(then), true) = (drawn_then, shown) {
+                    then();
+                }
                 r.frames += 1;
                 if lose_at == Some(r.frames) {
                     target.device().ctx.mark_lost();

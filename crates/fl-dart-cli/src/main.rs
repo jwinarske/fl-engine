@@ -903,7 +903,13 @@ fn app_once(
         }
         if let Some(raster) = sink_raster.as_ref() {
             // A thread that is gone has its reason in `finish`.
-            let _ = raster.submit(Arc::clone(&f.scene));
+            // In a window on Windows, a resize to the frame's size is held
+            // until it has been shown.
+            #[cfg(all(feature = "window", windows))]
+            let then = window::then_shown(f.width, f.height);
+            #[cfg(not(all(feature = "window", windows)))]
+            let then = None;
+            let _ = raster.submit_then(Arc::clone(&f.scene), then);
         }
     });
     // Decoded images go to the device as they arrive, not with the frame.

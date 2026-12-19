@@ -60,6 +60,67 @@ fn a_resize_is_told_once_and_read_back() {
 }
 
 #[test]
+fn a_resize_is_held_until_a_frame_of_its_size_is_shown() {
+    let window = open(640, 400);
+    let late = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let told = std::sync::Arc::clone(&late);
+    let shown = window.shown(move || {
+        told.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    });
+    // Not held until frames are said to come.
+    window.resize(720, 450);
+    window.request_close();
+    assert_eq!(
+        next(&window),
+        Event::Resized {
+            width: 720,
+            height: 450
+        }
+    );
+    assert_eq!(next(&window), Event::CloseRequested);
+    shown.hold(true);
+    let asked = std::time::Instant::now();
+    window.resize(800, 500);
+    assert_eq!(
+        next(&window),
+        Event::Resized {
+            width: 800,
+            height: 500
+        }
+    );
+    // Asked while the resize is held, and told only once it is let go.
+    window.request_close();
+    std::thread::sleep(Duration::from_millis(20));
+    // Held for a tenth of a second at most: a busy machine may have let it
+    // go before this looks, which says nothing.
+    let early = window.events().try_recv();
+    if asked.elapsed() < Duration::from_millis(90) {
+        assert!(early.is_err(), "the resize was not held");
+    }
+    // Another size's frame does not let it go; this one's does.
+    shown.frame(640, 400);
+    shown.frame(800, 500);
+    if early.is_err() {
+        assert_eq!(next(&window), Event::CloseRequested);
+    }
+
+    // With no frame shown it is let go all the same, in a moment.
+    window.resize(700, 450);
+    assert_eq!(
+        next(&window),
+        Event::Resized {
+            width: 700,
+            height: 450
+        }
+    );
+    window.request_close();
+    assert_eq!(next(&window), Event::CloseRequested);
+    assert_eq!(window.size(), (700, 450));
+    // And told so, for the window to be drawn at it.
+    assert!(late.load(std::sync::atomic::Ordering::Acquire) >= 1);
+}
+
+#[test]
 fn a_close_is_asked_for_and_the_window_stays() {
     let window = open(320, 200);
     window.request_close();

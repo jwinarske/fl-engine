@@ -213,6 +213,8 @@ pub(crate) struct Shared {
     /// area, for an IME's windows; and the app's scale, if it is not the
     /// display's.
     pub(crate) caret: Mutex<([f64; 4], Option<f64>)>,
+    /// A resize held until a frame of its size is shown.
+    pub(crate) held: crate::hold::Held,
 }
 
 #[cfg(test)]
@@ -226,6 +228,7 @@ impl Shared {
             cursor: AtomicIsize::new(0),
             destroyed: AtomicBool::new(true),
             caret: Mutex::new(([0.0; 4], None)),
+            held: crate::hold::Held::default(),
         }
     }
 }
@@ -322,6 +325,7 @@ impl Window {
             cursor: AtomicIsize::new(cursor_for(fl_input::FALLBACK_CURSOR)),
             destroyed: AtomicBool::new(false),
             caret: Mutex::new(([0.0; 4], None)),
+            held: crate::hold::Held::default(),
         });
         let on_thread = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -414,6 +418,19 @@ impl Window {
         }
     }
 
+    /// What says when a frame has been shown in the window, for whoever
+    /// shows them: from when it is first asked for, each resize is held
+    /// until a frame of the new size has been shown, for a tenth of a second
+    /// at most, as the stock embedder holds one. Until then the system
+    /// shows the window as it was, not the last frame at the new size.
+    ///
+    /// Held only while [`crate::Shown::hold`] says frames are coming; `late`
+    /// is called on the window's thread when a resize is let go with none
+    /// of its size shown, for what the window has to be drawn at it.
+    pub fn shown(&self, late: impl Fn() + Send + 'static) -> crate::Shown {
+        crate::Shown::new(Arc::clone(&self.shared), late)
+    }
+
     /// The app's text input, which an app's engine has for its input
     /// method: what an IME composes in the window comes as [`Event::Text`].
     pub fn typing(&self) -> crate::Typing {
@@ -504,7 +521,22 @@ impl Proc {
         }
         let now = pack(width, height);
         if self.shared.size.swap(now, Ordering::AcqRel) != now && live {
-            let _ = self.events.send(Event::Resized { width, height });
+            // Held, if frames are said to be shown, until one of this size.
+            self.shared.held.resize(
+                (width, height),
+                || {
+                    let _ = self.events.send(Event::Resized { width, height });
+                },
+                // What other threads send the window is answered meanwhile:
+                // a driver may ask it something while the frame waited for
+                // is presented.
+                || {
+                    let mut msg = Msg::default();
+                    // SAFETY: a message struct of this thread's, which a
+                    // message sent it may be answered into.
+                    unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE) };
+                },
+            );
         }
     }
 }
@@ -1296,6 +1328,8 @@ const WM_KEYLAST: u32 = 0x0109;
 const WM_SYSCOMMAND: u32 = 0x0112;
 const SC_KEYMENU: usize = 0xf100;
 const PM_NOREMOVE: u32 = 0;
+/// `QS_SENDMESSAGE << 16`: only what other threads send is answered.
+const PM_QS_SENDMESSAGE: u32 = 0x0040 << 16;
 /// `PM_QS_INPUT` for keys alone: `QS_KEY` in the high word.
 const PM_QS_KEY: u32 = 0x0001 << 16;
 const MAPVK_VK_TO_VSC_EX: u32 = 4;
