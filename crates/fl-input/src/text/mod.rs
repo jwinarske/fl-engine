@@ -9,10 +9,12 @@
 //! `GtkClipboard`.
 
 mod clipboard;
+mod compose;
 mod handler;
 mod model;
 
 pub use clipboard::{Clipboard, MemoryClipboard};
+pub use compose::{compose_locale, Composer, Fed, Sequences};
 pub use handler::{
     typed_character, Direct, EditingDelta, EditingState, ImEvent, InputMethod, InputType,
     Surrounding, TextInput, Update, CLIENT_UNSET,

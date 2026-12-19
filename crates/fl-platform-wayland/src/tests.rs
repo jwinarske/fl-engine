@@ -1834,6 +1834,7 @@ fn what_another_application_copied_is_pasted() {
 
     // What is dragged over the window is not the clipboard.
     told(&compositor, &window, |s| s.selected(&["UTF8_STRING"]));
+    compositor.until("offer destroyed");
     told(&compositor, &window, |s| {
         let offer = s.selects(&["image/png"]);
         let surface = s.surface.clone().unwrap();
@@ -1842,9 +1843,10 @@ fn what_another_application_copied_is_pasted() {
     });
     assert!(clipboard.has_text());
     // Nor is it let go of while it is there, which would end the drag.
-    compositor.say(|s| s.say("dragged on"));
-    let asked = compositor.until("dragged on");
-    assert_eq!(asked.iter().filter(|a| *a == "offer destroyed").count(), 1);
+    // What the window asks for next is heard after all it asked before.
+    compositor.say(|s| s.mouse_enters(91, 1.0, 1.0));
+    let asked = compositor.until("shape 91");
+    assert!(!asked.iter().any(|a| a == "offer destroyed"), "{asked:?}");
     compositor.say(|s| s.device.as_ref().unwrap().leave());
     compositor.until("offer destroyed");
     told(&compositor, &window, |s| {

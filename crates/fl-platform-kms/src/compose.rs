@@ -2,32 +2,19 @@
 //! tables, in the place GTK's `GtkIMContextSimple` has under the Linux
 //! embedder. No system input method: IBus and Fcitx need a session.
 //!
-//! The signals are GTK's, in GTK's order: a sequence begun shows what has
-//! been typed of it as the text being composed (a dead key as its accent,
-//! the compose key as a middle dot), and one finished takes that away and
-//! commits the character. A key outside any sequence types its character.
+//! What a sequence shows and types is fl-input's ([`Composer`]).
 //!
 //! The tables are the locale's `Compose` file, which libxkbcommon finds
 //! under `/usr/share/X11/locale` (libX11's data, what every Wayland
-//! toolkit reads). Not ported: GTK's Ctrl+Shift+U hex input.
+//! toolkit reads).
 
 use std::ffi::OsStr;
 use std::fmt;
 
-use fl_input::text::{typed_character, ImEvent, InputMethod};
-use fl_input::xkb::{state, XkbKey};
+use fl_input::text::{Composer, Fed, ImEvent, InputMethod, Sequences};
+use fl_input::xkb::XkbKey;
 use xkbcommon::xkb;
 use xkbcommon::xkb::compose;
-
-/// Keysyms a sequence is shown by.
-mod keysym {
-    pub const MULTI_KEY: u32 = 0xff20;
-    pub const DEAD_FIRST: u32 = 0xfe50;
-}
-
-/// The longest sequence shown: the tables' longest are well under it, and
-/// a table read from a file is not trusted to stop.
-const MAX_SEQUENCE: usize = 32;
 
 /// A compose table that could not be had: no `Compose` file for the
 /// locale, or libX11's data not installed.
@@ -45,10 +32,11 @@ impl fmt::Display for ComposeError {
 impl std::error::Error for ComposeError {}
 
 /// An input method that composes by the locale's compose table.
-pub struct Compose {
+pub struct Compose(Composer<Table>);
+
+/// A locale's compose table, and the sequence in hand.
+struct Table {
     state: compose::State,
-    /// The keysyms of the sequence in hand.
-    sequence: Vec<u32>,
     // After `state`, which holds the table, which holds the context: both
     // are kept so every reference to them is this value's.
     _table: compose::Table,
@@ -61,7 +49,7 @@ pub struct Compose {
 // atomic, and every reference to these three is held by this value (the
 // context is made here and given to nothing else), so moving the value
 // moves them all, and `&mut self` keeps the use to one thread at a time.
-unsafe impl Send for Compose {}
+unsafe impl Send for Table {}
 
 impl Compose {
     /// The compose table of a locale: `en_US.UTF-8`, `C`.
@@ -84,128 +72,44 @@ impl Compose {
         if state.get_raw_ptr().is_null() {
             return Err(error());
         }
-        Ok(Compose {
+        Ok(Compose(Composer::new(Table {
             state,
-            sequence: Vec::new(),
             _table: table,
             _context: context,
-        })
+        })))
     }
 
-    /// The locale the environment names for character handling, as
-    /// libxkbcommon says to find it: `LC_ALL`, `LC_CTYPE`, `LANG`, the
-    /// first that is set and not empty, or `C`.
+    /// The locale the environment names ([`fl_input::text::compose_locale`]).
     pub fn locale_from_env() -> String {
-        ["LC_ALL", "LC_CTYPE", "LANG"]
-            .iter()
-            .filter_map(|name| std::env::var(name).ok())
-            .find(|v| !v.is_empty())
-            .unwrap_or_else(|| "C".to_owned())
-    }
-
-    /// The sequence in hand as it is shown while composing.
-    fn preedit(&self) -> String {
-        self.sequence.iter().filter_map(|k| shown(*k)).collect()
-    }
-
-    /// Ends the sequence in hand: nothing is being composed, and the
-    /// framework is told so if it was shown anything.
-    fn end(&mut self, events: &mut Vec<ImEvent>) {
-        self.state.reset();
-        if !self.sequence.is_empty() {
-            self.sequence.clear();
-            events.push(ImEvent::PreeditChanged {
-                text: String::new(),
-                cursor: 0,
-            });
-            events.push(ImEvent::PreeditEnd);
-        }
+        fl_input::text::compose_locale()
     }
 }
 
-/// What a keysym of a sequence is shown as, as GTK shows it
-/// (`gtk_im_context_simple_get_preedit_string`): the compose key as a
-/// middle dot, a dead key as its accent standing alone, anything else as
-/// its character. An accent standing alone is Unicode's spacing character
-/// for it, by the accent's name: U+0060 GRAVE ACCENT for `dead_grave`,
-/// U+02D8 BREVE for `dead_breve`, and so on.
-fn shown(keyval: u32) -> Option<char> {
-    if keyval == keysym::MULTI_KEY {
-        return Some('·');
-    }
-    let accent = match keyval.checked_sub(keysym::DEAD_FIRST) {
-        Some(0x00) => 0x60,  // dead_grave
-        Some(0x01) => 0xb4,  // dead_acute
-        Some(0x02) => 0x5e,  // dead_circumflex
-        Some(0x03) => 0x7e,  // dead_tilde
-        Some(0x04) => 0xaf,  // dead_macron
-        Some(0x05) => 0x2d8, // dead_breve
-        Some(0x06) => 0x2d9, // dead_abovedot
-        Some(0x07) => 0xa8,  // dead_diaeresis
-        Some(0x08) => 0x2da, // dead_abovering
-        Some(0x09) => 0x2dd, // dead_doubleacute
-        Some(0x0a) => 0x2c7, // dead_caron
-        Some(0x0b) => 0xb8,  // dead_cedilla
-        Some(0x0c) => 0x2db, // dead_ogonek
-        Some(0x0d) => 0x37a, // dead_iota
-        _ => xkb::keysym_to_utf32(xkb::Keysym::new(keyval)),
-    };
-    char::from_u32(accent).filter(|c| *c != '\0')
-}
-
-impl InputMethod for Compose {
-    fn filter_key(&mut self, key: &XkbKey, events: &mut Vec<ImEvent>) -> bool {
-        // A release is no part of a sequence, and neither is a shortcut's
-        // key: Control and Alt are GTK's modifiers that type no text.
-        if !key.pressed || key.state & (state::CONTROL | state::MOD1) != 0 {
-            return false;
-        }
-        let fed = self.state.feed(xkb::Keysym::new(key.keyval));
-        if fed == compose::FeedResult::Ignored {
-            // A modifier's key: a sequence goes on across it.
-            return false;
+impl Sequences for Table {
+    fn feed(&mut self, keyval: u32) -> Fed {
+        if self.state.feed(xkb::Keysym::new(keyval)) == compose::FeedResult::Ignored {
+            return Fed::Ignored;
         }
         match self.state.status() {
-            compose::Status::Composing => {
-                if self.sequence.len() >= MAX_SEQUENCE {
-                    self.end(events);
-                    return true;
-                }
-                if self.sequence.is_empty() {
-                    events.push(ImEvent::PreeditStart);
-                }
-                self.sequence.push(key.keyval);
-                let text = self.preedit();
-                let cursor = text.encode_utf16().count();
-                events.push(ImEvent::PreeditChanged { text, cursor });
-                true
-            }
-            compose::Status::Composed => {
-                let text = self.state.utf8();
-                self.end(events);
-                if let Some(text) = text {
-                    events.push(ImEvent::Commit(text));
-                }
-                true
-            }
-            compose::Status::Cancelled => {
-                // No such sequence: it is dropped, and the key with it.
-                self.end(events);
-                true
-            }
-            compose::Status::Nothing => match typed_character(key) {
-                Some(c) => {
-                    events.push(ImEvent::Commit(c.to_string()));
-                    true
-                }
-                None => false,
-            },
+            compose::Status::Nothing => Fed::Nothing,
+            compose::Status::Composing => Fed::Composing,
+            compose::Status::Composed => Fed::Composed(self.state.utf8()),
+            compose::Status::Cancelled => Fed::Canceled,
         }
     }
 
     fn reset(&mut self) {
         self.state.reset();
-        self.sequence.clear();
+    }
+}
+
+impl InputMethod for Compose {
+    fn filter_key(&mut self, key: &XkbKey, events: &mut Vec<ImEvent>) -> bool {
+        self.0.filter_key(key, events)
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
     }
 }
 
@@ -294,12 +198,15 @@ mod tests {
     }
 
     #[test]
-    fn a_sequence_the_table_lacks_is_dropped_with_its_last_key() {
+    fn a_dead_key_that_does_not_go_with_the_next_is_typed() {
         let (mut im, mut map) = (compose(), intl());
         tap(&mut im, &mut map, "quote");
         assert_eq!(
             tap(&mut im, &mut map, "keyQ"),
-            (true, vec![preedit(""), ImEvent::PreeditEnd])
+            (
+                true,
+                vec![preedit(""), ImEvent::PreeditEnd, commit("´"), commit("q")]
+            )
         );
         assert_eq!(tap(&mut im, &mut map, "keyQ"), (true, vec![commit("q")]));
     }
@@ -320,15 +227,6 @@ mod tests {
         tap(&mut im, &mut map, "quote");
         im.reset();
         assert_eq!(tap(&mut im, &mut map, "keyE"), (true, vec![commit("e")]));
-    }
-
-    #[test]
-    fn a_sequence_is_shown_by_its_keys() {
-        assert_eq!(shown(keysym::MULTI_KEY), Some('·'));
-        assert_eq!(shown(0xfe50), Some('`'));
-        assert_eq!(shown(0xfe57), Some('¨'));
-        assert_eq!(shown(0x61), Some('a'));
-        assert_eq!(shown(0xffe1), None, "Shift_L has no character");
     }
 
     #[test]
