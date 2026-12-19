@@ -196,6 +196,12 @@ Or to a display a Wayland compositor leases out (`wp_drm_lease_device_v1`), besi
 
 Sway and others on wlroots lease out only a display that says it is not for a desktop, as a headset does; GNOME also one its monitor configuration sets aside for it. Weston and AGL's compositor lease none.
 
+AGL has a daemon for it instead, `drm-lease-manager`, which holds the card and divides its displays among whoever asks, by the names in its configuration. Built with `--features kms`:
+
+    fl-dart run-app out/counter.so --kms --lease-manager cluster
+
+Where a lease has several displays, `--connector` names one. A run ends when the manager gives its lease to another client, as it does if started with `--lease-transfer`, for that one to take over: the last frame stays up until the other draws. It ends as a failure, so a service that restarts on failure would take the lease back. `DLM_RUNTIME_PATH` is where the manager's sockets are, if not `/var/run/drm-lease-manager`.
+
 With `--times`, a run ends by saying where its frames' time went: the UI thread's builds, and the raster thread's stages (the scene recorded, the wait for a buffer, the frame handed to the GPU, the frame committed or read back), each the median and the longest of the last 256 frames, in microseconds. A display's frame is not waited for: its fence goes with the commit for the kernel to wait on, and `fence_waits` counts the commits that took none, the thread waiting in the kernel's place. The first, which sets the mode, is always one. `pipelines=kept` says the pipelines a run before compiled were taken from `fl-engine/pipelines` under `$XDG_CACHE_HOME` (or `~/.cache`; on macOS `~/Library/Caches`, on Windows `%LOCALAPPDATA%`), where `--kms`, `--window` and `fl-dart prepare` keep them for a driver that keeps none itself; `new` that there were none to take:
 
     fl-dart run-app out/counter.so --kms --frames 600 --times
@@ -301,7 +307,7 @@ On the board:
 * fl-shell - embedder: views and the runtime hooks a framework isolate needs
 * fl-input - the input boundary: events as data, what a source delivers them through, and the Linux embedder's pointer managers, key path and text input, with the platform's input method and clipboard behind traits
 * fl-input-script - scripted input source, for CI and tests
-* fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the card's or one leased from a compositor, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
+* fl-platform-kms - the KMS platform through drmkit: the seat, the display as emblema's scanout output, the card's or one leased from a compositor or from AGL's lease manager, the seat's input devices, the mouse cursor on the card's cursor plane, its XKB keymap and its compose tables for dead keys (links libseat, libinput, libudev and libxkbcommon)
 * fl-platform-wayland - a window on a Wayland compositor, shown through xdg-shell, AGL's shell, ivi-shell or RDK's simple shell, its mouse, touchpad, touch screen and keyboard, and the mouse's cursor; and a display leased from the compositor (loads the system's libwayland-client when a window is opened, and its libxkbcommon when there is a keyboard)
 * fl-raster - dart:ui scenes drawn by emblema
 * fl-dart-cli - `fl-dart` binary

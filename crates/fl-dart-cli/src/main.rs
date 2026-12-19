@@ -3,7 +3,7 @@
 //! ```text
 //! fl-dart run hello.dill [args...]       # JIT, dev hosts (--features jit)
 //! fl-dart run-aot hello.aot [args...]    # precompiled runtime, every target
-//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE]] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
+//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
 //!                                       # a Flutter app, through dart:ui (M2);
 //!                                       # JIT takes the app's kernel instead
 //! fl-dart app-cycle libapp.so <n> [run-app options]
@@ -21,7 +21,7 @@
 #[cfg(target_os = "macos")]
 mod app_bundle;
 mod ffi;
-#[cfg(all(feature = "kms", feature = "window", target_os = "linux"))]
+#[cfg(feature = "kms")]
 mod lease;
 #[cfg(windows)]
 mod process;
@@ -334,7 +334,7 @@ fn usage() -> u8 {
         "libapp.so"
     };
     eprintln!(
-        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE]] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
+        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
     );
     64
 }
@@ -1257,6 +1257,11 @@ fn raster_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
             "--lease: a leased display is drawn to with --kms".into(),
         ));
     }
+    if app.lease_manager.is_some() && app.lease_device.is_some() {
+        return Err(Failure::Other(
+            "--lease-device: the lease manager has one card".into(),
+        ));
+    }
     if app.kms {
         if app.lease && app.capture.is_some() {
             return Err(Failure::Other(
@@ -1345,9 +1350,8 @@ enum Held {
     Seat(std::sync::Arc<fl_platform_kms::Seat>),
     /// With what keeps the run going until it is stopped, where a seat's
     /// devices would.
-    #[cfg(all(feature = "window", target_os = "linux"))]
     Lease {
-        _lease: fl_platform_wayland::Lease,
+        lessor: lease::Lessor,
         input: Option<fl_shell::Input>,
     },
 }
@@ -1388,15 +1392,12 @@ fn attach_display(wake: &fl_shell::Wake, app: &AppArgs) -> Result<(), Failure> {
             return Ok(());
         };
         kms.wake = Some(wake.clone());
-        // Without a window there is but the seat.
-        #[allow(clippy::infallible_destructuring_match)]
         let seat = match &mut kms.held {
             Held::Seat(seat) => seat,
-            #[cfg(all(feature = "window", target_os = "linux"))]
             Held::Lease { input, .. } => {
                 *input = app.input.is_none().then(|| wake.input());
                 // Told under the lock held here: one or the other sees it.
-                if lease::lost() {
+                if lease::lost().is_some() {
                     wake.request_exit();
                 }
                 return Ok(());
@@ -1501,7 +1502,6 @@ fn detach_display() {
     if let Some(kms) = KMS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         match &mut kms.held {
             Held::Seat(seat) => seat.release_devices(),
-            #[cfg(all(feature = "window", target_os = "linux"))]
             Held::Lease { input, .. } => *input = None,
         }
         fl_ui::set_mouse_cursor(None);
@@ -1569,28 +1569,32 @@ fn screen_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
         .mode
         .map(|(width, height, hz)| fl_platform_kms::WantedMode { width, height, hz });
     if app.lease {
-        #[cfg(all(feature = "window", target_os = "linux"))]
-        {
-            let (lease, leased) =
-                lease::open(app).map_err(|e| Failure::Other(format!("--lease: {e}")))?;
-            let display = Display::leased(&leased, mode)
-                .map_err(|e| Failure::Other(format!("--lease: {}: {e}", lease.name())))?;
-            let held = Held::Lease {
-                _lease: lease,
-                input: None,
-            };
-            let again = move |f: Redraw| leased.on_return(f);
-            return drawn_to(app_path, app, display, held, again);
-        }
-        #[cfg(not(all(feature = "window", target_os = "linux")))]
-        return Err(Failure::Other(
-            "--lease: build fl-dart with `--features kms,window`".into(),
-        ));
+        let (lessor, leased) =
+            lease::open(app).map_err(|e| Failure::Other(format!("--lease: {e}")))?;
+        let display = Display::leased(&leased, mode).map_err(|e| {
+            let e = lease::instead_of(e.to_string());
+            Failure::Other(format!("--lease: {}: {e}", lessor.name()))
+        })?;
+        let held = Held::Lease {
+            lessor,
+            input: None,
+        };
+        let again = move |f: Redraw| leased.on_return(f);
+        return drawn_to(app_path, app, display, held, again);
     }
     let seat = std::sync::Arc::new(Seat::open().map_err(|e| kms(&e))?);
     let display = Display::open(&seat, app.connector.as_deref(), mode).map_err(|e| kms(&e))?;
     let held = Held::Seat(std::sync::Arc::clone(&seat));
     drawn_to(app_path, app, display, held, move |f| seat.on_resume(f))
+}
+
+/// Gives a leased display back, once nothing draws to it.
+#[cfg(feature = "kms")]
+fn give_back() {
+    let kms = KMS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Held::Lease { lessor, .. }) = kms.as_ref().map(|k| &k.held) {
+        lessor.release();
+    }
 }
 
 /// Has the last frame drawn again.
@@ -1643,7 +1647,10 @@ fn drawn_to(
         fl_raster::compiled::default_path(),
         memory,
     )
-    .map_err(|e| Failure::Other(format!("--kms: {e}")))?;
+    .map_err(|e| {
+        give_back();
+        Failure::Other(format!("--kms: {e}"))
+    })?;
     // Back from another terminal, the display has nothing of ours on it,
     // and an app with nothing new to say draws nothing: its last frame is
     // shown again.
@@ -1673,6 +1680,13 @@ fn finish_failed(
     } else {
         // While an interrupt is watched for.
         drop(raster);
+        #[cfg(feature = "kms")]
+        give_back();
+    }
+    // Lost before its first frame, the display is why there was none.
+    #[cfg(feature = "kms")]
+    if let Some(why) = lease::lost() {
+        return Failure::Other(why);
     }
     e
 }
@@ -1688,8 +1702,14 @@ fn finish_raster(
         return Ok(fl_raster::Rastered::default());
     };
     let r = std::sync::Arc::try_unwrap(raster)
-        .map_err(|_| Failure::Other("the raster thread is still shared".into()))?
+        .map_err(|_| {
+            #[cfg(feature = "kms")]
+            give_back();
+            Failure::Other("the raster thread is still shared".into())
+        })?
         .finish();
+    #[cfg(feature = "kms")]
+    give_back();
     // Before the run's failure is told: what it drew with until then is
     // as good.
     let written = match &app.gpu_pipelines {
@@ -1702,15 +1722,15 @@ fn finish_raster(
     let lost = window::lost();
     #[cfg(not(all(feature = "window", target_os = "linux")))]
     let lost = false;
-    #[cfg(all(feature = "kms", feature = "window", target_os = "linux"))]
+    #[cfg(feature = "kms")]
     let unleased = lease::lost();
-    #[cfg(not(all(feature = "kms", feature = "window", target_os = "linux")))]
-    let unleased = false;
+    #[cfg(not(feature = "kms"))]
+    let unleased = None::<String>;
     // First: a frame that could not be shown then is of its making.
     let error = if lost {
         Some("the Wayland compositor is gone, and the window with it".to_owned())
-    } else if unleased {
-        Some("the Wayland compositor is gone, and the leased display with it".to_owned())
+    } else if unleased.is_some() {
+        unleased
     } else {
         r.error.clone()
     };
@@ -1900,8 +1920,11 @@ struct AppArgs {
     /// `--hz` given: frames are begun at that rate, not the window's
     /// display's.
     hz_given: bool,
-    /// `--lease`: the display is leased from the Wayland compositor.
+    /// `--lease`: the display is leased, from the Wayland compositor if
+    /// `lease_manager` is none.
     lease: bool,
+    /// `--lease-manager`: the lease of AGL's lease manager by this name.
+    lease_manager: Option<String>,
     /// `--lease-device`: of the compositor's cards, the one by this node.
     lease_device: Option<std::path::PathBuf>,
     /// `--connector`: which display, `HDMI-A-1`; the first with one if not
@@ -1925,7 +1948,7 @@ struct AppArgs {
     io_concurrency: Option<usize>,
 }
 
-/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE]] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
+/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
 /// in any order; no size is the default view. Sizes are physical pixels.
 /// `--assets` names the app's asset bundle; without it, `<app>.assets` beside
 /// the program is used if it is there, as `tools/flutter-app/build.sh` puts
@@ -1963,7 +1986,8 @@ struct AppArgs {
 /// with it, to a PNG, the first as named and those after numbered. `--lease` draws to a display
 /// the Wayland compositor leases out, not to one of the seat's, `--connector` naming it where
 /// there are several: the compositor keeps the seat, so it has no input but `--input`'s (needs
-/// the `window` feature too).
+/// the `window` feature too). `--lease-manager` has the display from AGL's drm-lease-manager
+/// instead, by the name of one of its leases.
 /// `--window` draws to a window of its own, opened at the size given and
 /// at its display's scale unless an `@dpr` says otherwise; without `--input` the app runs
 /// until `--frames` or until the window is closed, and closing it ends a run in any case (needs the `window`
@@ -2013,6 +2037,10 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
             }
             "--kms" => app.kms = true,
             "--lease" => app.lease = true,
+            "--lease-manager" => {
+                app.lease = true;
+                app.lease_manager = Some(it.next()?.to_string());
+            }
             "--lease-device" => {
                 app.lease = true;
                 app.lease_device = Some(std::path::PathBuf::from(it.next()?));

@@ -5,8 +5,8 @@
 //! Its seat, which the card and the devices are held through, and its
 //! display: emblema's `ScanoutOutput` over drmkit's modesetting. Its
 //! devices: libinput's, through drmkit-input, opened through the seat. Its
-//! display may be a Wayland compositor's instead, leased from it, with no
-//! seat ([`Leased`]). Its cursor: an XCursor theme's, through drmkit-cursor, on the card's cursor
+//! display may be a Wayland compositor's instead, leased from it, or one of
+//! AGL's lease manager's ([`Managed`]), with no seat ([`Leased`]). Its cursor: an XCursor theme's, through drmkit-cursor, on the card's cursor
 //! plane.
 //!
 //! Links the system's libxkbcommon, through drmkit-input's `Keyboard` and
@@ -29,6 +29,7 @@ mod devices;
 mod display;
 mod keymap;
 mod lease;
+mod manager;
 mod seat;
 
 pub use capture::capture;
@@ -38,4 +39,5 @@ pub use devices::DevicesConfig;
 pub use display::{Display, DisplayError, Flip, Pacing, WantedMode};
 pub use keymap::{KeymapError, XkbKeymap};
 pub use lease::Leased;
+pub use manager::Managed;
 pub use seat::{Activity, Seat, SeatError};
