@@ -94,6 +94,9 @@ pub trait InputMethod: Send {
     /// Whatever is being composed is abandoned (`gtk_im_context_reset`).
     fn reset(&mut self) {}
 
+    /// No text field has the keyboard any more (`TextInput.clearClient`).
+    fn client_cleared(&mut self) {}
+
     /// Where the composing text ends in the view, in logical pixels, for
     /// an input method that shows a window of its own beside it
     /// (`gtk_im_context_set_cursor_location`).
@@ -366,6 +369,7 @@ impl TextInput {
     /// `TextInput.clearClient`.
     pub fn clear_client(&mut self) {
         self.client = CLIENT_UNSET;
+        self.im.client_cleared();
         self.tell_surrounding(true);
     }
 
@@ -499,6 +503,17 @@ impl TextInput {
             },
             ImEvent::PreeditStart => self.model.begin_composing(),
             ImEvent::PreeditChanged { text, cursor } => {
+                // An input method composing since before this field had
+                // the keyboard, or past the framework's ending what it
+                // composed, composes at the caret from here: begun, not
+                // let to take a stale composing range for its own. With
+                // nothing to compose, nothing is done to the field.
+                if !self.model.composing() {
+                    if text.is_empty() {
+                        return;
+                    }
+                    self.model.begin_composing();
+                }
                 let text_before = self.model.text();
                 let composing_before = self.model.composing_range();
                 let origin = if self.model.composing() {
@@ -530,6 +545,9 @@ impl TextInput {
                 };
                 self.update(Change::replace(text_before, replaced, text), updates);
             }
+            // Nothing being composed, as for a field given the keyboard
+            // after composing ended elsewhere: nothing to tell.
+            ImEvent::PreeditEnd if !self.model.composing() => {}
             ImEvent::PreeditEnd => {
                 self.model.end_composing();
                 self.update(Change::none(self.model.text()), updates);

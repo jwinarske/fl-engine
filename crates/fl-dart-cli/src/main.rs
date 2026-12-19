@@ -841,6 +841,9 @@ fn app_once(
     }
     #[cfg(all(feature = "window", windows))]
     if app.window && script.is_none() {
+        if let Some(typing) = window::typing() {
+            fl_ui::text_input::set_input_method(Box::new(typing));
+        }
         fl_ui::set_clipboard(Box::new(fl_platform_win32::Clipboard::new()));
     }
     let rendered = Arc::new(Mutex::new(0u64));

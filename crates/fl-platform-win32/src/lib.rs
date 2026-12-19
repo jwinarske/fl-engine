@@ -23,12 +23,14 @@
 #![cfg(windows)]
 
 mod clipboard;
+mod ime;
 mod keymap;
 mod pointer;
 mod vsync;
 mod window;
 
 pub use clipboard::Clipboard;
+pub use ime::Typing;
 pub use keymap::{keycode, Locks, Modifiers, Win32Keymap};
 pub use pointer::{Pen, Touch};
 pub use vsync::{vblank, Vblank};

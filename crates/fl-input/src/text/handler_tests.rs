@@ -133,6 +133,12 @@ fn show_and_hide_reach_the_input_method() {
         fn focus_out(&mut self) {
             self.0.lock().unwrap_or_else(|e| e.into_inner()).push("out");
         }
+        fn client_cleared(&mut self) {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("cleared");
+        }
     }
     let focus = Focus::default();
     let seen = Arc::clone(&focus.0);
@@ -147,6 +153,9 @@ fn show_and_hide_reach_the_input_method() {
     input.configure(Some("TextInputAction.none"), false, InputType::None);
     input.show();
     assert_eq!(take(), ["out"]);
+    // `ClearClient`: told, for an input method composing for the field.
+    input.clear_client();
+    assert_eq!(take(), ["cleared"]);
 }
 
 /// `PerformAction`: Return in a multiline field whose action is newline
@@ -248,6 +257,32 @@ fn composing() {
             state(-1, "Flutter", 0, 0, (0, 7)),
             state(-1, "engine", 6, 6, (-1, -1)),
             state(-1, "engine", 6, 6, (-1, -1)),
+        ]
+    );
+}
+
+/// An input method composing since before the field had the keyboard, or
+/// past the framework ending its composing: it composes at the caret, and
+/// its taking back or ending nothing changes nothing.
+#[test]
+fn composing_the_field_did_not_begin() {
+    let mut input = handler();
+    client(&mut input, InputType::Text, "TextInputAction.none", false);
+    input.set_editing_state("hello", 5, 5, -1, -1);
+    assert_eq!(
+        signal(&mut input, &[preedit("", 0), ImEvent::PreeditEnd]),
+        []
+    );
+    input.set_editing_state("hello", 1, 3, -1, -1);
+    assert_eq!(signal(&mut input, &[preedit("", 0)]), []);
+    // The selection is not collapsed by it.
+    assert_eq!(input.model().selection(), TextRange::new(1, 3));
+    input.set_editing_state("hello", 5, 5, -1, -1);
+    assert_eq!(
+        signal(&mut input, &[preedit("ni", 2), preedit("nih", 3)]),
+        [
+            state(1, "helloni", 7, 7, (5, 7)),
+            state(1, "hellonih", 8, 8, (5, 8)),
         ]
     );
 }

@@ -88,6 +88,8 @@ enum Event {
     /// A pointer event, and the packet it was delivered in.
     Pointer(PointerEvent, u64),
     Key(KeyEvent),
+    /// What an input method did outside a key, and when it was told.
+    Text(Vec<fl_input::text::ImEvent>, Duration),
 }
 
 impl Event {
@@ -95,6 +97,7 @@ impl Event {
         match self {
             Event::Pointer(e, _) => e.timestamp,
             Event::Key(e) => e.timestamp(),
+            Event::Text(_, at) => *at,
         }
     }
 }
@@ -312,18 +315,15 @@ impl Wake {
 
     /// What the input method did outside a key, told to the text field that
     /// has the keyboard, if one has. From any thread; a key's own is part of
-    /// the key's answer.
+    /// the key's answer. In turn with the keys delivered: the text handler
+    /// is told on the UI thread, after the keys before it.
     pub fn text_events(&self, events: &[fl_input::text::ImEvent]) {
-        let messages = fl_ui::text_input::im_events(events);
         let mut p = self.inner.lock();
-        if p.closed || messages.is_empty() {
+        if p.closed || events.is_empty() {
             return;
         }
-        p.outbound.extend(messages.into_iter().map(|data| Outbound {
-            channel: TEXT_INPUT_CHANNEL.to_owned(),
-            data: Some(data),
-            respond: None,
-        }));
+        let at = self.inner.epoch.elapsed();
+        p.input.push_back(Event::Text(events.to_vec(), at));
         p.idle = false;
         drop(p);
         self.inner.changed.notify_one();
@@ -702,6 +702,21 @@ fn run_steps(
                                 run_packet = packet;
                             }
                             run.push(e);
+                        }
+                        Event::Text(events, _) => {
+                            dispatched |= dispatch_pointer_run(isolate, &mut pointers, &mut run)?;
+                            let messages = fl_ui::text_input::im_events(&events);
+                            // Nothing told: no field has the keyboard.
+                            dispatched |= !messages.is_empty();
+                            {
+                                let mut p = inner.lock();
+                                p.outbound.extend(messages.into_iter().map(|data| Outbound {
+                                    channel: TEXT_INPUT_CHANNEL.to_owned(),
+                                    data: Some(data),
+                                    respond: None,
+                                }));
+                            }
+                            dispatch_outbound(isolate, inner)?;
                         }
                         Event::Key(e) => {
                             dispatch_pointer_run(isolate, &mut pointers, &mut run)?;
@@ -1201,7 +1216,7 @@ mod tests {
     fn pointer(e: &Event) -> Option<&PointerEvent> {
         match e {
             Event::Pointer(e, _) => Some(e),
-            Event::Key(_) => None,
+            Event::Key(_) | Event::Text(..) => None,
         }
     }
 
@@ -1233,6 +1248,31 @@ mod tests {
         assert_eq!(p.input_dropped, 1);
         assert!(matches!(p.input.back(), Some(Event::Key(_))));
         assert_eq!(p.keys.events, 2);
+    }
+
+    #[test]
+    fn an_input_methods_text_waits_its_turn_behind_the_keys() {
+        use fl_input::text::ImEvent;
+        let w = Wake::default();
+        let input = w.input();
+        input.key_event(key_down());
+        w.text_events(&[ImEvent::Commit("c".into())]);
+        input.key_event(key_down());
+        // Nothing is queued for nothing.
+        w.text_events(&[]);
+        let p = w.inner.lock();
+        let kinds: Vec<&str> = p
+            .input
+            .iter()
+            .map(|e| match e {
+                Event::Key(_) => "key",
+                Event::Text(..) => "text",
+                Event::Pointer(..) => "pointer",
+            })
+            .collect();
+        assert_eq!(kinds, ["key", "text", "key"]);
+        // Not dispatched ahead of them as a message.
+        assert!(p.outbound.is_empty());
     }
 
     /// `fl_keyboard_manager_test.cc`'s eight cases of who answered
@@ -1402,7 +1442,7 @@ mod tests {
             .iter()
             .map(|e| match e {
                 Event::Pointer(e, packet) => Some((e.x, *packet)),
-                Event::Key(_) => None,
+                Event::Key(_) | Event::Text(..) => None,
             })
             .collect();
         assert_eq!(
