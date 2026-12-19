@@ -26,6 +26,10 @@ impl fl_input::text::Clipboard for Clipboard {
         );
     }
 
+    fn clear(&mut self) {
+        on_main(|()| autoreleased(|| clear(general())), ());
+    }
+
     fn text(&mut self) -> Option<String> {
         ask(|| read(general())).flatten()
     }
@@ -59,11 +63,16 @@ fn general() -> Id {
     unsafe { msg!(class(c"NSPasteboard"), c"generalPasteboard" => Id) }
 }
 
+fn clear(board: Id) {
+    // SAFETY: a live pasteboard.
+    unsafe { msg!(board, c"clearContents" => isize) };
+}
+
 fn write(board: Id, text: &str) {
+    clear(board);
     // SAFETY: a live pasteboard, and a string that lives to the end of the
     // pool this is run in.
     unsafe {
-        msg!(board, c"clearContents" => isize);
         msg!(
             board,
             c"setString:forType:",
@@ -114,6 +123,9 @@ mod tests {
                 assert!(has(board));
                 assert_eq!(read(board).as_deref(), Some(text));
             }
+            clear(board);
+            assert!(!has(board));
+            assert_eq!(read(board), None);
             // SAFETY: the pasteboard made above.
             unsafe { msg!(board, c"releaseGlobally" => ()) };
         });

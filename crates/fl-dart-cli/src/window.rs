@@ -256,6 +256,18 @@ pub(crate) fn beside_main(command: fn() -> u8, failed: u8) -> u8 {
         reply,
     }) = asked.recv()
     {
+        // A bundle's app is given no size: the view's is then in points, as
+        // a stock app's window's is, and the same on any display.
+        let options = if crate::app_bundle::opened().is_some() {
+            let scale = fl_platform_appkit::main_scale();
+            Options {
+                width: (f64::from(options.width) * scale).round() as u32,
+                height: (f64::from(options.height) * scale).round() as u32,
+                ..options
+            }
+        } else {
+            options
+        };
         let mut window = match Window::open(options) {
             Ok(window) => window,
             Err(e) => {
@@ -320,8 +332,15 @@ pub(crate) fn open(
     let name = std::path::Path::new(app_path)
         .file_name()
         .map_or_else(|| app_path.into(), |n| n.to_string_lossy());
+    let title = format!("{name} - fl-dart");
+    #[cfg(target_os = "macos")]
+    let title = if crate::app_bundle::opened().is_some() {
+        name.trim_end_matches(".app").to_owned()
+    } else {
+        title
+    };
     let options = Options {
-        title: format!("{name} - fl-dart"),
+        title,
         width: view.width.round() as u32,
         height: view.height.round() as u32,
         visible: true,

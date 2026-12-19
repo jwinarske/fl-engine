@@ -155,6 +155,82 @@ fn a_code_asset_is_bound_through_the_bundles_manifest() {
     }
 }
 
+/// An app bundle `cargo xtask bundle-macos` makes runs with nothing in the
+/// environment naming a Vulkan SDK: the app, its code asset, the loader and
+/// the driver are the bundle's, and the picture is the one drawn outside it.
+#[cfg(all(target_os = "macos", feature = "aot", feature = "window"))]
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT, VULKAN_SDK and a Vulkan driver"]
+fn a_macos_app_bundle_runs_without_the_sdk() {
+    let Some(sdk) = std::env::var_os("VULKAN_SDK") else {
+        eprintln!("skipping: VULKAN_SDK does not name an SDK to bundle from");
+        return;
+    };
+    let app = build_app("native_assets").with_extension("");
+    let dir = common::out_dir().join("bundles");
+    let out = dir.join("Native Assets.app");
+    let made = std::process::Command::new(env!("CARGO"))
+        .args(["xtask", "bundle-macos"])
+        .args([app.as_os_str(), out.as_os_str()])
+        .args(["--program", env!("CARGO_BIN_EXE_fl-dart")])
+        .arg("--sdk")
+        .arg(sdk)
+        .current_dir(repo())
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let runner = out.join("Contents/MacOS/Native Assets");
+    let draw = |exe: &Path, app: &Path, png: &Path, bare: bool| {
+        common::remove_stale(png);
+        let mut run = std::process::Command::new(exe);
+        run.arg("run-app").arg(app).args(["800x600@2", "--png"]);
+        run.arg(png);
+        if bare {
+            for name in ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"] {
+                run.env_remove(name);
+            }
+            for name in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VULKAN_SDK"] {
+                run.env_remove(name);
+            }
+            run.env("DYLD_PRINT_LIBRARIES", "1");
+        }
+        let o = run.output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        o
+    };
+    let (inside, outside) = (dir.join("inside.png"), dir.join("outside.png"));
+    let o = draw(&runner, &out, &inside, true);
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        said.starts_with("bare name: found\nnative_add: 42\n"),
+        "{said}"
+    );
+    // What dyld loaded, by path, each from the bundle.
+    let loaded = String::from_utf8_lossy(&o.stderr);
+    for library in [
+        "App.framework/Versions/A/App",
+        "native_add.framework/Versions/A/native_add",
+        "libvulkan.1.dylib",
+        "libvulkan_kosmickrisp.dylib",
+    ] {
+        let path = format!("Native Assets.app/Contents/Frameworks/{library}");
+        assert!(
+            loaded.contains(&path),
+            "{library} was not the bundle's: {loaded}"
+        );
+    }
+    draw(
+        Path::new(env!("CARGO_BIN_EXE_fl-dart")),
+        &app,
+        &outside,
+        false,
+    );
+    assert!(
+        std::fs::read(&inside).unwrap() == std::fs::read(&outside).unwrap(),
+        "the bundle drew another picture"
+    );
+}
+
 /// The framework's calls on `flutter/platform` and `flutter/navigation`
 /// are answered as the Linux embedder answers them: those it has no
 /// method or handler for with an empty reply, which an optional channel
