@@ -654,8 +654,9 @@ fn the_apps_cursor_is_shown_over_the_client_area() {
 }
 
 /// The system's clipboard: text put there is read back, any of Unicode's,
-/// and once the window is gone nothing more is put there. What was on the
-/// clipboard before, as text, is put back after.
+/// a zero within it as the replacement character, and it is had with no
+/// window open, the process owning it. What was on the clipboard before,
+/// as text, is put back after.
 #[test]
 fn the_clipboard_is_the_systems() {
     use fl_input::text::Clipboard;
@@ -673,27 +674,33 @@ fn the_clipboard_is_the_systems() {
         CloseClipboard();
     }
     let window = open(320, 200);
-    let mut clipboard = window.clipboard();
+    let mut clipboard = fl_platform_win32::Clipboard::new();
     let before = clipboard.text();
 
     for text in ["fl-engine", "a😄 é\r\nb", ""] {
         clipboard.set_text(text);
         assert_eq!(clipboard.text().as_deref(), Some(text));
     }
+    clipboard.set_text("a\0b");
+    assert_eq!(clipboard.text().as_deref(), Some("a\u{fffd}b"));
     clipboard.set_text("kept");
     assert!(clipboard.has_text());
     // Another's handle to the same clipboard reads it.
-    assert_eq!(window.clipboard().text().as_deref(), Some("kept"));
+    assert_eq!(
+        fl_platform_win32::Clipboard::new().text().as_deref(),
+        Some("kept")
+    );
 
     drop(window);
     clipboard.set_text("after");
-    assert_eq!(clipboard.text().as_deref(), Some("kept"));
+    assert_eq!(clipboard.text().as_deref(), Some("after"));
+    assert_eq!(
+        fl_platform_win32::Clipboard::new().text().as_deref(),
+        Some("after")
+    );
 
     match before {
-        Some(text) => {
-            let window = open(32, 32);
-            window.clipboard().set_text(&text);
-        }
+        Some(text) => clipboard.set_text(&text),
         // SAFETY: plain calls, the clipboard opened and closed here.
         None => unsafe {
             if OpenClipboard(0) != 0 {

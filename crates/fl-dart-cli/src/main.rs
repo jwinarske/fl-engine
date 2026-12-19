@@ -808,9 +808,7 @@ fn app_once(
     }
     #[cfg(all(feature = "window", windows))]
     if app.window && script.is_none() {
-        if let Some(clipboard) = window::clipboard() {
-            fl_ui::set_clipboard(Box::new(clipboard));
-        }
+        fl_ui::set_clipboard(Box::new(fl_platform_win32::Clipboard::new()));
     }
     let rendered = Arc::new(Mutex::new(0u64));
     let builds = Arc::new(Mutex::new(Vec::new()));
