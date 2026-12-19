@@ -157,6 +157,7 @@ Not published, no versions yet.
 
 ### Milestone 2: dart:ui (in progress)
 
+* A linear or radial gradient of two to four stops, those added at its ends counted, and clamped past them takes about half the GPU time on a Raspberry Pi 5: it has a shader of its own (emblema #488). A linear one along the sides of a plain rectangle was cheap already and is as it was. The pipelines kept from before are built again once. `fl-dart prepare` builds it, also as the advanced blend modes draw it where the device has none of its own. emblema is a commit of its main until 0.10.0 is released
 * `fl-dart-ffi`, `fl-ui`, `fl-shell`: dart:ui natives FFI-first, peers on native-field wrappers, the embedder's runtime hooks
 * `fl-dart run-app`: a Flutter app's libapp.so to its first frame
 * `fl-raster` and `run-app --png`: the frame drawn by emblema offscreen. colored_box exact in every pixel
