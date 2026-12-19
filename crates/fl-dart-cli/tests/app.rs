@@ -3598,10 +3598,19 @@ fn ticker_animates_at_vsync() {
     let gaps = intervals(vsync, 29);
     // Never faster than vsync. A frame late enough to miss a tick waits for
     // the next one, so the ticks it missed are gaps, not extra frames.
-    let ticks: u64 = gaps.iter().map(|g| periods(*g)).sum();
+    let missed = |gaps: &[i64]| gaps.iter().map(|g| periods(*g) - 1).sum::<u64>();
+    // The first frame's draw builds its pipelines, and the app, let run two
+    // frames ahead of the raster thread, waits for that in one of the first
+    // gaps: 0.1 s with lavapipe on a fast machine, 0.5 s on an Arm64
+    // Windows runner. A cost of starting, held to two seconds.
+    let (starting, running) = gaps.split_at(3);
     assert!(
-        ticks <= 2 * gaps.len() as u64,
-        "more than one tick missed per frame on average: {vsync}"
+        missed(starting) <= 120,
+        "the first frame held the app up for over two seconds: {vsync}"
+    );
+    assert!(
+        missed(running) <= running.len() as u64 / 2,
+        "more than one tick missed in two frames on average: {vsync}"
     );
     // The ticker starts on the first vsync frame, so the last frame's value
     // is the time from it, over the one-second duration.
