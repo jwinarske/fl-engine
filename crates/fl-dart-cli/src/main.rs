@@ -496,7 +496,8 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     let mut builds: Vec<u64> = Vec::new();
     // What `--input` did, over every cycle.
     let mut latency: Vec<u64> = Vec::new();
-    let (mut dropped, mut keys) = (0u64, fl_shell::KeyCounts::default());
+    let (mut input_frames, mut dropped) = (0u64, 0u64);
+    let mut keys = fl_shell::KeyCounts::default();
     let mut tenths = Vec::with_capacity(10);
     let mut kinds = Vec::with_capacity(10);
     let mut threads = Vec::with_capacity(10);
@@ -533,8 +534,9 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
             Err(e) => return Err(finish_failed(raster, &app, e)),
         };
         frames += run.rendered;
-        builds.extend(run.builds_us);
-        latency.extend(run.report.input_latency_us);
+        builds.extend(run.builds_us.iter());
+        latency.extend(run.report.input_latency_us.iter());
+        input_frames += run.report.input_latency_us.count();
         dropped += run.input_dropped;
         keys.events += run.keys.events;
         keys.handled += run.keys.handled;
@@ -607,7 +609,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         gpu.atlas_glyphs,
         gpu.atlas_placements,
         gpu.atlas_uploads,
-        input_report(&mut latency, dropped, keys),
+        input_report(&mut latency, input_frames, dropped, keys),
     );
     report_unresolved();
     Ok(())
@@ -799,7 +801,7 @@ struct AppRun {
     report: fl_shell::Report,
     /// Each rendered frame's build time in microseconds, `_beginFrame` to
     /// `render`, as the engine's `FrameTiming` counts it.
-    builds_us: Vec<u64>,
+    builds_us: fl_shell::Recent<u64>,
 }
 
 /// One run of an app in `vm`: prepare, `main`, the frame loop, shutdown.
@@ -842,7 +844,7 @@ fn app_once(
         fl_ui::set_clipboard(Box::new(fl_platform_win32::Clipboard::new()));
     }
     let rendered = Arc::new(Mutex::new(0u64));
-    let builds = Arc::new(Mutex::new(Vec::new()));
+    let builds = Arc::new(Mutex::new(fl_shell::Recent::default()));
     let sink_raster = raster.map(Arc::clone);
     // One the system opened runs for as long as its user likes, with no one
     // reading what each of its frames was.
@@ -1027,11 +1029,11 @@ fn app_once(
 /// `input: frames=… latency_us_max=… dropped=…`: the frames input asked
 /// for, the longest from an event to the end of the frame that shows it,
 /// on the UI thread, and the motion dropped with the queue full.
-fn input_line(latency_us: &[u64], dropped: u64) -> String {
+fn input_line(latency_us: &fl_shell::Recent<u64>, dropped: u64) -> String {
     format!(
         "input: frames={} latency_us_max={} dropped={dropped}",
-        latency_us.len(),
-        latency_us.iter().max().copied().unwrap_or(0)
+        latency_us.count(),
+        latency_us.max().unwrap_or(0)
     )
 }
 
@@ -1547,15 +1549,16 @@ fn finish_raster(
 }
 
 /// `build: frames=… median_us=… max_us=…`: the UI thread's time a frame,
-/// `_beginFrame` to `render`.
-fn build_line(builds_us: &[u64]) -> String {
-    let mut us = builds_us.to_vec();
+/// `_beginFrame` to `render`. The median is of the last
+/// [`fl_shell::RECENT`] frames, the rest of them all.
+fn build_line(builds_us: &fl_shell::Recent<u64>) -> String {
+    let mut us: Vec<u64> = builds_us.iter().collect();
     us.sort_unstable();
     format!(
         "build: frames={} median_us={} max_us={}",
-        us.len(),
+        builds_us.count(),
         us.get(us.len() / 2).copied().unwrap_or(0),
-        us.last().copied().unwrap_or(0)
+        builds_us.max().unwrap_or(0)
     )
 }
 
@@ -1606,19 +1609,20 @@ fn memory_line(r: &fl_raster::Rastered) -> String {
 }
 
 /// `vsync: frames=… interval_us=…`: how many frames were begun at vsync, and
-/// the spacing of their times, each interval in microseconds. `None` with
-/// fewer than two.
-fn vsync_line(times: &[i64]) -> Option<String> {
-    if times.len() < 2 {
+/// the spacing of the last [`fl_shell::RECENT`] of their times, each interval
+/// in microseconds. `None` with fewer than two.
+fn vsync_line(times: &fl_shell::Recent<i64>) -> Option<String> {
+    if times.count() < 2 {
         return None;
     }
     let gaps: Vec<String> = times
-        .windows(2)
-        .map(|w| (w[1] - w[0]).to_string())
+        .iter()
+        .zip(times.iter().skip(1))
+        .map(|(a, b)| (b - a).to_string())
         .collect();
     Some(format!(
         "vsync: frames={} interval_us={}",
-        times.len(),
+        times.count(),
         gaps.join(",")
     ))
 }
@@ -2065,7 +2069,8 @@ fn thread_count() -> u64 {
 
 /// `build_us_mean`, `build_us_p50`, `build_us_p99` and `build_us_max`: the
 /// frames' build times, `_beginFrame` to `render`, over the whole run; all
-/// zero if none rendered.
+/// zero if none rendered. Of a cycle past [`fl_shell::RECENT`] frames, its
+/// last so many.
 fn builds_report(builds: &mut [u64]) -> String {
     builds.sort_unstable();
     let at = |q: usize| builds.get((builds.len() * q / 100).min(builds.len().saturating_sub(1)));
@@ -2086,16 +2091,20 @@ fn builds_report(builds: &mut [u64]) -> String {
 /// for and how long each took to show it, from its oldest event to the end
 /// of its `_drawFrame` (brief M4 §15), the motion dropped, and the keys.
 /// All zero with no `--input`.
-fn input_report(latency_us: &mut [u64], dropped: u64, keys: fl_shell::KeyCounts) -> String {
+fn input_report(
+    latency_us: &mut [u64],
+    frames: u64,
+    dropped: u64,
+    keys: fl_shell::KeyCounts,
+) -> String {
     latency_us.sort_unstable();
     let at = |q: usize| {
         let i = (latency_us.len() * q / 100).min(latency_us.len().saturating_sub(1));
         latency_us.get(i).copied().unwrap_or(0)
     };
     format!(
-        "input_frames={} input_latency_us_p50={} input_latency_us_p90={} input_latency_us_max={} \
+        "input_frames={frames} input_latency_us_p50={} input_latency_us_p90={} input_latency_us_max={} \
          input_dropped={dropped} keys_events={} keys_handled={} keys_unhandled={} keys_text={}",
-        latency_us.len(),
         at(50),
         at(90),
         latency_us.last().copied().unwrap_or(0),
