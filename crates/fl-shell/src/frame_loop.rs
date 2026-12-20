@@ -49,7 +49,9 @@
 //! the frame clock's zero, until a display says otherwise. On KMS each flip
 //! says when a vertical blank was and how far apart they are
 //! ([`Wake::vsync`]), and the ticks are the blanks from then on: a frame is
-//! begun at one, as `VsyncWaiter` fires at one.
+//! begun at one, as `VsyncWaiter` fires at one. From the first frame
+//! waited for until the loop is idle, waits are asked to end closely to when
+//! they were to ([`crate::timer`]), which on Windows they otherwise do not.
 //!
 //! The VM is told when the loop expects to be idle, as `Animator` tells it:
 //! when a frame is asked for, until the last frame's deadline; and when a
@@ -71,6 +73,7 @@ use fl_ui::key::{KEY_DATA_CHANNEL, KEY_EVENT_CHANNEL};
 use fl_ui::pointer::{Converter, PointerData};
 use fl_ui::text_input::TEXT_INPUT_CHANNEL;
 
+use crate::timer::FineWaits;
 use crate::Recent;
 
 /// `Animator`'s `kNotifyIdleTaskWaitTime`: a tad more than three frames at
@@ -622,6 +625,8 @@ fn run_steps(
     // has not been drawn since: what the next frame's latency is from.
     let mut undrawn_input: Option<Duration> = None;
     let mut last_tick = None;
+    // From the first frame waited for until the loop is idle.
+    let mut fine = FineWaits::default();
     let mut report = Report::default();
     // `Animator`'s state for idle notifications: the last frame's deadline,
     // its tick plus a period, once one has been drawn; whether the frame
@@ -684,6 +689,7 @@ fn run_steps(
                     p.frame = None;
                     break Step::Frame(due);
                 }
+                fine.begin();
                 // A message arriving meanwhile wakes this early.
                 p = inner
                     .changed
@@ -864,7 +870,12 @@ fn run_steps(
                                 .unwrap_or_else(|e| e.into_inner()),
                         );
                     }
-                    None => drop(inner.changed.wait(p).unwrap_or_else(|e| e.into_inner())),
+                    None => {
+                        // Idle for good, as far as is known: no wait here
+                        // is for a time.
+                        fine.end();
+                        drop(inner.changed.wait(p).unwrap_or_else(|e| e.into_inner()));
+                    }
                 }
             }
         }
