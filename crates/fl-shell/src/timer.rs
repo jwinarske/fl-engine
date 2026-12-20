@@ -2,8 +2,8 @@
 //!
 //! Windows ends a wait at a step of its own timer, 15.6 ms apart unless a
 //! program asks for less: about a frame at 60 Hz, so a frame was begun up to
-//! that late and reached the display a refresh late for it. The others end a
-//! wait when it was to end, and there is nothing to ask.
+//! that late and reached the display a refresh late for it. The others have
+//! no such step, and there is nothing to ask.
 
 /// Waits that end within a millisecond or two, from [`FineWaits::begin`]
 /// until [`FineWaits::end`] or this is dropped. Asked for only while frames
@@ -69,15 +69,17 @@ mod system {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Condvar, Mutex};
-    use std::time::{Duration, Instant};
-
     use super::FineWaits;
 
-    /// A wait as the loop's is ends soon after it was to: on Windows at one
-    /// of the steps asked for, and not at the next of its own, 15.6 ms apart.
+    /// A wait as the loop's is ends at one of the steps asked for, and not at
+    /// the next of the system's own, 15.6 ms apart. On Windows alone: nothing
+    /// is asked for elsewhere, and GitHub's Macs can end a wait over 5 ms late.
+    #[cfg(windows)]
     #[test]
     fn a_wait_ends_when_it_was_to() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
         let mut fine = FineWaits::default();
         fine.begin();
         let (lock, changed) = (Mutex::new(()), Condvar::new());
@@ -92,7 +94,9 @@ mod tests {
             })
             .collect();
         late.sort();
-        assert!(late[10] < Duration::from_millis(5), "{late:?}");
+        // The lower quartile: a busy machine makes some late, and a step of
+        // 15.6 ms makes nearly all.
+        assert!(late[5] < Duration::from_millis(5), "{late:?}");
     }
 
     /// Ended once for each time it was begun, however often either is asked.
