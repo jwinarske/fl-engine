@@ -196,6 +196,9 @@ struct Pipeline {
     mode_blob: u64,
     props: Props,
     formats: Vec<FormatModifierSet>,
+    /// Whether the card takes a framebuffer's layout with it
+    /// (`DRM_CAP_ADDFB2_MODIFIERS`).
+    layouts: bool,
     flips: PageFlip,
 }
 
@@ -330,13 +333,20 @@ impl Pipeline {
             .map_err(|e| card("mode blob", e))?;
         let mode_blob = blob.id();
         blob.forget();
-        let mut by_format: Vec<FormatModifierSet> = Vec::new();
-        for f in target.primary_formats.all() {
-            let (fourcc, modifier) = (Fourcc(f.fourcc), Modifier(f.modifier.0));
-            match by_format.iter_mut().find(|s| s.fourcc == fourcc) {
-                Some(set) => set.modifiers.push(modifier),
-                None => by_format.push(FormatModifierSet::new(fourcc, vec![modifier])),
-            }
+        // Not every card has it: an i.MX 8M Plus's imx-drm was seen without.
+        let takes = drm::DriverCapability::AddFB2Modifiers;
+        let layouts = drm::Device::get_driver_capability(&device, takes).is_ok_and(|v| v != 0);
+        let formats = target.primary_formats.all();
+        let formats = by_format(
+            formats
+                .iter()
+                .map(|f| (Fourcc(f.fourcc), Modifier(f.modifier.0))),
+            layouts,
+        );
+        if formats.is_empty() && !layouts {
+            return Err(DisplayError::Card(
+                "it takes no format modifiers, and lists no format in plain rows".into(),
+            ));
         }
         let mut flips = PageFlip::new(&device).map_err(|e| card("flip events", e))?;
         let queue = Arc::clone(events);
@@ -352,7 +362,8 @@ impl Pipeline {
             mode: target.mode,
             mode_blob,
             props,
-            formats: by_format,
+            formats,
+            layouts,
             flips,
         }))
     }
@@ -670,10 +681,44 @@ fn instant_of(nanos: u64) -> Instant {
         .unwrap_or(now)
 }
 
+/// The formats a display takes and each one's layouts, plain rows alone on a
+/// card that takes no layout with a framebuffer (`layouts`): whatever it
+/// lists, [`layout_said`] refuses the others there.
+fn by_format(
+    all: impl Iterator<Item = (Fourcc, Modifier)>,
+    layouts: bool,
+) -> Vec<FormatModifierSet> {
+    let mut sets: Vec<FormatModifierSet> = Vec::new();
+    for (fourcc, modifier) in all.filter(|(_, m)| layouts || *m == Modifier::LINEAR) {
+        match sets.iter_mut().find(|s| s.fourcc == fourcc) {
+            Some(set) => set.modifiers.push(modifier),
+            None => sets.push(FormatModifierSet::new(fourcc, vec![modifier])),
+        }
+    }
+    sets
+}
+
+/// The layout to say a framebuffer of `modifier` has, on a card that takes
+/// one or does not (`layouts`). Said none, a card reads the buffer as plain
+/// rows, or as its own driver knows it to be. So a known layout such a card
+/// cannot be told is refused, and not shown garbled; an unknown one is none
+/// to say, and left to the driver.
+fn layout_said(modifier: Modifier, layouts: bool) -> emblema_hal::Result<Option<Modifier>> {
+    match modifier {
+        Modifier::INVALID => Ok(None),
+        m if layouts => Ok(Some(m)),
+        Modifier::LINEAR => Ok(None),
+        _ => Err(Error::Unsupported(
+            "a buffer not in plain rows, on a card that cannot be told its layout",
+        )),
+    }
+}
+
 struct Imported {
     extent: Extent2D,
     fourcc: Fourcc,
-    modifier: Modifier,
+    /// None where the card is told none.
+    modifier: Option<Modifier>,
     pitches: [u32; 4],
     offsets: [u32; 4],
     handles: [Option<drm::buffer::Handle>; 4],
@@ -690,7 +735,7 @@ impl drm::buffer::PlanarBuffer for Imported {
     }
 
     fn modifier(&self) -> Option<drm::buffer::DrmModifier> {
-        Some(drm::buffer::DrmModifier::from(self.modifier.0))
+        self.modifier.map(|m| drm::buffer::DrmModifier::from(m.0))
     }
 
     fn pitches(&self) -> [u32; 4] {
@@ -732,6 +777,7 @@ impl ScanoutOutput for Display {
         if drm::buffer::DrmFourcc::try_from(buffer.fourcc.0).is_err() {
             return Err(Error::Unsupported("a format KMS has no name for"));
         }
+        let modifier = layout_said(buffer.modifier, self.pipeline.layouts)?;
         let device = &self.pipeline.device;
         let mut buffers = Vec::new();
         let (mut pitches, mut offsets, mut handles) = ([0u32; 4], [0u32; 4], [None; 4]);
@@ -759,13 +805,16 @@ impl ScanoutOutput for Display {
         let planar = Imported {
             extent: buffer.extent,
             fourcc: buffer.fourcc,
-            modifier: buffer.modifier,
+            modifier,
             pitches,
             offsets,
             handles,
         };
-        let fb = match device.add_planar_framebuffer(&planar, drm::control::FbCmd2Flags::MODIFIERS)
-        {
+        let flags = match modifier {
+            Some(_) => drm::control::FbCmd2Flags::MODIFIERS,
+            None => drm::control::FbCmd2Flags::empty(),
+        };
+        let fb = match device.add_planar_framebuffer(&planar, flags) {
             Ok(fb) => fb,
             Err(e) => {
                 close(&buffers);
@@ -949,6 +998,41 @@ impl Drop for Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_that_takes_no_layout_is_offered_plain_rows_alone() {
+        let (a, b, tiled) = (Fourcc(1), Fourcc(2), Modifier(0x0100_0000_0000_0001));
+        let all = [(a, tiled), (a, Modifier::LINEAR), (b, tiled)];
+        let sets = |layouts| -> Vec<(Fourcc, Vec<Modifier>)> {
+            by_format(all.into_iter(), layouts)
+                .into_iter()
+                .map(|s| (s.fourcc, s.modifiers))
+                .collect()
+        };
+        assert_eq!(
+            sets(true),
+            [(a, vec![tiled, Modifier::LINEAR]), (b, vec![tiled])]
+        );
+        assert_eq!(sets(false), [(a, vec![Modifier::LINEAR])]);
+    }
+
+    #[test]
+    fn a_layout_is_said_only_to_a_card_that_takes_one() {
+        // Intel's X tiles, for one that is neither plain rows nor unknown.
+        let tiled = Modifier(0x0100_0000_0000_0001);
+        let said = |m, layouts| layout_said(m, layouts).ok();
+        assert_eq!(said(tiled, true), Some(Some(tiled)));
+        assert_eq!(said(Modifier::LINEAR, true), Some(Some(Modifier::LINEAR)));
+        assert_eq!(said(Modifier::LINEAR, false), Some(None));
+        assert_eq!(
+            said(tiled, false),
+            None,
+            "shown as plain rows, it is garbled"
+        );
+        // A layout nobody knows is none to say, on either.
+        assert_eq!(said(Modifier::INVALID, true), Some(None));
+        assert_eq!(said(Modifier::INVALID, false), Some(None));
+    }
 
     #[test]
     fn a_mode_asked_for_is_the_display_s_own_of_that_size() {
