@@ -345,6 +345,7 @@ impl Scanout {
         drop(slots);
         // What the cache holds now, this frame may draw.
         images.submitted(target.last_serial().get());
+        images.free_finished(ctx, finished);
         stages.draw.add(begun);
         Ok(())
     }

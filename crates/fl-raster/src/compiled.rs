@@ -67,6 +67,15 @@ fn count(ctx: &Context) -> usize {
     }
 }
 
+/// The bytes the driver's cache holds: more after a build is one it compiled.
+pub(crate) fn size(ctx: &Context) -> usize {
+    match ctx {
+        Context::Vulkan(vk) => vk.pipeline_cache_data().map_or(0, |d| d.len()),
+        #[allow(unreachable_patterns)]
+        _ => 0,
+    }
+}
+
 fn read(path: &Path) -> Option<Vec<u8>> {
     let file = fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
@@ -84,11 +93,22 @@ impl Compiled {
     /// Hands the file's bytes to the device, if it has any that are its own.
     /// No file, or one of another driver, is a first run: nothing is wrong.
     pub(crate) fn load(ctx: &mut Context, path: PathBuf) -> Compiled {
+        let begun = std::time::Instant::now();
+        let had = read(&path).map(|d| d.len());
         let loaded = match (read(&path), &mut *ctx) {
             (Some(data), Context::Vulkan(vk)) => vk.load_pipeline_cache(&data).unwrap_or(false),
             #[allow(unreachable_patterns)]
             _ => false,
         };
+        fl_ui::measure::span(
+            "pipelines-load",
+            begun,
+            format_args!(
+                "file={} taken={loaded} holds={}",
+                had.unwrap_or(0),
+                size(ctx)
+            ),
+        );
         Compiled {
             path,
             kept: count(ctx),
@@ -115,7 +135,13 @@ impl Compiled {
             _ => return,
         };
         if let Ok(data) = data {
-            let _ = write(&self.path, &data, PIPELINE_CACHE_LIMIT);
+            let begun = std::time::Instant::now();
+            let wrote = write(&self.path, &data, PIPELINE_CACHE_LIMIT).is_ok();
+            fl_ui::measure::span(
+                "pipelines-save",
+                begun,
+                format_args!("bytes={} pipes={} ok={wrote}", data.len(), self.kept),
+            );
         }
     }
 }

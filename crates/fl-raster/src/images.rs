@@ -28,6 +28,10 @@ struct Entry {
     lent: bool,
     /// What its texels are held as: what a readback finds.
     format: PixelFormat,
+    /// The frame whose submission, or one before it, takes its upload to
+    /// the device; 0 for what was not uploaded. Not destroyed before that
+    /// frame has finished, though no frame draws it.
+    written: u64,
 }
 
 /// The device's copies of the images frames draw.
@@ -64,6 +68,8 @@ pub struct GpuImages {
     /// same queue, finishes after the old ring's last. Otherwise 0.
     floor: u64,
     bytes: u64,
+    /// Bytes copied for uploads that no frame has taken to the device yet.
+    recorded: u64,
     _raster_thread: PhantomData<*const ()>,
 }
 
@@ -79,6 +85,38 @@ struct Buried {
 /// only when the GPU falls far behind, or a target says nothing finished.
 const MAX_BURIED: usize = 64;
 const MAX_BURIED_BYTES: u64 = 64 << 20;
+
+/// What uploads may hold copied at once before they are sent and waited for:
+/// each is held twice, here and on the device, until a frame takes it.
+const MAX_RECORDED_BYTES: u64 = 64 << 20;
+
+/// Fills `image`, with the next submission: the frame that draws it, most
+/// often. `pixels` are copied. Nothing waits, and on a display or a window
+/// that is most of what an upload took: what was submitted ahead of it waits
+/// for its turn on the screen (a 1 MiB atlas took 17 ms for one).
+pub(crate) fn write(
+    ctx: &mut Context,
+    image: &mut Image,
+    pixels: &[u8],
+) -> Result<(), RasterError> {
+    match (&mut *ctx, &mut *image) {
+        (Context::Vulkan(vk), Image::Vulkan(texture)) => {
+            vk.record_write_texture(texture, pixels)?
+        }
+        #[allow(unreachable_patterns)]
+        _ => ctx.write_image(image, pixels)?,
+    }
+    Ok(())
+}
+
+/// Sends what [`write`] recorded and waits for it.
+pub(crate) fn finish(ctx: &mut Context) -> Result<(), RasterError> {
+    #[allow(irrefutable_let_patterns)]
+    if let Context::Vulkan(vk) = ctx {
+        vk.finish_recorded()?;
+    }
+    Ok(())
+}
 
 enum Texture {
     Written {
@@ -141,6 +179,7 @@ impl Default for GpuImages {
             submitted: 0,
             floor: 0,
             bytes: 0,
+            recorded: 0,
             _raster_thread: PhantomData,
         }
     }
@@ -220,9 +259,9 @@ impl GpuImages {
                 "an image whose pixels were released without an upload".into(),
             ));
         };
-        if let Err(e) = ctx.write_image(&mut image, &pixels) {
+        if let Err(e) = self.write(ctx, &mut image, &pixels) {
             ctx.destroy_image(image);
-            return Err(e.into());
+            return Err(e);
         }
         fl_ui::measure::span(
             "image",
@@ -235,6 +274,7 @@ impl GpuImages {
             pixels.len() as u64
         };
         self.bytes += bytes;
+        let written = self.next();
         self.map.insert(
             k,
             Entry {
@@ -245,9 +285,43 @@ impl GpuImages {
                 failed: false,
                 lent: false,
                 format,
+                written,
             },
         );
         Ok(())
+    }
+
+    /// [`write`], counted; what is recorded already is finished first where
+    /// it and `pixels` would be too much to hold.
+    fn write(
+        &mut self,
+        ctx: &mut Context,
+        image: &mut Image,
+        pixels: &[u8],
+    ) -> Result<(), RasterError> {
+        let bytes = pixels.len() as u64;
+        if self.recorded > 0 && self.recorded + bytes > MAX_RECORDED_BYTES {
+            self.finish(ctx)?;
+        }
+        write(ctx, image, pixels)?;
+        self.recorded += bytes;
+        Ok(())
+    }
+
+    /// Sends the uploads no frame has taken yet, and waits for them.
+    pub(crate) fn finish(&mut self, ctx: &mut Context) -> Result<(), RasterError> {
+        self.recorded = 0;
+        finish(ctx)
+    }
+
+    /// Whether uploads are waiting for a frame to take them.
+    pub(crate) fn recorded(&self) -> bool {
+        self.recorded > 0
+    }
+
+    /// The frame that takes what is recorded now.
+    fn next(&self) -> u64 {
+        self.submitted.max(self.floor) + 1
     }
 
     /// Whether `data` is a snapshot not drawn yet.
@@ -283,6 +357,7 @@ impl GpuImages {
                 failed: false,
                 lent: false,
                 format,
+                written: 0,
             },
         );
     }
@@ -342,6 +417,7 @@ impl GpuImages {
                 failed: false,
                 lent: true,
                 format,
+                written: 0,
             },
         );
         Ok(())
@@ -402,13 +478,15 @@ impl GpuImages {
         data: &Arc<ImageData>,
     ) -> Result<(), RasterError> {
         let mut image = ctx.create_image(Extent2D::new(1, 1), PixelFormat::Rgba8Unorm)?;
-        if let Err(e) = ctx.write_image(&mut image, &[0, 0, 0, 0]) {
+        if let Err(e) = self.write(ctx, &mut image, &[0, 0, 0, 0]) {
             ctx.destroy_image(image);
-            return Err(e.into());
+            return Err(e);
         }
+        let written = self.next();
         self.insert_drawn(data, image, PixelFormat::Rgba8Unorm, 4);
         if let Some(e) = self.map.get_mut(&key(data)) {
             e.failed = true;
+            e.written = written;
         }
         Ok(())
     }
@@ -427,12 +505,30 @@ impl GpuImages {
     #[cfg_attr(not(any(feature = "scanout", feature = "window")), allow(dead_code))]
     pub(crate) fn submitted(&mut self, frame: u64) {
         self.submitted = frame;
+        self.recorded = 0;
     }
 
     /// Takes the images nothing refers to any more out of the cache, to be
     /// destroyed once the frames that may draw them have finished; and
     /// destroys those held for frames up to `finished`, which have.
     pub(crate) fn retire(&mut self, ctx: &mut Context, finished: u64) {
+        self.bury_dead();
+        self.free_finished(ctx, finished);
+    }
+
+    /// [`GpuImages::retire`] as a frame begins: with uploads waiting for it,
+    /// nothing is destroyed, as emblema would first send them and wait. The
+    /// target calls [`GpuImages::free_finished`] once the frame is submitted.
+    pub(crate) fn retire_before(&mut self, ctx: &mut Context, finished: u64) {
+        if self.recorded() {
+            self.bury_dead();
+        } else {
+            self.retire(ctx, finished);
+        }
+    }
+
+    /// Takes the images nothing refers to any more out of the cache.
+    fn bury_dead(&mut self) {
         let dead: Vec<usize> = self
             .map
             .iter()
@@ -442,6 +538,10 @@ impl GpuImages {
         for k in dead {
             self.bury(k);
         }
+    }
+
+    /// Destroys the images held for frames up to `finished`, which have.
+    pub(crate) fn free_finished(&mut self, ctx: &mut Context, finished: u64) {
         let done: Vec<Buried> = self
             .buried
             .extract_if(.., |b| b.frame <= finished)
@@ -467,15 +567,24 @@ impl GpuImages {
     /// new ring's first frame, which finishes after them.
     #[cfg_attr(not(any(feature = "scanout", feature = "window")), allow(dead_code))]
     pub(crate) fn new_ring(&mut self, ctx: &mut Context, old_finished: bool) {
-        self.submitted = 0;
+        let old = std::mem::take(&mut self.submitted);
         if old_finished {
             self.floor = 0;
-            self.free_buried(ctx);
+            self.free_finished(ctx, old);
         } else {
             self.floor = 1;
-            for b in &mut self.buried {
-                b.frame = 1;
-            }
+        }
+        // An upload no frame of the old ring took, or that one of those not
+        // waited for did, has finished once the new ring's first frame has.
+        for b in &mut self.buried {
+            b.frame = 1;
+        }
+        for e in self.map.values_mut() {
+            e.written = if old_finished && e.written <= old {
+                0
+            } else {
+                e.written.min(1)
+            };
         }
     }
 
@@ -489,6 +598,7 @@ impl GpuImages {
     /// Destroys every image held for frames to finish: for once they all
     /// have, on every ring.
     pub(crate) fn free_buried(&mut self, ctx: &mut Context) {
+        self.recorded = 0;
         let all = std::mem::take(&mut self.buried);
         self.destroy(ctx, all);
     }
@@ -512,7 +622,7 @@ impl GpuImages {
     fn bury(&mut self, k: usize) {
         if let Some(e) = self.map.remove(&k) {
             self.buried.push(Buried {
-                frame: self.submitted.max(self.floor),
+                frame: self.submitted.max(self.floor).max(e.written),
                 image: e.image,
                 bytes: e.bytes,
             });
@@ -570,29 +680,34 @@ impl GpuImages {
     }
 
     /// Writes texture `id`'s frame, premultiplied RGBA8: into its image
-    /// where the size is the one it has, else into a new one. Whatever was
-    /// drawing from the old image must be done with it first.
+    /// where the size is the one it has, else into a new one. Written after
+    /// the frames before have drawn from it, in the device's own order;
+    /// `settle` waits for them before an image of another size is destroyed.
     pub(crate) fn write_texture(
         &mut self,
         ctx: &mut Context,
         id: i64,
         size: Extent2D,
         rgba: &[u8],
+        settle: &mut crate::Settle<'_>,
     ) -> Result<(), RasterError> {
         if self
             .textures
             .get(&id)
             .is_some_and(|t| !matches!(t, Texture::Written { size: s, .. } if *s == size))
         {
+            settle(ctx)?;
             self.remove_texture(ctx, id);
         }
         if let Some(Texture::Written { image, .. }) = self.textures.get_mut(&id) {
-            return ctx.write_image(image, rgba).map_err(Into::into);
+            write(ctx, image, rgba)?;
+            self.recorded += rgba.len() as u64;
+            return Ok(());
         }
         let mut image = ctx.create_image(size, PixelFormat::Rgba8Unorm)?;
-        if let Err(e) = ctx.write_image(&mut image, rgba) {
+        if let Err(e) = self.write(ctx, &mut image, rgba) {
             ctx.destroy_image(image);
-            return Err(e.into());
+            return Err(e);
         }
         let bytes = rgba.len() as u64;
         self.bytes += bytes;

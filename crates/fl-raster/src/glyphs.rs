@@ -81,10 +81,11 @@ impl Page {
         }
     }
 
-    /// Whether [`Page::upload`] would make or write the device's image.
-    fn pending(&self) -> bool {
+    /// Whether [`Page::upload`] would destroy the device's image for one of
+    /// another size.
+    fn outgrown(&self) -> bool {
         let size = self.atlas.size();
-        self.image.as_ref().is_none_or(|(_, s)| *s != size) || self.atlas.is_dirty()
+        self.image.as_ref().is_some_and(|(_, s)| *s != size)
     }
 
     /// Puts the atlas on the device if anything went in; whether it wrote.
@@ -102,7 +103,7 @@ impl Page {
         if stale || self.atlas.is_dirty() {
             if let Some((image, _)) = self.image.as_mut() {
                 let begun = std::time::Instant::now();
-                ctx.write_image(image, self.atlas.texels())?;
+                crate::images::write(ctx, image, self.atlas.texels())?;
                 fl_ui::measure::span(
                     "atlas",
                     begun,
@@ -530,13 +531,12 @@ impl Glyphs {
         self.hinting.insert(size_key, hinting);
     }
 
-    /// Whether [`Glyphs::upload`] would write, make or free a device image:
-    /// what a frame still being drawn may be sampling.
-    pub(crate) fn pending(&self) -> bool {
-        self.cache.pending()
-            || self.overflow[..self.overflow_used]
-                .iter()
-                .any(Page::pending)
+    /// Whether [`Glyphs::upload`] would free a device image, which a frame
+    /// still being drawn may be sampling. One it only writes is written
+    /// after those frames, in the device's own order.
+    pub(crate) fn frees(&self) -> bool {
+        self.cache.outgrown()
+            || self.overflow.iter().any(Page::outgrown)
             || self.overflow.len() > self.overflow_used
     }
 
@@ -574,6 +574,7 @@ impl Glyphs {
     pub(crate) fn warm(&mut self, ctx: &mut Context) {
         if self.cache.image.is_none() {
             let _ = self.cache.upload(ctx);
+            let _ = crate::images::finish(ctx);
         }
     }
 

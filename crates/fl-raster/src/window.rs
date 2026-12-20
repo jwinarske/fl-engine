@@ -312,6 +312,15 @@ impl Window {
                 self.presented - before,
             ),
         );
+        if now.1 > pipes {
+            let begun = Instant::now();
+            let holds = crate::compiled::size(&self.offscreen.device.ctx);
+            fl_ui::measure::span(
+                "pipelines-built",
+                begun,
+                format_args!("new={} of={} holds={holds}", now.1 - pipes, now.1),
+            );
+        }
         done
     }
 
@@ -499,6 +508,7 @@ impl Window {
         drop(slots);
         // What the cache holds now, this frame may draw.
         images.submitted(target.last_serial().get());
+        images.free_finished(ctx, finished);
         stages.draw.add(begun);
         fl_ui::measure::span("submit", begun, format_args!(""));
         Ok(())
@@ -565,6 +575,10 @@ impl Window {
             }
             ctx.draw_with_images(texture, &canvas.finish(), &slots.table)?;
         }
+        drop(slots);
+        // No frame is submitted to take them, and none may be for long.
+        images.finish(ctx)?;
+        images.free_finished(ctx, finished);
         Ok(())
     }
 }
