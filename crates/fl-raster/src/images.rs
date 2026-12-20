@@ -548,8 +548,9 @@ impl GpuImages {
     }
 
     /// [`GpuImages::retire`] as a frame begins: with uploads waiting for it,
-    /// nothing is destroyed, as emblema would first send them and wait. The
-    /// target calls [`GpuImages::free_finished`] once the frame is submitted.
+    /// nothing is destroyed, as emblema would first send them and wait where
+    /// it holds as many destroyed textures as it keeps. The target calls
+    /// [`GpuImages::free_finished`] once the frame is submitted.
     pub(crate) fn retire_before(&mut self, ctx: &mut Context, finished: u64) {
         if self.recorded() {
             self.bury_dead();
