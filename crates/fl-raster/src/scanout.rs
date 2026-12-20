@@ -290,7 +290,7 @@ impl Scanout {
         // The frames before may still be drawing. An image nothing refers to
         // any more is destroyed once those that may draw it have finished,
         // which is asked without waiting; they are waited for only if this
-        // frame writes an image they may be drawn from.
+        // frame destroys an image they may be drawn from.
         let finished = match &*ctx {
             Context::Vulkan(vk) => match target.completed_serial(vk) {
                 Ok(serial) => serial.get(),

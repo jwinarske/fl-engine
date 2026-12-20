@@ -196,8 +196,8 @@ impl Device {
         self.images.upload(&mut self.ctx, image)
     }
 
-    /// Sends the uploads no frame has taken. A failure is the device's, and
-    /// found where the raster loop looks for its loss or by the next frame.
+    /// Sends the uploads no frame has taken. What is lost is asked after by
+    /// the raster loop ([`GpuImages::take_lost`]).
     fn finish_uploads(&mut self) {
         let _ = self.images.finish(&mut self.ctx);
     }
@@ -580,9 +580,10 @@ fn canvas_of<'a>(
     settle: &mut Settle<'_>,
 ) -> Result<(Canvas, Slots<'a>), RasterError> {
     images.retire_before(ctx, finished);
-    if images.holds_too_much() {
+    if images.holds_too_much(finished) {
         let begun = Instant::now();
         settle(ctx)?;
+        images.finish(ctx)?;
         fl_ui::measure::span("images-settle", begun, format_args!(""));
         images.settled(ctx);
     }
@@ -1105,6 +1106,8 @@ fn draw_snapshots(
         };
         match drawn {
             Ok((image, format, bytes)) => images.insert_drawn(&data, image, format, bytes),
+            // Not this snapshot's alone: the frame draws what was lost.
+            Err(e) if images.lost() => return Err(e),
             Err(e) => {
                 eprintln!(
                     "fl-raster: a {}x{} snapshot draws as nothing: {e}",
@@ -1182,8 +1185,17 @@ fn draw_snapshot(
         let (recording, slots) = record(
             ctx, images, glyphs, gpu, size, target, scene, finished, settle,
         )?;
-        ctx.draw_with_images(&mut surface, &recording, &slots.table)?;
-        Ok::<_, RasterError>(())
+        // On their own first: a snapshot that cannot be drawn is drawn as
+        // nothing and the run goes on, which must not lose them.
+        let sent = images::finish(ctx);
+        let drawn = match &sent {
+            Ok(()) => ctx.draw_with_images(&mut surface, &recording, &slots.table),
+            Err(_) => Ok(()),
+        };
+        drop(slots);
+        images.sent(sent.is_ok());
+        sent?;
+        Ok::<_, RasterError>(drawn?)
     })();
     if let Err(e) = drawn {
         ctx.destroy_surface(surface);
@@ -2355,6 +2367,12 @@ fn raster_main<T: Target>(
             lost = true;
             device_lost(&mut target, &mut r, if_lost.take());
         }
+        // Their pixels are gone, so what drew them would draw anything.
+        if target.device().images.take_lost() && !lost && r.error.is_none() {
+            let error = "images could not be put on the device".to_string();
+            eprintln!("fl-raster: {error}; no frame is drawn after it");
+            r.error = Some(error);
+        }
         let built = {
             let gpu = &target.device().gpu;
             waiting.take_if(|s| !gpu.holds_write(|id| s.shows(id)))
@@ -2371,9 +2389,7 @@ fn raster_main<T: Target>(
                     // What waits for nothing to be asked for a while still
                     // gets its turn while the device is slow.
                     let idle = idle_since.elapsed();
-                    if target.device().images.recorded() && idle >= UPLOADS_IDLE {
-                        target.device().finish_uploads();
-                    } else if pass_buffers_due
+                    if pass_buffers_due
                         && r.frames > 0
                         && r.error.is_none()
                         && idle >= PASS_BUFFERS_IDLE
@@ -2395,6 +2411,8 @@ fn raster_main<T: Target>(
             match rx.recv_timeout(UPLOADS_IDLE) {
                 Ok(work) => work,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Not while Flutter GPU is waited on, above: this would
+                    // wait for it too.
                     target.device().finish_uploads();
                     continue;
                 }
@@ -2718,9 +2736,8 @@ fn raster_main<T: Target>(
         0
     };
     d.images.retire(&mut d.ctx, finished);
-    // With Flutter GPU's submissions finished too, so has every upload: one
-    // no frame took is sent now.
-    if settled && d.gpu.unfinished() == 0 && d.images.finish(&mut d.ctx).is_ok() {
+    // And every upload: one no frame took is sent now.
+    if settled && d.images.finish(&mut d.ctx).is_ok() {
         d.images.free_buried(&mut d.ctx);
     }
     (r.width, r.height) = (d.width, d.height);
@@ -7978,13 +7995,14 @@ mod tests {
             images.submitted(frame);
             images.insert_failed(ctx, &failed).unwrap();
             images.retire(ctx, 0);
-            assert!(!images.holds_too_much(), "frame {frame}");
+            assert!(!images.holds_too_much(0), "frame {frame}");
         }
         images.submitted(100);
         images.insert_failed(ctx, &failed).unwrap();
-        assert!(images.holds_too_much());
+        assert!(images.holds_too_much(0));
+        assert!(!images.holds_too_much(100), "but none past frame 100");
         images.free_buried(ctx);
-        assert!(!images.holds_too_much());
+        assert!(!images.holds_too_much(0));
         assert_eq!(images.bytes(), 4, "only the image in use");
 
         // A new ring after one whose frames could not be waited for: what
@@ -8097,6 +8115,44 @@ mod tests {
             let (texels, _) = images.read(ctx, image).unwrap();
             assert!(texels.iter().all(|t| usize::from(*t) == i), "image {i}");
         }
+
+        // Nor are they held for a frame that does not come, as a minimized
+        // window draws none.
+        drop(all);
+        images.retire(ctx, 0);
+        assert_eq!(images.bytes(), 0);
+        assert!(!images.take_lost());
+    }
+
+    /// A snapshot is drawn and waited for, with the uploads before it: none
+    /// is left waiting for a frame, and what is let go of goes at once. As of
+    /// an app that makes pictures and reads them, and draws no frame.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_snapshot_takes_the_uploads_before_it() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let image = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
+        target.upload(&image).unwrap();
+        assert!(target.images().recorded());
+        let scene = Arc::new(Scene { ops: Vec::new() });
+        for _ in 0..3 {
+            let snapshot = Arc::new(ImageData::snapshot(
+                4,
+                4,
+                TexelFormat::Rgba8,
+                Snapshot::Scene(Arc::clone(&scene)),
+            ));
+            target
+                .device
+                .read_back(&snapshot, PixelFormat::Rgba8Unorm, true)
+                .unwrap();
+            assert!(!target.images().recorded());
+        }
+        let Device { ctx, images, .. } = &mut target.device;
+        images.retire(ctx, 0);
+        assert_eq!(images.len(), 1, "the image alone");
+        let (texels, _) = images.read(ctx, &image).unwrap();
+        assert!(texels.iter().all(|t| *t == 200));
     }
 
     /// A snapshot for a ten-bit display is drawn in eight bits, which

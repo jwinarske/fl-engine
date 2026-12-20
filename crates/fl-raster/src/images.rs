@@ -70,6 +70,8 @@ pub struct GpuImages {
     bytes: u64,
     /// Bytes copied for uploads that no frame has taken to the device yet.
     recorded: u64,
+    /// Whether sending uploads failed, until asked.
+    lost: bool,
     _raster_thread: PhantomData<*const ()>,
 }
 
@@ -180,6 +182,7 @@ impl Default for GpuImages {
             floor: 0,
             bytes: 0,
             recorded: 0,
+            lost: false,
             _raster_thread: PhantomData,
         }
     }
@@ -291,27 +294,61 @@ impl GpuImages {
         Ok(())
     }
 
-    /// [`write`], counted; what is recorded already is finished first where
-    /// it and `pixels` would be too much to hold.
+    /// [`write`], counted.
     fn write(
         &mut self,
         ctx: &mut Context,
         image: &mut Image,
         pixels: &[u8],
     ) -> Result<(), RasterError> {
-        let bytes = pixels.len() as u64;
+        self.make_room(ctx, pixels.len() as u64)?;
+        write(ctx, image, pixels)?;
+        self.recorded += pixels.len() as u64;
+        Ok(())
+    }
+
+    /// Finishes what is recorded where `bytes` more would be too much.
+    fn make_room(&mut self, ctx: &mut Context, bytes: u64) -> Result<(), RasterError> {
         if self.recorded > 0 && self.recorded + bytes > MAX_RECORDED_BYTES {
             self.finish(ctx)?;
         }
-        write(ctx, image, pixels)?;
-        self.recorded += bytes;
         Ok(())
     }
 
     /// Sends the uploads no frame has taken yet, and waits for them.
     pub(crate) fn finish(&mut self, ctx: &mut Context) -> Result<(), RasterError> {
+        let sent = finish(ctx);
+        self.sent(sent.is_ok());
+        sent
+    }
+
+    /// Everything recorded has been sent and waited for, or with `done`
+    /// false lost. Every upload has finished then: a frame's are before this
+    /// on the queue, and emblema sends what is recorded on its own, and waits
+    /// for it, before anything of Flutter GPU's. So no image waits for a
+    /// frame to come on its upload's account: none may for long, as of a
+    /// minimized window.
+    pub(crate) fn sent(&mut self, done: bool) {
         self.recorded = 0;
-        finish(ctx)
+        self.lost |= !done;
+        let newest = self.submitted.max(self.floor);
+        for e in self.map.values_mut() {
+            e.written = e.written.min(newest);
+        }
+        for b in &mut self.buried {
+            b.frame = b.frame.min(newest);
+        }
+    }
+
+    /// Whether uploads were lost, and it has not been said.
+    pub(crate) fn lost(&self) -> bool {
+        self.lost
+    }
+
+    /// Whether uploads were lost, said once: what they were of is on the
+    /// device with nothing in it, its pixels gone.
+    pub(crate) fn take_lost(&mut self) -> bool {
+        std::mem::take(&mut self.lost)
     }
 
     /// Whether uploads are waiting for a frame to take them.
@@ -588,11 +625,12 @@ impl GpuImages {
         }
     }
 
-    /// Whether more is held for frames still drawing than is let wait: the
-    /// caller waits for them and calls [`GpuImages::settled`].
-    pub(crate) fn holds_too_much(&self) -> bool {
-        self.buried.len() > MAX_BURIED
-            || self.buried.iter().map(|b| b.bytes).sum::<u64>() > MAX_BURIED_BYTES
+    /// Whether more is held for frames still drawing, those past `finished`,
+    /// than is let wait: the caller waits for them and calls
+    /// [`GpuImages::settled`].
+    pub(crate) fn holds_too_much(&self, finished: u64) -> bool {
+        let held = || self.buried.iter().filter(|b| b.frame > finished);
+        held().count() > MAX_BURIED || held().map(|b| b.bytes).sum::<u64>() > MAX_BURIED_BYTES
     }
 
     /// Destroys every image held for frames to finish: for once they all
@@ -698,6 +736,9 @@ impl GpuImages {
         {
             settle(ctx)?;
             self.remove_texture(ctx, id);
+        }
+        if self.textures.contains_key(&id) {
+            self.make_room(ctx, rgba.len() as u64)?;
         }
         if let Some(Texture::Written { image, .. }) = self.textures.get_mut(&id) {
             write(ctx, image, rgba)?;

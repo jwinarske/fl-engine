@@ -573,8 +573,13 @@ impl Glyphs {
     /// then. A failure is left for the frame's own upload to report.
     pub(crate) fn warm(&mut self, ctx: &mut Context) {
         if self.cache.image.is_none() {
-            let _ = self.cache.upload(ctx);
-            let _ = crate::images::finish(ctx);
+            let warmed = self
+                .cache
+                .upload(ctx)
+                .and_then(|_| crate::images::finish(ctx));
+            if warmed.is_err() {
+                self.cache.clear(ctx);
+            }
         }
     }
 
