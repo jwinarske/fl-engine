@@ -353,6 +353,26 @@ impl Device {
         drawn.ok().map(|()| begun.elapsed())
     }
 
+    /// Builds one of the pipelines most apps' first pages draw with, for a
+    /// target of `format`: step `at` of [`ahead_steps`]. `false` where there is no
+    /// such step or it failed, which is not an error: a frame builds what it
+    /// needs.
+    fn build_ahead(&mut self, format: PixelFormat, at: usize) -> bool {
+        let begun = Instant::now();
+        let samples = canvas_samples(&self.ctx);
+        let Some(step) = ahead_steps(samples).nth(at) else {
+            return false;
+        };
+        let built = match step {
+            Ahead::One(shader, samples, clipped) => self
+                .ctx
+                .prepare_variant_at(format, samples, clipped, shader),
+            Ahead::Masks => self.ctx.prepare_pipelines(format, samples),
+        };
+        fl_ui::measure::span("ahead", begun, format_args!("step={at} {step:?}"));
+        built.is_ok()
+    }
+
     /// emblema frees nothing on drop; images go before their context.
     fn clear(&mut self) {
         self.images.clear(&mut self.ctx);
@@ -379,6 +399,48 @@ const GPU_SETTLE: Duration = Duration::from_secs(10);
 /// enough for an app's opening frames to have stopped, short enough to be
 /// done before anyone points at it.
 const PASS_BUFFERS_IDLE: Duration = Duration::from_millis(100);
+
+/// A step of what is built before a frame needs it ([`Device::build_ahead`]).
+#[derive(Debug, Clone, Copy)]
+enum Ahead {
+    /// A shader's pipeline at a sample count, with a clip or without.
+    One(ShaderVariant, u32, bool),
+    /// What draws a clip's mask.
+    Masks,
+}
+
+/// What is built ahead, in order: rounded rectangles and shadows, images and
+/// layers, images under a color filter, then what the first frame has most
+/// likely built, solid colors and text, at the sample count of a frame and,
+/// for its layers, at one.
+fn ahead_steps(samples: u32) -> impl Iterator<Item = Ahead> {
+    let shader = |material, filters| ShaderVariant {
+        material,
+        filters,
+        ..ShaderVariant::CORE
+    };
+    [
+        shader(MaterialVariant::Shape, false),
+        shader(MaterialVariant::Image, false),
+        shader(MaterialVariant::Image, true),
+        ShaderVariant::CORE,
+    ]
+    .into_iter()
+    .flat_map(move |shader| {
+        [samples, 1]
+            .into_iter()
+            .take(if samples > 1 { 2 } else { 1 })
+            .flat_map(move |samples| {
+                [false, true].map(|clipped| Ahead::One(shader, samples, clipped))
+            })
+    })
+    .chain([Ahead::Masks])
+}
+
+/// How long the raster thread has nothing to draw, after the first frame,
+/// before it builds ahead: two frames at 60 Hz, so not between those of
+/// something moving. It then goes on, a step at a time, until there is work.
+const AHEAD_IDLE: Duration = Duration::from_millis(34);
 
 /// How many of the last frames a [`Stage`] remembers.
 const STAGE_FRAMES: usize = 256;
@@ -2317,6 +2379,9 @@ fn raster_main<T: Target>(
             gpu::measure_stencil_masks(ctx, masks);
         }
     }
+    // The group of pipelines to build next, where someone watches the frames.
+    let mut ahead = target.is_watched().then_some(0);
+    let mut building = false;
     let mut pass_buffers_due = target.device().needs_more_than_its_block();
     let (width, height) = (target.device().width, target.device().height);
     let mut r = Rastered {
@@ -2414,6 +2479,21 @@ fn raster_main<T: Target>(
                     // Not while Flutter GPU is waited on, above: this would
                     // wait for it too.
                     target.device().finish_uploads();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if ahead.is_some() && r.frames > 0 && r.error.is_none() {
+            match rx.recv_timeout(if building { Duration::ZERO } else { AHEAD_IDLE }) {
+                Ok(work) => {
+                    building = false;
+                    work
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    building = true;
+                    let format = target.format();
+                    ahead = ahead.filter(|at| target.device().build_ahead(format, *at));
+                    ahead = ahead.map(|at| at + 1);
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -8122,6 +8202,43 @@ mod tests {
         images.retire(ctx, 0);
         assert_eq!(images.bytes(), 0);
         assert!(!images.take_lost());
+    }
+
+    /// Once the usual pipelines are built ahead, a frame that draws with
+    /// them, a clip among it, builds none.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_frame_after_its_pipelines_are_built_ahead_builds_none() {
+        let count = |t: &Offscreen| match &t.device.ctx {
+            Context::Vulkan(vk) => vk.pipeline_count(),
+            #[allow(unreachable_patterns)]
+            _ => 0,
+        };
+        let mut target = Offscreen::new(64, 64).unwrap();
+        let format = PixelFormat::Rgba8Unorm;
+        let mut had = count(&target);
+        let steps = ahead_steps(canvas_samples(&target.device.ctx)).count();
+        for at in 0..steps {
+            assert!(target.device.build_ahead(format, at));
+            let has = count(&target);
+            assert!(has > had, "step {at}");
+            had = has;
+        }
+        assert!(!target.device.build_ahead(format, steps));
+
+        let mut canvas =
+            Canvas::new(Extent2D::new(64, 64)).with_samples(canvas_samples(&target.device.ctx));
+        canvas.clear(Color::TRANSPARENT);
+        let whole = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let fill = EPaint::fill(Color::WHITE);
+        canvas.draw_rect(whole, &fill).unwrap();
+        canvas.clip_out_rect(Rect::new(4.0, 4.0, 8.0, 8.0)).unwrap();
+        canvas.draw_rect(whole, &fill).unwrap();
+        let Device { ctx, .. } = &mut target.device;
+        let mut surface = ctx.create_surface(Extent2D::new(64, 64), format).unwrap();
+        ctx.draw(&mut surface, &canvas.finish()).unwrap();
+        ctx.destroy_surface(surface);
+        assert_eq!(count(&target), had);
     }
 
     /// A snapshot is drawn and waited for, with the uploads before it: none
