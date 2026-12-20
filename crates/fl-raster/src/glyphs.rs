@@ -101,7 +101,13 @@ impl Page {
         let mut wrote = false;
         if stale || self.atlas.is_dirty() {
             if let Some((image, _)) = self.image.as_mut() {
+                let begun = std::time::Instant::now();
                 ctx.write_image(image, self.atlas.texels())?;
+                fl_ui::measure::span(
+                    "atlas",
+                    begun,
+                    format_args!("bytes={}", self.atlas.texels().len()),
+                );
                 wrote = true;
             }
             self.atlas.mark_clean();

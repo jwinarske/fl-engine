@@ -573,7 +573,9 @@ fn canvas_of<'a>(
 ) -> Result<(Canvas, Slots<'a>), RasterError> {
     images.retire(ctx, finished);
     if images.holds_too_much() {
+        let begun = Instant::now();
         settle(ctx)?;
+        fl_ui::measure::span("images-settle", begun, format_args!(""));
         images.settled(ctx);
     }
     let mut found = Vec::new();
@@ -597,7 +599,9 @@ fn canvas_of<'a>(
             _ => {}
         }
     }
+    let begun = Instant::now();
     draw_snapshots(ctx, images, glyphs, gpu, format, &found, finished, settle)?;
+    fl_ui::measure::span("snapshots", begun, format_args!(""));
     lend_textures(ctx, images, gpu, &found)?;
     for image in &found {
         images.upload(ctx, image)?;
@@ -615,7 +619,9 @@ fn canvas_of<'a>(
         replay(&mut canvas, scene, &mut slots)?;
     }
     if glyphs.pending() {
+        let begun = Instant::now();
         settle(ctx)?;
+        fl_ui::measure::span("atlas-settle", begun, format_args!(""));
     }
     glyphs.upload(ctx)?;
     let (images, glyphs): (&'a GpuImages, &'a Glyphs) = (images, glyphs);
@@ -1797,6 +1803,7 @@ impl RasterThread {
             return false;
         };
         let mut n = self.scenes.n.lock().unwrap_or_else(|e| e.into_inner());
+        let begun = Instant::now();
         while *n >= PIPELINE_DEPTH {
             n = self
                 .scenes
@@ -1806,6 +1813,11 @@ impl RasterThread {
         }
         *n += 1;
         drop(n);
+        fl_ui::measure::span(
+            "submit-wait",
+            begun,
+            format_args!("scene={:x}", Arc::as_ptr(&scene) as usize),
+        );
         let mut queued = Queued::new(scene);
         queued.then = then;
         if tx.send(Work::Scene(queued)).is_ok() {
@@ -2511,7 +2523,9 @@ fn raster_main<T: Target>(
                 if r.error.is_none() {
                     // Nothing waits: what it replaces is held for the frames
                     // that may draw it (#203).
+                    let begun = Instant::now();
                     let _ = target.device().upload(&image);
+                    fl_ui::measure::span("early-upload", begun, format_args!(""));
                 }
                 continue;
             }

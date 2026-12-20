@@ -282,6 +282,40 @@ impl Window {
     /// and the next frame makes another, as it does after the window had no
     /// area. One that cannot be drawn is.
     fn frame(&mut self, scene: &Scene) -> Result<(), RasterError> {
+        let begun = Instant::now();
+        let counts = |w: &Window| {
+            let (subs, pipes) = match &w.offscreen.device.ctx {
+                Context::Vulkan(vk) => (vk.submissions(), vk.pipeline_count()),
+                #[allow(unreachable_patterns)]
+                _ => (0, 0),
+            };
+            let (waits, rebuilds) = w
+                .target
+                .as_ref()
+                .map_or((0, 0), |t| (t.throttle_waits(), t.stale_rebuilds()));
+            (subs, pipes, waits, rebuilds)
+        };
+        let (subs, pipes, waits, rebuilds) = counts(self);
+        let before = self.presented;
+        let done = self.measured(scene);
+        let now = counts(self);
+        fl_ui::measure::span(
+            "raster-frame",
+            begun,
+            format_args!(
+                "scene={:x} subs_before={subs} subs={} pipes={} waits={} rebuilds={} presented={}",
+                std::ptr::from_ref(scene) as usize,
+                now.0.saturating_sub(subs),
+                now.1.saturating_sub(pipes),
+                now.2.saturating_sub(waits),
+                now.3.saturating_sub(rebuilds),
+                self.presented - before,
+            ),
+        );
+        done
+    }
+
+    fn measured(&mut self, scene: &Scene) -> Result<(), RasterError> {
         let Some(client) = (self.client)() else {
             return self.unseen(scene);
         };
@@ -389,6 +423,7 @@ impl Window {
             }
         })?;
         device.stages.wait.add(begun);
+        fl_ui::measure::span("acquire", begun, format_args!(""));
         self.format = target.format();
         let size = (target.extent().width, target.extent().height);
         if size != (device.width, device.height) {
@@ -438,6 +473,15 @@ impl Window {
         }
         let recording = canvas.finish();
         stages.record.add(begun);
+        fl_ui::measure::span(
+            "record",
+            begun,
+            format_args!(
+                "passes={} draws={}",
+                recording.passes.len(),
+                recording.draw_count()
+            ),
+        );
         let textures = slots
             .table
             .iter()
@@ -456,6 +500,7 @@ impl Window {
         // What the cache holds now, this frame may draw.
         images.submitted(target.last_serial().get());
         stages.draw.add(begun);
+        fl_ui::measure::span("submit", begun, format_args!(""));
         Ok(())
     }
 
@@ -474,6 +519,7 @@ impl Window {
             self.presented += 1;
         }
         stages.show.add(begun);
+        fl_ui::measure::span("present", begun, format_args!(""));
         Ok(())
     }
 

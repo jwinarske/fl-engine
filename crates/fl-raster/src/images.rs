@@ -170,6 +170,7 @@ impl GpuImages {
         ctx: &mut Context,
         data: &Arc<ImageData>,
     ) -> Result<(), RasterError> {
+        let begun = std::time::Instant::now();
         let k = key(data);
         if let Some(e) = self.map.get(&k) {
             if e.data.strong_count() > 0 {
@@ -223,6 +224,11 @@ impl GpuImages {
             ctx.destroy_image(image);
             return Err(e.into());
         }
+        fl_ui::measure::span(
+            "image",
+            begun,
+            format_args!("w={} h={} bytes={}", data.width, data.height, pixels.len()),
+        );
         let bytes = if mipmapped {
             pixels.len() as u64 * 4 / 3
         } else {

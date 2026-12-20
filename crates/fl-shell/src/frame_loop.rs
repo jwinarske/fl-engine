@@ -455,12 +455,23 @@ impl Wake {
     pub fn request_frame(&self) {
         let mut p = self.inner.lock();
         if p.frame.is_none() {
-            p.frame = Some(Instant::now());
+            let now = Instant::now();
+            p.frame = Some(now);
+            *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
         }
         p.idle = false;
         drop(p);
         self.inner.changed.notify_one();
     }
+}
+
+/// TEMPORARY: when the next frame was asked for.
+static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+
+thread_local! {
+    /// TEMPORARY: the step under way, if it is not a frame's.
+    static MEASURED: std::cell::Cell<Option<(Instant, &'static str)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 impl Inner {
@@ -681,6 +692,21 @@ fn run_steps(
                     .0;
             }
         };
+        let begun = Instant::now();
+        let kind = match &step {
+            Step::Exit => "exit",
+            Step::View(_) => "view",
+            Step::Message => "message",
+            Step::Replies => "replies",
+            Step::Dispatch(_) => "dispatch",
+            Step::Input(_) => "input",
+            Step::Frame(_) => "frame",
+            Step::NotifyIdle(_) => "notify-idle",
+            Step::Idle => "idle",
+        };
+        if kind != "frame" && kind != "idle" {
+            MEASURED.set(Some((begun, kind)));
+        }
         match step {
             Step::Exit => {
                 report.exited = true;
@@ -766,7 +792,17 @@ fn run_steps(
                 report.frame_times_us.push(us);
                 // The frame's number: of them all, not of those kept.
                 let n = i64::try_from(report.frame_times_us.count()).unwrap_or(i64::MAX);
+                // Before the frame, which may ask for the next.
+                let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take();
                 isolate.with(|s| frame(s, us, n))?;
+                let late = begun.saturating_duration_since(tick).as_micros();
+                let asked = asked.map_or(0, |a| begun.saturating_duration_since(a).as_micros());
+                let more = u8::from(inner.lock().frame.is_some());
+                fl_ui::measure::span(
+                    "ui-frame",
+                    begun,
+                    format_args!("late={late} asked_ago={asked} next_asked={more}"),
+                );
                 if let Some(since) = undrawn_input.take() {
                     let latency = inner.epoch.elapsed().saturating_sub(since);
                     report
@@ -832,7 +868,11 @@ fn run_steps(
                 }
             }
         }
+        if let Some((begun, kind)) = MEASURED.take() {
+            fl_ui::measure::span("ui-step", begun, format_args!("kind={kind}"));
+        }
     }
+    fl_ui::measure::flush();
     report.uncaught = UNCAUGHT.get();
     Ok(report)
 }

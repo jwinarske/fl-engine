@@ -319,6 +319,11 @@ pub(crate) fn take_done() {
                     Layout::Rgba32Float => TexelFormat::Rgba32Float,
                     Layout::R32Float => TexelFormat::R32Float,
                 };
+                crate::measure::span(
+                    "decoded",
+                    std::time::Instant::now(),
+                    format_args!("w={} h={}", f.width, f.height),
+                );
                 let image = Arc::new(ImageData::with_format(f.width, f.height, format, f.pixels));
                 if let Some(sink) = SINK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                     sink(Arc::clone(&image));

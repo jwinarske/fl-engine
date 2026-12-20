@@ -30,6 +30,7 @@ mod image;
 mod image_filter;
 mod json;
 pub mod key;
+pub mod measure;
 mod mouse_cursor;
 mod painting;
 mod path;
