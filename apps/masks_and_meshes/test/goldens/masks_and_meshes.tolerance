@@ -4,9 +4,10 @@
 #
 # ShaderMask, gradient and image shaders in the blend modes a mask is used
 # in, and drawVertices: each mode, indexed, colors under four blend modes,
-# a gradient and an image at texture coordinates, a paint's alpha. What
-# differs is a level or two wherever a gradient is dithered, and a few
-# pixels at one mask's corner. Measured 2026-11-20, lavapipe: 9.965%
-# differ, 0.002% by more than 32.
+# a gradient and an image at texture coordinates, a paint's alpha; and
+# drawPoints, each mode. What differs is a level or two wherever a gradient
+# is dithered, a few pixels at one mask's corner, and the edges of points
+# and lines. Measured 2026-12-20, lavapipe: 9.402% differ, 0.016% by more
+# than 32.
 differ 12.0
 differ_over_32 0.05
