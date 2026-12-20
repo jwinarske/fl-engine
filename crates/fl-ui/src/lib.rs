@@ -65,7 +65,7 @@ pub use image::{
 };
 pub use image_filter::ImageFilter;
 pub use mouse_cursor::set_mouse_cursor;
-pub use painting::{Cap, ClipOp, Draw, Join, Paint, Picture, Shader, Style};
+pub use painting::{Cap, ClipOp, Draw, Join, Paint, Picture, PointMode, Shader, Style};
 pub use path::{Affine, FillType, Path, Point, RRect, Seg};
 pub use platform::{
     awaiting_replies, deliver_replies, discard_replies, has_pending_replies, latency_mode,
@@ -239,6 +239,7 @@ pub static NATIVES: &[Symbol] = &[
     fl_dart_ffi::symbol!("Vertices::init", 6, vertices::init),
     fl_dart_ffi::symbol!("Vertices::dispose", 1, vertices::dispose),
     fl_dart_ffi::symbol!("Canvas::drawVertices", 5, painting::draw_vertices),
+    fl_dart_ffi::symbol!("Canvas::drawPoints", 5, painting::draw_points),
     fl_dart_ffi::symbol!("ImageFilter::Create", 1, image_filter::create),
     fl_dart_ffi::symbol!("ImageFilter::initBlur", 9, image_filter::init_blur),
     fl_dart_ffi::symbol!("ImageFilter::initDilate", 3, image_filter::init_dilate),

@@ -33,6 +33,7 @@ Future<ui.Image> quadrants() {
 
 /// Cells 95x95 logical, eight across. Rows 0 and 1: `ShaderMask` over a
 /// sample, a shader and a blend mode a cell. Rows 2 and 3: `drawVertices`.
+/// Row 4: `drawPoints` and `drawRawPoints`.
 class MasksAndMeshes extends StatelessWidget {
   const MasksAndMeshes({super.key, required this.image});
 
@@ -97,6 +98,10 @@ class MasksAndMeshes extends StatelessWidget {
           Positioned.fromRect(
             rect: const Offset(0, 200) & const Size(800, 200),
             child: CustomPaint(painter: _Meshes(image)),
+          ),
+          Positioned.fromRect(
+            rect: const Offset(0, 400) & const Size(800, 100),
+            child: CustomPaint(painter: _Points()),
           ),
         ],
       ),
@@ -210,4 +215,54 @@ class _Meshes extends CustomPainter {
 
   @override
   bool shouldRepaint(_Meshes oldDelegate) => false;
+}
+
+/// A row of points: dots by their cap, lines by pairs and one through all.
+class _Points extends CustomPainter {
+  /// Five points of a zigzag in cell `i`.
+  static List<Offset> _zigzag(int i) => <Offset>[
+    for (var k = 0; k < 5; k++) Offset(i * 100.0 + 16 + k * 17, k.isEven ? 28 : 72),
+  ];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    Paint pen(Color color, double width, StrokeCap cap) => Paint()
+      ..color = color
+      ..strokeWidth = width
+      ..strokeCap = cap;
+    const dots = ui.PointMode.points;
+    canvas.drawPoints(dots, _zigzag(0), pen(_red, 12, StrokeCap.round));
+    canvas.drawPoints(dots, _zigzag(1), pen(_green, 12, StrokeCap.square));
+    // Of no width: none, and a line of no width a hairline.
+    canvas.drawPoints(dots, <Offset>[const Offset(150, 50)], pen(_red, 0, StrokeCap.round));
+    canvas.drawPoints(ui.PointMode.lines, <Offset>[const Offset(110, 95), const Offset(190, 95)], pen(_red, 0, StrokeCap.butt));
+    // No cap: a square all the same.
+    canvas.drawPoints(dots, _zigzag(2), pen(_blue, 12, StrokeCap.butt));
+    // Pairs, the fifth point left over.
+    canvas.drawPoints(ui.PointMode.lines, _zigzag(3), pen(_red, 5, StrokeCap.round));
+    canvas.drawPoints(ui.PointMode.polygon, _zigzag(4), pen(_blue, 5, StrokeCap.round));
+    // From a flat list, with a shader, and turned.
+    canvas.drawRawPoints(
+      dots,
+      Float32List.fromList(<double>[for (final p in _zigzag(5)) ...<double>[p.dx, p.dy]]),
+      pen(_red, 14, StrokeCap.round)
+        ..shader = ui.Gradient.linear(const Offset(500, 0), const Offset(600, 0), <Color>[_red, _blue]),
+    );
+    canvas.save();
+    canvas.translate(650, 50);
+    canvas.rotate(0.4);
+    canvas.scale(0.8);
+    canvas.translate(-650, -50);
+    canvas.drawPoints(dots, _zigzag(6), pen(_green, 14, StrokeCap.square));
+    canvas.restore();
+    // The paint's style does not matter: filled, they are stroked still.
+    canvas.drawPoints(
+      ui.PointMode.polygon,
+      _zigzag(7),
+      pen(_green, 3, StrokeCap.butt)..style = PaintingStyle.fill,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_Points oldDelegate) => false;
 }

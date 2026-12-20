@@ -62,6 +62,13 @@ pub enum Draw {
         to: [f32; 2],
         paint: Paint,
     },
+    /// `drawPoints` and `drawRawPoints`: each point a dot, each pair a line,
+    /// or a line through all of them.
+    Points {
+        mode: PointMode,
+        points: Vec<[f32; 2]>,
+        paint: Paint,
+    },
     Rect {
         ltrb: [f32; 4],
         paint: Paint,
@@ -146,6 +153,14 @@ pub enum Draw {
         blend_mode: i32,
         paint: Paint,
     },
+}
+
+/// `PointMode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointMode {
+    Points,
+    Lines,
+    Polygon,
 }
 
 /// `ClipOp`.
@@ -708,7 +723,41 @@ pub(crate) extern "C" fn draw_line(
     });
 }
 
-/// `Void Function(Pointer<Void> canvas, Double l, t, r, b, Handle paintObjects, Handle paintData)`.
+/// `Void Function(Pointer<Void>, Handle paintObjects, Handle paintData,
+/// Int32 pointMode, Handle Float32List points)`.
+pub(crate) extern "C" fn draw_points(
+    canvas: *mut c_void,
+    objects: sys::Dart_Handle,
+    data: sys::Dart_Handle,
+    mode: i32,
+    points: sys::Dart_Handle,
+) {
+    guard((), || {
+        let mode = match mode {
+            0 => PointMode::Points,
+            1 => PointMode::Lines,
+            2 => PointMode::Polygon,
+            _ => {
+                eprintln!("fl-ui: Canvas::drawPoints: no point mode {mode}");
+                return;
+            }
+        };
+        // SAFETY: as draw_rrect; points is a live handle.
+        let (paint, points) = unsafe { (paint(objects, data), args::f32s(points)) };
+        let Some(points) = points else {
+            eprintln!("fl-ui: Canvas::drawPoints: malformed points");
+            return;
+        };
+        let d = Draw::Points {
+            mode,
+            points: points.chunks_exact(2).map(|p| [p[0], p[1]]).collect(),
+            paint,
+        };
+        // SAFETY: canvas is the receiver's native field.
+        unsafe { push(canvas, d) };
+    });
+}
+
 /// `Void Function(Pointer<Void>, Pointer<Void> vertices, Int32 blendMode,
 /// Handle paintObjects, Handle paintData)`.
 pub(crate) extern "C" fn draw_vertices(
@@ -736,6 +785,7 @@ pub(crate) extern "C" fn draw_vertices(
     });
 }
 
+/// `Void Function(Pointer<Void> canvas, Double l, t, r, b, Handle paintObjects, Handle paintData)`.
 pub(crate) extern "C" fn draw_rect(
     canvas: *mut c_void,
     l: f64,
