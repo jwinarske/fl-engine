@@ -353,6 +353,32 @@ impl Device {
         drawn.ok().map(|()| begun.elapsed())
     }
 
+    /// Builds the pipelines most apps' first pages draw with, for a target
+    /// of `format`: those of [`PIPELINES_AHEAD`]'s group `at`, of which a
+    /// frame builds what it needs otherwise. How long it took, or `None`
+    /// where there is no such group or it failed, which is not an error.
+    fn build_ahead(&mut self, format: PixelFormat, at: usize) -> Option<Duration> {
+        let begun = Instant::now();
+        let samples = canvas_samples(&self.ctx);
+        match *PIPELINES_AHEAD.get(at)? {
+            MaterialVariant::Core => self.ctx.prepare_pipelines(format, samples),
+            material => {
+                let variant = ShaderVariant {
+                    material,
+                    ..ShaderVariant::CORE
+                };
+                self.ctx.prepare_variant(format, samples, variant)
+            }
+        }
+        .ok()?;
+        fl_ui::measure::span(
+            "ahead",
+            begun,
+            format_args!("group={at} holds={}", compiled::size(&self.ctx)),
+        );
+        Some(begun.elapsed())
+    }
+
     /// emblema frees nothing on drop; images go before their context.
     fn clear(&mut self) {
         self.images.clear(&mut self.ctx);
@@ -379,6 +405,30 @@ const GPU_SETTLE: Duration = Duration::from_secs(10);
 /// enough for an app's opening frames to have stopped, short enough to be
 /// done before anyone points at it.
 const PASS_BUFFERS_IDLE: Duration = Duration::from_millis(100);
+
+/// What is built before a frame needs it ([`Device::build_ahead`]), in order:
+/// solid colors, gradients, text and clips, then rounded rectangles and
+/// shadows, then images and layers.
+const PIPELINES_AHEAD: [MaterialVariant; 3] = [
+    MaterialVariant::Core,
+    MaterialVariant::Shape,
+    MaterialVariant::Image,
+];
+
+/// How long the raster thread has nothing to draw, after the first frame,
+/// before it builds the next group of [`PIPELINES_AHEAD`]: two frames at
+/// 60 Hz, so not between those of something moving.
+///
+/// An app shows its first frame well before its first page, which then pays
+/// for what it draws with. Wonderous on a Snapdragon laptop: half a second
+/// with nothing much to draw, then a frame of 150 ms, 130 of them spent on 6
+/// pipelines, the first time it is run. Run again, the driver has them and
+/// each group is a millisecond or two.
+const AHEAD_IDLE: Duration = Duration::from_millis(34);
+
+/// A group that took longer than this is the last built ahead: on a driver
+/// this slow a frame would wait for what the app may never draw with.
+const AHEAD_SLOW: Duration = Duration::from_millis(100);
 
 /// How many of the last frames a [`Stage`] remembers.
 const STAGE_FRAMES: usize = 256;
@@ -2317,6 +2367,8 @@ fn raster_main<T: Target>(
             gpu::measure_stencil_masks(ctx, masks);
         }
     }
+    // The group of pipelines to build next, where someone watches the frames.
+    let mut ahead = target.is_watched().then_some(0);
     let mut pass_buffers_due = target.device().needs_more_than_its_block();
     let (width, height) = (target.device().width, target.device().height);
     let mut r = Rastered {
@@ -2414,6 +2466,19 @@ fn raster_main<T: Target>(
                     // Not while Flutter GPU is waited on, above: this would
                     // wait for it too.
                     target.device().finish_uploads();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if ahead.is_some() && r.frames > 0 && r.error.is_none() {
+            match rx.recv_timeout(AHEAD_IDLE) {
+                Ok(work) => work,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let format = target.format();
+                    ahead = ahead.and_then(|at| {
+                        let took = target.device().build_ahead(format, at)?;
+                        (took <= AHEAD_SLOW && at + 1 < PIPELINES_AHEAD.len()).then_some(at + 1)
+                    });
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -8122,6 +8187,45 @@ mod tests {
         images.retire(ctx, 0);
         assert_eq!(images.bytes(), 0);
         assert!(!images.take_lost());
+    }
+
+    /// Once the usual pipelines are built ahead, a frame that draws with
+    /// them, a clip among it, builds none.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_frame_after_its_pipelines_are_built_ahead_builds_none() {
+        let count = |t: &Offscreen| match &t.device.ctx {
+            Context::Vulkan(vk) => vk.pipeline_count(),
+            #[allow(unreachable_patterns)]
+            _ => 0,
+        };
+        let mut target = Offscreen::new(64, 64).unwrap();
+        let format = PixelFormat::Rgba8Unorm;
+        let mut had = count(&target);
+        for at in 0..PIPELINES_AHEAD.len() {
+            assert!(target.device.build_ahead(format, at).is_some());
+            let has = count(&target);
+            assert!(has > had, "group {at}");
+            had = has;
+        }
+        assert!(target
+            .device
+            .build_ahead(format, PIPELINES_AHEAD.len())
+            .is_none());
+
+        let mut canvas =
+            Canvas::new(Extent2D::new(64, 64)).with_samples(canvas_samples(&target.device.ctx));
+        canvas.clear(Color::TRANSPARENT);
+        let whole = Rect::new(0.0, 0.0, 64.0, 64.0);
+        let fill = EPaint::fill(Color::WHITE);
+        canvas.draw_rect(whole, &fill).unwrap();
+        canvas.clip_out_rect(Rect::new(4.0, 4.0, 8.0, 8.0)).unwrap();
+        canvas.draw_rect(whole, &fill).unwrap();
+        let Device { ctx, .. } = &mut target.device;
+        let mut surface = ctx.create_surface(Extent2D::new(64, 64), format).unwrap();
+        ctx.draw(&mut surface, &canvas.finish()).unwrap();
+        ctx.destroy_surface(surface);
+        assert_eq!(count(&target), had);
     }
 
     /// A snapshot is drawn and waited for, with the uploads before it: none
