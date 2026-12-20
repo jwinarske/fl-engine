@@ -386,9 +386,7 @@ impl Window {
         patiently(device.gpu.unfinished(), || {
             let acquired = target.acquire(vk).map(drop);
             match acquired {
-                Err(e) if no_image_yet(&e) && drawing(target, vk) => Err(Error::Timeout {
-                    what: "an image of the window's, one being drawn",
-                }),
+                Err(e) if ran_out(&e) => Err(late(drawing(target, vk))),
                 acquired => acquired,
             }
         })?;
@@ -550,10 +548,34 @@ fn nothing(size: (u32, u32), samples: u32) -> Result<Recording, Error> {
     Ok(canvas.finish())
 }
 
-/// Whether a wait for an image ran out, which emblema reports by the name of
-/// Vulkan's result.
-fn no_image_yet(e: &Error) -> bool {
-    matches!(e, Error::Backend { detail, .. } if detail == "acquire_next_image: TIMEOUT")
+/// Whether a wait for an image ran out. emblema reports one by the name of
+/// Vulkan's result, which is either of two: Mesa's headless surface waits
+/// the time out and then says `NOT_READY`.
+fn ran_out(e: &Error) -> bool {
+    match e {
+        Error::Timeout { .. } => true,
+        Error::Backend { detail, .. } => {
+            detail == "acquire_next_image: TIMEOUT" || detail == "acquire_next_image: NOT_READY"
+        }
+        _ => false,
+    }
+}
+
+/// What a wait for an image that ran out is: one for the device, while it is
+/// `drawing`, to be waited on as that is ([`patiently`]); and otherwise the
+/// window system's, which holds them all, as it may a window nothing of
+/// which is seen. That frame is not shown, and the run goes on.
+fn late(drawing: bool) -> Error {
+    if drawing {
+        Error::Timeout {
+            what: "a window's image, with a frame being drawn",
+        }
+    } else {
+        Error::Backend {
+            backend: "vulkan",
+            detail: "the window system gave no image to draw into".into(),
+        }
+    }
 }
 
 /// Whether the device is still drawing a frame `target` was given.
@@ -739,19 +761,28 @@ impl Drop for Window {
 
 #[cfg(test)]
 mod tests {
-    use super::no_image_yet;
+    use super::{late, ran_out};
     use emblema::Error;
 
-    /// The wording emblema gives a wait for an image that ran out.
+    /// However emblema words a wait for an image that ran out, and no other
+    /// error.
     #[test]
     fn a_wait_for_an_image_that_ran_out_is_told_from_other_errors() {
         let said = |e: ash::vk::Result| Error::Backend {
             backend: "vulkan",
             detail: format!("acquire_next_image: {e:?}"),
         };
-        assert!(no_image_yet(&said(ash::vk::Result::TIMEOUT)));
-        assert!(!no_image_yet(&said(
-            ash::vk::Result::ERROR_SURFACE_LOST_KHR
-        )));
+        assert!(ran_out(&said(ash::vk::Result::TIMEOUT)));
+        assert!(ran_out(&said(ash::vk::Result::NOT_READY)));
+        assert!(ran_out(&Error::Timeout { what: "an image" }));
+        assert!(!ran_out(&said(ash::vk::Result::ERROR_SURFACE_LOST_KHR)));
+        assert!(!ran_out(&Error::DeviceLost));
+    }
+
+    /// Only a wait for the device is one that can end the run.
+    #[test]
+    fn a_window_system_holding_every_image_is_not_the_device_stopped() {
+        assert!(matches!(late(true), Error::Timeout { .. }));
+        assert!(matches!(late(false), Error::Backend { .. }));
     }
 }
