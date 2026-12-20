@@ -104,9 +104,10 @@ impl Compiled {
             "pipelines-load",
             begun,
             format_args!(
-                "file={} taken={loaded} holds={}",
+                "file={} taken={loaded} holds={} device={}",
                 had.unwrap_or(0),
-                size(ctx)
+                size(ctx),
+                ctx.capabilities().device_name.replace(' ', "_")
             ),
         );
         Compiled {
