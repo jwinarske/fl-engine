@@ -1688,7 +1688,9 @@ fn canvas_samples(ctx: &Context) -> u32 {
 /// attachment's base level and slice (`subresource_load` false), which it
 /// says of Mesa's driver by its Vulkan driver id and not of Imagination's
 /// own. Below Vulkan 1.2, where there is no driver id, emblema says it of
-/// any PowerVR, and so does this.
+/// any PowerVR, and so does this. `EMBLEMA_WORKAROUNDS` changes the second
+/// where it names `refuse-subresource-loads`, and so this count too:
+/// `FL_CANVAS_SAMPLES` goes before both.
 fn default_samples(device_name: &str, subresource_load: bool) -> u32 {
     if device_name.contains("PowerVR") && !subresource_load {
         1
