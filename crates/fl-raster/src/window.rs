@@ -455,6 +455,7 @@ impl Window {
         drop(slots);
         // What the cache holds now, this frame may draw.
         images.submitted(target.last_serial().get());
+        images.free_finished(ctx, finished);
         stages.draw.add(begun);
         Ok(())
     }
@@ -519,6 +520,10 @@ impl Window {
             }
             ctx.draw_with_images(texture, &canvas.finish(), &slots.table)?;
         }
+        drop(slots);
+        // No frame is submitted to take them, and none may be for long.
+        images.finish(ctx)?;
+        images.free_finished(ctx, finished);
         Ok(())
     }
 }
