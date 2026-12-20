@@ -2,6 +2,7 @@
 //! its delegate what happened to it, and the delegate says what that means
 //! to whoever holds the [`Window`].
 
+use std::cell::Cell;
 use std::ffi::{c_void, CString};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -98,6 +99,9 @@ pub struct Vblank {
     pub period: Duration,
     /// Blanks a second: the display's refresh rate.
     pub hz: f64,
+    /// `at` as the display link says it, in seconds by the host's clock:
+    /// `at` is made of it with two clocks read one after the other.
+    pub host: f64,
 }
 
 impl Vblank {
@@ -119,7 +123,43 @@ impl Vblank {
             at,
             period: Duration::from_secs_f64(duration),
             hz,
+            host: timestamp,
         })
+    }
+}
+
+/// The ticks of a display link that was started, until one is told.
+#[derive(Clone, Copy, Default)]
+struct Ticks {
+    /// When the last was, and how many there were.
+    last: Option<f64>,
+    count: u32,
+}
+
+impl Ticks {
+    /// The last of so many is told whatever it is: a display whose blanks are
+    /// on no grid has them told still.
+    const MOST: u32 = 8;
+
+    /// Ticks further apart, in periods, are not held against each other: a
+    /// window hidden while asked has its next when it is shown again.
+    const NEAR: f64 = 8.5;
+
+    /// Takes the tick at `timestamp`, of a display whose blanks are `duration`
+    /// apart, and says whether to tell it: where it is whole periods after
+    /// the one before, and not many.
+    fn tell(&mut self, timestamp: f64, duration: f64) -> bool {
+        let steady = self.last.is_some_and(|last| {
+            let periods = (timestamp - last) / duration;
+            (0.5..Ticks::NEAR).contains(&periods) && (periods - periods.round()).abs() < 0.05
+        });
+        self.last = Some(timestamp);
+        self.count += 1;
+        let tell = steady || self.count >= Ticks::MOST;
+        if tell {
+            *self = Ticks::default();
+        }
+        tell
     }
 }
 
@@ -217,8 +257,8 @@ struct Inner {
     layer: Id,
     shared: Arc<Shared>,
     tx: Sender<Event>,
-    /// Whether the display link has fired since it was asked.
-    fired: AtomicBool,
+    /// The display link's ticks since it was asked, the main thread's alone.
+    ticks: Cell<Ticks>,
 }
 
 /// A top-level window, open until this is dropped.
@@ -347,7 +387,7 @@ impl Window {
                     layer,
                     shared: Arc::clone(&shared),
                     tx,
-                    fired: AtomicBool::new(false),
+                    ticks: Cell::new(Ticks::default()),
                 }));
                 lay_out(&*inner, scale);
                 let delegate: Id = msg!(delegate_class, c"alloc" => Id);
@@ -788,26 +828,33 @@ fn inner<'a>(this: Id) -> Option<&'a Inner> {
 /// The display link's message: a blank there was, told once, and the link
 /// stopped until the next is asked for.
 ///
-/// The second after it is started: the first a new link tells is timed off
-/// the display's blanks, by up to half a period, and every one after is on
-/// them to a thousandth. Left out each time, not once, as a link moved to
-/// another display may be as good as new.
+/// The first whole periods after the one before it ([`Ticks`]), so the second
+/// at the soonest: the first tick of a link just started is off the display's
+/// blanks, by up to half a period, and those after are on them to a
+/// thousandth. On GitHub's runners a blank told soon after a window opened was
+/// off now and then, which a second tick that is off too would explain. Each
+/// time, not once, as a link moved to another display may be
+/// as good as new.
 extern "C" fn blanked(this: Id, _: Sel, link: Id) {
     let Some(inner) = inner(this) else { return };
-    if !inner.fired.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    inner.fired.store(false, Ordering::Relaxed);
     // SAFETY: the link AppKit hands its target, on the main thread; its
     // times are doubles, in seconds by the host's clock.
-    let (timestamp, duration, host_now, now) = unsafe {
-        msg!(link, c"setPaused:", true; bool => ());
+    let (timestamp, duration) = unsafe {
         (
             msg!(link, c"timestamp" => f64),
             msg!(link, c"duration" => f64),
-            CACurrentMediaTime(),
-            Instant::now(),
         )
+    };
+    let mut ticks = inner.ticks.get();
+    let tell = ticks.tell(timestamp, duration);
+    inner.ticks.set(ticks);
+    if !tell {
+        return;
+    }
+    // SAFETY: as above.
+    let (host_now, now) = unsafe {
+        msg!(link, c"setPaused:", true; bool => ());
+        (CACurrentMediaTime(), Instant::now())
     };
     if let Some(vblank) = Vblank::new(timestamp, duration, host_now, now) {
         let _ = inner.tx.send(Event::Vblank(vblank));
@@ -1028,6 +1075,34 @@ mod tests {
         assert_eq!(clamp(0), 1);
         assert_eq!(clamp(u32::MAX), MAX_SIDE);
         assert_eq!(unpack(pack(7, 9)), (7, 9));
+    }
+
+    #[test]
+    fn a_tick_is_told_once_it_is_whole_periods_after_the_one_before() {
+        const P: f64 = 1.0 / 60.0;
+        // Which of the ticks, in periods, are told.
+        let told = |at: &[f64]| {
+            let mut ticks = Ticks::default();
+            let tell = |t: &f64| ticks.tell(1000.0 + t * P, P);
+            at.iter().map(tell).collect::<Vec<_>>()
+        };
+        assert_eq!(told(&[0.0, 1.0]), [false, true]);
+        // The first off, as a new link's is, then the second too.
+        assert_eq!(told(&[0.5, 1.0, 2.0]), [false, false, true]);
+        assert_eq!(told(&[0.3, 1.1, 2.0, 3.0]), [false, false, false, true]);
+        // Ticks missed between, and the same one twice.
+        assert_eq!(told(&[0.0, 4.0]), [false, true]);
+        assert_eq!(told(&[0.0, 0.0, 1.0]), [false, false, true]);
+        // Long after, as of a window hidden between.
+        assert_eq!(told(&[0.0, 600.0, 601.0]), [false, false, true]);
+        // Asked again, it starts over.
+        assert_eq!(told(&[0.0, 1.0, 2.5, 3.5]), [false, true, false, true]);
+        // On no grid, or of no period: told in the end.
+        let uneven: Vec<f64> = (0..8).map(|i| f64::from(i) * 1.3).collect();
+        let last = [false, false, false, false, false, false, false, true];
+        assert_eq!(told(&uneven), last);
+        let mut ticks = Ticks::default();
+        assert_eq!([0; 8].map(|_| ticks.tell(f64::NAN, 0.0)), last);
     }
 
     #[test]
