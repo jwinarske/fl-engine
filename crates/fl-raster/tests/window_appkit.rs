@@ -68,11 +68,14 @@ fn main() {
             assert!(raster.submit(scene((i * 3 + j) as f32 / 12.0)));
             raster.wait_drawn();
         }
+        // One that draws nothing is a frame too.
+        assert!(raster.submit(Arc::new(Scene::default())));
+        raster.wait_drawn();
     }
     let done = raster.finish();
     assert_eq!(done.error, None);
     assert_eq!(done.unshown, 0);
-    assert_eq!(done.frames, 12);
+    assert_eq!(done.frames, 16);
     assert_eq!((done.width, done.height), (320, 200));
     // A window's frames are shown, not kept.
     assert_eq!(done.last, None);

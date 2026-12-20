@@ -5,38 +5,38 @@
 //! `raw-window-handle` handles, which emblema makes a Vulkan surface of, or
 //! on macOS the `CAMetalLayer` its content is (#192).
 //!
-//! A frame is drawn as the offscreen target draws it, into a texture the
-//! view's size, and waited for; then that texture is drawn into the
-//! swapchain's image and presented. A copy a frame more than a display's
-//! ring costs, for this reason: an image an application has let go of is
-//! destroyed once the frames that may draw it have finished, and emblema's
-//! swapchain does not say when one has, as its scanout ring does. The
-//! texture is finished before the next frame is recorded, and the copy
-//! draws nothing of the application's.
+//! A frame is drawn straight into the swapchain's image, as a display's is
+//! into its ring's buffer, and not waited for: the next is recorded while
+//! the device draws it. An image an application has let go of is destroyed
+//! once the frames that may draw it have finished, which the swapchain says
+//! by the number it gave each ([`crate::images::GpuImages::submitted`]).
 //!
-//! The swapchain and the texture are the size of the window's client
-//! area: before each frame both are compared with the area the platform
-//! says the window has, and made again if they differ, which some drivers
-//! do not report. The view is the window's too once the platform has told
-//! the application its new size; a scene laid out before that is drawn at
-//! the window's top left, over black where the window is larger and cut
-//! off where it is smaller, until the next.
+//! The swapchain is the size of the window's client area: before each frame
+//! it is compared with the area the platform says the window has, and made
+//! again if it differs, which some drivers do not report. The view is the
+//! window's too once the platform has told the application its new size; a
+//! scene laid out before that is drawn at the window's top left, over black
+//! where the window is larger and cut off where it is smaller, until the
+//! next.
 //!
-//! A frame of a moment the window has no area, minimized, is drawn and not
-//! shown, whether the platform said so first or the driver did.
+//! A frame of a moment the window has no area, minimized, is recorded and
+//! not drawn, whether the platform said so first or the driver did.
 
 use std::time::Instant;
 
 use emblema::Error;
 
 use emblema::present::PresentTarget;
+use emblema::vulkan::{VulkanContext, VulkanTexture};
 use emblema::wsi::{create_window_surface, destroy_surface, PresentMode, SwapchainTarget};
-use emblema::{Canvas, Color, Context, Extent2D, Paint, PixelFormat, Rect, Surface};
+use emblema::{
+    BlendMode, Canvas, Color, Context, Extent2D, Image, Paint, PixelFormat, Recording, Rect,
+};
 use fl_ui::Scene;
 
 pub use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
-use crate::{Device, Offscreen, RasterError, Target};
+use crate::{canvas_of, canvas_samples, patiently, Device, Offscreen, RasterError, Target};
 
 /// What the platform says of its window's client area: its size in
 /// physical pixels, or `None` while it has none to draw to (minimized).
@@ -73,7 +73,7 @@ impl Handles {
     /// `client` says, when asked before a frame, the window's client area
     /// in physical pixels, or `None` while it has nothing to draw to:
     /// minimized, when a swapchain on it has no size. A frame of such a
-    /// moment is drawn and not shown. The swapchain follows the area it
+    /// moment is not drawn. The swapchain follows the area it
     /// says.
     ///
     /// # Safety
@@ -125,9 +125,14 @@ impl Handles {
 
 /// The raster thread's device with a window for its target.
 pub(crate) struct Window {
-    /// The device, and the texture each frame is drawn into.
+    /// The device. Its texture is a test's alone, to see what a window
+    /// that is never shown would draw.
     offscreen: Offscreen,
     surface: Option<ash::vk::SurfaceKHR>,
+    /// Whether the surface takes its images as opaque, whatever their alpha.
+    opaque: bool,
+    /// The swapchain's format, kept while there is none.
+    format: PixelFormat,
     mode: PresentMode,
     /// `None` until one can be made: while the window has no area, and
     /// after a frame that could not be shown.
@@ -140,9 +145,6 @@ pub(crate) struct Window {
     unshown_all: u64,
     /// Frames presented, each shown.
     presented: u64,
-    /// A size the texture could not be made at: not tried again until the
-    /// window is another.
-    unmade: Option<(u32, u32)>,
 }
 
 /// Frames in a row a window may fail to show, its swapchain made again
@@ -191,18 +193,17 @@ impl Window {
         if let Some(path) = pipelines {
             device.keep_pipelines(path);
         }
-        let texture = device
-            .ctx
-            .create_surface(Extent2D::new(width, height), PixelFormat::Rgba8Unorm)?;
-        // From here the device and its texture are let go by `Offscreen`'s
-        // drop, and the swapchain and its surface by this one's, before it.
+        // From here the device is let go by `Offscreen`'s drop, and the
+        // swapchain and its surface by this one's, before it.
         let mut window = Window {
             offscreen: Offscreen {
                 device,
-                surface: Some(texture),
+                surface: None,
                 _raster_thread: std::marker::PhantomData,
             },
             surface: None,
+            opaque: true,
+            format: PixelFormat::Bgra8Unorm,
             mode: present_mode(&handles.on),
             target: None,
             client: handles.client,
@@ -210,7 +211,6 @@ impl Window {
             unshown: 0,
             unshown_all: 0,
             presented: 0,
-            unmade: None,
         };
         let vk = vulkan(&mut window.offscreen.device.ctx)?;
         let surface = match handles.on {
@@ -224,11 +224,15 @@ impl Window {
         }
         .map_err(|e| RasterError::Unsupported(format!("no Vulkan surface on the window: {e}")))?;
         window.surface = Some(surface);
+        window.opaque = takes_opaque(vk, surface);
         // None while the window has no area, opened minimized: the first
         // frame after it has one makes it. Any other failure is the run's.
         if let Some((w, h)) = (window.client)() {
             window.target = match swapchain(vk, surface, Extent2D::new(w, h), window.mode) {
-                Ok(target) => Some(target),
+                Ok(target) => {
+                    window.format = target.format();
+                    Some(target)
+                }
                 Err(e) if no_area(&e) => None,
                 Err(e) => {
                     return Err(RasterError::Unsupported(format!(
@@ -244,126 +248,63 @@ impl Window {
     /// it may hold acquired, refusing every frame after it: the next frame
     /// makes another.
     fn remake(&mut self) {
-        let Ok(vk) = vulkan(&mut self.offscreen.device.ctx) else {
+        let Device { ctx, images, .. } = &mut self.offscreen.device;
+        let Some(old) = self.target.take() else {
             return;
         };
-        if let Some(old) = self.target.take() {
+        if let Ok(vk) = vulkan(ctx) {
+            let finished = old.wait_for_serial(vk, old.last_serial()).is_ok();
+            // Waits for its frames, and the queue, itself.
             old.destroy(vk);
+            // The next numbers its frames from 1.
+            images.new_ring(ctx, finished);
         }
     }
 
-    /// The texture made again at `size`, the window's client area, for
-    /// this frame and those after. The swapchain, which samples the old one
-    /// in the frames it has in flight, is let go before the old texture,
-    /// which waits for them; the next frame shown makes another.
-    ///
-    /// A size the texture cannot be made at, past the device's largest
-    /// image or its memory, is not the run's failure: frames go on at the
-    /// size they were, cut off, until the window is another.
-    ///
-    /// What the device's memory is kept by is the size it was made at
-    /// ([`crate::memory`]): what was needed at that size is kept at the
-    /// first resize, and nothing after, which would be another size's.
-    fn resize(&mut self, (width, height): (u32, u32)) {
-        if self.unmade == Some((width, height)) {
-            return;
+    /// The newest frame known to have finished, asked without waiting.
+    fn finished(&self) -> Result<u64, Error> {
+        match (&self.target, &self.offscreen.device.ctx) {
+            (Some(target), Context::Vulkan(vk)) => match target.completed_serial(vk) {
+                Ok(serial) => Ok(serial.get()),
+                Err(Error::DeviceLost) => Err(Error::DeviceLost),
+                // Nothing is known to have finished: what waits is held.
+                Err(_) => Ok(0),
+            },
+            // No swapchain, no frame being drawn.
+            _ => Ok(0),
         }
-        // Before the new texture is made, whose memory is another size's.
-        let device = &mut self.offscreen.device;
-        device.save_memory();
-        device.memory = None;
-        let made = self
-            .offscreen
-            .device
-            .ctx
-            .create_surface(Extent2D::new(width, height), PixelFormat::Rgba8Unorm);
-        let texture = match made {
-            Ok(texture) => texture,
-            Err(e) => {
-                eprintln!(
-                    "fl-raster: no texture at the window's {width}x{height}, \
-                     drawing at {}x{}: {e}",
-                    self.offscreen.device.width, self.offscreen.device.height
-                );
-                self.unmade = Some((width, height));
-                return;
-            }
-        };
-        self.unmade = None;
-        self.remake();
-        let device = &mut self.offscreen.device;
-        if let Some(old) = self.offscreen.surface.replace(texture) {
-            device.ctx.destroy_surface(old);
-        }
-        device.width = width;
-        device.height = height;
     }
 
-    /// Draws `scene` into the texture, and waits for it: the window's size,
-    /// the texture made again first if the window has been resized.
-    fn render(&mut self, scene: &Scene) -> Result<(), RasterError> {
-        if let Some(client) = (self.client)() {
-            let device = &self.offscreen.device;
-            if client == (device.width, device.height) {
-                // Back at the texture's size: a size that failed is tried
-                // again when the window is next at it.
-                self.unmade = None;
-            } else {
-                self.resize(client);
-            }
-        }
-        let Device {
-            ctx,
-            images,
-            glyphs,
-            gpu,
-            width,
-            height,
-            stages,
-            ..
-        } = &mut self.offscreen.device;
-        let begun = Instant::now();
-        let (recording, slots) = crate::record(
-            ctx,
-            images,
-            glyphs,
-            gpu,
-            (*width, *height),
-            PixelFormat::Rgba8Unorm,
-            scene,
-            // Each frame is waited for, and so finished, before the next.
-            u64::MAX,
-            &mut || Ok(()),
-        )?;
-        stages.record.add(begun);
-        let texture = self
-            .offscreen
-            .surface
-            .as_mut()
-            .ok_or_else(|| RasterError::Unsupported("a destroyed target".into()))?;
-        let begun = Instant::now();
-        ctx.draw_with_images(texture, &recording, &slots.table)?;
-        stages.draw.add(begun);
-        // Waited for, so finished: what this frame buried is drawn by
-        // nothing.
-        images.free_buried(ctx);
-        Ok(())
-    }
-
-    /// Draws the texture into the swapchain's next image and presents it:
-    /// at the window's top left, over black where the window is larger.
-    /// Nothing, while the window has no area.
+    /// `scene`, drawn into the swapchain's next image and presented.
+    /// Recorded alone, while the window has no area.
     ///
     /// A frame that cannot be shown is not the run's failure, unless the
-    /// device is lost or [`UNSHOWN_LIMIT`] fail in a row: the swapchain,
-    /// which may hold the frame's image acquired, is let go, and the next
-    /// frame makes another, as it does after the window had no area.
-    fn present(&mut self) -> Result<(), RasterError> {
+    /// device is lost or has stopped, or [`UNSHOWN_LIMIT`] fail in a row:
+    /// the swapchain, which may hold the frame's image acquired, is let go,
+    /// and the next frame makes another, as it does after the window had no
+    /// area. One that cannot be drawn is.
+    fn frame(&mut self, scene: &Scene) -> Result<(), RasterError> {
         let Some(client) = (self.client)() else {
-            return Ok(());
+            return self.unseen(scene);
         };
-        match self.show(client) {
+        let (recorded, failed) = match self.acquire(client) {
             Ok(()) => {
+                if let Err(e) = self.render(scene) {
+                    // The image stays acquired otherwise, and the next
+                    // frame's would be refused. Not after a wait that was
+                    // given up on: letting the swapchain go waits for the
+                    // same frames, and for as long as it takes.
+                    if !matches!(e, RasterError::Emblema(Error::Timeout { .. })) {
+                        self.remake();
+                    }
+                    return Err(e);
+                }
+                (true, self.present().err())
+            }
+            Err(e) => (false, Some(e)),
+        };
+        match failed {
+            None => {
                 self.unshown = 0;
                 // A swapchain out of date takes a frame and shows none.
                 if self.shown.is_some()
@@ -378,9 +319,17 @@ impl Window {
                 }
                 Ok(())
             }
-            Err(Error::DeviceLost) => Err(Error::DeviceLost.into()),
-            Err(e) => {
+            // A wait for the device given up on, as it has stopped or the
+            // run is to end, is the loop's to tell, as a display's is.
+            Some(e @ (Error::DeviceLost | Error::Timeout { .. })) => Err(e.into()),
+            Some(e) => {
                 self.remake();
+                if !recorded {
+                    if let Err(unseen) = self.unseen(scene) {
+                        eprintln!("fl-raster: a frame was not shown in the window: {e}");
+                        return Err(unseen);
+                    }
+                }
                 // The window has no area after all: minimized since it was
                 // asked, which the driver saw first.
                 if no_area(&e) || (self.client)().is_none() {
@@ -400,16 +349,14 @@ impl Window {
         }
     }
 
-    /// [`Window::present`]'s frame, into a swapchain of `client`'s size.
-    fn show(&mut self, client: (u32, u32)) -> Result<(), Error> {
-        let Device {
-            ctx,
-            width,
-            height,
-            stages,
-            ..
-        } = &mut self.offscreen.device;
-        let vk = match ctx {
+    /// The image the next frame is drawn into, of a swapchain of `client`'s
+    /// size, and the device told its size.
+    ///
+    /// Before the frame is recorded, which is for that size and format: the
+    /// swapchain may be made again here, and a surface may say its own size.
+    fn acquire(&mut self, client: (u32, u32)) -> Result<(), Error> {
+        let device = &mut self.offscreen.device;
+        let vk = match &mut device.ctx {
             Context::Vulkan(vk) => vk,
             #[allow(unreachable_patterns)]
             _ => return Err(Error::Unsupported("a window without Vulkan")),
@@ -423,29 +370,113 @@ impl Window {
                 .ok_or(Error::Unsupported("a destroyed target"))?;
             self.target = Some(swapchain(vk, surface, client, self.mode)?);
         }
-        let (Some(target), Some(Surface::Vulkan(texture))) =
-            (self.target.as_mut(), self.offscreen.surface.as_ref())
-        else {
-            return Err(Error::Unsupported("a destroyed target"));
-        };
+        let target = self
+            .target
+            .as_mut()
+            .ok_or(Error::Unsupported("a destroyed target"))?;
         if target.extent() != client {
             target.reconfigure(vk, client)?;
         }
-        let before = target.presented_frames();
         let begun = Instant::now();
         // Waits for an image, which the presentation engine gives at the
-        // display's rate: what paces the thread.
-        target.acquire(vk)?;
-        stages.wait.add(begun);
+        // display's rate, and for the frame before the last to be drawn:
+        // what paces the thread. An image that does not come while a frame
+        // is being drawn may be that frame's, and is waited for as it is;
+        // with none being drawn the window system is holding them all.
+        patiently(device.gpu.unfinished(), || {
+            let acquired = target.acquire(vk).map(drop);
+            match acquired {
+                Err(e) if no_image_yet(&e) && drawing(target, vk) => Err(Error::Timeout {
+                    what: "an image of the window's, one being drawn",
+                }),
+                acquired => acquired,
+            }
+        })?;
+        device.stages.wait.add(begun);
+        self.format = target.format();
+        let size = (target.extent().width, target.extent().height);
+        if size != (device.width, device.height) {
+            // What the device's memory is kept by is the size it was made at
+            // ([`crate::memory`]): what was needed at that size is kept at
+            // the first resize, before anything is made at the new one, and
+            // nothing after, which would be another size's.
+            device.save_memory();
+            device.memory = None;
+            (device.width, device.height) = size;
+        }
+        Ok(())
+    }
+
+    /// Draws `scene` into the image acquired, and does not wait for it.
+    fn render(&mut self, scene: &Scene) -> Result<(), RasterError> {
+        let finished = self.finished()?;
+        let Device {
+            ctx,
+            images,
+            glyphs,
+            gpu,
+            width,
+            height,
+            stages,
+            ..
+        } = &mut self.offscreen.device;
+        let target = self
+            .target
+            .as_mut()
+            .ok_or_else(|| RasterError::Unsupported("a destroyed target".into()))?;
         let begun = Instant::now();
-        // One sample: the copy is of whole pixels, and an application's
-        // frame is drawn at the samples it is drawn at, `FL_CANVAS_SAMPLES`
-        // or one where multisampling is drawn wrong, not again at four.
-        let mut canvas = Canvas::new(target.extent()).with_samples(1);
-        canvas.clear(Color::rgba8(0, 0, 0, 255));
-        let whole = Rect::new(0.0, 0.0, *width as f32, *height as f32);
-        canvas.draw_rect(whole, &Paint::image(0, whole).with_anti_alias(false))?;
-        target.submit_recording(vk, &canvas.finish(), &[texture])?;
+        let behind = gpu.unfinished();
+        let (mut canvas, slots) = canvas_of(
+            ctx,
+            images,
+            glyphs,
+            gpu,
+            (*width, *height),
+            self.format,
+            scene,
+            finished,
+            &mut |ctx| Ok(settled(target, ctx, behind)?),
+        )?;
+        if !self.opaque {
+            over_black(&mut canvas, (*width, *height))?;
+        }
+        let mut recording = canvas.finish();
+        let mut table: &[&Image] = &slots.table;
+        if recording.root().batch.is_empty() {
+            // emblema submits no frame with nothing in it, not waited for.
+            recording = nothing((*width, *height), canvas_samples(ctx))?;
+            table = &[];
+        }
+        stages.record.add(begun);
+        let textures = table
+            .iter()
+            .map(|image| match image {
+                Image::Vulkan(texture) => Ok(texture),
+                #[allow(unreachable_patterns)]
+                _ => Err(RasterError::Unsupported(
+                    "an image of another backend".into(),
+                )),
+            })
+            .collect::<Result<Vec<&VulkanTexture>, RasterError>>()?;
+        let begun = Instant::now();
+        target.submit_recording(vulkan(ctx)?, &recording, &textures)?;
+        drop(textures);
+        drop(slots);
+        // What the cache holds now, this frame may draw.
+        images.submitted(target.last_serial().get());
+        stages.draw.add(begun);
+        Ok(())
+    }
+
+    /// Presents the image [`Window::render`] drew into: the window system
+    /// waits for its drawing, and this thread does not.
+    fn present(&mut self) -> Result<(), Error> {
+        let Device { ctx, stages, .. } = &mut self.offscreen.device;
+        let (Some(target), Context::Vulkan(vk)) = (self.target.as_mut(), ctx) else {
+            return Err(Error::Unsupported("a destroyed target"));
+        };
+        let before = target.presented_frames();
+        let begun = Instant::now();
         target.present(vk)?;
         // A swapchain out of date takes a frame and shows none.
         if target.presented_frames() > before {
@@ -454,6 +485,108 @@ impl Window {
         stages.show.add(begun);
         Ok(())
     }
+
+    /// A frame nobody sees: recorded for what that does besides, taking in
+    /// external textures' new frames and letting go of images the
+    /// application has, and not drawn.
+    fn unseen(&mut self, scene: &Scene) -> Result<(), RasterError> {
+        let finished = self.finished()?;
+        let Offscreen {
+            device, surface, ..
+        } = &mut self.offscreen;
+        let Device {
+            ctx,
+            images,
+            glyphs,
+            gpu,
+            width,
+            height,
+            ..
+        } = device;
+        let behind = gpu.unfinished();
+        let target = self.target.as_ref();
+        let format = surface
+            .as_ref()
+            .map_or(self.format, |_| PixelFormat::Rgba8Unorm);
+        let (mut canvas, slots) = canvas_of(
+            ctx,
+            images,
+            glyphs,
+            gpu,
+            (*width, *height),
+            format,
+            scene,
+            finished,
+            &mut |ctx| match target {
+                Some(target) => Ok(settled(target, ctx, behind)?),
+                None => Ok(()),
+            },
+        )?;
+        if let Some(texture) = surface {
+            if !self.opaque {
+                over_black(&mut canvas, (*width, *height))?;
+            }
+            ctx.draw_with_images(texture, &canvas.finish(), &slots.table)?;
+        }
+        Ok(())
+    }
+}
+
+/// Puts what `canvas` has drawn over black: a surface that does not take its
+/// images as opaque shows what is behind the window through what the scene
+/// leaves clear.
+fn over_black(canvas: &mut Canvas, (width, height): (u32, u32)) -> Result<(), Error> {
+    let whole = Rect::new(0.0, 0.0, width as f32, height as f32);
+    let black = Paint::fill(Color::rgba8(0, 0, 0, 255)).with_blend(BlendMode::DstOver);
+    canvas.draw_rect(whole, &black)?;
+    Ok(())
+}
+
+/// What is shown of a scene that draws nothing: black.
+fn nothing(size: (u32, u32), samples: u32) -> Result<Recording, Error> {
+    let mut canvas = Canvas::new(Extent2D::new(size.0, size.1)).with_samples(samples);
+    canvas.clear(Color::TRANSPARENT);
+    over_black(&mut canvas, size)?;
+    Ok(canvas.finish())
+}
+
+/// Whether a wait for an image ran out, which emblema reports by the name of
+/// Vulkan's result.
+fn no_image_yet(e: &Error) -> bool {
+    matches!(e, Error::Backend { detail, .. } if detail == "acquire_next_image: TIMEOUT")
+}
+
+/// Whether the device is still drawing a frame `target` was given.
+fn drawing(target: &SwapchainTarget, vk: &VulkanContext) -> bool {
+    target
+        .completed_serial(vk)
+        .is_ok_and(|done| done < target.last_serial())
+}
+
+/// Waits for every frame `target` has been given.
+fn settled(target: &SwapchainTarget, ctx: &Context, behind: usize) -> Result<(), Error> {
+    match ctx {
+        Context::Vulkan(vk) => {
+            patiently(behind, || target.wait_for_serial(vk, target.last_serial()))
+        }
+        #[allow(unreachable_patterns)]
+        _ => Err(Error::Unsupported("a window without Vulkan")),
+    }
+}
+
+/// Whether `surface` offers to take its images as opaque, which emblema
+/// then asks of it.
+fn takes_opaque(vk: &VulkanContext, surface: ash::vk::SurfaceKHR) -> bool {
+    let loader = ash::khr::surface::Instance::new(vk.raw_entry(), vk.raw_instance());
+    // SAFETY: the surface was made of this context's instance, with the
+    // extension the loader is of, and lives.
+    let says = unsafe {
+        loader.get_physical_device_surface_capabilities(vk.raw_physical_device(), surface)
+    };
+    says.is_ok_and(|c| {
+        c.supported_composite_alpha
+            .contains(ash::vk::CompositeAlphaFlagsKHR::OPAQUE)
+    })
 }
 
 /// How a window's frames are shown: first in, first out, each at the
@@ -515,12 +648,14 @@ fn aware_of_each_display_s_scale() {
 
 #[cfg(test)]
 impl Window {
-    /// Minimized for good, and so with no surface: frames are drawn into
-    /// `offscreen`'s texture as in any window, and not shown.
+    /// Minimized for good, and so with no surface: frames are recorded as
+    /// in any window, and drawn into `offscreen`'s texture to be looked at.
     pub(crate) fn minimized(offscreen: Offscreen) -> Window {
         Window {
             offscreen,
             surface: None,
+            opaque: true,
+            format: PixelFormat::Bgra8Unorm,
             mode: PresentMode::Fifo,
             target: None,
             client: Box::new(|| None),
@@ -528,8 +663,12 @@ impl Window {
             unshown: 0,
             unshown_all: 0,
             presented: 0,
-            unmade: None,
         }
+    }
+
+    /// Whether the surface is to be one that takes its images as opaque.
+    pub(crate) fn take_as_opaque(&mut self, opaque: bool) {
+        self.opaque = opaque;
     }
 
     /// The texture the last frame was drawn into.
@@ -540,8 +679,7 @@ impl Window {
 
 impl Target for Window {
     fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
-        self.render(scene)?;
-        self.present()?;
+        self.frame(scene)?;
         Ok(None)
     }
 
@@ -549,9 +687,18 @@ impl Target for Window {
         &mut self.offscreen.device
     }
 
-    /// The texture's, which is what a frame's pipelines are built for.
     fn format(&self) -> PixelFormat {
-        PixelFormat::Rgba8Unorm
+        self.format
+    }
+
+    fn settle(&mut self) -> bool {
+        let Device { ctx, gpu, .. } = &self.offscreen.device;
+        let Some(target) = &self.target else {
+            return true;
+        };
+        // A wait that fails is the next frame's to report. A loss is the
+        // context's by then.
+        settled(target, ctx, gpu.unfinished()).is_ok()
     }
 
     fn is_watched(&self) -> bool {
@@ -573,8 +720,9 @@ impl Target for Window {
 }
 
 impl Drop for Window {
-    /// The swapchain, then its surface, then with `Offscreen` the texture
-    /// and the device: each before what it was made on.
+    /// The swapchain, which waits for its frames, then its surface, then
+    /// with `Offscreen` the images and the device: each before what it was
+    /// made on.
     fn drop(&mut self) {
         let Ok(vk) = vulkan(&mut self.offscreen.device.ctx) else {
             return;
@@ -586,5 +734,24 @@ impl Drop for Window {
             // SAFETY: the swapchain made on it is destroyed, above.
             unsafe { destroy_surface(vk, surface) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_image_yet;
+    use emblema::Error;
+
+    /// The wording emblema gives a wait for an image that ran out.
+    #[test]
+    fn a_wait_for_an_image_that_ran_out_is_told_from_other_errors() {
+        let said = |e: ash::vk::Result| Error::Backend {
+            backend: "vulkan",
+            detail: format!("acquire_next_image: {e:?}"),
+        };
+        assert!(no_image_yet(&said(ash::vk::Result::TIMEOUT)));
+        assert!(!no_image_yet(&said(
+            ash::vk::Result::ERROR_SURFACE_LOST_KHR
+        )));
     }
 }

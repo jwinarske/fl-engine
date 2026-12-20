@@ -416,9 +416,9 @@ impl GpuImages {
     }
 
     /// Says that frames up to `frame`, as the target numbers them, have
-    /// been submitted, and may draw from the images held now. Only a scanout
-    /// target numbers its frames.
-    #[cfg_attr(not(feature = "scanout"), allow(dead_code))]
+    /// been submitted, and may draw from the images held now. Only a target
+    /// that does not wait for each frame numbers them.
+    #[cfg_attr(not(any(feature = "scanout", feature = "window")), allow(dead_code))]
     pub(crate) fn submitted(&mut self, frame: u64) {
         self.submitted = frame;
     }
@@ -459,7 +459,7 @@ impl GpuImages {
     /// A new ring numbers its frames from 1. What was held for the old
     /// ring's goes now if those were waited for; otherwise it waits for the
     /// new ring's first frame, which finishes after them.
-    #[cfg_attr(not(feature = "scanout"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "scanout", feature = "window")), allow(dead_code))]
     pub(crate) fn new_ring(&mut self, ctx: &mut Context, old_finished: bool) {
         self.submitted = 0;
         if old_finished {
@@ -607,10 +607,10 @@ impl GpuImages {
         ctx: &mut Context,
         id: i64,
         frame: fl_ui::texture::DmaBufFrame,
-        settle: &mut dyn FnMut() -> Result<(), RasterError>,
+        settle: &mut crate::Settle<'_>,
     ) -> Result<Result<(), RasterError>, RasterError> {
         if matches!(self.textures.get(&id), Some(Texture::Written { .. })) {
-            settle()?;
+            settle(ctx)?;
             self.remove_texture(ctx, id);
         }
         let visible = Extent2D::new(frame.visible_width, frame.visible_height);
@@ -656,7 +656,7 @@ impl GpuImages {
         imports.push(Import { key, image, size });
         *v = visible;
         if imports.len() > MAX_IMPORTS {
-            settle()?;
+            settle(ctx)?;
             let oldest = imports.remove(0);
             ctx.destroy_image(oldest.image);
         }
@@ -947,7 +947,7 @@ mod tests {
         let mut settled = 0;
         let mut show = |images: &mut GpuImages, ctx: &mut Context, b: &Buffer| {
             images
-                .show_dma_buf(ctx, 7, b.frame(), &mut || {
+                .show_dma_buf(ctx, 7, b.frame(), &mut |_| {
                     settled += 1;
                     Ok(())
                 })

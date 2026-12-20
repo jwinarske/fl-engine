@@ -1890,7 +1890,7 @@ impl Resources {
     }
 
     /// How many submissions the device has not been seen to finish.
-    #[cfg(any(test, feature = "scanout"))]
+    #[cfg(any(test, feature = "scanout", feature = "window"))]
     pub(crate) fn unfinished(&self) -> usize {
         self.unfinished.len()
     }

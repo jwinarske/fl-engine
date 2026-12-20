@@ -12,7 +12,7 @@ use std::time::Duration;
 use fl_platform_win32::{Event, Options, Window};
 use fl_raster::window::{Handles, RawDisplayHandle, RawWindowHandle};
 use fl_raster::RasterThread;
-use fl_ui::{Draw, LayerOp, Paint, Picture, Scene};
+use fl_ui::{Draw, ImageData, LayerOp, Paint, Picture, Scene};
 use raw_window_handle::{Win32WindowHandle, WindowsDisplayHandle};
 
 fn scene(shade: f32) -> Arc<Scene> {
@@ -120,7 +120,85 @@ fn the_window_resized_is_still_drawn_to() {
     assert_eq!((done.width, done.height), (320, 200));
 }
 
-/// With nothing to draw to, a frame is drawn and not shown, and showing
+/// Each frame draws an image no other does, let go of once it is drawn while
+/// the device may be drawing from it still: each is destroyed once its frame
+/// has finished, across swapchains made again at another size, and between
+/// them a window with no area.
+#[test]
+fn images_let_go_while_frames_are_drawn_from_them_are_waited_for() {
+    /// A mebibyte each.
+    const SIDE: u32 = 512;
+    let mut early = 0;
+    let window = open(640, 400);
+    let client: Client = Arc::new(Mutex::new(Some(window.size())));
+    let Some(raster) = raster(&window, &client) else {
+        return;
+    };
+    for i in 0..60_u8 {
+        if i % 20 == 19 {
+            *client.lock().unwrap() = None;
+            assert!(raster.submit(scene(0.5)));
+            raster.wait_drawn();
+            let (width, height) = (640 - u32::from(i), 400 - u32::from(i));
+            window.resize(width, height);
+            assert_eq!(
+                window.events().recv_timeout(Duration::from_secs(10)),
+                Ok(Event::Resized { width, height })
+            );
+            *client.lock().unwrap() = Some((width, height));
+        }
+        let image = Draw::Image {
+            image: Arc::new(ImageData::new(
+                SIDE,
+                SIDE,
+                vec![i; (SIDE * SIDE * 4) as usize],
+            )),
+            src: [0.0, 0.0, SIDE as f32, SIDE as f32],
+            dst: [0.0, 0.0, 300.0, 200.0],
+            paint: Paint::default(),
+            quality: 1,
+        };
+        assert!(raster.submit(Arc::new(Scene {
+            ops: vec![LayerOp::AddPicture {
+                dx: 0.0,
+                dy: 0.0,
+                picture: Arc::new(Picture { draws: vec![image] }),
+            }],
+        })));
+        if i == 9 {
+            raster.wait_drawn();
+            early = raster.memory_used().device;
+        }
+    }
+    raster.wait_drawn();
+    let grown = raster.memory_used().device.saturating_sub(early);
+    let done = raster.finish();
+    assert_eq!(done.error, None);
+    assert_eq!(done.unshown, 0);
+    assert_eq!(done.frames, 63);
+    // Destroyed as the run went: fifty more were drawn since `early`.
+    assert!(grown < 25 << 20, "{grown} bytes more held");
+}
+
+/// A scene that draws nothing is a frame like any other, as an application
+/// with nothing to show yet has.
+#[test]
+fn a_scene_that_draws_nothing_is_shown() {
+    let window = open(320, 200);
+    let Some(raster) = raster(&window, &Arc::new(Mutex::new(Some(window.size())))) else {
+        return;
+    };
+    for next in [Scene::default().into(), scene(0.3), Scene::default().into()] {
+        assert!(raster.submit(next));
+        raster.wait_drawn();
+    }
+    let done = raster.finish();
+    assert_eq!(done.error, None);
+    assert_eq!(done.unshown, 0);
+    assert_eq!(done.frames, 3);
+}
+
+/// With nothing to draw to, a frame is recorded and not drawn, and showing
 /// takes up again after.
 #[test]
 fn a_window_that_is_not_drawable_is_not_presented_to() {

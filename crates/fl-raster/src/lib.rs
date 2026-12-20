@@ -230,7 +230,7 @@ impl Device {
             format,
             &[Arc::clone(image)],
             finished,
-            &mut || {
+            &mut |_| {
                 if settled {
                     Ok(())
                 } else {
@@ -464,11 +464,11 @@ fn textures(
     ctx: &mut Context,
     images: &mut GpuImages,
     scene: &Scene,
-    settle: &mut dyn FnMut() -> Result<(), RasterError>,
+    settle: &mut Settle<'_>,
 ) -> Result<(), RasterError> {
     if fl_ui::texture::any_unregistered() {
         // Before they are taken: they are still to be told if this fails.
-        settle()?;
+        settle(ctx)?;
         for g in fl_ui::texture::take_unregistered() {
             images.remove_texture(ctx, g.id);
             g.complete();
@@ -496,7 +496,7 @@ fn textures(
                 rgba,
             } => {
                 if images.has_texture(*id) {
-                    settle()?;
+                    settle(ctx)?;
                 }
                 images.write_texture(ctx, *id, Extent2D::new(width, height), &rgba)?;
             }
@@ -518,6 +518,10 @@ fn textures(
     }
     Ok(())
 }
+
+/// Waits for the frames a target is still drawing, given the context they
+/// are drawn with, which [`record`] holds meanwhile.
+type Settle<'a> = dyn FnMut(&Context) -> Result<(), RasterError> + 'a;
 
 /// `scene` as one recording over transparent black, and the images its
 /// paints name, by slot. Over a device's fields, not the device: the target
@@ -542,15 +546,34 @@ fn record<'a>(
     images: &'a mut GpuImages,
     glyphs: &'a mut Glyphs,
     gpu: &mut gpu::Resources,
+    size: (u32, u32),
+    format: PixelFormat,
+    scene: &Scene,
+    finished: u64,
+    settle: &mut Settle<'_>,
+) -> Result<(emblema::Recording, Slots<'a>), RasterError> {
+    let (canvas, slots) = canvas_of(
+        ctx, images, glyphs, gpu, size, format, scene, finished, settle,
+    )?;
+    Ok((canvas.finish(), slots))
+}
+
+/// [`record`]'s canvas, for a target with something to draw after the scene.
+#[allow(clippy::too_many_arguments)]
+fn canvas_of<'a>(
+    ctx: &mut Context,
+    images: &'a mut GpuImages,
+    glyphs: &'a mut Glyphs,
+    gpu: &mut gpu::Resources,
     (width, height): (u32, u32),
     format: PixelFormat,
     scene: &Scene,
     finished: u64,
-    settle: &mut dyn FnMut() -> Result<(), RasterError>,
-) -> Result<(emblema::Recording, Slots<'a>), RasterError> {
+    settle: &mut Settle<'_>,
+) -> Result<(Canvas, Slots<'a>), RasterError> {
     images.retire(ctx, finished);
     if images.holds_too_much() {
-        settle()?;
+        settle(ctx)?;
         images.settled(ctx);
     }
     let mut found = Vec::new();
@@ -592,7 +615,7 @@ fn record<'a>(
         replay(&mut canvas, scene, &mut slots)?;
     }
     if glyphs.pending() {
-        settle()?;
+        settle(ctx)?;
     }
     glyphs.upload(ctx)?;
     let (images, glyphs): (&'a GpuImages, &'a Glyphs) = (images, glyphs);
@@ -608,7 +631,27 @@ fn record<'a>(
     canvas.clear(Color::TRANSPARENT);
     let mut slots = Slots::drawing(images, glyphs);
     replay(&mut canvas, scene, &mut slots)?;
-    Ok((canvas.finish(), slots))
+    Ok((canvas, slots))
+}
+
+/// Does `wait` again for as long as it runs out of time and the device may
+/// only be slow: emblema's own waits are for five seconds, and a pass of an
+/// application's can keep the device longer (#243). What is waited for may
+/// be behind each of the application's `behind` submissions, which are not
+/// asked after meanwhile, so each has as long as one that has stopped. Not
+/// done again once the run is to end.
+#[cfg(any(feature = "scanout", feature = "window"))]
+fn patiently(behind: usize, mut wait: impl FnMut() -> emblema::Result<()>) -> emblema::Result<()> {
+    let begun = Instant::now();
+    let behind = u32::try_from(behind).unwrap_or(u32::MAX);
+    let limit = fl_ui::gpu::STOPPED_AFTER.saturating_mul(behind.saturating_add(1));
+    loop {
+        match wait() {
+            Err(emblema::Error::Timeout { .. })
+                if begun.elapsed() < limit && !fl_ui::gpu::ending() => {}
+            done => return done,
+        }
+    }
 }
 
 /// Where the raster thread's frames go: a target it draws `scene` into.
@@ -914,7 +957,7 @@ impl Offscreen {
             scene,
             // Each frame is read back, and so finished, before the next.
             u64::MAX,
-            &mut || Ok(()),
+            &mut |_| Ok(()),
         )?;
         stages.record.add(begun);
         let surface = self
@@ -1009,7 +1052,7 @@ fn draw_snapshots(
     format: PixelFormat,
     found: &[Arc<ImageData>],
     finished: u64,
-    settle: &mut dyn FnMut() -> Result<(), RasterError>,
+    settle: &mut Settle<'_>,
 ) -> Result<(), RasterError> {
     let mut stack: Vec<(Arc<ImageData>, Option<Snapshot>)> = found
         .iter()
@@ -1087,7 +1130,7 @@ fn draw_snapshot(
     data: &Arc<ImageData>,
     scene: &Arc<Scene>,
     finished: u64,
-    settle: &mut dyn FnMut() -> Result<(), RasterError>,
+    settle: &mut Settle<'_>,
 ) -> Result<(emblema::Image, PixelFormat, u64), RasterError> {
     let format = snapshot_format(data.format, target);
     if let Some(support) = ctx.capabilities().float32(format) {
@@ -6426,6 +6469,35 @@ mod tests {
         assert!(await_commands(&mut window, &next));
         draw_frame(&mut window, &r, &rx, &mut backlog, &next.scene).unwrap();
         assert_eq!(shown(&mut window), [0, 255, 0, 255]);
+    }
+
+    /// Where the window system heeds the alpha of a window's frame, what the
+    /// scene leaves clear is black, and what it draws in part is over black.
+    #[cfg(feature = "window")]
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_window_whose_alpha_is_heeded_is_drawn_over_black() {
+        let half = Draw::Rect {
+            ltrb: [0.0, 0.0, 2.0, 4.0],
+            paint: Paint {
+                color: [1.0, 0.0, 0.0, 0.5],
+                ..Paint::default()
+            },
+        };
+        let scene = scene_of(picture(vec![half]));
+        for (opaque, clear) in [(true, 0), (false, 255)] {
+            let mut window = window::Window::minimized(Offscreen::new(4, 4).unwrap());
+            window.take_as_opaque(opaque);
+            window.draw(&scene).unwrap();
+            let Offscreen {
+                device, surface, ..
+            } = window.offscreen();
+            let read = device.ctx.read(surface.as_mut().unwrap()).unwrap();
+            assert_eq!(pixel(&read, 4, 3, 1), [0, 0, 0, clear]);
+            let [red, green, blue, alpha] = pixel(&read, 4, 1, 1);
+            assert!((127..=128).contains(&red) && green == 0 && blue == 0);
+            assert_eq!(alpha, if opaque { red } else { 255 });
+        }
     }
 
     /// A texture whose destroy is held stands in for nothing: it would go
