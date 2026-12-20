@@ -8018,7 +8018,7 @@ mod tests {
     /// An upload goes to the device with the next frame and is not waited
     /// for, so an image let go of before that frame is kept until it has
     /// finished, though no frame draws it; and nothing is destroyed ahead
-    /// of a frame with uploads to take, which would send them and wait.
+    /// of a frame with uploads to take, which could send them and wait.
     #[test]
     #[ignore = "app lane: needs a Vulkan driver"]
     fn an_image_is_held_until_the_frame_that_uploads_it_finishes() {
