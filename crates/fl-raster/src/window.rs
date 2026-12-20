@@ -29,14 +29,12 @@ use emblema::Error;
 use emblema::present::PresentTarget;
 use emblema::vulkan::{VulkanContext, VulkanTexture};
 use emblema::wsi::{create_window_surface, destroy_surface, PresentMode, SwapchainTarget};
-use emblema::{
-    BlendMode, Canvas, Color, Context, Extent2D, Image, Paint, PixelFormat, Recording, Rect,
-};
+use emblema::{BlendMode, Canvas, Color, Context, Extent2D, Image, Paint, PixelFormat, Rect};
 use fl_ui::Scene;
 
 pub use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
-use crate::{canvas_of, canvas_samples, patiently, Device, Offscreen, RasterError, Target};
+use crate::{canvas_of, patiently, Device, Offscreen, RasterError, Target};
 
 /// What the platform says of its window's client area: its size in
 /// physical pixels, or `None` while it has none to draw to (minimized).
@@ -386,7 +384,7 @@ impl Window {
         patiently(device.gpu.unfinished(), || {
             let acquired = target.acquire(vk).map(drop);
             match acquired {
-                Err(e) if ran_out(&e) => Err(late(drawing(target, vk))),
+                Err(Error::Timeout { .. }) => Err(late(drawing(target, vk))),
                 acquired => acquired,
             }
         })?;
@@ -438,15 +436,10 @@ impl Window {
         if !self.opaque {
             over_black(&mut canvas, (*width, *height))?;
         }
-        let mut recording = canvas.finish();
-        let mut table: &[&Image] = &slots.table;
-        if recording.root().batch.is_empty() {
-            // emblema submits no frame with nothing in it, not waited for.
-            recording = nothing((*width, *height), canvas_samples(ctx))?;
-            table = &[];
-        }
+        let recording = canvas.finish();
         stages.record.add(begun);
-        let textures = table
+        let textures = slots
+            .table
             .iter()
             .map(|image| match image {
                 Image::Vulkan(texture) => Ok(texture),
@@ -538,27 +531,6 @@ fn over_black(canvas: &mut Canvas, (width, height): (u32, u32)) -> Result<(), Er
     let black = Paint::fill(Color::rgba8(0, 0, 0, 255)).with_blend(BlendMode::DstOver);
     canvas.draw_rect(whole, &black)?;
     Ok(())
-}
-
-/// What is shown of a scene that draws nothing: black.
-fn nothing(size: (u32, u32), samples: u32) -> Result<Recording, Error> {
-    let mut canvas = Canvas::new(Extent2D::new(size.0, size.1)).with_samples(samples);
-    canvas.clear(Color::TRANSPARENT);
-    over_black(&mut canvas, size)?;
-    Ok(canvas.finish())
-}
-
-/// Whether a wait for an image ran out. emblema reports one by the name of
-/// Vulkan's result, which is either of two: Mesa's headless surface waits
-/// the time out and then says `NOT_READY`.
-fn ran_out(e: &Error) -> bool {
-    match e {
-        Error::Timeout { .. } => true,
-        Error::Backend { detail, .. } => {
-            detail == "acquire_next_image: TIMEOUT" || detail == "acquire_next_image: NOT_READY"
-        }
-        _ => false,
-    }
 }
 
 /// What a wait for an image that ran out is: one for the device, while it is
@@ -761,23 +733,8 @@ impl Drop for Window {
 
 #[cfg(test)]
 mod tests {
-    use super::{late, ran_out};
+    use super::late;
     use emblema::Error;
-
-    /// However emblema words a wait for an image that ran out, and no other
-    /// error.
-    #[test]
-    fn a_wait_for_an_image_that_ran_out_is_told_from_other_errors() {
-        let said = |e: ash::vk::Result| Error::Backend {
-            backend: "vulkan",
-            detail: format!("acquire_next_image: {e:?}"),
-        };
-        assert!(ran_out(&said(ash::vk::Result::TIMEOUT)));
-        assert!(ran_out(&said(ash::vk::Result::NOT_READY)));
-        assert!(ran_out(&Error::Timeout { what: "an image" }));
-        assert!(!ran_out(&said(ash::vk::Result::ERROR_SURFACE_LOST_KHR)));
-        assert!(!ran_out(&Error::DeviceLost));
-    }
 
     /// Only a wait for the device is one that can end the run.
     #[test]

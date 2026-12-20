@@ -150,9 +150,9 @@ naga = { version = "23", default-features = false }
 # driver, which loses what is drawn into a display's buffer, is refused one
 # (emblema #492). Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "fcc1662a1b25b6426a9b8838c9b58cc410966611", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "fcc1662a1b25b6426a9b8838c9b58cc410966611" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "fcc1662a1b25b6426a9b8838c9b58cc410966611" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "da1e6b0c5df7502a0e9319d6862bc6ccd4a90134", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "da1e6b0c5df7502a0e9319d6862bc6ccd4a90134" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "da1e6b0c5df7502a0e9319d6862bc6ccd4a90134" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
