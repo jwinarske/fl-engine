@@ -150,11 +150,13 @@ naga = { version = "23", default-features = false }
 # driver, which loses what is drawn into a display's buffer, is refused one
 # (emblema #492). Letting go of images does not wait for uploads (emblema #496),
 # and a GPU's own driver comes before Vulkan on Direct3D 12 (emblema #497).
+# Descriptor sets are kept between frames (emblema #498), and one pipeline can
+# be built at a time (emblema #500).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "0e8de7386c96f4d52590401e0a103b20dabec031", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "0e8de7386c96f4d52590401e0a103b20dabec031" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "0e8de7386c96f4d52590401e0a103b20dabec031" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "af3759d31fff138c14e1429753668e13a793a664", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "af3759d31fff138c14e1429753668e13a793a664" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "af3759d31fff138c14e1429753668e13a793a664" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }

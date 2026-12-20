@@ -353,6 +353,22 @@ impl Device {
         drawn.ok().map(|()| begun.elapsed())
     }
 
+    /// Builds one of the pipelines most apps' first pages draw with, for a
+    /// target of `format`: step `at` of [`ahead_steps`]. How long it took, or
+    /// `None` where there is no such step or it failed, which is not an
+    /// error: a frame builds what it needs.
+    fn build_ahead(&mut self, format: PixelFormat, at: usize) -> Option<Duration> {
+        let begun = Instant::now();
+        let samples = canvas_samples(&self.ctx);
+        let built = match ahead_steps(samples).nth(at)? {
+            Ahead::One(shader, samples, clipped) => self
+                .ctx
+                .prepare_variant_at(format, samples, clipped, shader),
+            Ahead::Masks => self.ctx.prepare_pipelines(format, samples),
+        };
+        built.ok().map(|()| begun.elapsed())
+    }
+
     /// emblema frees nothing on drop; images go before their context.
     fn clear(&mut self) {
         self.images.clear(&mut self.ctx);
@@ -379,6 +395,105 @@ const GPU_SETTLE: Duration = Duration::from_secs(10);
 /// enough for an app's opening frames to have stopped, short enough to be
 /// done before anyone points at it.
 const PASS_BUFFERS_IDLE: Duration = Duration::from_millis(100);
+
+/// A step of what is built before a frame needs it ([`Device::build_ahead`]).
+#[derive(Debug, Clone, Copy)]
+enum Ahead {
+    /// A shader's pipeline at a sample count, with a clip or without.
+    One(ShaderVariant, u32, bool),
+    /// The four that draw a clip's mask, which emblema builds together.
+    Masks,
+}
+
+/// What is built ahead, in order: rounded rectangles and shadows, images and
+/// layers, images under a color filter, gradients, then what the first frame
+/// has most likely built, solid colors and text. Each at the sample count of
+/// a frame and, for its layers, at one.
+///
+/// [`Ahead::Masks`] is last: emblema's `prepare_pipelines` builds solid
+/// colors and gradients too, which are there by then.
+fn ahead_steps(samples: u32) -> impl Iterator<Item = Ahead> {
+    let shader = |material, filters| ShaderVariant {
+        material,
+        filters,
+        ..ShaderVariant::CORE
+    };
+    [
+        shader(MaterialVariant::Shape, false),
+        shader(MaterialVariant::Image, false),
+        shader(MaterialVariant::Image, true),
+        shader(MaterialVariant::Gradient, false),
+        ShaderVariant::CORE,
+    ]
+    .into_iter()
+    .flat_map(move |shader| {
+        [samples, 1]
+            .into_iter()
+            .take(if samples > 1 { 2 } else { 1 })
+            .flat_map(move |samples| {
+                [false, true].map(|clipped| Ahead::One(shader, samples, clipped))
+            })
+    })
+    .chain([Ahead::Masks])
+}
+
+/// How long the raster thread has nothing to draw, after the first frame,
+/// before it builds ahead: longer than between the frames of a film at 24 a
+/// second, so not while something moves. It then goes on, a step at a time,
+/// until there is work.
+///
+/// An app shows its first frame well before its first page, which then pays
+/// for what it draws with. The first time Wonderous is run on a Snapdragon X
+/// laptop, half a second with little to draw was followed by a frame of 80 ms,
+/// nearly all of it spent on 6 pipelines, or of 140 with Microsoft's driver.
+/// Run again, the driver has them, and a step takes no time.
+const AHEAD_IDLE: Duration = Duration::from_millis(50);
+
+/// A step that took longer than this is the last: a frame asked for meanwhile
+/// waits for it, on a driver this slow for what the app may never draw with.
+const AHEAD_SLOW: Duration = Duration::from_millis(250);
+
+/// How far the raster thread has come with what it builds ahead.
+#[derive(Debug, Default)]
+struct BuildAhead {
+    /// What the target draws into, which a pipeline is built for. A window
+    /// that opens minimized learns it later, and then all is built for it.
+    format: Option<PixelFormat>,
+    /// The next of [`ahead_steps`], unless all are built or one was slow.
+    next: Option<usize>,
+    /// Whether nothing has come since the last step.
+    going: bool,
+}
+
+impl BuildAhead {
+    /// The step to build for `format`, if nothing comes for the time given.
+    fn due(&mut self, format: PixelFormat) -> Option<(usize, Duration)> {
+        if self.format != Some(format) {
+            *self = Self {
+                format: Some(format),
+                next: Some(0),
+                going: false,
+            };
+        }
+        let idle = if self.going {
+            Duration::ZERO
+        } else {
+            AHEAD_IDLE
+        };
+        self.next.map(|at| (at, idle))
+    }
+
+    /// Step `at` took this long, or could not be built.
+    fn built(&mut self, at: usize, took: Option<Duration>) {
+        self.going = true;
+        self.next = took.filter(|took| *took <= AHEAD_SLOW).map(|_| at + 1);
+    }
+
+    /// There is work, after which it waits again.
+    fn interrupted(&mut self) {
+        self.going = false;
+    }
+}
 
 /// How many of the last frames a [`Stage`] remembers.
 const STAGE_FRAMES: usize = 256;
@@ -1674,6 +1789,9 @@ pub struct Rastered {
     /// How long making the pass's buffers took once the app was first idle,
     /// where it needs more than its block (`Device::make_pass_buffers`).
     pub pass_buffers_ahead: Option<Duration>,
+    /// The steps of pipelines built before a frame needed them, while there
+    /// was nothing to draw (`Device::build_ahead`). 0 offscreen.
+    pub pipelines_ahead: u64,
     /// The most that was allocated at once from the device's blocks, in
     /// bytes: what only the device reads, and what the host writes through.
     pub memory_peak: (u64, u64),
@@ -2305,6 +2423,8 @@ fn raster_main<T: Target>(
             gpu::measure_stencil_masks(ctx, masks);
         }
     }
+    // Only where someone watches the frames.
+    let mut ahead = target.is_watched().then(BuildAhead::default);
     let mut pass_buffers_due = target.device().needs_more_than_its_block();
     let (width, height) = (target.device().width, target.device().height);
     let mut r = Rastered {
@@ -2406,6 +2526,24 @@ fn raster_main<T: Target>(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+        } else if let Some((at, idle)) = ahead
+            .as_mut()
+            .filter(|_| r.frames > 0 && r.error.is_none())
+            .and_then(|ahead| ahead.due(target.format()))
+        {
+            match rx.recv_timeout(idle) {
+                Ok(work) => work,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let format = target.format();
+                    let took = target.device().build_ahead(format, at);
+                    r.pipelines_ahead += u64::from(took.is_some());
+                    if let Some(ahead) = &mut ahead {
+                        ahead.built(at, took);
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         } else if pass_buffers_due && r.frames > 0 && r.error.is_none() {
             match rx.recv_timeout(PASS_BUFFERS_IDLE) {
                 Ok(work) => work,
@@ -2434,6 +2572,9 @@ fn raster_main<T: Target>(
             }
         };
         idle_since = Instant::now();
+        if let Some(ahead) = &mut ahead {
+            ahead.interrupted();
+        }
         // Before a frame is drawn, which may hold this thread for a vsync
         // or more: Flutter GPU's commands sent since are carried out first,
         // so a submission reaches the device without waiting behind the
@@ -8108,6 +8249,154 @@ mod tests {
         images.retire(ctx, 0);
         assert_eq!(images.bytes(), 0);
         assert!(!images.take_lost());
+    }
+
+    /// What is built ahead waits for the thread to be idle, goes on until
+    /// there is work, and ends with the last step, a slow one or one that
+    /// could not be built; another format begins it again.
+    #[test]
+    fn pipelines_are_built_ahead_while_idle() {
+        let (bgra, rgba) = (PixelFormat::Bgra8Unorm, PixelFormat::Rgba8Unorm);
+        let quick = Some(Duration::from_millis(5));
+        let mut ahead = BuildAhead::default();
+        assert_eq!(ahead.due(bgra), Some((0, AHEAD_IDLE)));
+        ahead.built(0, quick);
+        assert_eq!(ahead.due(bgra), Some((1, Duration::ZERO)));
+        ahead.interrupted();
+        assert_eq!(ahead.due(bgra), Some((1, AHEAD_IDLE)));
+        ahead.built(1, quick);
+        assert_eq!(ahead.due(rgba), Some((0, AHEAD_IDLE)));
+        ahead.built(0, Some(AHEAD_SLOW + Duration::from_millis(1)));
+        assert_eq!(ahead.due(rgba), None);
+        ahead.interrupted();
+        assert_eq!(ahead.due(rgba), None);
+        assert_eq!(ahead.due(bgra), Some((0, AHEAD_IDLE)));
+        ahead.built(0, None);
+        assert_eq!(ahead.due(bgra), None);
+    }
+
+    /// The raster thread builds ahead once a frame is shown to someone, and
+    /// neither before one nor for a run whose frames are kept.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn pipelines_are_built_ahead_after_a_watched_frame() {
+        let _alone = waits_alone();
+        for (watched, frames) in [(true, 1), (true, 0), (false, 1)] {
+            let (tx, rx) = mpsc::channel();
+            let (ready, _made) = mpsc::channel();
+            let seen: Arc<Mutex<Vec<[u8; 4]>>> = Arc::default();
+            let drawn = Arc::clone(&seen);
+            let app = std::thread::spawn(move || {
+                for _ in 0..frames {
+                    let scene = Arc::new(Scene { ops: Vec::new() });
+                    tx.send(Work::Scene(Queued::new(scene))).unwrap();
+                }
+                // Idle from the frame on, however long the device took.
+                let begun = Instant::now();
+                while (drawn.lock().unwrap().len() as u64) < frames
+                    && begun.elapsed() < Duration::from_secs(20)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::thread::sleep(Duration::from_millis(1000));
+                tx.send(Work::Finish).unwrap();
+            });
+            let make = move || {
+                Ok(Watched {
+                    noted: Noted {
+                        target: Offscreen::new(4, 4)?,
+                        seen,
+                    },
+                    watched,
+                    frozen: Arc::default(),
+                })
+            };
+            let r = raster_main(make, None, &rx, &ready, &InFlight::default());
+            app.join().unwrap();
+            assert_eq!((r.error, r.frames), (None, frames));
+            assert_eq!(r.pipelines_ahead > 0, watched && frames > 0);
+        }
+    }
+
+    /// Frames of what first pages draw, with a clip and without: each builds
+    /// pipelines of its own where none are built ahead, and none where they
+    /// are.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_frame_after_its_pipelines_are_built_ahead_builds_none() {
+        let count = |t: &Offscreen| match &t.device.ctx {
+            Context::Vulkan(vk) => vk.pipeline_count(),
+            #[allow(unreachable_patterns)]
+            _ => 0,
+        };
+        let format = PixelFormat::Rgba8Unorm;
+        let size = Extent2D::new(64, 64);
+        // How many pipelines a frame of each builds: a solid color, a
+        // rounded rectangle, a gradient, a layer, and one under a filter.
+        let drawn = |target: &mut Offscreen| {
+            let mut built = Vec::new();
+            for (clipped, what) in (0..10).map(|n| (n >= 5, n % 5)) {
+                let before = count(target);
+                let samples = canvas_samples(&target.device.ctx);
+                let mut canvas = Canvas::new(size).with_samples(samples);
+                canvas.clear(Color::TRANSPARENT);
+                let rect = Rect::new(4.0, 4.0, 60.0, 60.0);
+                let fill = EPaint::fill(Color::srgb(0.2, 0.4, 0.6, 0.5));
+                if clipped {
+                    let mut triangle = PathBuilder::new();
+                    triangle.move_to(Vec2::new(32.0, 2.0));
+                    triangle.line_to(Vec2::new(62.0, 60.0));
+                    triangle.line_to(Vec2::new(2.0, 50.0));
+                    triangle.close();
+                    canvas.clip_path(&triangle.build()).unwrap();
+                }
+                if what == 1 {
+                    canvas.draw_rrect(rect, 9.0, &fill).unwrap();
+                } else if what == 2 {
+                    let stops = vec![
+                        emblema::GradientStop::new(Color::WHITE, 0.0),
+                        emblema::GradientStop::new(Color::BLACK, 1.0),
+                    ];
+                    let paint = EPaint::linear_gradient(Vec2::ZERO, Vec2::new(64.0, 0.0), stops);
+                    canvas.draw_rect(rect, &paint).unwrap();
+                } else {
+                    let layer = Layer::opacity(0.5);
+                    match what {
+                        3 => canvas.save_layer(layer),
+                        4 => canvas
+                            .save_layer(layer.with_color_filter(ColorFilter::matrix([0.2; 20]))),
+                        _ => canvas.save(),
+                    };
+                    // Two that overlap, so that a layer is drawn as one.
+                    canvas.draw_rect(rect, &fill).unwrap();
+                    let corner = Rect::new(0.0, 0.0, 30.0, 30.0);
+                    canvas.draw_rect(corner, &fill).unwrap();
+                    canvas.restore();
+                }
+                let ctx = &mut target.device.ctx;
+                let mut surface = ctx.create_surface(size, format).unwrap();
+                ctx.draw(&mut surface, &canvas.finish()).unwrap();
+                ctx.destroy_surface(surface);
+                built.push(count(target) - before);
+            }
+            built
+        };
+
+        let mut cold = Offscreen::new(64, 64).unwrap();
+        let built = drawn(&mut cold);
+        assert!(built.iter().all(|built| *built > 0), "{built:?}");
+
+        let mut target = Offscreen::new(64, 64).unwrap();
+        let steps = ahead_steps(canvas_samples(&target.device.ctx)).count();
+        for at in 0..steps {
+            let had = count(&target);
+            assert!(target.device.build_ahead(format, at).is_some());
+            let built = count(&target) - had;
+            assert!((1..=4).contains(&built), "step {at} built {built}");
+            assert!(built == 1 || at + 1 == steps, "step {at} built {built}");
+        }
+        assert!(target.device.build_ahead(format, steps).is_none());
+        assert_eq!(drawn(&mut target), [0; 10]);
     }
 
     /// A snapshot is drawn and waited for, with the uploads before it: none
