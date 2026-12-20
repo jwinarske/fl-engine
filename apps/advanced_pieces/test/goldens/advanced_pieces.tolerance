@@ -1,0 +1,12 @@
+# advanced_pieces.png, rendered by the stock engine's flutter_tester with
+# Impeller, against fl-engine's frame through emblema, both at DPR 2.
+# Percent of pixels allowed to differ in any channel, and by more than 32.
+#
+# Kerned italic text and overlapping sprites, each set one call, in four
+# advanced blend modes over flat gray and over a gradient. What differs is
+# a level or two over the gradient, and glyph edges. Before emblema #505,
+# 6.150% differed by more than 32 on lavapipe, where letters and sprites
+# lost parts. Measured 2026-12-20: lavapipe 2.102% differ, 0.0001% by more
+# than 32; radv 10.570%, 0.0001%.
+differ 14
+differ_over_32 0.05

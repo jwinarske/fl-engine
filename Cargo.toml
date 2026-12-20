@@ -153,11 +153,13 @@ naga = { version = "23", default-features = false }
 # Descriptor sets are kept between frames (emblema #498), and one pipeline can
 # be built at a time (emblema #500). What is done differently for a driver that
 # draws wrong can be turned on and off with EMBLEMA_WORKAROUNDS (emblema #503).
+# Glyphs and sprites of one call that overlap keep each other in an advanced
+# blend mode (emblema #505).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "2606890607a539018a1602b9799ae298c8835ca9", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "2606890607a539018a1602b9799ae298c8835ca9" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "2606890607a539018a1602b9799ae298c8835ca9" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "37739216c93a70d77d48549dd21f6f854fb57cd8", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "37739216c93a70d77d48549dd21f6f854fb57cd8" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "37739216c93a70d77d48549dd21f6f854fb57cd8" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }

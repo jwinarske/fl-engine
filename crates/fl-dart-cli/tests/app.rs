@@ -2198,6 +2198,15 @@ fn image_filters_matches_its_golden() {
     matches_golden_at("image_filters", (1600, 1200), 2);
 }
 
+/// Glyphs and sprites of one call that overlap, in four advanced blend modes,
+/// against the stock engine's: they lost parts where a later one was
+/// transparent (emblema #504).
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn advanced_pieces_matches_its_golden() {
+    matches_golden_at("advanced_pieces", (1600, 800), 2);
+}
+
 /// dart:ui's shader masks and drawVertices, against the stock engine's.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]

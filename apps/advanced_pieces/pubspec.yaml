@@ -1,0 +1,11 @@
+name: advanced_pieces
+description: fl-engine test program. Glyphs and sprites of one call that overlap, in advanced blend modes (emblema #504).
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
