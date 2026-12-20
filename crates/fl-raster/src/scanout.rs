@@ -21,7 +21,7 @@ pub use emblema::drm::{CommitRequest, DmaBufPlanes, FbHandle, Mode, OutputEvent,
 pub use emblema::{Error, Extent2D};
 pub use emblema_hal::{DmaBufPlane, FormatModifierSet, Fourcc, Modifier};
 
-use crate::{record, Device, RasterError, Target};
+use crate::{patiently, record, Device, RasterError, Target};
 
 /// The display side, made by the platform and used on the raster thread.
 pub type Output = Box<dyn ScanoutOutput + Send>;
@@ -313,7 +313,7 @@ impl Scanout {
             format,
             scene,
             finished,
-            &mut || Ok(patiently(behind, || target.wait_for_rendering())?),
+            &mut |_| Ok(patiently(behind, || target.wait_for_rendering())?),
         )?;
         stages.record.add(begun);
         let vk = match ctx {
@@ -400,25 +400,6 @@ impl Scanout {
             }
         }
         done
-    }
-}
-
-/// Does `wait` again for as long as it runs out of time and the device may
-/// only be slow: emblema's own waits are for five seconds, and a pass of an
-/// application's can keep the device longer (#243). What is waited for may
-/// be behind each of the application's `behind` submissions, which are not
-/// asked after meanwhile, so each has as long as one that has stopped. Not
-/// done again once the run is to end.
-fn patiently(behind: usize, mut wait: impl FnMut() -> emblema::Result<()>) -> emblema::Result<()> {
-    let begun = Instant::now();
-    let behind = u32::try_from(behind).unwrap_or(u32::MAX);
-    let limit = fl_ui::gpu::STOPPED_AFTER.saturating_mul(behind.saturating_add(1));
-    loop {
-        match wait() {
-            Err(emblema::Error::Timeout { .. })
-                if begun.elapsed() < limit && !fl_ui::gpu::ending() => {}
-            done => return done,
-        }
     }
 }
 
@@ -538,7 +519,8 @@ impl Drop for Scanout {
 
 #[cfg(test)]
 mod tests {
-    use super::{patiently, Flip, OutputEvent};
+    use super::{Flip, OutputEvent};
+    use crate::patiently;
     use emblema::drm::FbHandle;
 
     /// What the raster loop reads reaches the ring, in order and once, and a
