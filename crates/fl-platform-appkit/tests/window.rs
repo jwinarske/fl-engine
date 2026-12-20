@@ -800,12 +800,21 @@ mod tests {
         assert!(window.events().try_recv().is_err());
         let first = told[0];
         eprintln!("{:.3} Hz of at most {:?}", first.hz, window.refresh_rate());
-        for next in &told[1..] {
+        // In periods after the first: as told, and by the display link's own
+        // clock, to tell a link that is off from clocks read apart.
+        let period = first.period.as_secs_f64();
+        let periods: Vec<(f64, f64)> = told
+            .iter()
+            .map(|v| {
+                let at = v.at.saturating_duration_since(first.at);
+                (at.as_secs_f64() / period, (v.host - first.host) / period)
+            })
+            .collect();
+        for (next, (at, _)) in told.iter().zip(&periods) {
             assert!((next.hz - first.hz).abs() < 0.5, "{first:?} then {next:?}");
-            let periods = (next.at - first.at).as_secs_f64() / first.period.as_secs_f64();
             assert!(
-                (periods - periods.round()).abs() < 0.1,
-                "{first:?} then {next:?}: {periods} periods apart"
+                (at - at.round()).abs() < 0.1,
+                "off the grid, in periods (told, by the link): {periods:.3?}"
             );
         }
     }
