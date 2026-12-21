@@ -5,6 +5,7 @@
 #   build.sh <sdk-checkout> <target> <mode> <out-dir>
 #
 #   target: x86_64-unknown-linux-gnu | aarch64-unknown-linux-gnu | riscv64gc-unknown-linux-gnu
+#           | aarch64-linux-android (on Linux, from a checkout with download_android_deps)
 #           | aarch64-apple-darwin (on a Mac)
 #           | x86_64-pc-windows-msvc | aarch64-pc-windows-msvc (on Windows)
 #   mode:   jit (x86_64 only) | aot | aot-nossl | jit-asan | jit-tsan (x86_64 only)
@@ -74,19 +75,37 @@ case "$target" in
   x86_64-unknown-linux-gnu) arch=x64 ;;
   aarch64-unknown-linux-gnu) arch=arm64 ;;
   riscv64gc-unknown-linux-gnu) arch=riscv64 ;;
+  aarch64-linux-android) arch=arm64 ;;
   aarch64-apple-darwin) arch=arm64 ;;
   x86_64-pc-windows-msvc) arch=x64 ;;
   aarch64-pc-windows-msvc) arch=arm64 ;;
   *) die "unsupported target $target" ;;
 esac
 # The SDK builds for the host's OS: a Darwin target is built on a Mac, a
-# Linux one on Linux, a Windows one on Windows. A Unix archive carries the
-# toolchain's libc++; an Apple target's link.txt also names the frameworks
-# dart:io uses. A Windows archive instead links the static MSVC C runtime
+# Linux one on Linux, a Windows one on Windows; an Android one is cross-built
+# on Linux. A Unix archive carries the toolchain's libc++ (an Android one the
+# SDK's own, which its build compiles in); an Apple target's link.txt also
+# names the frameworks dart:io uses. A Windows archive instead links the static MSVC C runtime
 # (/MT), which the consumer's link supplies with +crt-static, so none is
 # merged and link.txt names the system libraries gn reports.
 apple=""
 windows=""
+# An Android target is cross-built on Linux with the NDK the checkout brings
+# when its .gclient sets download_android_deps. The SDK names the build's
+# directory and its toolchain by the OS, which is passed where it is asked.
+android=""
+target_os=None
+build_os=()
+case "$target" in
+  *-linux-android)
+    [[ "$(uname -s)" == Linux ]] || die "$target is built on Linux"
+    [[ -d "$sdk/third_party/android_tools/ndk" ]] \
+      || die "$target needs the NDK: sync the checkout with download_android_deps in .gclient's custom_vars"
+    android=1
+    target_os="'android'"
+    build_os=(--os android)
+    ;;
+esac
 case "$target" in
   *-apple-darwin)
     [[ "$(uname -s)" == Darwin ]] || die "$target is built on a Mac"
@@ -127,7 +146,7 @@ case "$base" in
   # Release, not debug: the non-product JIT. Product is the configuration the
   # stock SDK's AOT snapshots declare in their feature string, and the VM
   # refuses a snapshot whose features differ from its own.
-  jit) [[ "$arch" == x64 ]] || die "$mode is an x86_64 dev-host mode (brief §3)"; build_mode=release ;;
+  jit) [[ "$arch" == x64 && -z "$android" ]] || die "$mode is an x86_64 dev-host mode (brief §3)"; build_mode=release ;;
   aot) [[ "$mode" == aot || "$mode" == aot-nossl ]] || die "mode must be jit, aot, aot-nossl, jit-asan or jit-tsan"; build_mode=product ;;
   *) die "mode must be jit, aot, aot-nossl, jit-asan or jit-tsan" ;;
 esac
@@ -156,13 +175,13 @@ if [[ -n "$apple" ]]; then
   gn_args+=(--gn-args "ios_sdk_path=\"$mac_sdk\"")
 fi
 (cd "$sdk" && python3 tools/build.py --no-rbe --mode "$build_mode" --arch "$arch" \
-  --sanitizer "$sanitizer" ${gn_args[@]+"${gn_args[@]}"} "fl_dart_$base")
+  ${build_os[@]+"${build_os[@]}"} --sanitizer "$sanitizer" ${gn_args[@]+"${gn_args[@]}"} "fl_dart_$base")
 
-conf="$(cd "$sdk" && python3 -c "import sys; sys.path.insert(0, 'tools'); import utils; print(utils.GetBuildConf('$build_mode', '$arch', None, '$sanitizer'))")"
+conf="$(cd "$sdk" && python3 -c "import sys; sys.path.insert(0, 'tools'); import utils; print(utils.GetBuildConf('$build_mode', '$arch', $target_os, '$sanitizer'))")"
 # out/ on Linux, xcodebuild/ on a Mac, out\ on Windows: the SDK's own answer,
 # not restated. Windows gives it with backslashes, which Git Bash does not
 # walk, so they are turned to forward slashes.
-build_root="$(cd "$sdk" && python3 -c "import sys; sys.path.insert(0, 'tools'); import utils; print(utils.GetBuildRoot(utils.GuessOS(), '$build_mode', '$arch', None, '$sanitizer'))")"
+build_root="$(cd "$sdk" && python3 -c "import sys; sys.path.insert(0, 'tools'); import utils; print(utils.GetBuildRoot(utils.GuessOS(), '$build_mode', '$arch', $target_os, '$sanitizer'))")"
 build_root="${build_root//\\//}"
 # MSVC names the static library `fl_dart_<base>.lib`; every Unix toolchain
 # names it `libfl_dart_<base>.a`.
@@ -362,6 +381,7 @@ fi
 case "$target" in
   riscv64gc-*) clang_triple="riscv64-unknown-linux-gnu" ;;
   *-apple-darwin) clang_triple="$target" ;;
+  *-linux-android) clang_triple="$target" ;;
   *) clang_triple="${target%%-*}-unknown-linux-gnu" ;;
 esac
 # The toolchain is a busybox-style LLVM package: `clang` is a symlink to
@@ -407,8 +427,13 @@ fi
 # whose `std::__1` the archive's `std::__2` would not find. There it is one
 # universal archive with libc++abi inside, so it is thinned to the target's
 # architecture before it is merged.
-cxx_a="$("$clang" --target="$clang_triple" --print-file-name=libc++.a)"
-if [[ ! -f "$cxx_a" ]]; then
+# An Android build compiles the SDK's own libc++ into the archive, as a TSan
+# one does, so none is looked for: the host toolchain has none for Android,
+# and both lookups below would answer with another platform's (the host's
+# own, or Fuchsia's). It is checked below that the archive carries it.
+cxx_a=""
+[[ -n "$android" ]] || cxx_a="$("$clang" --target="$clang_triple" --print-file-name=libc++.a)"
+if [[ -z "$android" && ! -f "$cxx_a" ]]; then
   # A Linux target's is in a directory named for its triple. A Mac's is the
   # one universal archive at the top of the host toolchain's lib, whose path
   # names neither aarch64 nor the target.
@@ -418,12 +443,13 @@ if [[ ! -f "$cxx_a" ]]; then
     cxx_a="$(find "$sdk/buildtools" -type f -name libc++.a -path "*${clang_triple%%-*}*" -print -quit)"
   fi
 fi
-if [[ ! -f "$cxx_a" ]]; then
+if [[ -z "$android" && ! -f "$cxx_a" ]]; then
   echo "build.sh: libc++ candidates under buildtools:" >&2
   find "$sdk/buildtools" -name 'libc++*' >&2 || true
   die "no static libc++ for $clang_triple"
 fi
-cxx_lib="$(dirname "$cxx_a")"
+cxx_lib=""
+[[ -z "$cxx_a" ]] || cxx_lib="$(dirname "$cxx_a")"
 # A TSan build carries the SDK's own instrumented libc++ and libc++abi
 # (BUILD.gn, use_flutter_cxx). Merging the toolchain's on top would define
 # every __cxa_* twice, so the toolchain's goes in only when the archive
@@ -451,6 +477,9 @@ own_cxx=""
 grep -E ' [TWV] _?__cxa_' "$defined" >/dev/null && own_cxx=1
 sdk_cxx_a=""
 has_sdk_cxx() { [[ -n "$own_cxx" ]] && grep -w _ZNSt2_d5mutex4lockEv "$defined" >/dev/null; }
+if [[ -n "$android" ]] && ! has_sdk_cxx; then
+  die "$archive does not define the SDK's own libc++ (std::_d::mutex::lock), and the toolchain has none for $target"
+fi
 if [[ "$sanitizer" == tsan ]] && ! has_sdk_cxx; then
   # The objects GN compiled for //third_party/libcxx and libcxxabi, when the
   # static library did not take them in: archived here and merged below.
@@ -585,6 +614,25 @@ ${sanitizer_line}# No cxx= line: the archive carries the toolchain's libc++ and 
 # merged in by build.sh, as the SDK's own macOS binaries link them.
 $frameworks
 $libs
+LINK
+elif [[ -n "$android" ]]; then
+  # Bionic has threads in libc and no libpthread to name. The rest is what GN
+  # lists for the target, checked so that a pin that adds one stops here.
+  # gn writes its errors to stdout, so what it said goes into the message.
+  gn_out="$(cd "$sdk" && "$gn" desc "$build_root" "//fl_dart:fl_dart_$base" libs)" \
+    || die "gn desc libs failed for //fl_dart:fl_dart_$base: $gn_out"
+  gn_libs="$(printf '%s\n' "$gn_out" | tr -d '[:blank:]' | sort -u | tr '\n' ' ')"
+  [[ "$gn_libs" == "android c dl log m " ]] \
+    || die "gn lists libraries link.txt does not name for $target: $gn_libs"
+  cat > "$lib/link.txt" <<LINK
+# Written by tools/dart-prebuilt/build.sh from $conf at $revision.
+static=fl_dart_$base
+${sanitizer_line}# No cxx= line: the archive carries the SDK's own libc++ and libc++abi,
+# compiled into it by the SDK's Android build.
+system=dl
+system=m
+system=log
+system=android
 LINK
 else
   cat > "$lib/link.txt" <<LINK

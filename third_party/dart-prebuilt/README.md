@@ -97,6 +97,35 @@ system=objc
 system=pthread
 ```
 
+An Android archive (`aarch64-linux-android`) is cross-built on Linux with the
+NDK that the SDK's checkout brings when its `.gclient` sets
+`download_android_deps` in `custom_vars`. The SDK's Android build compiles its
+own libc++ into what it builds, so that archive carries the SDK's and none
+is merged from the toolchain; `build.sh` refuses one that lacks it. Bionic
+has threads in its libc and no libpthread, so `link.txt` names none:
+
+```
+static=fl_dart_aot   # aarch64-linux-android
+system=dl
+system=m
+system=log
+system=android
+```
+
+The archive leaves the unwinder (`_Unwind_*`) and the compiler's builtins
+(the `__aarch64_*` outline atomics, `__emutls_get_address` and the 128-bit
+arithmetic helpers) to the link: the NDK's clang supplies both when it
+drives the link, and a bare `ld.lld` does not.
+
+The SDK compiles Android code as `-fPIE`, for an executable. The archive
+links into one as it is. Into a shared library, which is what an APK loads,
+it links only with `-Wl,-Bsymbolic`: its code refers to its own symbols
+directly, which a shared library allows only when they cannot be replaced
+from outside. Both links were tried with the NDK's clang (r28c, API 30).
+
+Nothing links the Android archives yet: fl-dart-sys's bindings and its build
+script are for Linux, macOS and Windows (#319).
+
 The macOS archives are built on a Mac with Xcode; the SDK's build looks up the
 macOS SDK through `xcodebuild`, which the command-line tools alone lack.
 

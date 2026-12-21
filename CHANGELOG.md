@@ -4,6 +4,10 @@ Not published, no versions yet.
 
 ## Unreleased
 
+### Android (in progress)
+
+* The Dart VM builds for Android on Arm64: `tools/dart-prebuilt/build.sh` takes `aarch64-linux-android`, aot and aot-nossl, cross-built on Linux with the NDK a checkout brings when its `.gclient` sets `download_android_deps`. The archive carries the SDK's own libc++, which its Android build compiles in, and `link.txt` names `dl`, `m`, `log` and `android`. Nothing links it yet (#319).
+
 ### Flutter GPU
 
 * A texture refused for being larger than the device takes is told of on stderr, with its size and the device's, as the exception an app gets says only "Texture creation failed". flutter_scene 0.24.6 plans its shadows into a texture up to 8192 wide, and a Raspberry Pi 5 takes 7680 (#231). Each size is said once, and 16 at most in a run.

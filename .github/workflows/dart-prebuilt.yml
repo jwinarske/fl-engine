@@ -7,11 +7,11 @@
 # anything downstream can fetch it.
 #
 # Built once for each set of inputs (#122). What a VM is built from is the
-# pin, the pipeline's scripts and this file; a run that built all fifteen from
+# pin, the pipeline's scripts and this file; a run that built all seventeen from
 # them leaves a marker artifact named for their hash, and a later run with
 # the same hash builds nothing. A pull request's path filter matches every
 # push once the pull request touches the pin, whatever the push changed, so
-# without this each push built the fifteen again, over an hour of runner time
+# without this each push built the seventeen again, over an hour of runner time
 # each. A dispatch that publishes takes that run's archives too: what is
 # published is then the bytes built on the pull request, not a second build
 # of the same inputs.
@@ -71,7 +71,7 @@ jobs:
       # fork's pull request can upload an artifact of any name, and what it
       # built is never taken for ours. (That holds while no workflow here
       # runs a fork's code as the repository's own, as `pull_request_target`
-      # would.) The run must be this workflow's, and still have all fifteen
+      # would.) The run must be this workflow's, and still have all seventeen
       # archives: one deleted since would otherwise be published short.
       - name: Built before
         id: built
@@ -80,7 +80,7 @@ jobs:
           MARKER: dart-prebuilt-inputs-${{ steps.key.outputs.key }}
           REBUILD: ${{ inputs.rebuild }}
           # As many as the build's matrix has.
-          ARCHIVES: 15
+          ARCHIVES: 17
         run: |
           run=""
           if [ "$REBUILD" != "true" ]; then
@@ -154,6 +154,10 @@ jobs:
           - { target: x86_64-pc-windows-msvc, mode: aot-nossl, os: windows-2022 }
           - { target: aarch64-pc-windows-msvc, mode: aot, os: windows-11-arm }
           - { target: aarch64-pc-windows-msvc, mode: aot-nossl, os: windows-11-arm }
+          # Android on Arm64 (#319), cross-built on Linux with the NDK the
+          # checkout brings. No jit, as on every target but the x86_64 hosts.
+          - { target: aarch64-linux-android, mode: aot }
+          - { target: aarch64-linux-android, mode: aot-nossl }
     steps:
       - uses: actions/checkout@v4
 
@@ -197,7 +201,13 @@ jobs:
         run: |
           rev="$(sed -n 's/^revision=//p' third_party/dart-prebuilt/*/VERSION)"
           mkdir -p "$RUNNER_TEMP/dart" && cd "$RUNNER_TEMP/dart"
-          gclient config --name sdk --unmanaged https://dart.googlesource.com/sdk.git
+          # An Android target's toolchain is the NDK, which the SDK's DEPS
+          # brings only when asked.
+          vars=()
+          case "${{ matrix.target }}" in
+            *-linux-android) vars=(--custom-var download_android_deps=True) ;;
+          esac
+          gclient config --name sdk --unmanaged ${vars[@]+"${vars[@]}"} https://dart.googlesource.com/sdk.git
           gclient sync --no-history --shallow --revision "sdk@$rev"
 
       # The SDK's toolchain scripts look for Visual Studio 2022 only at its
@@ -294,7 +304,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # All fifteen built: the marker a later run with the same inputs finds.
+  # All seventeen built: the marker a later run with the same inputs finds.
   built:
     needs: [plan, build]
     runs-on: ubuntu-24.04
