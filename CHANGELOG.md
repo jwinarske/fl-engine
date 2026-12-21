@@ -6,7 +6,8 @@ Not published, no versions yet.
 
 ### Android (in progress)
 
-* The Dart VM builds for Android on Arm64: `tools/dart-prebuilt/build.sh` takes `aarch64-linux-android`, aot and aot-nossl, cross-built on Linux with the NDK a checkout brings when its `.gclient` sets `download_android_deps`. The archive carries the SDK's own libc++, which its Android build compiles in, and `link.txt` names `dl`, `m`, `log` and `android`. Nothing links it yet (#319).
+* The Dart VM builds for Android on Arm64: `tools/dart-prebuilt/build.sh` takes `aarch64-linux-android`, aot and aot-nossl, cross-built on Linux with the NDK a checkout brings when its `.gclient` sets `download_android_deps`. The archive carries the SDK's own libc++, which its Android build compiles in, and `link.txt` names `dl`, `m`, `log` and `android` (#319).
+* `fl-dart` builds for `aarch64-linux-android` and runs a Dart program there: `fl-dart run-aot` from an adb shell on a Fire HD 10 (Android 11), and `fl-dart cycle` through 20 starts and stops of the VM with memory and descriptors level. fl-dart-sys takes Linux's bindings, which bindgen writes the same for Android. The archive gains the one object of clang's runtime that defines `__isOSVersionAtLeast`, which the VM calls and Rust's builtins lack. Nothing is drawn yet.
 
 ### Flutter GPU
 

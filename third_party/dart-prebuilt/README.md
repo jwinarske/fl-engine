@@ -115,7 +115,11 @@ system=android
 The archive leaves the unwinder (`_Unwind_*`) and the compiler's builtins
 (the `__aarch64_*` outline atomics, `__emutls_get_address` and the 128-bit
 arithmetic helpers) to the link: the NDK's clang supplies both when it
-drives the link, and a bare `ld.lld` does not.
+drives the link, and a bare `ld.lld` does not. rustc's link, driven by that
+clang, brings Rust's own builtins in place of clang's, and those lack
+`__isOSVersionAtLeast`, which the VM calls to ask which Android it runs on.
+`build.sh` takes the one object that defines it from the NDK's
+`libclang_rt.builtins` into the archive, so either link works.
 
 The SDK compiles Android code as `-fPIE`, for an executable. The archive
 links into one as it is. Into a shared library, which is what an APK loads,
@@ -123,8 +127,20 @@ it links only with `-Wl,-Bsymbolic`: its code refers to its own symbols
 directly, which a shared library allows only when they cannot be replaced
 from outside. Both links were tried with the NDK's clang (r28c, API 30).
 
-Nothing links the Android archives yet: fl-dart-sys's bindings and its build
-script are for Linux, macOS and Windows (#319).
+fl-dart-sys links it with the bindings Linux uses: bindgen writes the same
+text for `aarch64-linux-android` as for 64-bit Linux. The NDK's clang is
+named as the linker, for an API level of 24 or more, which is what the SDK
+builds for:
+
+```
+NDK=<the NDK>/toolchains/llvm/prebuilt/linux-x86_64
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/bin/aarch64-linux-android30-clang \
+  cargo build --release -p fl-dart-cli --target aarch64-linux-android
+```
+
+A program for it is compiled by a `gen_snapshot` that targets Android, which
+the Dart SDK's `dart compile` does not have: Flutter's `android-arm64-release`
+one, or the `clang_x64/gen_snapshot_product` of the SDK's Android build.
 
 The macOS archives are built on a Mac with Xcode; the SDK's build looks up the
 macOS SDK through `xcodebuild`, which the command-line tools alone lack.

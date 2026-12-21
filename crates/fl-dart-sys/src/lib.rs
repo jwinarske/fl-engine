@@ -32,7 +32,10 @@
 )]
 
 #[cfg(not(any(
-    all(target_os = "linux", target_pointer_width = "64"),
+    all(
+        any(target_os = "linux", target_os = "android"),
+        target_pointer_width = "64"
+    ),
     all(target_os = "macos", target_pointer_width = "64"),
     all(
         target_os = "windows",
@@ -41,16 +44,24 @@
     )
 )))]
 compile_error!(
-    "fl-dart-sys's checked-in bindings are generated for 64-bit Linux, \
-     64-bit macOS and 64-bit Windows MSVC; regenerate them for this target with \
+    "fl-dart-sys's checked-in bindings are generated for 64-bit Linux \
+     (which 64-bit Android shares), 64-bit macOS and 64-bit Windows MSVC; \
+     regenerate them for this target with \
      `cargo xtask bindgen` first"
 );
 
+// 64-bit Android takes Linux's files: its C ABI is Linux's, the headers have
+// nothing of its own, and bindgen run for `aarch64-linux-android` writes the
+// same text.
+//
 // The selectors spell the same predicates as the guard above, rather than
 // a looser `target_env = "msvc"`, so the file chosen can never drift from the
 // targets the guard admits.
 mod api {
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        target_pointer_width = "64"
+    ))]
     include!("bindings/dart_api.rs");
     #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
     include!("bindings/dart_api_darwin.rs");
@@ -66,7 +77,10 @@ pub use api::*;
 #[cfg(feature = "tools")]
 mod tools {
     use super::api::*;
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        target_pointer_width = "64"
+    ))]
     include!("bindings/dart_tools_api.rs");
     #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
     include!("bindings/dart_tools_api_darwin.rs");
