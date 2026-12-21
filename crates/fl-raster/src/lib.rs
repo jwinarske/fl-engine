@@ -15,6 +15,7 @@ use std::cell::OnceCell;
 use std::collections::{HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -1573,6 +1574,9 @@ struct InFlight {
     /// The device memory as of the last frame, and the least and the most
     /// of each kind at any frame since [`RasterThread::take_memory_range`].
     memory: Mutex<MemorySpan>,
+    /// Whether what the device has taken from the driver is asked as
+    /// frames are drawn ([`RasterThread::measure_reserved`]).
+    reserved_asked: AtomicBool,
 }
 
 /// The device memory of the last frame drawn, and the least and most of
@@ -1606,6 +1610,16 @@ impl MemoryUsed {
             }
             _ => Self::default(),
         }
+    }
+}
+
+/// The device memory `ctx` has taken from the driver, in bytes: zero where
+/// the backend places memory itself.
+fn memory_reserved(ctx: &Context) -> u64 {
+    #[allow(unreachable_patterns)]
+    match ctx {
+        Context::Vulkan(vulkan) => vulkan.memory_reserved(),
+        _ => 0,
     }
 }
 
@@ -1803,6 +1817,15 @@ pub struct Rastered {
     /// waited for, what they may draw from is counted too, as it stays
     /// until the device goes.
     pub memory_end: MemoryUsed,
+    /// The most device memory found taken from the driver, in bytes: the
+    /// blocks themselves and the memory of the images given their own. It
+    /// is a sample and not a peak: asked once the application is done, and
+    /// with [`RasterThread::measure_reserved`] at the end of each frame
+    /// drawn with more allocated than any before it. A block made and
+    /// freed between two samples is missed, so what this is above
+    /// `memory_peak`, the memory in blocks and unused, is at least that.
+    /// Zero where the backend places memory itself.
+    pub memory_reserved: u64,
 }
 
 impl RasterThread {
@@ -1969,6 +1992,14 @@ impl RasterThread {
                 .wait(n)
                 .unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Has the raster thread ask what the device has taken from the driver
+    /// as frames are drawn, for [`Rastered::memory_reserved`]. Not asked
+    /// otherwise: the allocator walks every allocation to answer, which is
+    /// a run's to pay for only when someone reads the figure.
+    pub fn measure_reserved(&self) {
+        self.scenes.reserved_asked.store(true, Ordering::Relaxed);
     }
 
     /// The glyph atlas's counters as of the last frame drawn; after
@@ -2435,6 +2466,9 @@ fn raster_main<T: Target>(
         height,
         ..Rastered::default()
     };
+    // The most device memory of both kinds together at any frame's end,
+    // which `Rastered::memory_reserved` is sampled by.
+    let mut most_used = 0u64;
     // Until the UI side hangs up. After a failure the rest are taken and
     // dropped, so the UI thread is never left waiting on a full queue.
     let keeps = target.loses_its_frame();
@@ -2764,6 +2798,16 @@ fn raster_main<T: Target>(
                     high.device = high.device.max(now.device);
                     high.host = high.host.max(now.host);
                 }
+                // Only where it was asked for, and then only as the app's
+                // use rises: the allocator walks every allocation to
+                // answer. After the lock, which the UI thread's readers
+                // wait on.
+                let both = now.device.saturating_add(now.host);
+                if both > most_used && in_flight.reserved_asked.load(Ordering::Relaxed) {
+                    most_used = both;
+                    r.memory_reserved =
+                        r.memory_reserved.max(memory_reserved(&target.device().ctx));
+                }
                 in_flight.done();
                 if let (Some(dir), Some(pixels)) = (capture, r.last.as_ref()) {
                     let file = dir.join(format!("frame-{:04}.png", r.frames));
@@ -2891,6 +2935,7 @@ fn raster_main<T: Target>(
         r.memory_peak = (peak.device, peak.host);
     }
     r.memory_end = MemoryUsed::of(&d.ctx);
+    r.memory_reserved = r.memory_reserved.max(memory_reserved(&d.ctx));
     r.fence_waits = target.fence_waits();
     r.unshown = target.unshown();
     if !settled {
