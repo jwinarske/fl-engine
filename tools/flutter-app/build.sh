@@ -11,6 +11,8 @@
 #           linux-arm64 gen_snapshot is itself an arm64 binary and it has
 #           none for riscv64, so the Dart SDK's x64-to-target one, the same
 #           VM revision, is used instead)
+#           | aarch64-linux-android (on an x64 Linux host, with Flutter's
+#           android-arm64-release gen_snapshot)
 #           | aarch64-apple-darwin (default on a Mac, and built on one)
 #           | x86_64-pc-windows-msvc | aarch64-pc-windows-msvc (the host's
 #           the default on Windows, built there under Git Bash)
@@ -112,6 +114,13 @@ case "$target" in
   x86_64-unknown-linux-gnu) engine=linux-x64-release; platform=linux-x64 ;;
   aarch64-unknown-linux-gnu) engine=linux-arm64-release; cross=arm64; platform=linux-arm64 ;;
   riscv64gc-unknown-linux-gnu) engine=; cross=riscv64; platform=linux-riscv64 ;;
+  # Flutter's own gen_snapshot for Android, which runs on the x64 host:
+  # `flutter precache --android --no-android_maven` puts it in the cache.
+  aarch64-linux-android)
+    [[ "$precache" == --linux && "$(uname -m)" == x86_64 ]] \
+      || { echo "build.sh: $target is built on an x64 Linux host" >&2; exit 1; }
+    target_precache="--android --no-android_maven"
+    engine=android-arm64-release/linux-x64; platform=android-arm64 ;;
   aarch64-apple-darwin)
     [[ "$precache" == --macos ]] || { echo "build.sh: $target is built on a Mac" >&2; exit 1; }
     engine=darwin-x64-release; platform=darwin; apple=1 ;;
@@ -283,6 +292,16 @@ flutter_bundle() {
 rm -rf "$out/$name.assets"
 (cd "$app" && flutter_bundle --release --no-pub \
   --target-platform "$platform" --asset-dir "$out/$name.assets" >/dev/null)
+# For Android the tool puts code assets in native_assets/jniLibs, under the
+# manifest key android_arm64, where neither bundle below nor fl-assets
+# looks: an app with any is refused rather than built without them (#319).
+if [[ "$platform" == android-* ]]; then
+  if [[ -d "$out/$name.assets/native_assets/jniLibs" ]] \
+    || ! grep -q '"native-assets":{}' "$out/$name.assets/NativeAssetsManifest.json" 2>/dev/null; then
+    echo "build.sh: $name has code assets, which fl-dart does not load on Android yet" >&2
+    exit 1
+  fi
+fi
 # version.json, as flutter_tools' getVersionInfo writes it for a Linux
 # build: the app's name, and its version and build number where the
 # pubspec states them (`version: 1.2.3+4`). `build bundle` writes none.
@@ -330,7 +349,9 @@ bundle() {
 # flutter_tools' compile.dart does, for the engine to run before `main`:
 # it binds a plugin's Dart implementation for Linux (path_provider_linux,
 # shared_preferences_linux) to its platform interface. None for an app
-# with no plugins.
+# with no plugins. For Android it binds the plugin's Android implementation,
+# which expects Flutter's Java embedding: fl-dart has none, so its calls go
+# unanswered (#319).
 registrant="$app/.dart_tool/flutter_build/dart_plugin_registrant.dart"
 plugins=()
 if [[ -f "$registrant" ]]; then
@@ -390,7 +411,9 @@ if [[ -n "${cross:-}" && ( "$(uname -m)" == x86_64 || -z "$engine" ) ]]; then
   fi
   [[ -x "$gen_snapshot" ]] || { echo "build.sh: dartdev left no cross gen_snapshot at $gen_snapshot" >&2; exit 1; }
 fi
-for f in "$dart" "$fes" "$sdk_root/platform_strong.dill" "$gen_snapshot"; do
+[[ -e "$gen_snapshot" ]] \
+  || { echo "build.sh: $gen_snapshot missing; run 'flutter precache ${target_precache:-$precache}' at $flutter_root" >&2; exit 1; }
+for f in "$dart" "$fes" "$sdk_root/platform_strong.dill"; do
   [[ -e "$f" ]] || { echo "build.sh: $f missing; run 'flutter precache $precache' at $flutter_root" >&2; exit 1; }
 done
 
