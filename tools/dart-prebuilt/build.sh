@@ -75,7 +75,10 @@ case "$target" in
   x86_64-unknown-linux-gnu) arch=x64 ;;
   aarch64-unknown-linux-gnu) arch=arm64 ;;
   riscv64gc-unknown-linux-gnu) arch=riscv64 ;;
-  aarch64-linux-android) arch=arm64 ;;
+  # With compressed pointers, as Flutter builds its 64-bit Android engines:
+  # a VM without them refuses a snapshot from Flutter's android-arm64
+  # gen_snapshot. The SDK names that build an architecture, arm64c.
+  aarch64-linux-android) arch=arm64c ;;
   aarch64-apple-darwin) arch=arm64 ;;
   x86_64-pc-windows-msvc) arch=x64 ;;
   aarch64-pc-windows-msvc) arch=arm64 ;;

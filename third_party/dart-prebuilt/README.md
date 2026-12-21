@@ -138,9 +138,16 @@ CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/bin/aarch64-linux-android30-clang
   cargo build --release -p fl-dart-cli --target aarch64-linux-android
 ```
 
-A program for it is compiled by a `gen_snapshot` that targets Android, which
-the Dart SDK's `dart compile` does not have: Flutter's `android-arm64-release`
-one, or the `clang_x64/gen_snapshot_product` of the SDK's Android build.
+The Android VM is built with compressed pointers (the SDK's `arm64c`), as
+Flutter builds its 64-bit Android engines: the VM takes a snapshot only from
+a `gen_snapshot` built the same way. Flutter's `android-arm64-release`
+`gen_snapshot` is built that way, and
+`tools/flutter-app/build.sh <flutter> <app> <out> aarch64-linux-android`
+uses it. The Dart SDK's `dart compile` has no Android target; for a plain
+Dart program, the SDK's `ProductAndroidARM64C` build has
+`clang_x64/gen_snapshot_product`. With compressed pointers the Dart heap of
+an isolate group is at most 4 GB, as it is under stock Flutter on Android;
+memory outside it (the GPU's, decoded images) is not counted.
 
 The macOS archives are built on a Mac with Xcode; the SDK's build looks up the
 macOS SDK through `xcodebuild`, which the command-line tools alone lack.
