@@ -21,6 +21,14 @@ icu_segmenter = { version = "2.4", optional = true }
 # SIGBUS.
 fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "fontconfig"] }
 
+# Android's font configuration, /system/etc/fonts.xml. fontdb's fontconfig
+# reader has the crate in the tree on Linux already.
+[target.'cfg(target_os = "android")'.dependencies]
+roxmltree = "0.20"
+
+[dev-dependencies]
+roxmltree = "0.20"
+
 [features]
 default = ["dictionary"]
 dictionary = ["dep:icu_segmenter"]

@@ -251,6 +251,201 @@ struct System {
     loaded: Mutex<HashMap<fontdb::ID, Option<Arc<Face>>>>,
     /// Fallback answers by code point and style.
     fallback: Mutex<FallbackCache>,
+    /// Android's names for its families, and its fallback order.
+    #[cfg(target_os = "android")]
+    android: AndroidFamilies,
+}
+
+/// Where Android keeps its fonts, and the file that names and orders them.
+#[cfg(target_os = "android")]
+const ANDROID_FONTS: &str = "/system/fonts";
+#[cfg(target_os = "android")]
+const ANDROID_FONTS_XML: &str = "/system/etc/fonts.xml";
+
+/// A font `fonts.xml` names: a file in the fonts' directory, and which face
+/// of it when the file is a collection.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AndroidFont {
+    file: String,
+    index: u32,
+}
+
+/// What `fonts.xml` says of the system's families: a font for each name an
+/// app can ask for, and one for each family asked, in order, for a
+/// character the others lack. Names are lowercase.
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Default, PartialEq)]
+struct AndroidFontsXml {
+    /// A family's name, or an alias of one, a font of the family's, and
+    /// the one weight an alias narrows it to (`sans-serif-medium`, 500).
+    named: Vec<(String, AndroidFont, Option<u16>)>,
+    /// A font of each unnamed family, in the file's order.
+    fallback: Vec<AndroidFont>,
+    /// Those of them that are emoji's (`lang` names the script `Zsye`).
+    emoji: Vec<AndroidFont>,
+}
+
+/// Reads `fonts.xml`. A family is known here by one of its fonts, the
+/// regular upright one if it lists one: the font's own name table then
+/// says what the family is called among the fonts read. A font listed as a
+/// fallback for another family (`fallbackFor`) is not taken for its own. An
+/// unnamed family of the `elegant` variant is left out, as it is asked only
+/// by text that asks for that variant, which nothing here does: its
+/// `compact` twin, which follows it, is the one taken. Anything not
+/// understood is left out; a file that is not XML is one with nothing in it.
+#[cfg(any(target_os = "android", test))]
+fn parse_android_fonts_xml(xml: &str) -> AndroidFontsXml {
+    let mut out = AndroidFontsXml::default();
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return out;
+    };
+    let font_of = |family: roxmltree::Node<'_, '_>| -> Option<AndroidFont> {
+        let fonts: Vec<(bool, AndroidFont)> = family
+            .children()
+            .filter(|n| n.has_tag_name("font") && n.attribute("fallbackFor").is_none())
+            .filter_map(|font| {
+                // The file's name is the element's own text; an <axis>
+                // child may follow it.
+                let file = font
+                    .children()
+                    .filter(|n| n.is_text())
+                    .filter_map(|n| n.text())
+                    .map(str::trim)
+                    .find(|t| !t.is_empty())?;
+                let regular = font.attribute("weight").is_none_or(|w| w == "400")
+                    && font.attribute("style").is_none_or(|s| s == "normal");
+                let index = font
+                    .attribute("index")
+                    .and_then(|i| i.parse().ok())
+                    .unwrap_or(0);
+                Some((
+                    regular,
+                    AndroidFont {
+                        file: file.to_owned(),
+                        index,
+                    },
+                ))
+            })
+            .collect();
+        fonts
+            .iter()
+            .find(|(regular, _)| *regular)
+            .or(fonts.first())
+            .map(|(_, font)| font.clone())
+    };
+    for node in doc.root_element().children() {
+        if node.has_tag_name("family") {
+            let Some(font) = font_of(node) else {
+                continue;
+            };
+            match node.attribute("name") {
+                Some(name) => out.named.push((lower(name), font, None)),
+                None if node.attribute("variant") == Some("elegant") => {}
+                None => {
+                    if node
+                        .attribute("lang")
+                        .is_some_and(|l| l.split([',', ' ']).any(|l| l.ends_with("Zsye")))
+                    {
+                        out.emoji.push(font.clone());
+                    }
+                    out.fallback.push(font);
+                }
+            }
+        } else if node.has_tag_name("alias") {
+            let (Some(name), Some(to)) = (node.attribute("name"), node.attribute("to")) else {
+                continue;
+            };
+            let to = lower(to);
+            let weight = node.attribute("weight").and_then(|w| w.parse().ok());
+            // An alias of an alias for one weight is of that weight too.
+            if let Some((font, of)) = out
+                .named
+                .iter()
+                .find(|(n, _, _)| *n == to)
+                .map(|(_, f, w)| (f.clone(), *w))
+            {
+                out.named.push((lower(name), font, weight.or(of)));
+            }
+        }
+    }
+    out
+}
+
+/// `fonts.xml`'s names and order, as the names the fonts read go by.
+#[cfg(target_os = "android")]
+#[derive(Default)]
+struct AndroidFamilies {
+    /// A name an app asks for, the family it is among the fonts read, and
+    /// the one weight of it the name stands for, if it does.
+    named: HashMap<String, (String, Option<u16>)>,
+    /// The families asked for a character the others lack, in order.
+    fallback: Vec<String>,
+    /// The emoji families among them, asked first for an emoji.
+    emoji: Vec<String>,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidFamilies {
+    fn read(db: &fontdb::Database) -> AndroidFamilies {
+        let Ok(xml) = std::fs::read_to_string(ANDROID_FONTS_XML) else {
+            return AndroidFamilies::default();
+        };
+        let parsed = parse_android_fonts_xml(&xml);
+        // The family each face's own name table gives, by its file and its
+        // place in it: a collection's faces are families of their own.
+        let mut by_font: HashMap<AndroidFont, String> = HashMap::new();
+        for face in db.faces() {
+            // Fonts read from a directory are files; nothing else is here.
+            let fontdb::Source::File(path) = &face.source else {
+                continue;
+            };
+            let (Some(file), Some((family, _))) = (
+                path.file_name().and_then(|f| f.to_str()),
+                face.families.first(),
+            ) else {
+                continue;
+            };
+            by_font
+                .entry(AndroidFont {
+                    file: file.to_owned(),
+                    index: face.index,
+                })
+                .or_insert_with(|| lower(family));
+        }
+        let mut out = AndroidFamilies::default();
+        for (name, font, weight) in parsed.named {
+            if let Some(family) = by_font.get(&font) {
+                out.named
+                    .entry(name)
+                    .or_insert_with(|| (family.clone(), weight));
+            }
+        }
+        for font in parsed.fallback {
+            if let Some(family) = by_font.get(&font) {
+                if !out.fallback.contains(family) {
+                    out.fallback.push(family.clone());
+                }
+            }
+        }
+        for font in parsed.emoji {
+            if let Some(family) = by_font.get(&font) {
+                if !out.emoji.contains(family) {
+                    out.emoji.push(family.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Whether `c` is in the blocks that hold little but emoji. Android asks
+/// its emoji family for these by the text's own marking; here it is asked
+/// first, which spares reading the hundred families `fonts.xml` lists
+/// before it to find that none has the character.
+#[cfg(any(target_os = "android", test))]
+fn emoji_block(c: char) -> bool {
+    ('\u{1F000}'..='\u{1FAFF}').contains(&c)
 }
 
 /// The default families on Windows, in order (platform_windows.cc).
@@ -415,8 +610,14 @@ fn fallback_order(_c: char) -> Vec<&'static str> {
     DEFAULT_FAMILIES.to_vec()
 }
 
+/// The default family on Android (platform_android.cc): `fonts.xml` says
+/// which of the system's it is, Roboto as Android ships it. Roboto by its
+/// own name follows, for a system whose `fonts.xml` cannot be read.
+#[cfg(target_os = "android")]
+pub const DEFAULT_FAMILIES: &[&str] = &["sans-serif", "Roboto"];
+
 /// The default families on Linux, in order (platform_linux.cc).
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "android")))]
 pub const DEFAULT_FAMILIES: &[&str] = &[
     "Ubuntu",
     "Adwaita Sans",
@@ -546,7 +747,12 @@ impl FontCollection {
         Some(SYSTEM.get_or_init(|| {
             let mut db = fontdb::Database::new();
             db.load_system_fonts();
+            // fontdb knows no Android: its fonts are in one directory.
+            #[cfg(target_os = "android")]
+            db.load_fonts_dir(ANDROID_FONTS);
             System {
+                #[cfg(target_os = "android")]
+                android: AndroidFamilies::read(&db),
                 db,
                 loaded: Mutex::new(HashMap::new()),
                 fallback: Mutex::new(HashMap::new()),
@@ -586,12 +792,37 @@ impl FontCollection {
             return Vec::new();
         };
         let key = system_name(key);
+        // A name of fonts.xml's (sans-serif, monospace, arial) is the family
+        // that file gives it; any other is a family's own.
+        #[cfg(target_os = "android")]
+        let (key, weight) = match sys.android.named.get(key) {
+            Some((family, weight)) => (family.as_str(), *weight),
+            None => (key, None),
+        };
         let ids: Vec<fontdb::ID> = sys
             .db
             .faces()
             .filter(|f| f.families.iter().any(|(n, _)| lower(n) == key))
             .map(|f| f.id)
             .collect();
+        // A name for one weight of a family is that weight's faces, where
+        // the family has them.
+        #[cfg(target_os = "android")]
+        let ids = match weight {
+            Some(w) => {
+                let of_weight: Vec<fontdb::ID> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| sys.db.face(*id).is_some_and(|f| f.weight.0 == w))
+                    .collect();
+                if of_weight.is_empty() {
+                    ids
+                } else {
+                    of_weight
+                }
+            }
+            None => ids,
+        };
         ids.into_iter()
             .filter_map(|id| Self::system_face(sys, id))
             .collect()
@@ -670,6 +901,19 @@ impl FontCollection {
                 names.push(n);
             }
         }
+        // On Android, the families fonts.xml lists without a name, in its
+        // order; its emoji families before every other for an emoji.
+        #[cfg(target_os = "android")]
+        {
+            if emoji_block(c) {
+                names.splice(0..0, sys.android.emoji.iter().cloned());
+            }
+            for n in &sys.android.fallback {
+                if !names.contains(n) {
+                    names.push(n.clone());
+                }
+            }
+        }
         for info in sys.db.faces() {
             if let Some((n, _)) = info.families.first() {
                 let n = lower(n);
@@ -697,6 +941,79 @@ impl FontCollection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_fonts_xml_names_families_by_a_font() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<familyset version="23">
+    <family name="sans-serif">
+        <font weight="100" style="normal">Roboto-Thin.ttf</font>
+        <font weight="400" style="normal">Roboto-Regular.ttf
+            <axis tag="wdth" stylevalue="100" />
+        </font>
+        <font weight="400" style="italic">Roboto-Italic.ttf</font>
+    </family>
+    <alias name="sans-serif-medium" to="sans-serif" weight="500" />
+    <alias name="Medium" to="sans-serif-medium" />
+    <alias name="Arial" to="sans-serif" />
+    <alias name="nowhere" to="missing" />
+    <family name="monospace">
+        <font weight="700" style="normal">DroidSansMono.ttf</font>
+    </family>
+    <family name="empty"></family>
+    <family lang="und-Arab" variant="elegant">
+        <font weight="400" style="normal">NotoNaskhArabic-Regular.ttf</font>
+    </family>
+    <family lang="und-Arab" variant="compact">
+        <font weight="400" style="normal">NotoNaskhArabicUI-Regular.ttf</font>
+        <font weight="700" style="normal">NotoNaskhArabicUI-Bold.ttf</font>
+    </family>
+    <family lang="zh-Hans">
+        <font weight="400" style="normal" index="2" fallbackFor="serif">NotoSerifCJK-Regular.ttc</font>
+        <font weight="400" style="normal" index="2">NotoSansCJK-Regular.ttc</font>
+    </family>
+    <family lang="ja">
+        <font weight="400" style="normal" index="0">NotoSansCJK-Regular.ttc</font>
+    </family>
+    <family lang="und-Zsye">
+        <font weight="400" style="normal">NotoColorEmoji.ttf</font>
+    </family>
+</familyset>"#;
+        let font = |file: &str, index| AndroidFont {
+            file: file.to_owned(),
+            index,
+        };
+        let got = parse_android_fonts_xml(xml);
+        let roboto = font("Roboto-Regular.ttf", 0);
+        assert_eq!(
+            got.named,
+            [
+                ("sans-serif".to_owned(), roboto.clone(), None),
+                ("sans-serif-medium".to_owned(), roboto.clone(), Some(500)),
+                ("medium".to_owned(), roboto.clone(), Some(500)),
+                ("arial".to_owned(), roboto, None),
+                ("monospace".to_owned(), font("DroidSansMono.ttf", 0), None),
+            ]
+        );
+        // The elegant family is left out; a collection's faces stay apart,
+        // in the file's order; a font that is another family's fallback is
+        // not its family's own.
+        assert_eq!(
+            got.fallback,
+            [
+                font("NotoNaskhArabicUI-Regular.ttf", 0),
+                font("NotoSansCJK-Regular.ttc", 2),
+                font("NotoSansCJK-Regular.ttc", 0),
+                font("NotoColorEmoji.ttf", 0),
+            ]
+        );
+        assert_eq!(got.emoji, [font("NotoColorEmoji.ttf", 0)]);
+        assert_eq!(
+            parse_android_fonts_xml("not xml"),
+            AndroidFontsXml::default()
+        );
+        assert!(emoji_block('\u{1F600}') && !emoji_block('\u{2605}') && !emoji_block('a'));
+    }
 
     fn styles(ws: &[(u16, bool)]) -> Vec<FontStyle> {
         ws.iter()

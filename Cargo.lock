@@ -798,6 +798,7 @@ dependencies = [
  "fontdb",
  "harfrust",
  "icu_segmenter",
+ "roxmltree",
  "skrifa 0.49.0",
  "unicode-bidi",
  "unicode-linebreak",
