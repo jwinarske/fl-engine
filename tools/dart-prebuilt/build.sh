@@ -545,10 +545,28 @@ if [[ -z "$own_cxx" ]]; then
   cxx_a="$(for_target "$cxx_a")"
   [[ -z "$cxx_abi" ]] || cxx_abi="$(for_target "$cxx_abi")"
 fi
+# The VM asks which Android it runs on (`__builtin_available`), which clang
+# compiles to a call of __isOSVersionAtLeast, in its runtime's builtins. A
+# link driven by clang gets that library; rustc's has Rust's own builtins in
+# its place, which have no such function. The one object that defines it is
+# taken from the NDK that compiled the archive, so that either link works.
+# It is LLVM's compiler-rt, under the license libc++ has: NOTICES names it.
+os_version=""
+if [[ -n "$android" ]]; then
+  rt="$(find "$sdk/third_party/android_tools/ndk/toolchains/llvm/prebuilt" \
+    -name "libclang_rt.builtins-aarch64-android.a" -print -quit 2>/dev/null)" || rt=""
+  [[ -f "$rt" ]] || die "no libclang_rt.builtins-aarch64-android.a in the checkout's NDK"
+  (cd "$stage" && "$llvm_ar" x "$rt" os_version_check.c.o) \
+    || die "cannot take os_version_check.c.o from $rt"
+  os_version="$stage/os_version_check.c.o"
+  "$bin/llvm-nm" --defined-only "$os_version" | grep ' T __isOSVersionAtLeast$' >/dev/null \
+    || die "$rt's os_version_check.c.o does not define __isOSVersionAtLeast"
+fi
 mri="$stage/merge.mri"
 {
   echo "CREATE $lib/libfl_dart_$base.a"
   echo "ADDLIB $archive"
+  [[ -n "$os_version" ]] && echo "ADDMOD $os_version"
   [[ -n "$sdk_cxx_a" ]] && echo "ADDLIB $sdk_cxx_a"
   if [[ -z "$own_cxx" ]]; then
     echo "ADDLIB $cxx_a"
@@ -685,7 +703,16 @@ license_of() {
     printf '%s (%s)\n\n' "$name" "${file_in_sdk#./}"
     cat "$file"
   done
+  if [[ -n "$os_version" ]]; then
+    printf '\n================================================================\n'
+    printf '%s\n\n' "compiler-rt's os_version_check (the Android NDK's libclang_rt.builtins)"
+    echo "Part of the LLVM Project, as libc++ is, and under the same license: the"
+    echo "Apache License v2.0 with LLVM Exceptions, whose text is given above for"
+    echo "third_party/libcxx."
+  fi
 } > "$lib/NOTICES"
+[[ -z "$os_version" ]] || grep -qx 'third_party/libcxx' < <(printf '%s\n' "${deps[@]}") \
+  || die "NOTICES refers to third_party/libcxx's license, which gn's dependencies do not list: ${deps[*]}"
 # ICU is the shim's own dependency, in every mode: a list without it is a
 # gn output this parse no longer reads. BoringSSL is listed in aot-nossl too,
 # rightly: the archive holds its objects, which a link of fl-dart leaves out.
