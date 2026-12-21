@@ -1785,7 +1785,17 @@ fn times_are_reported_when_asked_for() {
     assert!(lines[1].contains(" wait_us=0/0 draw_us="), "{out}");
     assert!(lines[2].starts_with("memory: block_mib="), "{out}");
     // No run before, so no figure, and nothing made ahead of a frame.
-    assert!(lines[2].ends_with(" sized=target ahead_ms=-"), "{out}");
+    assert!(
+        lines[2].contains(" sized=target ahead_ms=- reserved_mib="),
+        "{out}"
+    );
+    // Something was taken from the driver to draw the frame with, and
+    // the line ends there.
+    let reserved: u64 = lines[2]
+        .rsplit_once(" reserved_mib=")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or_else(|| panic!("reserved_mib last in {out}"));
+    assert!(reserved > 0, "{out}");
     // Without it, and without a raster thread, neither.
     let o = common::fl_dart(&["run-app".as_ref(), app.as_os_str(), "800x600@2".as_ref()]);
     assert!(
