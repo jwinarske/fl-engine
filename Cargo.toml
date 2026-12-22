@@ -157,9 +157,9 @@ naga = { version = "23", default-features = false }
 # blend mode (emblema #505).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "4d0654ef13f739c2e040695bbbdbc7777b6aa6b4", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "4d0654ef13f739c2e040695bbbdbc7777b6aa6b4" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "4d0654ef13f739c2e040695bbbdbc7777b6aa6b4" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "b126d351426f27f89502cc1a4bc4a1a03d6f3727", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "b126d351426f27f89502cc1a4bc4a1a03d6f3727" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "b126d351426f27f89502cc1a4bc4a1a03d6f3727" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
