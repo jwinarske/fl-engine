@@ -1,15 +1,17 @@
 //! What an app's frames needed of the device's memory, kept in a file
 //! between runs.
 //!
-//! A device takes its memory from the driver in blocks, and where the driver
-//! backs a block with pages as it is made (a VisionFive 2's, a Pi 5's) the
-//! size of the first is paid in full at the start. Too large is memory held
-//! for nothing; too small is a second block, made in the frame that needs
-//! it. What an app needs is not known before it has drawn: on a Pi 5 at
+//! What an app needs is not known before it has drawn: on a Pi 5 at
 //! 1280x1440, `text_churn`, with no layers, allocated 86 MiB at the most,
 //! twelve of its target's frames, and `counter` after a hover 114, sixteen.
-//! So a run is sized by a guess, the most it allocated at once is kept here,
-//! and the next run of that app at that size is sized by that.
+//! So the most a run allocated at once is kept here, and the next run of
+//! that app at that size knows it from the start: one that needed much has
+//! the pass's buffers made before a frame needs them
+//! (`Device::make_pass_buffers`).
+//!
+//! The figure sized the device's block once, and does not: a block of what
+//! an app needed held up to as much again unused, of each kind of memory
+//! (`memory_blocks`).
 //!
 //! The file is lines of text, one for an app at a size, and is kept as the
 //! pipelines' is: read only if it is a regular file no larger than such a

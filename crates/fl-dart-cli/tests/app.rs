@@ -1761,8 +1761,8 @@ fn counter_fonts() -> Vec<String> {
 /// thread's stages and its memory, a line each. Offscreen nothing is waited
 /// for, so that stage is 0; a frame is recorded, drawn and read back. The
 /// warm-up frame is drawn and is no build: it is begun by no vsync. An
-/// offscreen run keeps no record of what it needed, so its block is sized by
-/// its target.
+/// offscreen run keeps no record of what it needed, and its block is the one
+/// every device takes.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn times_are_reported_when_asked_for() {
@@ -1783,10 +1783,10 @@ fn times_are_reported_when_asked_for() {
     assert!(lines[0].starts_with("build: frames=1 median_us="), "{out}");
     assert!(lines[1].starts_with("raster: frames=2 record_us="), "{out}");
     assert!(lines[1].contains(" wait_us=0/0 draw_us="), "{out}");
-    assert!(lines[2].starts_with("memory: block_mib="), "{out}");
+    assert!(lines[2].starts_with("memory: block_mib=16 "), "{out}");
     // No run before, so no figure, and nothing made ahead of a frame.
     assert!(
-        lines[2].contains(" sized=target ahead_ms=- reserved_mib="),
+        lines[2].contains(" need=new ahead_ms=- reserved_mib="),
         "{out}"
     );
     // Something was taken from the driver to draw the frame with, and

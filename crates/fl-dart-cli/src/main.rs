@@ -1786,28 +1786,24 @@ fn raster_line(r: &fl_raster::Rastered) -> String {
     )
 }
 
-/// `memory: block_mib=… peak_device_mib=… peak_host_mib=… sized=… ahead_ms=…
+/// `memory: block_mib=… peak_device_mib=… peak_host_mib=… need=… ahead_ms=…
 /// reserved_mib=…`: the block the device took its own memory in, the most
-/// that was allocated at once from the blocks, of each kind, what the block
-/// was sized by: `kept` for what a run of this app before needed, `target`
-/// for the target's size alone, how long making the pass's buffers took once
-/// the app was first idle, `-` where it needs no more than its block or was
-/// never idle, and the most memory found taken from the driver, blocks and
+/// that was allocated at once from the blocks, of each kind, whether what a
+/// run of this app before needed was known: `kept` or `new`, how long
+/// making the pass's buffers took once the app was first idle, `-` where a
+/// run before did not need that much or the app was never idle, and the
+/// most memory found taken from the driver, blocks and
 /// the memory of images given their own, sampled at the end of each frame
 /// drawn with more allocated than any before it and once at the end: what
 /// that is above the peaks is in blocks and unused (#341).
 fn memory_line(r: &fl_raster::Rastered) -> String {
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
     format!(
-        "memory: block_mib={} peak_device_mib={} peak_host_mib={} sized={} ahead_ms={} reserved_mib={}",
+        "memory: block_mib={} peak_device_mib={} peak_host_mib={} need={} ahead_ms={} reserved_mib={}",
         mib(r.memory_block),
         mib(r.memory_peak.0),
         mib(r.memory_peak.1),
-        if r.memory_remembered {
-            "kept"
-        } else {
-            "target"
-        },
+        if r.memory_remembered { "kept" } else { "new" },
         r.pass_buffers_ahead.map_or_else(
             || "-".to_owned(),
             |d| format!("{:.1}", d.as_secs_f64() * 1e3)

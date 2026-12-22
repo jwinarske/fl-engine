@@ -246,8 +246,8 @@ fn frames_go_to_the_output_and_the_ring_is_rebuilt_when_it_says_so() {
         0o600
     );
     // What the run allocated at the most is in its file too, as this app's
-    // line at this size: the block was sized by the target, there being no
-    // line, and the next run's is sized by this.
+    // line at this size: there was no line before, and the next run has
+    // this.
     assert!(!done.memory_remembered);
     let (device, host) = done.memory_peak;
     assert!(device > 0, "a frame was drawn from the device's memory");
