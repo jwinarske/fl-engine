@@ -93,75 +93,72 @@ struct Device {
     /// This app's line in the file of what apps have needed, if one is kept.
     memory: Option<memory::Record>,
     /// The size of the block its own memory is taken in, and whether a run
-    /// before said what it should be.
+    /// before kept what this app needed.
     block: u64,
     memory_remembered: bool,
 }
 
-/// The blocks a device for a target of `width` by `height` takes its memory
-/// in.
+/// The blocks a device takes its memory in: [`DEVICE_BLOCK`] for what only
+/// the device reads and [`HOST_BLOCK`] for what the host writes through,
+/// whatever the target's size and whatever the app.
 ///
-/// emblema's default is 256 MiB for images and 64 MiB for what the host
-/// writes through, and a driver that backs a block with pages when it is
-/// made charges for all of it at the first image: on a VisionFive 2, 142 ms
-/// as the raster thread starts and 320 MiB held, for a counter at 1280x720
-/// that uses 54. A block the size of what a target draws with costs what is
-/// used. The counter's 54 MiB is 15 of its target's RGBA frames: the pass's
-/// multisample and stencil buffers and its layers are the target's size, and
-/// little else counts. So [`DEFAULT_FRAMES`] frames, to the next 4 MiB, and
-/// no less than 16 MiB: 44 MiB at 1280x720, 96 at 1920x1080, emblema's 256 at
-/// most. A block too small is not an error. The next is made in the frame
-/// that needs it, which on that board is a frame of 24 to 42 ms, once.
+/// emblema makes every block of a kind the one size, so what a device holds
+/// from the driver is what is in use and, of each kind, up to a block more:
+/// a large block is memory held for nothing, and a second one doubles it.
+/// The block was sized by the target, twelve of its RGBA frames, and from
+/// an app's second run by what it had needed (#341). On a Fire Max 11 at
+/// 2000x1200, whose driver has one kind of memory, that held 224 MiB for
+/// the gallery's 101 in use, 768 for Wonderous's 334 and 488 for
+/// flutter_scene's Car's 250; in blocks of 16 MiB, 103, 323 to 348 and 262.
+/// On a Pi 4 at 800x480, 144 for Car's 83, and 89.
 ///
-/// The host's is 8 MiB, a frame's vertices and an upload's staging; an image
-/// larger than that is staged in a block of its own.
+/// A small block costs a block made in more frames, which on a driver that
+/// backs a block with pages as it is made is time in that frame: on the
+/// Pi 4, Wonderous's longest draw was 15 ms with a block that held the app
+/// and is 37 to 40 with these, a few times as it loads, and 57 to 59 in
+/// blocks of 32, a larger block taking longer to make. Medians and frame
+/// counts were the same at every size on both boards. An image of more
+/// than half a block has an allocation of its own (emblema), at 16 MiB a
+/// 2000x1200 RGBA image and, from about 1024x600 at four samples, the
+/// pass's multisample and stencil buffers: made as the image is, so the
+/// first frame that clips pays for the stencil buffer where the driver
+/// backs it at once. Not measured above 800x480 on such a driver.
 ///
-/// A driver with one kind of memory, all of it mapped by the host (V3D's, on
-/// a Pi 5), has no block of the first kind, and emblema makes every block
-/// there the larger of the two: with 0.3.5, which did not, each of that
-/// board's images came from an 8 MiB block or had an allocation of its own,
-/// and the counter's first draw took 9.6 ms where it takes 0.9.
-///
-/// A run on a display keeps the most it allocated at once ([`memory`]), and
-/// with that `remembered` the block is that and one frame more, for what
-/// does not pack: the app's own figure, whichever kind of app it is. So the
-/// target's figure is a first run's, or one whose figure is not kept.
-fn memory_blocks(width: u32, height: u32, remembered: Option<u64>) -> MemoryBlocks {
-    const MIB: u64 = 1 << 20;
-    let frame = (u64::from(width) * u64::from(height)).saturating_mul(4);
-    let device = match remembered {
-        Some(need) => need.saturating_add(frame),
-        None => frame.saturating_mul(DEFAULT_FRAMES),
-    };
-    let device = device.min(256 * MIB).div_ceil(4 * MIB) * 4 * MIB;
+/// A driver with one kind of memory, all of it mapped by the host (V3D's,
+/// on a Pi; Mali's on that tablet), has no block of the first kind, and
+/// emblema makes every block there the larger of the two.
+fn memory_blocks() -> MemoryBlocks {
     MemoryBlocks {
-        device: device.clamp(16 * MIB, 256 * MIB),
+        device: DEVICE_BLOCK,
         host: HOST_BLOCK,
     }
 }
 
-/// The host's block: a frame's vertices and an upload's staging.
+/// Whether an app that needed `remembered` at the most in a run before has
+/// the pass's buffers made ahead of a frame.
+fn pass_buffers_ahead_for(remembered: Option<u64>) -> bool {
+    remembered.is_some_and(|need| need > PASS_BUFFERS_NEED)
+}
+
+/// The device's block: what only the device reads, textures and the pass's
+/// buffers among it ([`memory_blocks`]).
+const DEVICE_BLOCK: u64 = 16 << 20;
+
+/// The host's block: a frame's vertices and an upload's staging; an image
+/// larger than that is staged in a block of its own.
 const HOST_BLOCK: u64 = 8 << 20;
 
-/// The target's RGBA frames a device's block holds where no run before said
-/// what the app needs ([`memory_blocks`]).
-///
-/// What the apps allocate at the most, with emblema 0.3.8, where the frames
-/// in flight share the pass's multisample and stencil buffers: on a Pi 5 at
-/// 1280x1440, each of the tree's apps with a hover, taps and a scroll, 4.3
-/// frames for one that antialiases (the multisample buffer, four frames, and
-/// the glyph atlas), 8.3 for one that clips too (the stencil buffer, four
-/// more), and none more than that; 0.3 for one that does neither. Twelve is
-/// that and half again, for a layer: an app needing more makes a second
-/// block in its first run, in the frame that needs it, and its own figure
-/// is its block from the next. It was eighteen, from before 0.3.8, when the
-/// counter allocated sixteen.
-const DEFAULT_FRAMES: u64 = 12;
+/// What an app allocated at the most in a run before, above which the
+/// pass's buffers are made once it is first idle
+/// ([`Device::make_pass_buffers`]): the largest block there was, which a
+/// 3840x2160 target's two buffers of 127 MiB did not fit with what else
+/// an app allocates.
+const PASS_BUFFERS_NEED: u64 = 256 << 20;
 
 impl Device {
     /// A device for a target of `width` by `height`. The size is what its
-    /// memory is taken by ([`memory_blocks`]); the target's own is set by
-    /// whoever makes it.
+    /// line in the file of what apps have needed is found by ([`memory`]);
+    /// the target's own is set by whoever makes it.
     fn new(width: u32, height: u32, memory: Option<memory::Kept>) -> Result<Device, RasterError> {
         let memory = memory.map(|kept| {
             // Before there is a device to ask: a run that names no count
@@ -173,11 +170,7 @@ impl Device {
             let key = memory::key_at_samples(kept.key, samples);
             memory::Record::load(memory::Kept { key, ..kept }, width, height)
         });
-        let blocks = memory_blocks(
-            width,
-            height,
-            memory.as_ref().and_then(memory::Record::remembered),
-        );
+        let blocks = memory_blocks();
         Ok(Device {
             compiled: None,
             block: blocks.device,
@@ -292,26 +285,22 @@ impl Device {
         }
     }
 
-    /// Whether what this app needed in a run before is more than its block
-    /// holds, so that the pass's buffers are made once the app is first
-    /// idle ([`Device::make_pass_buffers`]).
-    fn needs_more_than_its_block(&self) -> bool {
-        self.memory
-            .as_ref()
-            .and_then(memory::Record::remembered)
-            .is_some_and(|need| need > self.block)
+    /// Whether what this app needed in a run before is more than
+    /// [`PASS_BUFFERS_NEED`], so that the pass's buffers are made once the
+    /// app is first idle ([`Device::make_pass_buffers`]).
+    fn needs_pass_buffers_ahead(&self) -> bool {
+        pass_buffers_ahead_for(self.memory.as_ref().and_then(memory::Record::remembered))
     }
 
     /// Makes the pass's multisample and stencil buffers, for a target of
     /// `format` at the device's size, before a frame needs them; at one
     /// sample ([`canvas_samples`]) the stencil buffer alone. Each is the
     /// target's size at the canvas's samples, at four 127 MiB apiece at
-    /// 3840x2160 and most of the 256 a block is held to there, and emblema
-    /// makes them in the
-    /// first frame that draws, the stencil buffer in the first that clips.
-    /// Where the app needs more than its block, the second is made for the
-    /// stencil buffer, and the frame that makes it pays for it: on a Pi 5,
-    /// 78 ms for the `counter`'s first hover, two blanks at 30 Hz. Made
+    /// 3840x2160, each an allocation of its own, and emblema makes them in
+    /// the first frame that draws, the stencil buffer in the first that
+    /// clips. The frame that makes one pays for it: on a Pi 5 at that size,
+    /// 78 ms for the `counter`'s first hover, two blanks at 30 Hz. So for
+    /// an app that needed much in a run before ([`PASS_BUFFERS_NEED`]), made
     /// here, once the app's first frame is drawn and nothing is asked for a
     /// while ([`PASS_BUFFERS_IDLE`]), and emblema keeps them for the frames
     /// after. Not before the first frame: the app's first scene is waiting
@@ -321,10 +310,11 @@ impl Device {
     /// what multisamples a pass, into a surface of the target's size and
     /// format, which emblema keeps them by, and the surface is given back.
     /// The surface counts toward the most allocated at once, so the figure
-    /// kept for the app rises by a frame, past a block held to its largest
-    /// already. A scene sent while this is done waits for it, once. An app with no clip at all has the stencil buffer for
-    /// nothing; every Material app clips, and only one needing more than a
-    /// block, a display 4K or larger, comes here. How long it took, or
+    /// kept for the app rises by a frame. A scene sent while this is done
+    /// waits for it, once. An app with no clip at all has the stencil
+    /// buffer for nothing; every Material app clips, and only one that
+    /// needed more than [`PASS_BUFFERS_NEED`] comes here: a display 4K or
+    /// larger, or an app with that much in images. How long it took, or
     /// `None` where it failed, which is not an error: the frame that needs
     /// them makes them.
     fn make_pass_buffers(&mut self, format: PixelFormat) -> Option<Duration> {
@@ -1799,12 +1789,11 @@ pub struct Rastered {
     /// (`RasterThread::spawn_scanout`).
     pub pipelines_loaded: bool,
     /// The block the device took its own memory in, in bytes, and whether
-    /// it was sized by what a run before needed ([`memory`]) and not by the
-    /// target alone.
+    /// a run before kept what this app needed ([`memory`]).
     pub memory_block: u64,
     pub memory_remembered: bool,
     /// How long making the pass's buffers took once the app was first idle,
-    /// where it needs more than its block (`Device::make_pass_buffers`).
+    /// where a run before needed that much (`Device::make_pass_buffers`).
     pub pass_buffers_ahead: Option<Duration>,
     /// The steps of pipelines built before a frame needed them, while there
     /// was nothing to draw (`Device::build_ahead`). 0 offscreen.
@@ -1859,9 +1848,10 @@ impl RasterThread {
     /// the thread has had nothing to draw for a second after a pipeline was
     /// built, and when it finishes.
     ///
-    /// With `memory` ([`memory::Kept`]) the device's memory is taken in a
-    /// block of what that app needed at this size in a run before, and what
-    /// this run needs is kept the same way, when it is more.
+    /// With `memory` ([`memory::Kept`]) what this run allocates at the most
+    /// is kept for that app at this size, when it is more than the file
+    /// has, and a run that follows one that needed much makes the pass's
+    /// buffers before a frame does.
     #[cfg(feature = "scanout")]
     pub fn spawn_scanout(
         output: scanout::Output,
@@ -1881,9 +1871,8 @@ impl RasterThread {
     ///
     /// With `pipelines` ([`compiled::default_path`]) what the driver compiles
     /// is kept in that file and taken from it by the next run, and with
-    /// `memory` ([`memory::Kept`]) the device's memory is taken in a block
-    /// of what that app needed at this size in a run before: as a display's
-    /// (`RasterThread::spawn_scanout`).
+    /// `memory` ([`memory::Kept`]) what the app allocates at the most is
+    /// kept between runs: as a display's (`RasterThread::spawn_scanout`).
     ///
     /// The run may end with a pipeline still being built, as a display's
     /// may: the process must then leave without the driver's exit handlers
@@ -2459,7 +2448,7 @@ fn raster_main<T: Target>(
     }
     // Only where someone watches the frames.
     let mut ahead = target.is_watched().then(BuildAhead::default);
-    let mut pass_buffers_due = target.device().needs_more_than_its_block();
+    let mut pass_buffers_due = target.device().needs_pass_buffers_ahead();
     let (width, height) = (target.device().width, target.device().height);
     let mut r = Rastered {
         width,
@@ -4317,24 +4306,21 @@ mod tests {
     }
 
     #[test]
-    fn a_device_s_memory_blocks_are_sized_by_its_target() {
+    fn a_device_s_memory_blocks_are_small_and_fixed() {
         const MIB: u64 = 1 << 20;
-        let device = |w, h| memory_blocks(w, h, None).device / MIB;
-        // Twelve RGBA frames to the next 4 MiB, held to 16 and 256.
-        assert_eq!(device(1280, 720), 44);
-        assert_eq!(device(1920, 1080), 96);
-        assert_eq!(device(3840, 2160), 256);
-        assert_eq!(device(64, 64), 16);
-        assert_eq!(device(0, 0), 16);
-        assert_eq!(device(u32::MAX, u32::MAX), 256);
-        assert_eq!(memory_blocks(1280, 720, None).host, 8 * MIB);
-        // What a run before needed, and a frame: 30 MiB and 3.5 to 36.
-        let kept = |w, h, need: u64| memory_blocks(w, h, Some(need * MIB)).device / MIB;
-        assert_eq!(kept(1280, 720, 30), 36);
-        assert_eq!(kept(1280, 1440, 66), 76);
-        assert_eq!(kept(1280, 720, 1), 16);
-        assert_eq!(kept(1280, 720, 4000), 256);
-        assert_eq!(memory_blocks(1, 1, Some(u64::MAX)).device / MIB, 256);
+        let blocks = memory_blocks();
+        assert_eq!(blocks.device, 16 * MIB);
+        assert_eq!(blocks.host, 8 * MIB);
+    }
+
+    #[test]
+    fn pass_buffers_are_made_ahead_past_the_largest_block_there_was() {
+        const MIB: u64 = 1 << 20;
+        assert!(!pass_buffers_ahead_for(None));
+        assert!(!pass_buffers_ahead_for(Some(64 * MIB)));
+        assert!(!pass_buffers_ahead_for(Some(256 * MIB)));
+        assert!(pass_buffers_ahead_for(Some(256 * MIB + 1)));
+        assert!(pass_buffers_ahead_for(Some(u64::MAX)));
     }
 
     fn rr(ltrb: [f32; 4], radii: [[f32; 2]; 4]) -> RRect {
