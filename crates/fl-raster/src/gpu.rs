@@ -1118,6 +1118,34 @@ impl Resources {
         }
     }
 
+    /// [`Self::settle`], and then what the context itself waits on: texture
+    /// writes and zeroed textures' clears, and submissions given up on. An
+    /// object destroyed while one of those used it is kept until the
+    /// context is next asked for something, which between two applications
+    /// it is not. Whether nothing is left of either.
+    pub(crate) fn settle_all(
+        &mut self,
+        ctx: &mut Context,
+        timeout: Duration,
+        builds: bool,
+    ) -> bool {
+        let begun = Instant::now();
+        let settled = self.settle(ctx, timeout, builds);
+        #[allow(unreachable_patterns, clippy::infallible_destructuring_match)]
+        let vulkan = match ctx {
+            Context::Vulkan(vulkan) => vulkan,
+            _ => return settled,
+        };
+        let left = timeout.saturating_sub(begun.elapsed());
+        // A lost device has finished everything: nothing is left on it.
+        let context = match vulkan.gpu_settle(left) {
+            Ok(none_left) => none_left,
+            Err(emblema::Error::DeviceLost) => true,
+            Err(_) => false,
+        };
+        settled && context
+    }
+
     /// The count of submissions over that there will be once the device has
     /// finished all it has now, for [`Self::progressed`].
     pub(crate) fn given(&self) -> u64 {

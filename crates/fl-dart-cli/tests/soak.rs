@@ -165,10 +165,21 @@ const SCENES_CYCLES: u32 = 120;
 
 /// How far lavapipe's memfd pages may rise in a run whose passes take and
 /// give back whole blocks of device memory, in kB, by [`scenes_growth`]:
-/// scenes' rise in steps to 160 to 166 MB, then level off, 9.7 MB at most
-/// between the two halves.
+/// under the smaller block, so one more of either kind that stays is over
+/// it.
+///
+/// A device's blocks are 16 MiB and 8 (fl-raster's `DEVICE_BLOCK` and
+/// `HOST_BLOCK`), and all of lavapipe's are memfd pages. Read with what
+/// the app that ended made through Flutter GPU off the device
+/// (`RasterThread::wait_settled`), scenes' ten tenths are 41,864 or
+/// 42,516 kB in each of three runs, 652 kB apart, and grew nothing between
+/// the two halves. Read before that, a reading
+/// had the block those objects were in or had not, 107 to 108 MB eight
+/// times and 124.5 twice in one CI run, and a block more in one half alone
+/// failed this at 16 MiB twice, by 16,576 and 16,664 kB, with nothing more
+/// allocated (#355).
 #[cfg(feature = "aot")]
-const MEMFD_STEP_LIMIT_KB: u64 = 16 << 10;
+const MEMFD_STEP_LIMIT_KB: u64 = 5 << 10;
 
 /// How far RSS apart from its memfd pages, and the memfd pages, grew from
 /// the second to fifth tenths of a run to its last four, in kB: half the
@@ -599,6 +610,9 @@ fn app_cycles_stay_flat() {
             // a step of its own. emblema's count of what is allocated from
             // the blocks is held flat below.
             let (rest, memfd) = scenes_growth(&r);
+            // Every reading with the device settled: one that was not
+            // may have a block more, and the step would say nothing.
+            assert_eq!(r["unsettled"], 0, "{name}: {r:?}");
             assert!(
                 memfd <= MEMFD_STEP_LIMIT_KB,
                 "{name}: the device's memfd pages grew {memfd} kB over half of {n} cycles: {r:?}"

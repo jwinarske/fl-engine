@@ -1591,6 +1591,10 @@ enum Work {
     Again,
     /// What to call, once, if the device is lost: the run is to end.
     IfLost(Box<dyn FnOnce() + Send>),
+    /// [`RasterThread::wait_settled`]: answered once all sent before it is
+    /// carried out, with whether the device finished what Flutter GPU gave
+    /// it and nothing is held.
+    Settled(mpsc::Sender<bool>),
     /// An external texture marked a frame or was unregistered: the last
     /// scene that showed a texture is drawn again, as the engine draws its
     /// last layer tree again for one, with the frame it now has.
@@ -2030,6 +2034,28 @@ impl RasterThread {
         }
     }
 
+    /// [`RasterThread::wait_drawn`], and then waits until all that was
+    /// sent to the thread before this is carried out and the device has
+    /// finished what Flutter GPU gave it, so that what an application made
+    /// through Flutter GPU and let go of is off the device: for the leak
+    /// harness, whose reading of memory otherwise has, or has not, what an
+    /// ended application's objects were in (#355). An image of a frame's is
+    /// not: those go with the next frame.
+    ///
+    /// False if the device did not finish within ten seconds, or the thread
+    /// is ending or has gone: the reading is then as likely as before to
+    /// have what was let go of. A pipeline being built is waited for, for
+    /// as long, where the target is neither a window nor a display. True at
+    /// once on a device that is lost, with nothing freed.
+    pub fn wait_settled(&self) -> bool {
+        self.wait_drawn();
+        let (answer, settled) = mpsc::channel();
+        self.tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(Work::Settled(answer)).is_ok())
+            && settled.recv().unwrap_or(false)
+    }
+
     /// The glyph atlas's counters as of the last frame drawn; after
     /// [`RasterThread::wait_drawn`], as of every frame submitted.
     pub fn atlas_counts(&self) -> AtlasCounts {
@@ -2283,7 +2309,11 @@ fn passing_commands(
             Work::Scene(..) | Work::Upload(_) | Work::Again | Work::Textures | Work::Built(_) => {
                 i += 1
             }
-            Work::Gpu(_) | Work::Readback(_) | Work::IfLost(_) | Work::Finish => break,
+            Work::Gpu(_)
+            | Work::Readback(_)
+            | Work::IfLost(_)
+            | Work::Settled(_)
+            | Work::Finish => break,
         }
     }
     passing
@@ -2757,6 +2787,17 @@ fn raster_main<T: Target>(
             }
             Work::Gpu(command) => {
                 carry_out_gpu(&mut target, &r, command);
+                continue;
+            }
+            Work::Settled(answer) => {
+                // As at the end of a run: what an application let go of
+                // is off the device, not held behind a submission or kept
+                // for a write the context waits on. A pipeline being built
+                // is waited for where no one watches, as there.
+                let builds = !target.is_watched();
+                let Device { ctx, gpu, .. } = target.device();
+                let settled = gpu.settle_all(ctx, GPU_SETTLE, builds);
+                let _ = answer.send(settled);
                 continue;
             }
             Work::Readback(readback) => {
@@ -4776,6 +4817,18 @@ mod tests {
         assert_eq!(passing_commands(None, &mut backlog), vec![write(4)]);
         assert!(matches!(backlog.front(), Some(Work::Finish)));
         assert_eq!(backlog.len(), 2);
+
+        // Nor what waits for all before it: it would be answered with a
+        // command sent after it carried out and one before it not.
+        let (answer, _settled) = mpsc::channel();
+        let mut backlog = VecDeque::from(vec![
+            Work::Gpu(write(4)),
+            Work::Settled(answer),
+            Work::Gpu(write(5)),
+        ]);
+        assert_eq!(passing_commands(None, &mut backlog), vec![write(4)]);
+        assert!(matches!(backlog.front(), Some(Work::Settled(_))));
+        assert_eq!(backlog.len(), 2);
     }
 
     fn scene_of(picture: Arc<Picture>) -> Arc<Scene> {
@@ -6249,6 +6302,74 @@ mod tests {
     fn waits_alone() -> std::sync::MutexGuard<'static, ()> {
         static ALONE: Mutex<()> = Mutex::new(());
         ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`RasterThread::wait_settled`]'s work is answered in its turn, with
+    /// what was sent before it carried out and finished by the device, and
+    /// the thread goes on after it.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn what_was_sent_is_settled_when_it_is_said_to_be() {
+        let _alone = waits_alone();
+        let (tx, rx) = mpsc::channel();
+        let raster = std::thread::spawn(move || {
+            let (ready, _made) = mpsc::channel();
+            let make = || Offscreen::new(4, 4);
+            raster_main(make, None, &rx, &ready, &InFlight::default())
+        });
+        let (answer, settled) = mpsc::channel();
+        for command in [
+            make(1),
+            cleared(1, RED),
+            fl_ui::gpu::Command::DestroyTexture { id: 1 },
+        ] {
+            tx.send(Work::Gpu(command)).unwrap();
+        }
+        tx.send(Work::Settled(answer)).unwrap();
+        let first = settled.recv_timeout(Duration::from_secs(30));
+        // Nothing sent: answered at once, and again.
+        let (answer, settled) = mpsc::channel();
+        tx.send(Work::Settled(answer)).unwrap();
+        let second = settled.recv_timeout(Duration::from_secs(30));
+        tx.send(Work::Finish).unwrap();
+        // After the end: not answered, and not waited for forever.
+        let (answer, late) = mpsc::channel();
+        let _ = tx.send(Work::Settled(answer));
+        let r = raster.join().unwrap();
+        assert_eq!(first, Ok(true));
+        assert_eq!(second, Ok(true));
+        assert_eq!(late.recv(), Err(mpsc::RecvError));
+        assert_eq!(r.error, None);
+    }
+
+    /// What is held behind a device that has not finished is carried out
+    /// by the time all is said to be settled, a destroy among it, and is
+    /// not said to be while the device has not.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn settling_carries_out_what_was_held() {
+        let _alone = waits_alone();
+        const WHITE: [f32; 4] = [1.0; 4];
+        let mut target = Offscreen::new(4, 4).unwrap();
+        let r = Rastered::default();
+        for id in [1, 2] {
+            carry_out_gpu(&mut target, &r, make(id));
+        }
+        target.device.gpu.give_up_after(Duration::from_secs(60));
+        target.device.gpu.freeze(true);
+        for _ in 0..gpu::MAX_UNFINISHED {
+            carry_out_gpu(&mut target, &r, cleared(2, WHITE));
+        }
+        carry_out_gpu(&mut target, &r, cleared(1, WHITE));
+        let destroy = fl_ui::gpu::Command::DestroyTexture { id: 1 };
+        carry_out_gpu(&mut target, &r, destroy);
+        let Device { ctx, gpu, .. } = &mut target.device;
+        assert_eq!((gpu.held(), gpu.textures()), (2, 2));
+        assert!(!gpu.settle_all(ctx, Duration::from_millis(60), true));
+        assert_eq!((gpu.held(), gpu.textures()), (2, 2));
+        gpu.freeze(false);
+        assert!(gpu.settle_all(ctx, Duration::from_secs(30), true));
+        assert_eq!((gpu.held(), gpu.unfinished(), gpu.textures()), (0, 0, 1));
     }
 
     /// A scene waits for the held commands that write a texture it shows,
