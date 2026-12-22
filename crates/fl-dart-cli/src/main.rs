@@ -564,10 +564,18 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     );
     let mut gpu_live = Vec::with_capacity(10);
     // Sampled with every frame drawn: one in flight holds its pixels and
-    // the last frame's, a whole frame more (1,875 kB at 800x600).
+    // the last frame's, a whole frame more (1,875 kB at 800x600). And with
+    // what the app that ended let go of off the device: Flutter GPU's
+    // objects are freed on the raster thread, after its frames, and a
+    // reading before that has the 16 MiB block they were in or has not
+    // (#355). Where the device did not finish in time the reading is as
+    // it was before this, and counted, for the soak to refuse.
+    let unsettled = std::cell::Cell::new(0u32);
     let usage = || {
         if let Some(r) = raster.as_ref() {
-            r.wait_drawn();
+            if !r.wait_settled() {
+                unsettled.set(unsettled.get() + 1);
+            }
         }
         usage_now()
     };
@@ -631,7 +639,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     let mid = mid.unwrap_or(end);
     let gpu = finish_raster(raster, &app)?;
     println!(
-        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_pipelines={} gpu_unsubmitted={} gpu_queued_kb={} gpu_live={} gpu_live_tenths={} device_memory_low_tenths_kb={} device_memory_high_tenths_kb={} host_memory_high_tenths_kb={} device_memory_peak_kb={} host_memory_peak_kb={} device_memory_end_kb={} host_memory_end_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} {}",
+        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_pipelines={} gpu_unsubmitted={} gpu_queued_kb={} gpu_live={} gpu_live_tenths={} device_memory_low_tenths_kb={} device_memory_high_tenths_kb={} host_memory_high_tenths_kb={} device_memory_peak_kb={} host_memory_peak_kb={} device_memory_end_kb={} host_memory_end_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} unsettled={} {}",
         warm.0,
         mid.0,
         end.0,
@@ -666,6 +674,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         gpu.atlas_glyphs,
         gpu.atlas_placements,
         gpu.atlas_uploads,
+        unsettled.get(),
         input_report(&mut latency, input_frames, dropped, keys),
     );
     report_unresolved();
@@ -1093,6 +1102,14 @@ fn app_once(
         report
     };
     isolate.shutdown();
+    // Off screen, the last frame is drawn before the sinks go: a texture of
+    // Flutter GPU's that it showed, let go of by the raster thread once it
+    // has drawn it, is then heard by this app's sink and not kept for the
+    // next one's, past where `app-cycle` reads memory (#355). A window or
+    // a display may never draw it, minimized or its flip not landing.
+    if let (Some(r), false) = (raster, app.window || app.kms) {
+        r.wait_drawn();
+    }
     // The sinks are the process's, and hold the raster thread: replacing
     // them is what lets `finish` have the thread to itself.
     fl_ui::set_frame_sink(|_| {});
