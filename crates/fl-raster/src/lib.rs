@@ -95,6 +95,9 @@ struct Device {
     /// before kept what this app needed.
     block: u64,
     memory_remembered: bool,
+    /// Whether a frame of this run has clipped to more than a rectangle:
+    /// what the stencil buffer is made for.
+    clipped: bool,
 }
 
 /// The blocks a device takes its memory in: [`DEVICE_BLOCK`] for what only
@@ -133,10 +136,11 @@ fn memory_blocks() -> MemoryBlocks {
     }
 }
 
-/// Whether an app that needed `remembered` at the most in a run before has
-/// the pass's buffers made ahead of a frame.
-fn pass_buffers_ahead_for(remembered: Option<u64>) -> bool {
-    remembered.is_some_and(|need| need > PASS_BUFFERS_NEED)
+/// Whether an app that needed `remembered` at the most in a run before,
+/// and `clipped` in one or did not, has the pass's buffers made ahead of a
+/// frame.
+fn pass_buffers_ahead_for(remembered: Option<u64>, clipped: bool) -> bool {
+    clipped || remembered.is_some_and(|need| need > PASS_BUFFERS_NEED)
 }
 
 /// The device's block: what only the device reads, textures and the pass's
@@ -182,6 +186,7 @@ impl Device {
             width: 0,
             height: 0,
             stages: Stages::default(),
+            clipped: false,
         })
     }
 
@@ -275,20 +280,57 @@ impl Device {
     fn memory_stale(&self) -> bool {
         self.memory
             .as_ref()
-            .is_some_and(|m| m.stale(memory::need(&self.ctx, HOST_BLOCK)))
+            .is_some_and(|m| m.stale(memory::need(&self.ctx, HOST_BLOCK), self.clipped))
     }
 
     fn save_memory(&mut self) {
         if let Some(memory) = &mut self.memory {
-            memory.save(memory::need(&self.ctx, HOST_BLOCK));
+            memory.save(memory::need(&self.ctx, HOST_BLOCK), self.clipped);
         }
     }
 
-    /// Whether what this app needed in a run before is more than
-    /// [`PASS_BUFFERS_NEED`], so that the pass's buffers are made once the
-    /// app is first idle ([`Device::make_pass_buffers`]).
+    /// Whether a frame of this app clipped in a run before, or what it
+    /// needed then is more than [`PASS_BUFFERS_NEED`], so that the pass's
+    /// buffers are made once the app is first idle
+    /// ([`Device::make_pass_buffers`]).
     fn needs_pass_buffers_ahead(&self) -> bool {
-        pass_buffers_ahead_for(self.memory.as_ref().and_then(memory::Record::remembered))
+        let memory = self.memory.as_ref();
+        pass_buffers_ahead_for(
+            memory.and_then(memory::Record::remembered),
+            memory.is_some_and(memory::Record::clipped),
+        )
+    }
+
+    /// Notes whether `recording`, a frame's, needs the stencil buffer
+    /// [`Device::make_pass_buffers`] makes: one of the target's size at
+    /// `samples`, the canvas's ([`canvas_samples`]). A pass of the frame's
+    /// size that clips to more than a rectangle and is multisampled does,
+    /// the one that draws into the target or one a backdrop filter or a
+    /// layer of the whole frame cut from it. A clip in a pass at one
+    /// sample, text and images under a rounded clip, has a buffer of its
+    /// own kind, and a smaller layer's is its own size: neither is made
+    /// ahead.
+    fn note_clip(clipped: &mut bool, recording: &emblema::Recording, samples: u32) {
+        *clipped |= recording.passes.iter().any(|pass| {
+            pass.extent == recording.extent
+                && pass.descriptor.samples == samples
+                && pass.batch.uses_stencil()
+        });
+    }
+
+    /// [`Device::make_pass_buffers`] where it has something to make: not
+    /// where a frame of this run has clipped already, and so has made the
+    /// stencil buffer, unless the app needed more than
+    /// [`PASS_BUFFERS_NEED`], whose multisample buffer may not be made yet.
+    fn make_pass_buffers_due(&mut self, format: PixelFormat) -> Option<Duration> {
+        let much = pass_buffers_ahead_for(
+            self.memory.as_ref().and_then(memory::Record::remembered),
+            false,
+        );
+        if self.clipped && !much {
+            return None;
+        }
+        self.make_pass_buffers(format)
     }
 
     /// Makes the pass's multisample and stencil buffers, for a target of
@@ -298,8 +340,10 @@ impl Device {
     /// 3840x2160, each an allocation of its own, and emblema makes them in
     /// the first frame that draws, the stencil buffer in the first that
     /// clips. The frame that makes one pays for it: on a Pi 5 at that size,
-    /// 78 ms for the `counter`'s first hover, two blanks at 30 Hz. So for
-    /// an app that needed much in a run before ([`PASS_BUFFERS_NEED`]), made
+    /// 78 ms for the `counter`'s first hover, two blanks at 30 Hz, and at
+    /// 1280x1440 8.8 ms to hand to the GPU where it takes under 3. So for an app whose frames
+    /// clipped in a run before, or that needed much in one
+    /// ([`PASS_BUFFERS_NEED`]), made
     /// here, once the app's first frame is drawn and nothing is asked for a
     /// while ([`PASS_BUFFERS_IDLE`]), and emblema keeps them for the frames
     /// after. Not before the first frame: the app's first scene is waiting
@@ -311,9 +355,16 @@ impl Device {
     /// The surface counts toward the most allocated at once, so the figure
     /// kept for the app rises by a frame. A scene sent while this is done
     /// waits for it, once. An app with no clip at all has the stencil
-    /// buffer for nothing; every Material app clips, and only one that
-    /// needed more than [`PASS_BUFFERS_NEED`] comes here: a display 4K or
-    /// larger, or an app with that much in images. How long it took, or
+    /// buffer for nothing only where it needed more than
+    /// [`PASS_BUFFERS_NEED`], a display 4K or larger or that much in
+    /// images; any other comes here because a frame of a run before
+    /// clipped ([`Device::note_clip`]), and a run that then does not clip
+    /// holds the buffer unused. emblema keeps two such buffers that
+    /// nothing is using, the least lately used freed for a third, so
+    /// clipped layers of two other sizes drawn first take this one's
+    /// place, and the frame that clips makes it again. On a window the
+    /// pipelines built ahead come first ([`BuildAhead`]), so it is made
+    /// later there than on a display. How long it took, or
     /// `None` where it failed, which is not an error: the frame that needs
     /// them makes them.
     fn make_pass_buffers(&mut self, format: PixelFormat) -> Option<Duration> {
@@ -1057,6 +1108,7 @@ impl Offscreen {
             width,
             height,
             stages,
+            clipped,
             compiled: _,
             ..
         } = &mut self.device;
@@ -1073,6 +1125,7 @@ impl Offscreen {
             u64::MAX,
             &mut |_| Ok(()),
         )?;
+        Device::note_clip(clipped, &recording, canvas_samples(ctx));
         stages.record.add(begun);
         let surface = self
             .surface
@@ -1789,7 +1842,8 @@ pub struct Rastered {
     pub memory_block: u64,
     pub memory_remembered: bool,
     /// How long making the pass's buffers took once the app was first idle,
-    /// where a run before needed that much (`Device::make_pass_buffers`).
+    /// where a frame of a run before clipped or the run needed much, and
+    /// this run had not made them by then (`Device::make_pass_buffers`).
     pub pass_buffers_ahead: Option<Duration>,
     /// The steps of pipelines built before a frame needed them, while there
     /// was nothing to draw (`Device::build_ahead`). 0 offscreen.
@@ -2512,7 +2566,7 @@ fn raster_main<T: Target>(
                     {
                         pass_buffers_due = false;
                         let format = target.format();
-                        r.pass_buffers_ahead = target.device().make_pass_buffers(format);
+                        r.pass_buffers_ahead = target.device().make_pass_buffers_due(format);
                     } else if idle >= PIPELINES_SETTLE
                         && (target.device().pipelines_stale() || target.device().memory_stale())
                     {
@@ -2558,7 +2612,7 @@ fn raster_main<T: Target>(
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     pass_buffers_due = false;
                     let format = target.format();
-                    r.pass_buffers_ahead = target.device().make_pass_buffers(format);
+                    r.pass_buffers_ahead = target.device().make_pass_buffers_due(format);
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -4288,11 +4342,14 @@ mod tests {
     #[test]
     fn pass_buffers_are_made_ahead_past_the_largest_block_there_was() {
         const MIB: u64 = 1 << 20;
-        assert!(!pass_buffers_ahead_for(None));
-        assert!(!pass_buffers_ahead_for(Some(64 * MIB)));
-        assert!(!pass_buffers_ahead_for(Some(256 * MIB)));
-        assert!(pass_buffers_ahead_for(Some(256 * MIB + 1)));
-        assert!(pass_buffers_ahead_for(Some(u64::MAX)));
+        assert!(!pass_buffers_ahead_for(None, false));
+        assert!(!pass_buffers_ahead_for(Some(64 * MIB), false));
+        assert!(!pass_buffers_ahead_for(Some(256 * MIB), false));
+        assert!(pass_buffers_ahead_for(Some(256 * MIB + 1), false));
+        assert!(pass_buffers_ahead_for(Some(u64::MAX), false));
+        // Or a frame of it clipped, however little it needed.
+        assert!(pass_buffers_ahead_for(Some(MIB), true));
+        assert!(pass_buffers_ahead_for(None, true));
     }
 
     fn rr(ltrb: [f32; 4], radii: [[f32; 2]; 4]) -> RRect {

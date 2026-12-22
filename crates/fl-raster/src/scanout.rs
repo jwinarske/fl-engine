@@ -279,6 +279,7 @@ impl Scanout {
             width,
             height,
             stages,
+            clipped,
             compiled: _,
             ..
         } = &mut self.device;
@@ -315,6 +316,7 @@ impl Scanout {
             finished,
             &mut |_| Ok(patiently(behind, || target.wait_for_rendering())?),
         )?;
+        Device::note_clip(clipped, &recording, crate::canvas_samples(ctx));
         stages.record.add(begun);
         let vk = match ctx {
             Context::Vulkan(vk) => vk,
