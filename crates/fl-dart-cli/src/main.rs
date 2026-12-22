@@ -453,9 +453,6 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
     // Dropped before `vm`: no poster is in the VM when it is cleaned up.
     let _posters = ffi::Posters;
     let (raster, screen) = raster_for(path, &mut app)?;
-    if let (true, Some(r)) = (app.times, raster.as_ref()) {
-        r.measure_reserved();
-    }
     let run = match app_once(
         &vm,
         &program,
@@ -1792,10 +1789,9 @@ fn raster_line(r: &fl_raster::Rastered) -> String {
 /// run of this app before needed was known: `kept` or `new`, how long
 /// making the pass's buffers took once the app was first idle, `-` where a
 /// run before did not need that much or the app was never idle, and the
-/// most memory found taken from the driver, blocks and
-/// the memory of images given their own, sampled at the end of each frame
-/// drawn with more allocated than any before it and once at the end: what
-/// that is above the peaks is in blocks and unused (#341).
+/// most memory the device had from the driver at once, blocks and the
+/// memory of images given their own: no less than either peak, and what
+/// it is above what was allocated then is in blocks and unused (#341).
 fn memory_line(r: &fl_raster::Rastered) -> String {
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
     format!(
