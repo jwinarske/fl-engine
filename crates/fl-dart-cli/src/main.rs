@@ -1787,8 +1787,9 @@ fn raster_line(r: &fl_raster::Rastered) -> String {
 /// reserved_mib=…`: the block the device took its own memory in, the most
 /// that was allocated at once from the blocks, of each kind, whether what a
 /// run of this app before needed was known: `kept` or `new`, how long
-/// making the pass's buffers took once the app was first idle, `-` where a
-/// run before did not need that much or the app was never idle, and the
+/// making the pass's buffers took once the app was first idle, `-` where no
+/// run before clipped or needed that much, this run had made them by then,
+/// or the app was never idle, and the
 /// most memory the device had from the driver at once, blocks and the
 /// memory of images given their own: no less than either peak, and what
 /// it is above what was allocated then is in blocks and unused (#341).

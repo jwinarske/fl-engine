@@ -422,6 +422,7 @@ impl Window {
             width,
             height,
             stages,
+            clipped,
             ..
         } = &mut self.offscreen.device;
         let target = self
@@ -445,6 +446,7 @@ impl Window {
             over_black(&mut canvas, (*width, *height))?;
         }
         let recording = canvas.finish();
+        Device::note_clip(clipped, &recording, crate::canvas_samples(ctx));
         stages.record.add(begun);
         let textures = slots
             .table
@@ -501,6 +503,7 @@ impl Window {
             gpu,
             width,
             height,
+            clipped,
             ..
         } = device;
         let behind = gpu.unfinished();
@@ -526,7 +529,9 @@ impl Window {
             if !self.opaque {
                 over_black(&mut canvas, (*width, *height))?;
             }
-            ctx.draw_with_images(texture, &canvas.finish(), &slots.table)?;
+            let recording = canvas.finish();
+            Device::note_clip(clipped, &recording, crate::canvas_samples(ctx));
+            ctx.draw_with_images(texture, &recording, &slots.table)?;
         }
         drop(slots);
         // No frame is submitted to take them, and none may be for long.
