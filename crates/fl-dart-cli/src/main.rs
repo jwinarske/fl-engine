@@ -590,6 +590,13 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
             }
             reserved.set(settled.reserved);
         }
+        // And with the VM's cache of unused heap pages emptied, as
+        // `cycle` samples: an isolate that shut down leaves its 512 kB
+        // pages there, as many as its last collection left it with, so a
+        // reading had 4.6 to 9.7 MB of them from one tenth to the next
+        // in CI, and scenes' two halves were 2.7 MB apart once with
+        // nothing leaked.
+        vm.notify_low_memory();
         usage_now()
     };
     for i in 0..n {
