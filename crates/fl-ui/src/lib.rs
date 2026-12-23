@@ -61,8 +61,8 @@ pub use fragment::{
 };
 pub use gradient::{Gradient, GradientKind};
 pub use image::{
-    awaiting_decodes, clear_image_sink, set_image_sink, set_max_image_pixels, ImageData,
-    ImageShader, Snapshot, TexelFormat,
+    awaiting_decodes, clear_image_sink, default_decode_threads, set_decode_threads, set_image_sink,
+    set_max_image_pixels, ImageData, ImageShader, Snapshot, TexelFormat, MAX_DECODE_THREADS,
 };
 pub use image_filter::ImageFilter;
 pub use mouse_cursor::set_mouse_cursor;

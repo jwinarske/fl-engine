@@ -112,6 +112,8 @@ The JPEG, GIF and WebP decoders are the features `jpeg`, `gif` and `webp`, on by
 
     cargo build --release -p fl-dart-cli --no-default-features --features aot,jpeg
 
+Images are decoded off the UI thread by half the CPUs, from one thread to four; `--decode-threads N` sets it, from 1 to 8, and an embedder calls `fl_ui::set_decode_threads` before the first image. Each decode in flight holds its image whole, so the count bounds the memory a page's images take while they load: one is the least. An image of more than 8 megapixels is decoded with no other in flight, so the threads together take no more than one such image may. An animation's frames are decoded by one thread whatever the count.
+
 `dictionary`, on by default, is ICU's dictionaries for Thai, Lao, Khmer and Burmese, 1.1 MB: without it a run of one of those scripts is one word and wraps only at a space, and every other script is as it was. With the decoders and it left out, 8.97 MB.
 
 `no-secure-sockets` links a VM whose dart:io has no secure sockets, and so no BoringSSL: 8.75 MB where the default is 10.37, 7.35 MB with the decoders and the dictionaries left out too. `SecureSocket` and HTTPS from dart:io then throw `ArgumentError`, so it is for a product that makes no TLS connection from Dart (third_party/dart-prebuilt/README.md):

@@ -18,11 +18,13 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 use fl_image::{Done, Frames, Job, Layout, Limits, Raw, RawPixels, Source, Worker};
+
+pub use fl_image::MAX_DECODE_THREADS;
 
 use crate::buffer::Buffer;
 use crate::platform::{queue_persistent, queue_reply, wake_for_replies, Persistent, ReplyArg};
@@ -266,12 +268,57 @@ struct Pending {
     codec: Weak<CodecInner>,
 }
 
+/// How many threads decode images, 0 for [`default_decode_threads`].
+static DECODE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Sets how many threads decode images, at least one and at most
+/// [`fl_image::MAX_DECODE_THREADS`]. To be called before the first image
+/// is decoded, which is when the threads are started: later it changes
+/// nothing.
+///
+/// Each decode in flight holds its image whole, so the count bounds what a
+/// page's images take while they load, and one is a product's choice for
+/// the least. An image over [`fl_image::ALONE_PIXELS`] is decoded with no
+/// other in flight, so the threads together take no more than one such
+/// image may ([`set_max_image_pixels`]). An animation's frames are decoded
+/// by one thread whatever the count. There is no going back to the
+/// default: a count of zero is one.
+pub fn set_decode_threads(threads: usize) {
+    DECODE_THREADS.store(
+        threads.clamp(1, fl_image::MAX_DECODE_THREADS),
+        Ordering::Release,
+    );
+}
+
+/// How many threads decode images where [`set_decode_threads`] was not
+/// called: half the cores, at least one and at most four. Half, so that
+/// the UI and raster threads keep theirs while a page's images load; on a
+/// Raspberry Pi 5 that is two, and eight photos of 1800 by 2064 take 390 ms
+/// where one thread took 750 and four take 250.
+pub fn default_decode_threads() -> usize {
+    decode_threads_for(std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// [`default_decode_threads`] on a machine of `cores`.
+fn decode_threads_for(cores: usize) -> usize {
+    (cores / 2).clamp(1, DEFAULT_DECODE_THREADS_MOST)
+}
+
+/// The most threads decode by default, on however many cores.
+const DEFAULT_DECODE_THREADS_MOST: usize = 4;
+const _: () = assert!(DEFAULT_DECODE_THREADS_MOST <= fl_image::MAX_DECODE_THREADS);
+
+static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
+
 /// The worker, started on the first decode. `None` if it could not be.
 fn worker() -> Option<&'static Worker> {
-    static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
-            Worker::spawn(|done| {
+            let threads = match DECODE_THREADS.load(Ordering::Acquire) {
+                0 => default_decode_threads(),
+                set => set,
+            };
+            Worker::spawn_pool(threads, |done| {
                 DONE.lock().unwrap_or_else(|e| e.into_inner()).push(done);
                 wake_for_replies();
             })
@@ -342,7 +389,9 @@ pub(crate) fn take_done() {
 /// callbacks, whose handles went with the isolate.
 pub(crate) fn end_generation() {
     let old = GENERATION.fetch_add(1, Ordering::AcqRel);
-    if let Some(w) = worker() {
+    // Only one that was started: an isolate that decoded nothing starts no
+    // threads here, and leaves their count to be set for the next.
+    if let Some(w) = WORKER.get().and_then(Option::as_ref) {
         w.retire(old);
     }
     if let Some(p) = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -935,6 +984,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Half the cores decode by default, one at the least and four at the
+    /// most.
+    #[test]
+    fn decode_threads_follow_the_cores_within_limits() {
+        let of: Vec<usize> = [0, 1, 2, 3, 4, 8, 16, 128]
+            .into_iter()
+            .map(decode_threads_for)
+            .collect();
+        assert_eq!(of, [1, 1, 1, 1, 2, 4, 4, 4]);
+        assert!((1..=4).contains(&default_decode_threads()));
     }
 
     #[test]
