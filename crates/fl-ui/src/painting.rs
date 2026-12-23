@@ -315,6 +315,41 @@ pub struct Picture {
     pub draws: Vec<Draw>,
 }
 
+impl Picture {
+    /// About what the recording holds, in bytes, for the garbage collector
+    /// to weigh a `Picture` by, where the engine's
+    /// `Picture::GetAllocationSize` gives its display list's bytes: the
+    /// draws, and the lists a draw of points or of an atlas owns. What a
+    /// draw holds by reference is left out, a path, an image, a
+    /// paragraph's glyphs, as the engine's leaves them out, and a picture
+    /// inside it, which the engine's counts and which is its own object's
+    /// to say here.
+    ///
+    /// A draw here is larger than an op of the engine's display list, which
+    /// keeps a paint's attributes apart from the draws: the same picture
+    /// says several times more. It is what is held.
+    pub fn allocation_size(&self) -> usize {
+        fn held<T>(list: &Vec<T>) -> usize {
+            list.capacity() * std::mem::size_of::<T>()
+        }
+        let owned: usize = self
+            .draws
+            .iter()
+            .map(|draw| match draw {
+                Draw::Points { points, .. } => held(points),
+                Draw::Atlas {
+                    transforms,
+                    rects,
+                    colors,
+                    ..
+                } => held(transforms) + held(rects) + colors.as_ref().map_or(0, held),
+                _ => 0,
+            })
+            .sum();
+        std::mem::size_of::<Picture>() + self.draws.capacity() * std::mem::size_of::<Draw>() + owned
+    }
+}
+
 /// What a recorder and its canvas share: the draws so far, and how many
 /// saves are open (`getSaveCount` less one).
 #[derive(Default)]
@@ -426,8 +461,9 @@ pub(crate) extern "C" fn recorder_end(recorder: *mut c_void, out_picture: sys::D
         }
         .unwrap_or_default();
         let picture = Arc::new(Picture { draws });
+        let size = picture.allocation_size();
         // SAFETY: as recorder_create.
-        if let Err(e) = unsafe { peer::attach(out_picture, picture, 0) } {
+        if let Err(e) = unsafe { peer::attach(out_picture, picture, size) } {
             eprintln!("fl-ui: PictureRecorder::endRecording: {e}");
         }
     });
@@ -1197,6 +1233,56 @@ mod tests {
 
     fn put_i32(d: &mut [u8; 68], i: usize, v: i32) {
         d[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes())
+    }
+
+    /// What a picture says it holds grows with its draws and with the
+    /// lists they own, and not with what a draw shares.
+    #[test]
+    fn a_picture_says_about_what_it_holds() {
+        let of = |draws: &Vec<Draw>| {
+            std::mem::size_of::<Picture>() + draws.capacity() * std::mem::size_of::<Draw>()
+        };
+        let empty = Picture::default();
+        assert_eq!(empty.allocation_size(), std::mem::size_of::<Picture>());
+        let rect = || Draw::Rect {
+            ltrb: [0.0; 4],
+            paint: Paint::default(),
+        };
+        let draws: Vec<Draw> = (0..8).map(|_| rect()).collect();
+        let draws_alone = of(&draws);
+        assert!(draws_alone >= std::mem::size_of::<Picture>() + 8 * std::mem::size_of::<Draw>());
+        assert_eq!(Picture { draws }.allocation_size(), draws_alone);
+        // The lists a draw owns, by what they hold room for.
+        let points = vec![[0.0f32; 2]; 1000];
+        let (transforms, rects, colors) =
+            (vec![[0.0f32; 4]; 10], vec![[0.0f32; 4]; 10], vec![0u32; 10]);
+        let owned = points.capacity() * 8
+            + (transforms.capacity() + rects.capacity()) * 16
+            + colors.capacity() * 4;
+        assert!(owned >= 8000 + 320 + 40);
+        let draws = vec![
+            Draw::Points {
+                mode: PointMode::Points,
+                points,
+                paint: Paint::default(),
+            },
+            Draw::Atlas {
+                image: Arc::new(ImageData::new(1, 1, vec![0; 4])),
+                transforms,
+                rects,
+                colors: Some(colors),
+                blend_mode: 0,
+                paint: Paint::default(),
+                quality: 0,
+            },
+        ];
+        let lists = Picture { draws };
+        assert_eq!(lists.allocation_size(), of(&lists.draws) + owned);
+        // A picture inside another is its own object's to say.
+        let outer = Picture {
+            draws: vec![Draw::Picture(Arc::new(lists))],
+        };
+        assert_eq!(outer.allocation_size(), of(&outer.draws));
     }
 
     #[test]
