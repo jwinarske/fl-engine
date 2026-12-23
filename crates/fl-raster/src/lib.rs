@@ -912,7 +912,8 @@ fn canvas_of<'a>(
     let in_shader = !ctx.capabilities().advanced_blend;
     let mut canvas = Canvas::new(Extent2D::new(width, height))
         .with_advanced_blends_in_shader(in_shader)
-        .with_samples(canvas_samples(ctx));
+        .with_samples(canvas_samples(ctx))
+        .with_tessellation_cache(images.fills());
     canvas.clear(Color::TRANSPARENT);
     let mut slots = Slots::drawing(images, glyphs);
     replay(&mut canvas, scene, &mut slots)?;
@@ -2019,6 +2020,18 @@ pub struct Rastered {
     pub atlas_uploads: u64,
     /// The texels those writes carried, in bytes.
     pub atlas_upload_bytes: u64,
+    /// Filled paths answered from the triangles kept across frames. A
+    /// path of a few points, or a stroke, is not looked for and is in
+    /// neither this nor the misses.
+    pub fill_hits: u64,
+    /// Filled paths looked for, not found, and tessellated: one seen for
+    /// the first time, or changing every frame, among them.
+    pub fill_misses: u64,
+    /// Fills discarded to stay within what may be kept. Many of them is a
+    /// program with more paths than fit, each made again when next drawn.
+    pub fill_evictions: u64,
+    /// What is kept at the end, in bytes.
+    pub fill_kept_bytes: u64,
     /// Where the frames' time went.
     pub stages: Stages,
     /// Frames a display committed after waiting for their drawing itself,
@@ -3254,6 +3267,11 @@ fn raster_main<T: Target>(
     r.atlas_placements = d.glyphs.placements();
     r.atlas_uploads = d.glyphs.uploads();
     r.atlas_upload_bytes = d.glyphs.uploaded_bytes();
+    let fills = d.images.fill_stats();
+    r.fill_hits = fills.hits;
+    r.fill_misses = fills.misses;
+    r.fill_evictions = fills.evictions;
+    r.fill_kept_bytes = fills.bytes as u64;
     r.stages = d.stages;
     d.save_pipelines();
     r.pipelines_loaded = d.compiled.as_ref().is_some_and(|c| c.loaded);

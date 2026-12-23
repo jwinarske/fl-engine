@@ -212,6 +212,8 @@ With `--times`, a run ends by saying where its frames' time went: the UI thread'
 
     fl-dart run-app out/counter.so --kms --frames 600 --times
 
+A last line, `fills:`, is of the filled paths whose triangles are kept from frame to frame, so that one that does not change is not triangulated again in each: how many were answered from what is kept (`hits`), how many were not and were made (`misses`), how many were discarded for room (`evictions`), and what is kept at the end. Paths of a few points and strokes are not looked for, and are in none of them.
+
 A frame's antialiased edges are drawn at four samples, and at one on Mesa's
 `pvr` driver (a BeaglePlay's), whose multisampled passes read back empty; a
 line on standard error says so. `FL_CANVAS_SAMPLES` sets how many, 1, 2, 4, 8
