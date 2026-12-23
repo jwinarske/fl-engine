@@ -625,6 +625,17 @@ impl<'s> HandleScope<'s> {
         unsafe { sys::Dart_HasLivePorts() }
     }
 
+    /// `Dart_NotifyLowMemory`: the system is short of memory. The VM frees
+    /// what it keeps for reuse, its cache of unused heap pages and of zone
+    /// segments, and asks every isolate to collect its garbage, each when
+    /// it next takes a message, as the engine does on a low-memory warning
+    /// (`Shell::NotifyLowMemoryWarning`).
+    pub fn notify_low_memory(&mut self) {
+        // SAFETY: needs only an initialized VM, which this scope's isolate
+        // is in; it waits for no isolate, this one included.
+        unsafe { sys::Dart_NotifyLowMemory() }
+    }
+
     /// `Dart_NotifyIdle`: the embedder expects to be idle for `for_`, and
     /// the VM may garbage-collect, and empty its page cache, in that time.
     pub fn notify_idle(&mut self, for_: std::time::Duration) {

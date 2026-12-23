@@ -1,0 +1,8 @@
+name: heap_limit
+description: fl-engine test program. An app that allocates past a heap limit (#343).
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter

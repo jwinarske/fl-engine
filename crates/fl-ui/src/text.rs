@@ -84,6 +84,13 @@ pub(crate) fn reset_fonts() {
     fl_text::clear_shaped_runs();
 }
 
+/// Forgets the runs shaped so far, for when memory is short: a paragraph
+/// laid out again shapes its text again. The fonts stay: a paragraph the
+/// app holds keeps its faces, and one loaded again would be a second copy.
+pub fn trim_text_caches() {
+    fl_text::clear_shaped_runs();
+}
+
 /// The `ParagraphBuilder` peer: the builder and the paints its styles
 /// name by index. `None` once built.
 struct Builder {

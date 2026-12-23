@@ -294,6 +294,27 @@ impl Device {
         }
     }
 
+    /// Memory is short: what can be made again is let go of. The glyph
+    /// cache keeps what the last frame drew ([`Glyphs::trim`]), the fills
+    /// kept across frames are forgotten, and the upload buffers emblema
+    /// keeps for the next upload are given back, their bytes returned. The
+    /// images an application holds stay, being its own to let go of, as do
+    /// the pipelines, which cost a stall to make again. Between frames.
+    ///
+    /// `settled` says no frame is still being drawn: without it no image
+    /// one may sample is destroyed ([`Glyphs::trim`]). The upload buffers
+    /// stay while Flutter GPU is waited on or an upload is recorded, as
+    /// giving them back would wait for those; the thread gives them back
+    /// when it is next idle.
+    fn trim(&mut self, settled: bool) -> u64 {
+        self.glyphs.trim(&mut self.ctx, settled);
+        self.images.trim_fills();
+        if self.gpu.pending() || self.images.recorded() {
+            return 0;
+        }
+        self.release_upload_buffers()
+    }
+
     /// Sends the uploads no frame has taken. What is lost is asked after by
     /// the raster loop ([`GpuImages::take_lost`]).
     fn finish_uploads(&mut self) {
@@ -1723,6 +1744,9 @@ enum Work {
     Gpu(fl_ui::gpu::Command),
     /// The last scene once more: what the target showed is gone.
     Again,
+    /// Memory is short: what the device holds that can be made again is
+    /// let go of ([`RasterThread::trimmer`]).
+    Trim,
     /// What to call, once, if the device is lost: the run is to end.
     IfLost(Box<dyn FnOnce() + Send>),
     /// [`RasterThread::wait_settled`]: answered once all sent before it is
@@ -2051,9 +2075,12 @@ pub struct Rastered {
     pub memory_block: u64,
     pub memory_remembered: bool,
     /// The bytes of upload buffers given back while there was nothing to
-    /// do, which emblema had kept for the next upload
-    /// (`Device::release_upload_buffers`).
+    /// do, or when memory was short, which emblema had kept for the next
+    /// upload (`Device::release_upload_buffers`).
     pub upload_buffers_released: u64,
+    /// The times memory was short and what can be made again was let go
+    /// of ([`RasterThread::trimmer`]).
+    pub trims: u64,
     /// How long making the pass's buffers took once the app was first idle,
     /// where a frame of a run before clipped or the run needed much, and
     /// this run had not made them by then (`Device::make_pass_buffers`).
@@ -2394,6 +2421,21 @@ impl RasterThread {
         }
     }
 
+    /// The system is short of memory: the thread lets go of what it can
+    /// make again, between frames, the glyphs the last frame did not draw,
+    /// the fills kept across frames and the upload buffers kept for the
+    /// next upload among it. The frame on the screen stays. What to call
+    /// from any thread, as often as memory is said to be short: each call
+    /// costs the next frames what they draw of what went.
+    pub fn trimmer(&self) -> impl Fn() + Send + Sync + 'static {
+        let tx = self.tx.clone();
+        move || {
+            if let Some(tx) = &tx {
+                let _ = tx.send(Work::Trim);
+            }
+        }
+    }
+
     pub fn redrawer(&self) -> impl Fn() + Send + 'static {
         let tx = self.tx.clone();
         move || {
@@ -2550,9 +2592,12 @@ fn passing_commands(
                     passing.push(command);
                 }
             }
-            Work::Scene(..) | Work::Upload(_) | Work::Again | Work::Textures | Work::Built(_) => {
-                i += 1
-            }
+            Work::Scene(..)
+            | Work::Upload(_)
+            | Work::Again
+            | Work::Trim
+            | Work::Textures
+            | Work::Built(_) => i += 1,
             Work::Gpu(_)
             | Work::Readback(_)
             | Work::IfLost(_)
@@ -3040,6 +3085,23 @@ fn raster_main<T: Target>(
                     then();
                 } else {
                     if_lost = Some(then);
+                }
+                continue;
+            }
+            Work::Trim => {
+                if r.error.is_none() {
+                    // What the last frames hold first, so that it is among
+                    // what is given back.
+                    target.retire_finished();
+                    // A frame still drawing may sample the glyph pages:
+                    // where it cannot be waited for, they stay for now.
+                    let settled = target.settle();
+                    r.upload_buffers_released += target.device().trim(settled);
+                    r.trims += 1;
+                    // What stayed is given back when next idle.
+                    upload_buffers_due = true;
+                    upload_buffers_tries = 0;
+                    idle_since = Instant::now();
                 }
                 continue;
             }

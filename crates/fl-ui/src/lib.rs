@@ -74,7 +74,7 @@ pub use platform::{
     set_reply_waker, set_response_sink, Frame,
 };
 pub use readback::{clear_readback_sink, convert, set_readback_sink, ByteFormat, Readback, Texels};
-pub use text::{load_font, set_style_report};
+pub use text::{load_font, set_style_report, trim_text_caches};
 pub use url_launcher::{set_url_launcher, Launched, UrlLauncher};
 pub use vertices::Vertices;
 

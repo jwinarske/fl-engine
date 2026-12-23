@@ -129,6 +129,7 @@ fn a_code_asset_is_bound_through_the_bundles_manifest() {
         (&runner, &bundle, "found"),
     ] {
         let o = std::process::Command::new(exe)
+            .env("FL_MEMORY_PRESSURE", "off")
             .arg("run-app")
             .arg(path)
             .arg("800x600@2")
@@ -183,6 +184,7 @@ fn a_macos_app_bundle_runs_without_the_sdk() {
     let draw = |exe: &Path, app: &Path, png: &Path, bare: bool| {
         common::remove_stale(png);
         let mut run = std::process::Command::new(exe);
+        run.env("FL_MEMORY_PRESSURE", "off");
         run.arg("run-app").arg(app).args(["800x600@2", "--png"]);
         run.arg(png);
         if bare {
@@ -433,6 +435,7 @@ fn an_app_run_from_its_bundle_finds_its_own_version_beside_the_runner() {
         std::fs::copy(env!("CARGO_BIN_EXE_fl-dart"), &runner).unwrap();
     }
     let o = std::process::Command::new(&runner)
+        .env("FL_MEMORY_PRESSURE", "off")
         .arg("run-app")
         .arg(&bundle)
         .arg("800x600@2")
@@ -1757,6 +1760,95 @@ fn counter_fonts() -> Vec<String> {
     args
 }
 
+/// Memory said to be short, once six frames are drawn (`--low-memory`):
+/// the framework is told on `flutter/system` and calls the app's
+/// `didHaveMemoryPressure`, the VM is told with an isolate entered, and the
+/// raster thread lets go of what it can make again, once. The glyph cache
+/// then holds the last frame's line and not the four sizes of pangram the
+/// first frames drew; the frames after are the ones a run not told draws.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn an_app_is_told_when_memory_is_short() {
+    let app = build_app("low_memory");
+    let run = |name: &str, more: &[&str]| {
+        let png = common::out_dir().join(format!("apps/low_memory_{name}.png"));
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "run-app".as_ref(),
+            app.as_os_str(),
+            "800x600".as_ref(),
+            "--frames".as_ref(),
+            "12".as_ref(),
+            "--times".as_ref(),
+            "--png".as_ref(),
+            png.as_os_str(),
+        ];
+        args.extend(more.iter().map(std::ffi::OsStr::new));
+        let o = common::fl_dart(&args);
+        assert!(o.status.success(), "{o:?}");
+        let out = String::from_utf8_lossy(&o.stdout).into_owned();
+        (out, std::fs::read(&png).unwrap())
+    };
+    let memory = |out: &str| -> String {
+        out.lines()
+            .find(|l| l.starts_with("memory: "))
+            .unwrap_or_else(|| panic!("no memory line in {out}"))
+            .to_owned()
+    };
+    let (quiet, untold) = run("untold", &[]);
+    assert!(!quiet.contains("pressure"), "{quiet}");
+    assert!(memory(&quiet).ends_with(" trims=0"), "{quiet}");
+
+    let (out, told) = run("told", &["--low-memory", "6"]);
+    assert_eq!(out.matches("pressure 1").count(), 1, "{out}");
+    assert!(!out.contains("pressure 2"), "{out}");
+    assert!(memory(&out).ends_with(" trims=1"), "{out}");
+    assert!(told == untold, "the last frame differs once told");
+}
+
+/// `--old-gen-mib` holds the Dart heap's old generation to that much: an
+/// app that takes 96 MiB a megabyte at a time is refused part way with an
+/// `OutOfMemoryError`, catches it, and draws its frame. Without the
+/// option it takes them all. Nothing and zero are no limit to ask for.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn the_dart_heap_is_held_to_its_limit() {
+    let app = build_app("heap_limit");
+    let png = common::out_dir().join("apps/heap_limit.png");
+    let run = |more: &[&str]| {
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "run-app".as_ref(),
+            app.as_os_str(),
+            "200x100".as_ref(),
+            "--png".as_ref(),
+            png.as_os_str(),
+        ];
+        args.extend(more.iter().map(std::ffi::OsStr::new));
+        common::fl_dart(&args)
+    };
+    let o = run(&[]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("held 96 MiB"),
+        "{o:?}"
+    );
+    let o = run(&["--old-gen-mib", "32"]);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("out of memory before 96 MiB: true"),
+        "{o:?}"
+    );
+    // The frame after it: the app's green, corner to corner.
+    let px = read_png(&png, (200, 100));
+    assert!(px.chunks_exact(4).all(|p| p == [0x2e, 0x7d, 0x32, 0xff]));
+    for bad in [
+        &["--old-gen-mib", "0"][..],
+        &["--old-gen-mib"],
+        &["--old-gen-mib", "x"],
+    ] {
+        assert_eq!(run(bad).status.code(), Some(64), "{bad:?}");
+    }
+}
+
 /// `--times`: after the frames, the UI thread's builds, the raster
 /// thread's stages and its memory, a line each. Offscreen nothing is waited
 /// for, so that stage is 0; a frame is recorded, drawn and read back. The
@@ -1808,9 +1900,12 @@ fn times_are_reported_when_asked_for() {
     assert!(
         lines[2]
             .rsplit_once(" uploads_released_mib=")
-            .is_some_and(|(_, v)| v.parse::<u64>().is_ok()),
+            .and_then(|(_, v)| v.split(' ').next())
+            .is_some_and(|v| v.parse::<u64>().is_ok()),
         "{out}"
     );
+    // Memory was not said to be short: the tests' runs do not listen.
+    assert!(lines[2].ends_with(" trims=0"), "{out}");
     // Without it, and without a raster thread, neither.
     let o = common::fl_dart(&["run-app".as_ref(), app.as_os_str(), "800x600@2".as_ref()]);
     assert!(

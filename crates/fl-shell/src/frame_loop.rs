@@ -137,6 +137,13 @@ pub const INPUT_LIMIT: usize = 4096;
 /// The channel an embedder tells the framework the app's state on, as text.
 const LIFECYCLE_CHANNEL: &str = "flutter/lifecycle";
 
+/// The channel an embedder tells the framework of the system on, as JSON,
+/// and what it says when memory is short: `SystemChannels.system`, whose
+/// `memoryPressure` the framework answers by emptying its image cache and
+/// telling the app's observers (`didHaveMemoryPressure`).
+const SYSTEM_CHANNEL: &str = "flutter/system";
+const MEMORY_PRESSURE: &[u8] = br#"{"type":"memoryPressure"}"#;
+
 /// The framework's `AppLifecycleState`, less `detached`, which is an engine
 /// with no view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +241,9 @@ struct Pending {
     /// given: what a lost device asks, so that the callbacks it answers
     /// are called before the app is gone.
     leaving: bool,
+    /// Memory is short ([`Wake::low_memory`]), and the VM has not been
+    /// told yet.
+    low_memory: bool,
     /// Messages for the framework, oldest first.
     outbound: VecDeque<Outbound>,
     /// The loop has returned: nothing more is dispatched.
@@ -500,6 +510,26 @@ impl Wake {
         self.post(LIFECYCLE_CHANNEL, Some(state.name().as_bytes().to_vec()));
     }
 
+    /// The system is short of memory. The VM is told, which frees what it
+    /// keeps for reuse and has each isolate collect its garbage
+    /// (`Dart_NotifyLowMemory`); the runs of text shaped so far are
+    /// forgotten; and the framework is told on `flutter/system`, as an
+    /// embedder tells it, which empties its image cache and tells the app
+    /// (`WidgetsBindingObserver.didHaveMemoryPressure`). What draws the
+    /// frames is the caller's to tell. From any thread; told several times
+    /// before the loop takes it, the VM is told once and the framework
+    /// each time, so a caller with a noisy source spaces its calls.
+    pub fn low_memory(&self) {
+        {
+            let mut p = self.inner.lock();
+            if p.closed {
+                return;
+            }
+            p.low_memory = true;
+        }
+        self.post(SYSTEM_CHANNEL, Some(MEMORY_PRESSURE.to_vec()));
+    }
+
     /// No frame is begun while `full` says what draws them has not taken
     /// the last one it was given, as `Animator::BeginFrame` begins none
     /// while its pipeline is full and waits for a later vsync. A frame held
@@ -730,6 +760,13 @@ fn run_steps(
                     p.messages -= 1;
                     break Step::Message;
                 }
+                // The VM first, as the engine tells it before anything
+                // else. Its isolates collect when they take its message,
+                // which is before the framework hears: what that lets go
+                // of waits for the next collection.
+                if std::mem::take(&mut p.low_memory) {
+                    break Step::LowMemory;
+                }
                 if let Some(m) = p.outbound.pop_front() {
                     break Step::Dispatch(m);
                 }
@@ -884,6 +921,10 @@ fn run_steps(
                     .then(|| Instant::now() + IDLE_AFTER);
             }
             Step::NotifyIdle(until) => notify_idle(isolate, until),
+            Step::LowMemory => {
+                fl_ui::trim_text_caches();
+                isolate.with(|s| s.notify_low_memory());
+            }
             Step::Held => {}
             Step::Idle => {
                 let live = isolate.with(|s| s.has_live_ports());
@@ -998,6 +1039,8 @@ enum Step {
     Input(Vec<Event>),
     Frame(Instant),
     NotifyIdle(Instant),
+    /// Memory is short: the VM is to be told.
+    LowMemory,
     /// A frame is asked for and what draws them has no room: waited, and
     /// to be looked at again.
     Held,
@@ -1767,6 +1810,38 @@ mod tests {
         for state in [Lifecycle::Inactive, Lifecycle::Paused] {
             assert!(state.name().starts_with("AppLifecycleState."));
         }
+    }
+
+    /// Memory being short is a message for the framework on its system
+    /// channel, as JSON, and a word for the VM, once for however many
+    /// times it was said before the loop took it. Nothing once the loop
+    /// has returned.
+    #[test]
+    fn low_memory_is_told_on_the_system_channel() {
+        let w = Wake::default();
+        w.low_memory();
+        w.low_memory();
+        {
+            let mut p = w.inner.lock();
+            assert!(p.low_memory);
+            assert!(!p.idle);
+            let told: Vec<(String, Option<Vec<u8>>)> =
+                p.outbound.drain(..).map(|m| (m.channel, m.data)).collect();
+            let pressure = Some(br#"{"type":"memoryPressure"}"#.to_vec());
+            assert_eq!(
+                told,
+                [
+                    ("flutter/system".to_owned(), pressure.clone()),
+                    ("flutter/system".to_owned(), pressure),
+                ]
+            );
+            p.low_memory = false;
+        }
+        w.inner.close();
+        w.low_memory();
+        let p = w.inner.lock();
+        assert!(!p.low_memory);
+        assert!(p.outbound.is_empty());
     }
 
     /// A frame is begun at its tick when there is room for it, held past

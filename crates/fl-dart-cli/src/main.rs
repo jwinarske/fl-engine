@@ -3,7 +3,7 @@
 //! ```text
 //! fl-dart run hello.dill [args...]       # JIT, dev hosts (--features jit)
 //! fl-dart run-aot hello.aot [args...]    # precompiled runtime, every target
-//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
+//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--old-gen-mib N] [--low-memory N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
 //!                                       # a Flutter app, through dart:ui (M2);
 //!                                       # JIT takes the app's kernel instead
 //! fl-dart app-cycle libapp.so <n> [run-app options]
@@ -23,6 +23,8 @@ mod app_bundle;
 mod ffi;
 #[cfg(feature = "kms")]
 mod lease;
+#[cfg(target_os = "linux")]
+mod pressure;
 #[cfg(windows)]
 mod process;
 #[cfg(target_os = "macos")]
@@ -334,7 +336,7 @@ fn usage() -> u8 {
         "libapp.so"
     };
     eprintln!(
-        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
+        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--old-gen-mib N] [--low-memory N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
     );
     64
 }
@@ -364,11 +366,17 @@ impl From<DartError> for Failure {
 /// A VM that is not the pinned one is refused before anything is loaded into
 /// it; this is the run-time half of the build script's VERSION check.
 /// The VM, dart:io's blocking calls limited to `io_concurrency` at once, or
-/// to [`fl_dart_vm::default_io_concurrency`] with `None`.
-fn start_vm(io_concurrency: Option<usize>) -> Result<Vm, Failure> {
+/// to [`fl_dart_vm::default_io_concurrency`] with `None`, and its heap's
+/// old generation to `old_gen_mib` MiB, or to nothing with `None`: the
+/// VM's own `--old_gen_heap_size`, past which an allocation is an
+/// `OutOfMemoryError` and not the system's memory gone.
+fn start_vm(io_concurrency: Option<usize>, old_gen_mib: Option<u32>) -> Result<Vm, Failure> {
     let cfg = VmConfig {
         io_concurrency,
-        ..VmConfig::default()
+        flags: old_gen_mib
+            .map(|mib| format!("--old_gen_heap_size={mib}"))
+            .into_iter()
+            .collect(),
     };
     let vm = Vm::init(cfg).map_err(|e| Failure::Other(e.to_string()))?;
     let v = vm.version_string();
@@ -418,7 +426,7 @@ impl Drop for AppVm {
 #[cfg(feature = "jit")]
 fn run_kernel(path: &str, args: &[&str]) -> Result<(), Failure> {
     let dill = std::fs::read(path).map_err(|e| Failure::Other(format!("{path}: {e}")))?;
-    let vm = start_vm(None)?;
+    let vm = start_vm(None, None)?;
     // Dropped before `vm`: no poster is in the VM when it is cleaned up.
     let _posters = ffi::Posters;
     let mut isolate = vm.isolate_from_kernel(&dill, config(path))?;
@@ -430,7 +438,7 @@ fn run_kernel(path: &str, args: &[&str]) -> Result<(), Failure> {
 #[cfg(feature = "aot")]
 fn run_aot(path: &str, args: &[&str]) -> Result<(), Failure> {
     let snapshot = std::sync::Arc::new(fl_dart_vm::AotSnapshot::open(path.as_ref())?);
-    let vm = start_vm(None)?;
+    let vm = start_vm(None, None)?;
     // Dropped before `vm`: no poster is in the VM when it is cleaned up.
     let _posters = ffi::Posters;
     let mut isolate = vm.isolate_from_aot(&snapshot, config(path))?;
@@ -452,7 +460,7 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
     if let Some(threads) = app.decode_threads {
         fl_ui::set_decode_threads(threads);
     }
-    let vm = AppVm(Some(start_vm(app.io_concurrency)?));
+    let vm = AppVm(Some(start_vm(app.io_concurrency, app.old_gen_mib)?));
     // Dropped before `vm`: no poster is in the VM when it is cleaned up.
     let _posters = ffi::Posters;
     let (raster, screen) = raster_for(path, &mut app)?;
@@ -552,7 +560,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     if let Some(threads) = app.decode_threads {
         fl_ui::set_decode_threads(threads);
     }
-    let vm = start_vm(app.io_concurrency)?;
+    let vm = start_vm(app.io_concurrency, app.old_gen_mib)?;
     // Dropped before `vm`: no poster is in the VM when it is cleaned up.
     let _posters = ffi::Posters;
     let (raster, _screen) = raster_for(path, &mut app)?;
@@ -1035,6 +1043,24 @@ fn app_once(
         // After the callbacks the loss answered have been called.
         r.if_device_lost(move || leave.request_exit_after_replies());
     }
+    // Memory running short, as the kernel says it: the VM, the framework
+    // and the raster thread each let go of what they can make again. Held
+    // to the end of the run; told once the loop is over, nothing hears.
+    let low_memory: Arc<dyn Fn() + Send + Sync> = {
+        let wake = wake.clone();
+        let trim = raster.map(|r| r.trimmer());
+        Arc::new(move || {
+            wake.low_memory();
+            if let Some(trim) = &trim {
+                trim();
+            }
+        })
+    };
+    #[cfg(target_os = "linux")]
+    let _pressure = {
+        let low_memory = Arc::clone(&low_memory);
+        pressure::watch(move || low_memory())
+    };
     // No frame is begun while the raster thread has yet to take the last:
     // it would only wait behind that one, a refresh older when it is shown.
     if let Some(r) = raster {
@@ -1121,9 +1147,16 @@ fn app_once(
         // With no display, an app that throws in every frame and renders none
         // would never come to `--frames`.
         let counted = !(app.window || app.kms);
+        // `--low-memory`: said once, by the loop's own thread between two
+        // of its steps, when that many frames are drawn.
+        let mut low_at = app.low_memory;
         let report = fl_shell::run(&mut scope, &wake, period, || {
             let thrown = if counted { fl_shell::uncaught() } else { 0 };
             let rendered = *rendered.lock().unwrap_or_else(|e| e.into_inner());
+            if low_at.is_some_and(|at| rendered >= at) {
+                low_at = None;
+                low_memory();
+            }
             limit.is_some_and(|l| {
                 rendered >= l || (rendered == 0 && thrown >= l.max(UNCAUGHT_LIMIT))
             })
@@ -1867,7 +1900,7 @@ fn raster_line(r: &fl_raster::Rastered) -> String {
 }
 
 /// `memory: block_mib=… peak_device_mib=… peak_host_mib=… need=… ahead_ms=…
-/// reserved_mib=… uploads_released_mib=…`: the block the device took its own memory in, the most
+/// reserved_mib=… uploads_released_mib=… trims=…`: the block the device took its own memory in, the most
 /// that was allocated at once from the blocks, of each kind, whether what a
 /// run of this app before needed was known: `kept` or `new`, how long
 /// making the pass's buffers took once the app was first idle, `-` where no
@@ -1876,12 +1909,13 @@ fn raster_line(r: &fl_raster::Rastered) -> String {
 /// most memory the device had from the driver at once, blocks and the
 /// memory of images given their own: no less than either peak, and what
 /// it is above what was allocated then is in blocks and unused (#341).
-/// Last, the upload buffers given back while the raster thread had nothing
-/// to do (#352).
+/// Then the upload buffers given back while the raster thread had nothing
+/// to do (#352) or memory was short, and last how many times memory was
+/// said to be short and what could be made again let go of (#343).
 fn memory_line(r: &fl_raster::Rastered) -> String {
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
     format!(
-        "memory: block_mib={} peak_device_mib={} peak_host_mib={} need={} ahead_ms={} reserved_mib={} uploads_released_mib={}",
+        "memory: block_mib={} peak_device_mib={} peak_host_mib={} need={} ahead_ms={} reserved_mib={} uploads_released_mib={} trims={}",
         mib(r.memory_block),
         mib(r.memory_peak.0),
         mib(r.memory_peak.1),
@@ -1891,7 +1925,8 @@ fn memory_line(r: &fl_raster::Rastered) -> String {
             |d| format!("{:.1}", d.as_secs_f64() * 1e3)
         ),
         mib(r.memory_reserved),
-        mib(r.upload_buffers_released)
+        mib(r.upload_buffers_released),
+        r.trims
     )
 }
 
@@ -2040,9 +2075,15 @@ struct AppArgs {
     /// `--decode-threads`: how many threads decode images;
     /// [`fl_ui::default_decode_threads`] if not given.
     decode_threads: Option<usize>,
+    /// `--old-gen-mib`: the most the Dart heap's old generation may hold,
+    /// in MiB; no limit if not given.
+    old_gen_mib: Option<u32>,
+    /// `--low-memory`: memory is said to be short, once, when this many
+    /// frames have been drawn.
+    low_memory: Option<u64>,
 }
 
-/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
+/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--old-gen-mib N] [--low-memory N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
 /// in any order; no size is the default view. Sizes are physical pixels.
 /// `--assets` names the app's asset bundle; without it, `<app>.assets` beside
 /// the program is used if it is there, as `tools/flutter-app/build.sh` puts
@@ -2057,6 +2098,11 @@ struct AppArgs {
 /// CPUs, from 4 to 32, if not given.
 /// `--decode-threads` sets how many threads decode images, from 1 to 8;
 /// half the CPUs, from 1 to 4, if not given.
+/// `--old-gen-mib` limits the Dart heap's old generation, in MiB: past it
+/// the app gets an `OutOfMemoryError` it may catch, where without one the
+/// heap grows until the system has no more.
+/// `--low-memory` says memory is short once N frames have been drawn, as
+/// the kernel's report of it would: to see what an app does when told.
 /// `--frames-dir` writes every frame there, `frame-NNNN.png`, as `--png`
 /// writes the last. `--ops` prints each frame's [`outline`]; `--natives`, at the end, every
 /// dart:ui native the app called; `--styles`, each paragraph and text
@@ -2160,6 +2206,8 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
             "--io-concurrency" => {
                 app.io_concurrency = Some(it.next()?.parse().ok().filter(|n| *n > 0)?)
             }
+            "--low-memory" => app.low_memory = Some(it.next()?.parse().ok()?),
+            "--old-gen-mib" => app.old_gen_mib = Some(it.next()?.parse().ok().filter(|n| *n > 0)?),
             "--decode-threads" => {
                 app.decode_threads = Some(
                     it.next()?
@@ -2221,7 +2269,7 @@ fn run_main(isolate: &mut fl_dart_vm::Isolate<'_>, args: &[&str]) -> Result<(), 
 /// open descriptors before and after. The lane compares the two, under ASan
 /// or valgrind; a count that grows with `n` is the leak.
 fn cycle(path: &str, n: u32) -> Result<(), Failure> {
-    let vm = start_vm(None)?;
+    let vm = start_vm(None, None)?;
     // Dropped before `vm`: no poster is in the VM when it is cleaned up.
     let _posters = ffi::Posters;
     #[cfg(feature = "jit")]
