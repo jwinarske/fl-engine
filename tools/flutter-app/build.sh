@@ -341,6 +341,109 @@ flutter_bundle() {
 rm -rf "$out/$name.assets"
 (cd "$app" && flutter_bundle --release --no-pub \
   --target-platform "$platform" --asset-dir "$out/$name.assets" >/dev/null)
+
+# The libraries of the app's classic Windows plugins, the ones a stock
+# `flutter build windows` builds from each plugin's windows/CMakeLists.txt
+# and puts beside the runner (rive_common_plugin.dll), into
+# <out>/<app>.plugins, for the bundle's lib/ (#374). Built with
+# windows-plugins/CMakeLists.txt, which gives a plugin the engine's headers
+# and not its library: one that calls the engine's C API does not link, and
+# is left out, said, with the others built (#289). cmake as on the PATH, its
+# generator CMAKE_GENERATOR's or its own default, a Visual Studio one.
+windows_plugins() {
+  local listed=() failed=() engine_dir="" dir build="$out/$name.plugins-build" plugin file names
+  if ! names="$("$cache/dart-sdk/bin/dart$exe" "$repo/tools/flutter-app/windows-plugins/list.dart" \
+    "$app/.flutter-plugins-dependencies")"; then
+    echo "build.sh: warning: the app's Windows plugins could not be listed from" \
+      "$app/.flutter-plugins-dependencies, so none are built" >&2
+    return 0
+  fi
+  mapfile -t listed < <(printf '%s' "$names" | tr -d '\r')
+  [[ ${#listed[@]} -gt 0 ]] || return 0
+  # The headers and the C++ wrapper are in the engine's debug artifacts,
+  # the same for either architecture.
+  for dir in "$platform" windows-x64 windows-arm64; do
+    if [[ -f "$cache/artifacts/engine/$dir/flutter_windows.h" ]]; then
+      engine_dir="$cache/artifacts/engine/$dir"
+      break
+    fi
+  done
+  if [[ -z "$engine_dir" ]]; then
+    echo "build.sh: warning: no flutter_windows.h in $cache/artifacts/engine, so the Windows plugins" \
+      "${listed[*]%%=*} are left out; run 'flutter precache --windows' at $flutter_root" >&2
+    return 0
+  fi
+  # The Visual Studio the flutter tool builds with: the newest with the
+  # desktop C++ workload, else Build Tools with the C++ one. A plugin may
+  # need a part of it (rive_common's ClangCL) another installed beside it
+  # lacks. And its own CMake, as the tool runs, which knows its generator
+  # where one on the PATH may be older. CMAKE_GENERATOR, if set, is used
+  # instead, with the PATH's cmake.
+  # vswhere is where the Visual Studio installer always puts it.
+  local generator=() cmake=cmake vswhere="C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+  if [[ -z "${CMAKE_GENERATOR:-}" && -x "$vswhere" ]]; then
+    local workload version vs=""
+    for workload in Microsoft.VisualStudio.Workload.NativeDesktop Microsoft.VisualStudio.Workload.VCTools; do
+      vs="$("$vswhere" -latest -products '*' -requires "$workload" -format value -property installationPath | tr -d '\r')"
+      [[ -n "$vs" ]] && break
+    done
+    if [[ -n "$vs" ]]; then
+      version="$("$vswhere" -path "$vs" -format value -property installationVersion | tr -d '\r')"
+      case "${version%%.*}" in
+        16) generator=(-G "Visual Studio 16 2019") ;;
+        17) generator=(-G "Visual Studio 17 2022") ;;
+        18) generator=(-G "Visual Studio 18 2026") ;;
+      esac
+      [[ ${#generator[@]} -gt 0 ]] && generator+=("-DCMAKE_GENERATOR_INSTANCE=$(native_path "$vs")")
+      local bundled
+      bundled="$(native_path "$vs")/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe"
+      if [[ -x "$bundled" ]]; then cmake="$bundled"; fi
+    fi
+  fi
+  if ! command -v "$cmake" >/dev/null; then
+    echo "build.sh: warning: no cmake on the PATH or with Visual Studio, so the Windows plugins" \
+      "${listed[*]%%=*} are left out" >&2
+    return 0
+  fi
+  local arch=()
+  case "${CMAKE_GENERATOR:-Visual Studio}" in
+    Visual\ Studio*) [[ "$platform" == windows-arm64 ]] && arch=(-A ARM64) || arch=(-A x64) ;;
+  esac
+  rm -rf "$build" "$build.log"
+  mkdir -p "$out/$name.plugins"
+  for plugin in "${listed[@]}"; do
+    if "$cmake" -S "$repo/tools/flutter-app/windows-plugins" -B "$build/${plugin%%=*}" \
+        ${generator[@]+"${generator[@]}"} "${arch[@]}" \
+        "-DFLUTTER_ENGINE_DIR=$engine_dir" "-DFLUTTER_TARGET_PLATFORM=$platform" \
+        "-DFL_PLUGIN=$plugin" >>"$build.log" 2>&1 \
+      && "$cmake" --build "$build/${plugin%%=*}" --config Release --target fl_plugin >>"$build.log" 2>&1; then
+      # A plugin may ship nothing here: jni, with no Java to build for. One
+      # that names a file it did not make is left out whole, as is one that
+      # did not build.
+      local staged="$build/${plugin%%=*}/staged" whole=1
+      mkdir -p "$staged"
+      while IFS= read -r file; do
+        file="${file%$'\r'}"
+        if [[ -n "$file" ]] && ! cp -f "$file" "$staged/" >>"$build.log" 2>&1; then whole=; fi
+      done <"$build/${plugin%%=*}/plugin.files"
+      if [[ -z "$whole" ]]; then
+        failed+=("${plugin%%=*}")
+        continue
+      fi
+      for file in "$staged"/*; do
+        if [[ -f "$file" ]]; then cp -f "$file" "$out/$name.plugins/"; fi
+      done
+    else
+      failed+=("${plugin%%=*}")
+    fi
+  done
+  if [[ ${#failed[@]} -gt 0 ]]; then
+    echo "build.sh: warning: the Windows plugins ${failed[*]} did not build and are left out (see" \
+      "$build.log); fl-dart does not host one that calls the engine's C API (#289)" >&2
+  fi
+}
+rm -rf "$out/$name.plugins" "$out/$name.plugins-build" "$out/$name.plugins-build.log"
+if [[ "$platform" == windows-* ]]; then windows_plugins; fi
 # For Android the tool puts code assets in native_assets/jniLibs, under the
 # manifest key android_arm64, where neither bundle below nor fl-assets
 # looks: an app with any is refused rather than built without them (#319).
@@ -391,6 +494,15 @@ bundle() {
   for asset in "$out/$name.assets/native_assets/$kind/"*; do
     [[ -f "$asset" ]] || continue
     ln -f "$asset" "$out/$name/lib/" 2>/dev/null || cp -f "$asset" "$out/$name/lib/"
+  done
+  # The Windows plugins' libraries, which a stock runner keeps in its own
+  # directory, in lib/plugins/: fl-dart loads each there by its whole path
+  # when it opens the app, and a bare name is then found among those loaded.
+  # Apart, so that nothing else of the bundle's is loaded that way.
+  for asset in "$out/$name.plugins/"*; do
+    [[ -f "$asset" ]] || continue
+    mkdir -p "$out/$name/lib/plugins"
+    ln -f "$asset" "$out/$name/lib/plugins/" 2>/dev/null || cp -f "$asset" "$out/$name/lib/plugins/"
   done
 }
 

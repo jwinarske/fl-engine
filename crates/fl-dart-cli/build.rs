@@ -53,7 +53,9 @@
 //! bare name (`DynamicLibrary.open('foo.dll')`) with nothing set here
 //! (tests/run.rs). After that it looks in the system's directories, the
 //! directory the process was started in and `PATH`, as it does for the
-//! stock runner.
+//! stock runner. `fl-dart run-app` given a bundle also loads each of its
+//! plugins' libraries, in `lib/plugins/`, by its whole path first
+//! (`load_libraries_in`), and a bare name is found among those loaded.
 
 // A build script is not a library: a failed scan should stop the build, and
 // does, with the message the panic carries.
