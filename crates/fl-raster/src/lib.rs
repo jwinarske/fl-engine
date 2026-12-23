@@ -771,14 +771,16 @@ fn canvas_of<'a>(
         images.register_program(ctx, program, *use_)?;
     }
     textures(ctx, images, scene, settle)?;
-    // The first replay finds and rasterizes the frame's glyphs; the atlas
-    // goes up once; the second draws.
+    // A walk of the scene finds and rasterizes the frame's glyphs; the
+    // atlas goes up once; the replay draws.
     glyphs.begin_frame();
-    {
-        let mut canvas = Canvas::new(Extent2D::new(width, height));
-        let mut slots = Slots::preparing(images, glyphs);
-        replay(&mut canvas, scene, &mut slots)?;
-    }
+    glyph_runs(
+        scene,
+        Extent2D::new(width, height),
+        |transform, run, origin| {
+            glyphs.prepare(transform, run, origin);
+        },
+    );
     if glyphs.frees() {
         settle(ctx)?;
     }
@@ -3282,6 +3284,118 @@ fn replay_op(
     Ok(())
 }
 
+/// Every glyph run of `scene`, in the order and under the transform
+/// [`replay`] draws it with, and nothing else of the scene: no path is
+/// built, no paint or filter converted, nothing clipped or recorded (#328).
+///
+/// The transform is a canvas's own, which is what the replay reads where
+/// it draws a run: a glyph is kept by its place within a pixel, so one
+/// worked out any other way could ask for a glyph the draw then does not
+/// find. So the canvas is given every save, restore and transform the
+/// replay gives its own, and nothing to draw: a layer is the save it is
+/// to the stack, a layer op's own after the save every op has, so that a
+/// picture's restores take the same entries off both.
+fn glyph_runs(
+    scene: &Scene,
+    extent: Extent2D,
+    mut found: impl FnMut(emblema::Transform2D, &fl_text::paint::GlyphRun, [f32; 2]),
+) {
+    let mut canvas = Canvas::new(extent);
+    let mut open: Vec<usize> = Vec::new();
+    for op in &scene.ops {
+        match op {
+            LayerOp::Pop => {
+                if let Some(depth) = open.pop() {
+                    restore_to(&mut canvas, depth);
+                }
+                continue;
+            }
+            LayerOp::AddTexture { .. } => continue,
+            LayerOp::AddPicture { dx, dy, picture } => {
+                let depth = canvas.save_depth();
+                canvas.save();
+                canvas.translate(*dx as f32, *dy as f32);
+                glyph_runs_in(&mut canvas, picture, &mut found);
+                restore_to(&mut canvas, depth);
+                continue;
+            }
+            _ => {}
+        }
+        open.push(canvas.save_depth());
+        canvas.save();
+        match op {
+            LayerOp::PushTransform(m) => {
+                canvas.concat_4x4(&m.map(|v| v as f32));
+            }
+            LayerOp::PushOffset { dx, dy } => {
+                canvas.translate(*dx as f32, *dy as f32);
+            }
+            // A layer under its offset: the save a restore of a picture's
+            // with none of its own left would take, the offset kept.
+            LayerOp::PushOpacity { dx, dy, .. } | LayerOp::PushImageFilter { dx, dy, .. } => {
+                canvas.translate(*dx as f32, *dy as f32);
+                canvas.save();
+            }
+            LayerOp::PushColorFilter(_)
+            | LayerOp::PushBackdropFilter { .. }
+            | LayerOp::PushShaderMask { .. }
+            | LayerOp::PushClipRect {
+                clip: Clip::AntiAliasWithSaveLayer,
+                ..
+            }
+            | LayerOp::PushClipRRect {
+                clip: Clip::AntiAliasWithSaveLayer,
+                ..
+            }
+            | LayerOp::PushClipPath {
+                clip: Clip::AntiAliasWithSaveLayer,
+                ..
+            } => {
+                canvas.save();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// [`glyph_runs`] for a picture's draws, balanced as [`draw_picture`] is.
+fn glyph_runs_in(
+    canvas: &mut Canvas,
+    picture: &Picture,
+    found: &mut impl FnMut(emblema::Transform2D, &fl_text::paint::GlyphRun, [f32; 2]),
+) {
+    let depth = canvas.save_depth();
+    for draw in &picture.draws {
+        match draw {
+            Draw::Save | Draw::SaveLayer { .. } => {
+                canvas.save();
+            }
+            Draw::Restore => {
+                canvas.restore();
+            }
+            Draw::Translate(x, y) => {
+                canvas.translate(*x, *y);
+            }
+            Draw::Scale(x, y) => {
+                canvas.scale(*x, *y);
+            }
+            Draw::Rotate(r) => {
+                canvas.rotate(*r);
+            }
+            Draw::Skew(sx, sy) => {
+                canvas.concat(Affine2::from_cols_array(&[1.0, *sy, *sx, 1.0, 0.0, 0.0]));
+            }
+            Draw::Transform(m) => {
+                canvas.concat_4x4(&m.map(|v| v as f32));
+            }
+            Draw::Picture(p) => glyph_runs_in(canvas, p, found),
+            Draw::Glyphs { run, origin, .. } => found(canvas.transform(), run, *origin),
+            _ => {}
+        }
+    }
+    restore_to(canvas, depth);
+}
+
 /// A clip layer's own save layer, for `Clip.antiAliasWithSaveLayer`.
 fn clip_layer(canvas: &mut Canvas, clip: Clip) {
     if clip == Clip::AntiAliasWithSaveLayer {
@@ -3793,8 +3907,8 @@ fn path_of(p: &fl_ui::Path) -> emblema::Path {
     b.build()
 }
 
-/// A paragraph's glyph run: rasterized in the first replay, drawn from
-/// the atlas in the second, or drawn as outlines.
+/// A paragraph's glyph run, drawn from the atlas, where [`glyph_runs`]
+/// had it rasterized before the replay, or as outlines.
 fn draw_glyphs(
     canvas: &mut Canvas,
     run: &fl_text::paint::GlyphRun,
@@ -3805,8 +3919,9 @@ fn draw_glyphs(
     let transform = canvas.transform();
     let drawing = match &mut slots.glyphs {
         GlyphPass::None => return Ok(()),
-        GlyphPass::Prepare(g) => {
-            g.prepare(transform, run, origin);
+        #[cfg(test)]
+        GlyphPass::Seen(seen) => {
+            seen.push((transform, origin));
             return Ok(());
         }
         GlyphPass::Draw { glyphs, first } => (*glyphs, *first),
