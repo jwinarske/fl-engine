@@ -188,6 +188,7 @@ fn frames_go_to_the_output_and_the_ring_is_rebuilt_when_it_says_so() {
         Box::new(fake),
         Some(pipelines.clone()),
         Some(memory.clone()),
+        None,
     ) {
         Ok(r) => r,
         // A driver that exports no dma-buf with a modifier has no ring to
@@ -246,15 +247,15 @@ fn frames_go_to_the_output_and_the_ring_is_rebuilt_when_it_says_so() {
         0o600
     );
     // What the run allocated at the most is in its file too, as this app's
-    // line at this size: there was no line before, and the next run has
-    // this.
+    // line at this size, with no frame of it clipped: there was no line
+    // before, and the next run has this.
     assert!(!done.memory_remembered);
     let (device, host) = done.memory_peak;
     assert!(device > 0, "a frame was drawn from the device's memory");
     let need = device + host.min(8 << 20);
     assert_eq!(
         std::fs::read_to_string(&memory.path).expect("the memory's file"),
-        format!("{:016x} 320 240 {need}\n", 7)
+        format!("{:016x} 320 240 {need} 0\n", 7)
     );
     let meta = std::fs::metadata(&memory.path).expect("the memory's file");
     assert_eq!(
@@ -276,7 +277,12 @@ fn a_pending_flip_is_waited_for_by_the_raster_loop_not_in_the_present() {
     const FLIP: Duration = Duration::from_millis(30);
     let log = Arc::new(Mutex::new(Log::default()));
     let fake = Fake::new(&log, None, Some(FLIP));
-    let raster = match RasterThread::spawn_scanout(Box::new(fake), None, None) {
+    let raster = match RasterThread::spawn_scanout(
+        Box::new(fake),
+        None,
+        None,
+        fl_raster::DeviceAhead::begin(),
+    ) {
         Ok(r) => r,
         Err(e)
             if e.to_string()

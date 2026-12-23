@@ -437,6 +437,23 @@ impl Display {
         connector: Option<&str>,
         mode: Option<WantedMode>,
     ) -> Result<Display, DisplayError> {
+        Display::open_then(seat, connector, mode, || {})
+    }
+
+    /// [`Display::open`], with `held` called once, as soon as the seat holds
+    /// the cards and before their connectors are asked after, which is most
+    /// of what opening takes: 105 ms of 110 on a Raspberry Pi 5. For what
+    /// can be begun meanwhile and must not be before, as a Vulkan device,
+    /// whose driver may open a card itself and would be its master if
+    /// nobody held it. So every card the seat gives is taken first, and not
+    /// one at a time as each is asked: the display may be on the second,
+    /// and the driver may open that one. Not called if the seat gives none.
+    pub fn open_then(
+        seat: &Arc<Seat>,
+        connector: Option<&str>,
+        mode: Option<WantedMode>,
+        held: impl FnOnce(),
+    ) -> Result<Display, DisplayError> {
         let mut cards: Vec<PathBuf> = std::fs::read_dir("/dev/dri")
             .map_err(|e| DisplayError::NoDisplay(format!("/dev/dri: {e}")))?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -448,11 +465,16 @@ impl Display {
             .collect();
         cards.sort();
         let events = Arc::new(Mutex::new(Vec::new()));
-        for path in cards {
+        // A card the seat does not give is not an error: another may be.
+        let taken: Vec<(PathBuf, OwnedFd)> = cards
+            .into_iter()
+            .filter_map(|path| seat.take_device(&path).ok().map(|fd| (path, fd)))
+            .collect();
+        if !taken.is_empty() {
+            held();
+        }
+        for (path, fd) in taken {
             // A render-only card has no connectors, and is not an error.
-            let Ok(fd) = seat.take_device(&path) else {
-                continue;
-            };
             let which = connector.map_or(Which::Any, Which::Named);
             let activity = seat.activity();
             let taken_at = activity.resumes();
