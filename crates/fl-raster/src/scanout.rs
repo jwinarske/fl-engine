@@ -198,9 +198,15 @@ impl Scanout {
         output: Output,
         pipelines: Option<std::path::PathBuf>,
         memory: Option<crate::memory::Kept>,
+        ahead: Option<crate::DeviceAhead>,
     ) -> Result<Scanout, RasterError> {
         let extent = output.mode().extent;
-        let mut device = Device::new(extent.width, extent.height, memory)?;
+        let mut device = match ahead {
+            Some(ahead) => {
+                Device::with_context(ahead.take()?, extent.width, extent.height, memory)?
+            }
+            None => Device::new(extent.width, extent.height, memory)?,
+        };
         if let Some(path) = pipelines {
             device.keep_pipelines(path);
         }
@@ -534,8 +540,19 @@ mod tests {
     use crate::patiently;
     use emblema::drm::FbHandle;
 
-    /// What the raster loop reads reaches the ring, in order and once, and a
-    /// flip done among it ends the wait, whichever of the two read it.
+    /// A device begun ahead and never asked for is waited for where it is
+    /// dropped, made or not, and one asked for gives what making it gave:
+    /// an error where there is no Vulkan driver, and not a wait without end.
+    #[test]
+    fn a_device_begun_ahead_is_waited_for() {
+        drop(crate::DeviceAhead::begin());
+        if let Some(ahead) = crate::DeviceAhead::begin() {
+            if let Err(e) = ahead.take() {
+                assert!(!e.to_string().contains("ended early"), "{e}");
+            }
+        }
+    }
+
     #[test]
     fn events_read_for_the_loop_are_handed_to_the_ring() {
         let mut flip = Flip {
