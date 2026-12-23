@@ -4016,15 +4016,44 @@ fn draw_glyphs(
     match quads {
         // A pass a page: the glyphs on the cache, then those this frame put
         // on overflow pages. One color over the run, so under srcOver the
-        // order between pages changes nothing where glyphs overlap; only a
+        // order between pages changes nothing where glyphs overlap; under a
+        // mode that is neither it nor advanced the glyphs of two pages that
+        // overlap are blended in the pages' order and not the run's. Only a
         // frame past the cache's limit is drawn so.
         Some(pages) => {
-            for (page, quads) in pages {
-                let (Some(atlas), Ok(i)) = (glyphs.page_atlas(page), u32::try_from(page)) else {
-                    continue;
-                };
-                canvas.draw_glyphs(&quads, atlas, first + i, &p)?;
+            let drawable = |page: usize| {
+                let slot = first + u32::try_from(page).ok()?;
+                Some((glyphs.page_atlas(page)?, slot))
+            };
+            // Under an advanced mode a call is blended with what is under
+            // it once, its glyphs together, and a call a page would blend
+            // the run once a page, twice where glyphs of two pages overlap.
+            // So the pages go into one layer, which the mode composites
+            // once, as Impeller blends the run and as emblema does the
+            // glyphs of one call (#359). Whether or not any overlap: the
+            // layer is narrowed to what is drawn in it. A mask blur is
+            // still of each page's glyphs alone, as it is under srcOver.
+            let layered = p.blend.is_advanced()
+                && pages
+                    .iter()
+                    .filter(|(page, _)| drawable(*page).is_some())
+                    .count()
+                    > 1;
+            let mut p = p;
+            if layered {
+                canvas.save_layer(Layer::opacity(1.0).with_blend(p.blend));
+                p = p.with_blend(BlendMode::SrcOver);
             }
+            let drawn = pages.iter().try_for_each(|(page, quads)| {
+                let Some((atlas, slot)) = drawable(*page) else {
+                    return Ok(());
+                };
+                canvas.draw_glyphs(quads, atlas, slot, &p).map(|_| ())
+            });
+            if layered {
+                canvas.restore();
+            }
+            drawn?;
         }
         None => {
             if let Some(path) = glyphs.outlines(run, origin) {

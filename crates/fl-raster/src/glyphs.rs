@@ -1131,6 +1131,97 @@ mod tests {
         assert!(crowded == reference, "the overflow page drew differently");
     }
 
+    /// A run on two pages under an advanced blend mode is blended with what
+    /// is under it once, as a run on one page is: two glyphs that overlap,
+    /// the one on the cache and the other on an overflow page, in gray under
+    /// multiply over white, are the picture of the same two alone in a run,
+    /// both on the cache, which emblema blends once. Drawn a page at a time
+    /// by the mode, where they overlap the gray was multiplied twice (#359).
+    #[test]
+    #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+    fn a_run_on_two_pages_is_blended_once_in_an_advanced_mode() {
+        use fl_ui::{Draw, LayerOp, Paint, Picture, Scene};
+        const SRC_OVER: i32 = 3;
+        const MULTIPLY: i32 = 24;
+        let mut crowd = (*large_glyphs(1000)).clone();
+        let last = crowd.glyphs.len() - 1;
+        // One with ink, early enough to be on the cache.
+        let early = 40;
+        for p in &mut crowd.positions {
+            *p = [-100_000.0, 0.0];
+        }
+        // Over each other but for 40 pixels.
+        crowd.positions[early] = [20.0, 260.0];
+        crowd.positions[last] = [60.0, 260.0];
+        let only = |which: &[usize]| {
+            let mut run = crowd.clone();
+            run.glyphs = which.iter().map(|i| crowd.glyphs[*i]).collect();
+            run.positions = which.iter().map(|i| crowd.positions[*i]).collect();
+            Arc::new(run)
+        };
+        // Gray over white, by `blend_mode`.
+        let frame = |run: Arc<GlyphRun>, blend_mode: i32| {
+            let draws = vec![
+                Draw::Color {
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    blend_mode: SRC_OVER,
+                },
+                Draw::Glyphs {
+                    run,
+                    origin: [0.0, 0.0],
+                    paint: Paint {
+                        color: [0.5, 0.5, 0.5, 1.0],
+                        blend_mode,
+                        ..Paint::default()
+                    },
+                },
+            ];
+            let scene = Scene {
+                ops: vec![LayerOp::AddPicture {
+                    dx: 0.0,
+                    dy: 0.0,
+                    picture: Arc::new(Picture { draws }),
+                }],
+            };
+            let mut target = crate::Offscreen::new(300, 300).unwrap();
+            let pixels = target.render(&scene).unwrap();
+            (pixels, target)
+        };
+        let key = |i: usize| GlyphKey::new(font_key(&crowd), crowd.glyphs[i], 250);
+
+        let (two_pages, target) = frame(Arc::new(crowd.clone()), MULTIPLY);
+        let pages = &target.device.glyphs;
+        assert_eq!(pages.page_of(key(early)), Some(0));
+        assert!(
+            pages.page_of(key(last)).is_some_and(|p| p > 0),
+            "the last glyph is not on an overflow page"
+        );
+        let (one_page, target) = frame(only(&[early, last]), MULTIPLY);
+        let pages = &target.device.glyphs;
+        assert_eq!(pages.page_of(key(early)), Some(0));
+        assert_eq!(pages.page_of(key(last)), Some(0));
+
+        // The two have ink on the same pixels, or once a page is once.
+        let (first, _) = frame(only(&[early]), SRC_OVER);
+        let (second, _) = frame(only(&[last]), SRC_OVER);
+        let both = first
+            .chunks(4)
+            .zip(second.chunks(4))
+            .filter(|(a, b)| a[0] < 136 && b[0] < 136)
+            .count();
+        assert!(both > 1000, "the glyphs share {both} pixels of ink");
+        // Gray there, not gray times gray.
+        let darkest = two_pages.chunks(4).map(|p| p[0]).min().unwrap();
+        assert!((120..=136).contains(&darkest), "{darkest}");
+        let most = two_pages
+            .iter()
+            .zip(&one_page)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(most <= 1, "blended a page at a time: {most} levels off");
+    }
+
     #[test]
     #[ignore = "app lane: needs FLUTTER_ROOT"]
     fn an_unprepared_run_is_drawn_as_outlines() {
