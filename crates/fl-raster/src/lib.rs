@@ -1593,8 +1593,8 @@ enum Work {
     IfLost(Box<dyn FnOnce() + Send>),
     /// [`RasterThread::wait_settled`]: answered once all sent before it is
     /// carried out, with whether the device finished what Flutter GPU gave
-    /// it and nothing is held.
-    Settled(mpsc::Sender<bool>),
+    /// it and nothing is held, and what the device has from the driver then.
+    Settled(mpsc::Sender<Settled>),
     /// An external texture marked a frame or was unregistered: the last
     /// scene that showed a texture is drawn again, as the engine draws its
     /// last layer tree again for one, with the frame it now has.
@@ -1656,9 +1656,35 @@ impl MemoryUsed {
     }
 }
 
+/// The device memory `ctx` has from the driver now, in bytes: its blocks,
+/// whole, and the images given memory of their own. Zero where the backend
+/// places memory itself.
+fn memory_reserved_now(ctx: &Context) -> u64 {
+    #[allow(unreachable_patterns)]
+    match ctx {
+        Context::Vulkan(vulkan) => vulkan.memory_reserved(),
+        _ => 0,
+    }
+}
+
+/// What [`RasterThread::wait_settled`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// Whether the device finished what was sent and nothing is held.
+    /// False if it did not within ten seconds, or the thread is ending or
+    /// has gone.
+    pub done: bool,
+    /// The device memory taken from the driver then, in bytes: the blocks,
+    /// which are more than what is allocated in them, and the images given
+    /// memory of their own. A count of blocks, where the pages a driver
+    /// backs them with are that driver's alone to say (#355). Zero where
+    /// the backend places memory itself, or the thread has gone.
+    pub reserved: u64,
+}
+
 /// The most device memory `ctx` has had from the driver at once, in bytes:
 /// zero where the backend places memory itself.
-fn memory_reserved(ctx: &Context) -> u64 {
+fn memory_reserved_peak(ctx: &Context) -> u64 {
     #[allow(unreachable_patterns)]
     match ctx {
         Context::Vulkan(vulkan) => vulkan.memory_reserved_peak(),
@@ -2042,18 +2068,24 @@ impl RasterThread {
     /// ended application's objects were in (#355). An image of a frame's is
     /// not: those go with the next frame.
     ///
-    /// False if the device did not finish within ten seconds, or the thread
-    /// is ending or has gone: the reading is then as likely as before to
-    /// have what was let go of. A pipeline being built is waited for, for
-    /// as long, where the target is neither a window nor a display. True at
-    /// once on a device that is lost, with nothing freed.
-    pub fn wait_settled(&self) -> bool {
+    /// Not done if the device did not finish within ten seconds, or the
+    /// thread is ending or has gone: the reading is then as likely as before
+    /// to have what was let go of. A pipeline being built is waited for, for
+    /// as long, where the target is neither a window nor a display. Done at
+    /// once on a device that is lost, with nothing freed. With it, what the
+    /// device has from the driver at that moment ([`Settled::reserved`]).
+    pub fn wait_settled(&self) -> Settled {
         self.wait_drawn();
         let (answer, settled) = mpsc::channel();
-        self.tx
+        if self
+            .tx
             .as_ref()
             .is_some_and(|tx| tx.send(Work::Settled(answer)).is_ok())
-            && settled.recv().unwrap_or(false)
+        {
+            settled.recv().unwrap_or_default()
+        } else {
+            Settled::default()
+        }
     }
 
     /// The glyph atlas's counters as of the last frame drawn; after
@@ -2796,8 +2828,11 @@ fn raster_main<T: Target>(
                 // is waited for where no one watches, as there.
                 let builds = !target.is_watched();
                 let Device { ctx, gpu, .. } = target.device();
-                let settled = gpu.settle_all(ctx, GPU_SETTLE, builds);
-                let _ = answer.send(settled);
+                let done = gpu.settle_all(ctx, GPU_SETTLE, builds);
+                let _ = answer.send(Settled {
+                    done,
+                    reserved: memory_reserved_now(ctx),
+                });
                 continue;
             }
             Work::Readback(readback) => {
@@ -2991,7 +3026,7 @@ fn raster_main<T: Target>(
         r.memory_peak = (peak.device, peak.host);
     }
     r.memory_end = MemoryUsed::of(&d.ctx);
-    r.memory_reserved = memory_reserved(&d.ctx);
+    r.memory_reserved = memory_reserved_peak(&d.ctx);
     r.fence_waits = target.fence_waits();
     r.unshown = target.unshown();
     if !settled {
@@ -6308,8 +6343,12 @@ mod tests {
         let (answer, late) = mpsc::channel();
         let _ = tx.send(Work::Settled(answer));
         let r = raster.join().unwrap();
-        assert_eq!(first, Ok(true));
-        assert_eq!(second, Ok(true));
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(first.done && second.done, "{first:?} {second:?}");
+        // What the device has from the driver, and the same with nothing
+        // sent between the two.
+        assert!(first.reserved > 0, "{first:?}");
+        assert_eq!(second.reserved, first.reserved);
         assert_eq!(late.recv(), Err(mpsc::RecvError));
         assert_eq!(r.error, None);
     }
