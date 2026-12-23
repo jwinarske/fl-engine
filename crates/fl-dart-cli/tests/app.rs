@@ -1793,13 +1793,19 @@ fn times_are_reported_when_asked_for() {
         lines[2].contains(" need=new ahead_ms=- reserved_mib="),
         "{out}"
     );
-    // Something was taken from the driver to draw the frame with, and
-    // the line ends there.
+    // Something was taken from the driver to draw the frame with. What
+    // was given back while idle is said last, whatever it was.
     let reserved: u64 = lines[2]
         .rsplit_once(" reserved_mib=")
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or_else(|| panic!("reserved_mib last in {out}"));
+        .and_then(|(_, v)| v.split(' ').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("reserved_mib in {out}"));
     assert!(reserved > 0, "{out}");
+    assert!(
+        lines[2]
+            .rsplit_once(" uploads_released_mib=")
+            .is_some_and(|(_, v)| v.parse::<u64>().is_ok()),
+        "{out}"
+    );
     // Without it, and without a raster thread, neither.
     let o = common::fl_dart(&["run-app".as_ref(), app.as_os_str(), "800x600@2".as_ref()]);
     assert!(
