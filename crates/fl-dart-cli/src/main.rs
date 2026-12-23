@@ -608,6 +608,10 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         keys.unhandled += run.keys.unhandled;
         keys.text += run.keys.text;
         if i == 0 {
+            // Begun at the app's launch on a thread of its own, and to be
+            // over before what the process holds is first read: its open
+            // files and that thread are no part of what an app leaves.
+            fl_ui::find_system_fonts();
             warm = Some(usage());
         }
         if i + 1 == tenth {
@@ -886,6 +890,9 @@ fn app_once(
 ) -> Result<AppRun, Failure> {
     use std::sync::{Arc, Mutex};
 
+    // While the app loads: its first text in a font it does not carry then
+    // has the system's fonts found, or nearly.
+    fl_ui::find_system_fonts_ahead();
     let script = app.input.as_deref().map(load_script).transpose()?;
     // Before the app starts: a keymap that cannot be had is no run at all.
     // It is made again on the script's thread, which it does not leave.

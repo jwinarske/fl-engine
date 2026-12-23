@@ -256,9 +256,53 @@ struct System {
     android: AndroidFamilies,
 }
 
+impl System {
+    /// The system's fonts, found the first time they are asked for: by
+    /// whichever thread asks first, and any other waits for it.
+    fn get() -> &'static System {
+        SYSTEM.get_or_init(|| {
+            let db = crate::scan::system_fonts();
+            System {
+                #[cfg(target_os = "android")]
+                android: AndroidFamilies::read(&db),
+                db,
+                loaded: Mutex::new(HashMap::new()),
+                fallback: Mutex::new(HashMap::new()),
+            }
+        })
+    }
+}
+
+/// Finds the system's fonts on a thread of its own, from now: for an app's
+/// launch, so that its first text in a font it does not carry waits for
+/// what is left of the search and not for all of it (#330). Asked again, or
+/// with them found, it does nothing.
+pub fn find_system_fonts_ahead() {
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    ASKED.call_once(|| {
+        if SYSTEM.get().is_some() {
+            return;
+        }
+        // No thread to be had: found when first asked for, as before.
+        let _ = std::thread::Builder::new()
+            .name("fl-fonts".into())
+            .spawn(|| {
+                System::get();
+            });
+    });
+}
+
+/// The system's fonts are found when this returns, by this thread if no
+/// other was finding them: for a reading of what a process holds, which
+/// the search's open files and its thread would otherwise be part of or
+/// not as it happened to have got on.
+pub fn find_system_fonts() {
+    System::get();
+}
+
 /// Where Android keeps its fonts, and the file that names and orders them.
 #[cfg(target_os = "android")]
-const ANDROID_FONTS: &str = "/system/fonts";
+pub(crate) const ANDROID_FONTS: &str = "/system/fonts";
 #[cfg(target_os = "android")]
 const ANDROID_FONTS_XML: &str = "/system/etc/fonts.xml";
 
@@ -744,20 +788,7 @@ impl FontCollection {
         if !self.use_system {
             return None;
         }
-        Some(SYSTEM.get_or_init(|| {
-            let mut db = fontdb::Database::new();
-            db.load_system_fonts();
-            // fontdb knows no Android: its fonts are in one directory.
-            #[cfg(target_os = "android")]
-            db.load_fonts_dir(ANDROID_FONTS);
-            System {
-                #[cfg(target_os = "android")]
-                android: AndroidFamilies::read(&db),
-                db,
-                loaded: Mutex::new(HashMap::new()),
-                fallback: Mutex::new(HashMap::new()),
-            }
-        }))
+        Some(System::get())
     }
 
     /// A system face, read into memory on first use.
