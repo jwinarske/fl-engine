@@ -15,6 +15,7 @@ use std::cell::OnceCell;
 use std::collections::{HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -600,6 +601,10 @@ impl Stage {
 /// Where the raster thread's frames spent their time.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stages {
+    /// From a scene's being submitted to the thread's taking it to draw:
+    /// what it waited behind the one before. A frame begun only once the
+    /// one before is taken waits for little (#327).
+    pub queue: Stage,
     /// The scene walked into a recording: its glyphs found and rasterized,
     /// the atlas uploaded, its draws recorded.
     pub record: Stage,
@@ -1551,6 +1556,8 @@ struct Ready {
 /// A scene on its way to be drawn.
 struct Queued {
     scene: Arc<Scene>,
+    /// When it was made, which is when it was submitted.
+    at: Instant,
     /// The Flutter GPU textures it shows, found the first time it is asked.
     shows: OnceCell<Vec<u64>>,
     /// What to call once it has been drawn ([`RasterThread::submit_then`]).
@@ -1564,6 +1571,7 @@ impl Queued {
     fn new(scene: Arc<Scene>) -> Queued {
         Queued {
             scene,
+            at: Instant::now(),
             shows: OnceCell::new(),
             then: None,
         }
@@ -1616,6 +1624,10 @@ enum Work {
 struct InFlight {
     n: Mutex<usize>,
     changed: Condvar,
+    /// Scenes submitted that the thread has not yet taken to draw.
+    waiting: AtomicUsize,
+    /// What to call when one is taken ([`RasterThread::on_taken`]).
+    taken: Mutex<Option<Taken>>,
     atlas: Mutex<AtlasCounts>,
     /// The device memory as of the last frame, and the least and the most
     /// of each kind at any frame since [`RasterThread::take_memory_range`].
@@ -1675,7 +1687,34 @@ pub struct AtlasCounts {
     pub overflow_pages: usize,
 }
 
+/// What [`RasterThread::on_taken`] is given.
+type Taken = Arc<dyn Fn() + Send + Sync>;
+
 impl InFlight {
+    /// The thread took a scene to draw: one fewer is waiting, and whoever
+    /// asked to be told is, with nothing of this locked.
+    fn took(&self) {
+        // Not below nothing: a test queues scenes it never submitted.
+        let _ = self
+            .waiting
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        let taken = self.taken.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(taken) = taken {
+            taken();
+        }
+    }
+
+    /// The thread is gone, by its end or by a panic: nothing waits for it
+    /// any more, and whoever asked to be told a scene was taken is, so that
+    /// a frame held for it is begun and finds as much.
+    fn gone(&self) {
+        self.waiting.store(0, Ordering::Release);
+        let taken = self.taken.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(taken) = taken {
+            taken();
+        }
+    }
+
     fn done(&self) {
         let mut n = self.n.lock().unwrap_or_else(|e| e.into_inner());
         *n = n.saturating_sub(1);
@@ -2012,12 +2051,36 @@ impl RasterThread {
         drop(n);
         let mut queued = Queued::new(scene);
         queued.then = then;
+        self.scenes.waiting.fetch_add(1, Ordering::AcqRel);
         if tx.send(Work::Scene(queued)).is_ok() {
             true
         } else {
+            self.scenes.took();
             self.scenes.done();
             false
         }
+    }
+
+    /// Whether a scene submitted has yet to be taken by the thread, which
+    /// is drawing the one before or carrying out other work: for
+    /// `fl_shell::Wake::hold_frames_while`, so that no frame is begun to
+    /// wait in a queue behind another (#327). Cheap, and waits for nothing.
+    pub fn full(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let scenes = Arc::clone(&self.scenes);
+        move || scenes.waiting.load(Ordering::Acquire) > 0
+    }
+
+    /// `taken` is called, on the raster thread, each time it takes a scene
+    /// to draw: when [`RasterThread::full`] may have stopped being so. It
+    /// must not wait on the thread.
+    pub fn on_taken(&self, taken: impl Fn() + Send + Sync + 'static) {
+        *self.scenes.taken.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(taken));
+    }
+
+    /// What [`RasterThread::on_taken`] was given is let go of, and called
+    /// no more: for a frame loop that has ended, which it would keep.
+    pub fn forget_taken(&self) {
+        *self.scenes.taken.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Waits until every scene submitted has been drawn: for the leak
@@ -2485,6 +2548,14 @@ fn raster_main<T: Target>(
     ready: &mpsc::Sender<Result<Ready, RasterError>>,
     in_flight: &InFlight,
 ) -> Rastered {
+    /// Says the thread is gone when it is, a panic's unwinding included.
+    struct Gone<'a>(&'a InFlight);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            self.0.gone();
+        }
+    }
+    let _gone = Gone(in_flight);
     let masks;
     let mut target = match make() {
         Ok(mut t) => {
@@ -2710,6 +2781,8 @@ fn raster_main<T: Target>(
                 scene
             }
             Work::Scene(queued) => {
+                in_flight.took();
+                target.device().stages.queue.add(queued.at);
                 if r.error.is_none()
                     && !await_commands(&mut target, &queued)
                     && fl_ui::gpu::ending()
@@ -6274,6 +6347,57 @@ mod tests {
     fn waits_alone() -> std::sync::MutexGuard<'static, ()> {
         static ALONE: Mutex<()> = Mutex::new(());
         ALONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Each scene the thread takes is waiting no longer, and what asked to
+    /// be told is, once a scene: what a frame loop holds its next frame for
+    /// (`RasterThread::full`, `RasterThread::on_taken`, #327).
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn the_thread_says_when_it_takes_a_scene() {
+        let _alone = waits_alone();
+        let (tx, rx) = mpsc::channel();
+        let in_flight = Arc::new(InFlight::default());
+        *in_flight.n.lock().unwrap() = 3;
+        in_flight.waiting.store(3, Ordering::Release);
+        // What was still waiting each time it was told.
+        let told = Arc::new(Mutex::new(Vec::new()));
+        {
+            let (told, waiting) = (Arc::clone(&told), Arc::downgrade(&in_flight));
+            *in_flight.taken.lock().unwrap() = Some(Arc::new(move || {
+                let left = waiting.upgrade().map(|w| w.waiting.load(Ordering::Acquire));
+                told.lock().unwrap().push(left);
+            }));
+        }
+        for _ in 0..3 {
+            let scene = Queued::new(scene_of(picture(Vec::new())));
+            tx.send(Work::Scene(scene)).unwrap();
+        }
+        tx.send(Work::Finish).unwrap();
+        let raster = {
+            let in_flight = Arc::clone(&in_flight);
+            std::thread::spawn(move || {
+                let (ready, _made) = mpsc::channel();
+                let make = || Offscreen::new(4, 4);
+                raster_main(make, None, &rx, &ready, &in_flight)
+            })
+        };
+        let r = raster.join().unwrap();
+        assert_eq!(r.error, None);
+        assert_eq!(r.frames, 3);
+        // Told as each was taken, with that one off the count already,
+        // and once more when the thread was gone.
+        assert_eq!(*told.lock().unwrap(), [Some(2), Some(1), Some(0), Some(0)]);
+        assert_eq!(in_flight.waiting.load(Ordering::Acquire), 0);
+        assert_eq!(*in_flight.n.lock().unwrap(), 0);
+        // One more taken than was submitted is not one fewer than none.
+        in_flight.took();
+        assert_eq!(in_flight.waiting.load(Ordering::Acquire), 0);
+        assert_eq!(told.lock().unwrap().len(), 5);
+        // A thread gone with scenes it never took has none waiting on it.
+        in_flight.waiting.store(2, Ordering::Release);
+        in_flight.gone();
+        assert_eq!(told.lock().unwrap().last(), Some(&Some(0)));
     }
 
     /// [`RasterThread::wait_settled`]'s work is answered in its turn, with

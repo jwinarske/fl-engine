@@ -495,7 +495,7 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
     let times = app.times;
     let rastered = finish_raster(raster, &app)?;
     if times {
-        println!("{}", build_line(&run.builds_us));
+        println!("{}", build_line(&run.builds_us, run.report.frames_held));
         if rastered.frames > 0 {
             println!("{}", raster_line(&rastered));
             println!("{}", memory_line(&rastered));
@@ -998,6 +998,13 @@ fn app_once(
         // After the callbacks the loss answered have been called.
         r.if_device_lost(move || leave.request_exit_after_replies());
     }
+    // No frame is begun while the raster thread has yet to take the last:
+    // it would only wait behind that one, a refresh older when it is shown.
+    if let Some(r) = raster {
+        wake.hold_frames_while(r.full());
+        let room = wake.clone();
+        r.on_taken(move || room.room());
+    }
     let mut cfg = fl_shell::isolate_config(path, &wake);
     cfg.native_assets = Some(Arc::clone(native_assets));
     if !echo {
@@ -1118,6 +1125,10 @@ fn app_once(
     fl_ui::gpu::set_device(None);
     fl_ui::gpu::set_sink(None);
     fl_ui::texture::set_texture_wake(None);
+    // The raster thread outlives this loop, and would keep it.
+    if let Some(r) = raster {
+        r.forget_taken();
+    }
     let report = report?;
     let count = *rendered.lock().unwrap_or_else(|e| e.into_inner());
     if count == 0 {
@@ -1765,14 +1776,16 @@ fn finish_raster(
     Ok(r)
 }
 
-/// `build: frames=… median_us=… max_us=…`: the UI thread's time a frame,
-/// `_beginFrame` to `render`. The median is of the last
-/// [`fl_shell::RECENT`] frames, the rest of them all.
-fn build_line(builds_us: &fl_shell::Recent<u64>) -> String {
+/// `build: frames=… median_us=… max_us=… held=…`: the UI thread's time a
+/// frame, `_beginFrame` to `render`. The median is of the last
+/// [`fl_shell::RECENT`] frames, the rest of them all. `held` is the frames
+/// begun at a later tick than their own, the raster thread not having
+/// taken the one before by then.
+fn build_line(builds_us: &fl_shell::Recent<u64>, held: u64) -> String {
     let mut us: Vec<u64> = builds_us.iter().collect();
     us.sort_unstable();
     format!(
-        "build: frames={} median_us={} max_us={}",
+        "build: frames={} median_us={} max_us={} held={held}",
         builds_us.count(),
         us.get(us.len() / 2).copied().unwrap_or(0),
         builds_us.max().unwrap_or(0)
@@ -1780,21 +1793,24 @@ fn build_line(builds_us: &fl_shell::Recent<u64>) -> String {
 }
 
 /// `raster: frames=… record_us=… wait_us=… draw_us=… flip_us=… show_us=…
-/// fence_waits=…`: the raster thread's time a frame by stage, each the median
-/// and the longest of its last frames (`fl_raster::Stages`), and the frames a
-/// display committed only after waiting for their drawing itself. `flip_us`
-/// is a display's wait for the frame before, counted when there was one.
+/// queue_us=… fence_waits=…`: the raster thread's time a frame by stage, each
+/// the median and the longest of its last frames (`fl_raster::Stages`), and
+/// the frames a display committed only after waiting for their drawing
+/// itself. `flip_us` is a display's wait for the frame before, counted when
+/// there was one; `queue_us` a scene's wait to be taken by the thread, which
+/// comes before the others.
 fn raster_line(r: &fl_raster::Rastered) -> String {
     let stage = |s: &fl_raster::Stage| format!("{}/{}", s.median_us(), s.max_us());
     let s = &r.stages;
     format!(
-        "raster: frames={} record_us={} wait_us={} draw_us={} flip_us={} show_us={} fence_waits={} pipelines={}",
+        "raster: frames={} record_us={} wait_us={} draw_us={} flip_us={} show_us={} queue_us={} fence_waits={} pipelines={}",
         r.frames,
         stage(&s.record),
         stage(&s.wait),
         stage(&s.draw),
         stage(&s.flip),
         stage(&s.show),
+        stage(&s.queue),
         r.fence_waits,
         if r.pipelines_loaded { "kept" } else { "new" }
     )
