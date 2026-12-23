@@ -712,6 +712,14 @@ impl Window {
 }
 
 impl Target for Window {
+    fn retire_finished(&mut self) -> usize {
+        match (&mut self.target, &mut self.offscreen.device.ctx) {
+            (Some(target), Context::Vulkan(vk)) => target.retire_finished_frames(vk),
+            #[allow(unreachable_patterns)]
+            _ => 0,
+        }
+    }
+
     fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
         self.frame(scene)?;
         Ok(None)
