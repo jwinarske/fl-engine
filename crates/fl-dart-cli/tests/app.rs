@@ -1783,6 +1783,10 @@ fn times_are_reported_when_asked_for() {
     assert!(lines[0].starts_with("build: frames=1 median_us="), "{out}");
     assert!(lines[1].starts_with("raster: frames=2 record_us="), "{out}");
     assert!(lines[1].contains(" wait_us=0/0 draw_us="), "{out}");
+    // No frame held for the raster thread, which had none to take, and
+    // each scene's wait for it timed.
+    assert!(lines[0].ends_with(" held=0"), "{out}");
+    assert!(lines[1].contains(" queue_us="), "{out}");
     assert!(lines[2].starts_with("memory: block_mib=16 "), "{out}");
     // No run before, so no figure, and nothing made ahead of a frame.
     assert!(
