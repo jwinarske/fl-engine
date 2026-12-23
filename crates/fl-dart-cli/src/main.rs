@@ -1624,12 +1624,21 @@ fn screen_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
             input: None,
         };
         let again = move |f: Redraw| leased.on_return(f);
-        return drawn_to(app_path, app, display, held, again);
+        return drawn_to(app_path, app, display, held, None, again);
     }
     let seat = std::sync::Arc::new(Seat::open().map_err(|e| kms(&e))?);
-    let display = Display::open(&seat, app.connector.as_deref(), mode).map_err(|e| kms(&e))?;
+    // The device is made while the display's connector is found, each
+    // about 100 ms of a Raspberry Pi 5's start, and not one after the
+    // other; begun once the seat holds the card (#331).
+    let mut ahead = None;
+    let display = Display::open_then(&seat, app.connector.as_deref(), mode, || {
+        ahead = fl_raster::DeviceAhead::begin();
+    })
+    .map_err(|e| kms(&e))?;
     let held = Held::Seat(std::sync::Arc::clone(&seat));
-    drawn_to(app_path, app, display, held, move |f| seat.on_resume(f))
+    drawn_to(app_path, app, display, held, ahead, move |f| {
+        seat.on_resume(f)
+    })
 }
 
 /// Gives a leased display back, once nothing draws to it.
@@ -1654,6 +1663,7 @@ fn drawn_to(
     app: &mut AppArgs,
     mut display: fl_platform_kms::Display,
     held: Held,
+    ahead: Option<fl_raster::DeviceAhead>,
     again: impl FnOnce(Redraw),
 ) -> Result<Raster, Failure> {
     let (w, h) = display.size();
@@ -1690,6 +1700,7 @@ fn drawn_to(
         Box::new(display),
         fl_raster::compiled::default_path(),
         memory,
+        ahead,
     )
     .map_err(|e| {
         give_back();
