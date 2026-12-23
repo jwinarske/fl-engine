@@ -38,6 +38,7 @@ fn open(width: u32, height: u32) -> Window {
         width,
         height,
         visible: false,
+        fullscreen: false,
     })
     .unwrap()
 }

@@ -15,6 +15,7 @@ fn open(width: u32, height: u32) -> Window {
         width,
         height,
         visible: false,
+        fullscreen: false,
     })
     .unwrap()
 }
@@ -770,4 +771,115 @@ fn the_clipboard_is_the_systems() {
             }
         },
     }
+}
+
+/// Full screen, a window has no frame and is the whole of the primary
+/// monitor, whatever size it was given, and stays so at a new scale and
+/// when it is moved or sized by anyone else.
+#[test]
+fn a_full_screen_window_is_the_whole_monitor() {
+    #[repr(C)]
+    #[derive(Default, Debug, PartialEq)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: Rect,
+        work: Rect,
+        flags: u32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: isize,
+            after: isize,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    const SWP_NOZORDER_NOACTIVATE: u32 = 0x0004 | 0x0010;
+    const WM_DPICHANGED: u32 = 0x02E0;
+    const WS_CAPTION: isize = 0x00C0_0000;
+    const WS_THICKFRAME: isize = 0x0004_0000;
+    let window = Window::open(Options {
+        title: "fl-platform-win32 test".into(),
+        width: 320,
+        height: 200,
+        visible: false,
+        fullscreen: true,
+    })
+    .unwrap();
+    let mut info = MonitorInfo {
+        size: std::mem::size_of::<MonitorInfo>() as u32,
+        ..MonitorInfo::default()
+    };
+    let mut rect = Rect::default();
+    // SAFETY: this thread reads in physical pixels as the window's does;
+    // the window is live and the structures valid to write.
+    let style = unsafe {
+        SetThreadDpiAwarenessContext(-4);
+        assert_ne!(
+            GetMonitorInfoW(MonitorFromWindow(window.hwnd(), 1), &mut info),
+            0
+        );
+        assert_ne!(GetWindowRect(window.hwnd(), &mut rect), 0);
+        GetWindowLongPtrW(window.hwnd(), -16)
+    };
+    assert_eq!(style & (WS_CAPTION | WS_THICKFRAME), 0, "{style:#x}");
+    assert_eq!(rect, info.monitor);
+    let m = &info.monitor;
+    let whole = ((m.right - m.left) as u32, (m.bottom - m.top) as u32);
+    assert_eq!(window.size(), whole);
+    // A new scale, with the small window the system would suggest to keep
+    // the size to the eye: it stays the whole monitor, and the window is
+    // told only the scale.
+    let to = if window.dpi() == 192 { 96 } else { 192 };
+    let suggested = Rect {
+        left: 0,
+        top: 0,
+        right: 100,
+        bottom: 100,
+    };
+    // SAFETY: sent, so the rectangle is read before this returns.
+    unsafe {
+        SendMessageW(
+            window.hwnd(),
+            WM_DPICHANGED,
+            (to << 16 | to) as usize,
+            std::ptr::from_ref(&suggested) as isize,
+        );
+        assert_ne!(GetWindowRect(window.hwnd(), &mut rect), 0);
+    }
+    assert_eq!(next(&window), Event::ScaleChanged { dpi: to });
+    assert_eq!(rect, info.monitor);
+    assert_eq!(window.size(), whole);
+    assert!(window.events().try_recv().is_err());
+    // Moved and sized from outside, as a move to another monitor is: it is
+    // put back over its monitor, and the app is told no size but that.
+    // SAFETY: the window is live; SetWindowPos waits for its thread.
+    unsafe {
+        assert_ne!(
+            SetWindowPos(window.hwnd(), 0, 10, 10, 100, 100, SWP_NOZORDER_NOACTIVATE),
+            0
+        );
+        assert_ne!(GetWindowRect(window.hwnd(), &mut rect), 0);
+    }
+    assert_eq!(rect, info.monitor);
+    assert_eq!(window.size(), whole);
+    assert!(window.events().try_recv().is_err());
 }

@@ -1578,6 +1578,8 @@ fn window_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
         app.hz_given,
         #[cfg(target_os = "linux")]
         &app.shell,
+        #[cfg(windows)]
+        app.fullscreen,
     );
     let (raster, what) = opened.map_err(|e| Failure::Other(format!("--window: {e}")))?;
     let screen = Screen {
@@ -1984,6 +1986,10 @@ struct AppArgs {
     /// show the window.
     #[cfg(all(feature = "window", target_os = "linux"))]
     shell: window::How,
+    /// `--fullscreen`: the window has no frame and is the whole of the
+    /// primary monitor.
+    #[cfg(all(feature = "window", windows))]
+    fullscreen: bool,
     /// A size given with `@dpr`: the view's scale is that, not the
     /// window's display's.
     dpr_given: bool,
@@ -2070,6 +2076,8 @@ struct AppArgs {
 /// `--frames` waits there until the window is back or closed. On Linux it is a Wayland compositor's, shown by the shell `--shell` names: `xdg`, `agl`,
 /// `ivi` or `simple`, or `auto`, the one that fits. `--fullscreen` is the whole of the output
 /// `--output` names, by name or by number, the first if not given; `--app-id` is what the compositor knows the app by.
+/// On Windows `--fullscreen` is a window with no frame over the whole of the primary monitor, the taskbar's part too,
+/// and the view is that size, whatever size is given.
 /// `--shell-role` makes it AGL's `background` or a panel, `panel-top`, `panel-bottom`, `panel-left` or `panel-right`,
 /// and `--activation-area X,Y,WxH` says where over a background apps are shown. `--ivi-surface` is
 /// the ID ivi-shell's controller knows it by. It has no input but a script's yet.
@@ -2124,6 +2132,8 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
             "--window" => app.window = true,
             #[cfg(all(feature = "window", target_os = "linux"))]
             "--fullscreen" => app.shell.fullscreen = true,
+            #[cfg(all(feature = "window", windows))]
+            "--fullscreen" => app.fullscreen = true,
             #[cfg(all(feature = "window", target_os = "linux"))]
             "--shell" | "--shell-role" | "--ivi-surface" | "--activation-area" | "--output"
             | "--app-id" => app.shell.take(a, it.next()?)?,

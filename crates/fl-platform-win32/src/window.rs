@@ -157,6 +157,12 @@ pub struct Options {
     /// Shown, and activated as a window the user opened is. Without it the
     /// window exists and is drawn to, and is not on the screen.
     pub visible: bool,
+    /// No frame, and the whole of the primary monitor, over the taskbar:
+    /// `width` and `height` are then not used. It stays the whole of the
+    /// monitor it is on: moved to another, restored, or as a monitor's
+    /// scale, resolution or orientation changes. A size asked for with
+    /// [`Window::resize`] is not given.
+    pub fullscreen: bool,
 }
 
 /// A window could not be made, and why.
@@ -503,6 +509,49 @@ struct Proc {
     altgr: Cell<(isize, bool)>,
     /// What an IME is composing.
     ime: crate::ime::State,
+    /// [`Options::fullscreen`]: the window is kept over its whole monitor.
+    fullscreen: bool,
+    /// Set while the window is being put over its monitor: the size and
+    /// moves that makes are its own, not ones to undo.
+    covering: Cell<bool>,
+}
+
+impl Proc {
+    /// Full screen and not minimized, puts the window back over the whole
+    /// of the monitor it is on if it is not, and says whether it did. The
+    /// `WM_SIZE` that makes, if it is sized, tells its size: a
+    /// move to another monitor, a restore to a size from before a change of
+    /// resolution, or a monitor changed under it.
+    ///
+    /// # Safety
+    ///
+    /// `hwnd` must be this `Proc`'s window, on its thread.
+    unsafe fn keep_covering(&self, hwnd: isize) -> bool {
+        if !self.fullscreen || self.covering.get() {
+            return false;
+        }
+        let mut info = MonitorInfo {
+            size: std::mem::size_of::<MonitorInfo>() as u32,
+            ..MonitorInfo::default()
+        };
+        let mut rect = Rect::default();
+        // SAFETY: the caller's window; the structures are valid to write.
+        let covered = unsafe {
+            IsIconic(hwnd) != 0
+                || GetWindowRect(hwnd, &mut rect) == 0
+                || GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+                    == 0
+                || rect == info.monitor
+        };
+        if covered {
+            return false;
+        }
+        self.covering.set(true);
+        // SAFETY: the caller's.
+        let done = unsafe { cover_monitor(hwnd) };
+        self.covering.set(false);
+        done
+    }
 }
 
 impl Proc {
@@ -766,6 +815,8 @@ fn run(
         inside: Cell::new(false),
         altgr: Cell::new((0, false)),
         ime: crate::ime::State::default(),
+        fullscreen: options.fullscreen,
+        covering: Cell::new(false),
     };
     // SAFETY: `proc` is on this thread's stack until the loop below has
     // ended, which is after the window that points to it is destroyed.
@@ -867,6 +918,15 @@ unsafe fn make(options: &Options, proc: &Proc) -> Result<(isize, isize), WindowE
         }
     }
     let title: Vec<u16> = options.title.encode_utf16().chain([0]).collect();
+    // A window with no frame has no default place: it is made at the
+    // primary monitor's corner, and then given the whole of that monitor.
+    let (style, at) = if options.fullscreen {
+        // No frame, but the system menu and a minimize, so that the
+        // taskbar's button and Alt+Space minimize it as any window.
+        (WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, 0)
+    } else {
+        (WS_OVERLAPPEDWINDOW, CW_USEDEFAULT)
+    };
     // SAFETY: the strings are NUL-terminated and outlive the call; `proc`
     // is the caller's to keep alive, and is read from WM_NCCREATE on.
     let hwnd = unsafe {
@@ -874,11 +934,11 @@ unsafe fn make(options: &Options, proc: &Proc) -> Result<(isize, isize), WindowE
             0,
             class.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            style,
+            at,
+            at,
+            at,
+            at,
             0,
             0,
             hinstance,
@@ -893,7 +953,11 @@ unsafe fn make(options: &Options, proc: &Proc) -> Result<(isize, isize), WindowE
     // SAFETY: `hwnd` is this thread's window, just made.
     unsafe {
         proc.shared.dpi.store(dpi_of(hwnd), Ordering::Release);
-        client_size(hwnd, options.width, options.height);
+        // A monitor that cannot be read, which the system does not do, leaves
+        // the size asked for.
+        if !(options.fullscreen && cover_monitor(hwnd)) {
+            client_size(hwnd, options.width, options.height);
+        }
         if options.visible {
             ShowWindow(hwnd, SW_SHOWNORMAL);
         }
@@ -915,6 +979,39 @@ unsafe fn dpi_of(hwnd: isize) -> u32 {
     }
 }
 
+/// Places `hwnd` over the whole of the monitor it is on, and says whether it
+/// could. What it came to is kept by `WM_SIZE`, sent from inside the call.
+///
+/// # Safety
+///
+/// `hwnd` must be a window of the calling thread.
+unsafe fn cover_monitor(hwnd: isize) -> bool {
+    let mut info = MonitorInfo {
+        size: std::mem::size_of::<MonitorInfo>() as u32,
+        ..MonitorInfo::default()
+    };
+    // SAFETY: the window is the caller's; `info` is valid to write and says
+    // its own size.
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return false;
+    }
+    let r = info.monitor;
+    // SAFETY: the window is the caller's.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            0,
+            r.left,
+            r.top,
+            r.right.saturating_sub(r.left),
+            r.bottom.saturating_sub(r.top),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    true
+}
+
 /// Sizes `hwnd` so that its client area is `width` by `height` physical
 /// pixels at its display's scale, or what the system allows of that. What
 /// it came to is kept by `WM_SIZE`, sent from inside the call.
@@ -933,9 +1030,11 @@ unsafe fn client_size(hwnd: isize, width: u32, height: u32) {
     };
     // SAFETY: `rect` is valid to read and write; the window is the caller's.
     unsafe {
+        // The frame its own style gives it: none for a full-screen window.
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         match scaling().adjust {
-            Some(adjust) => adjust(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0, dpi_of(hwnd)),
-            None => AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0),
+            Some(adjust) => adjust(&mut rect, style, 0, 0, dpi_of(hwnd)),
+            None => AdjustWindowRectEx(&mut rect, style, 0, 0),
         };
     }
     let (width, height) = (
@@ -1027,8 +1126,31 @@ unsafe extern "system" fn window_proc(
     match msg {
         WM_SIZE => {
             // The low and high words of `lparam`.
-            let (width, height) = (lparam as u32 & 0xffff, (lparam as u32 >> 16) & 0xffff);
-            proc.sized(wparam == SIZE_MINIMIZED, width, height);
+            let minimized = wparam == SIZE_MINIMIZED;
+            let (mut width, mut height) = (lparam as u32 & 0xffff, (lparam as u32 >> 16) & 0xffff);
+            // Full screen and not its monitor's size, as when restored after
+            // the monitor's resolution changed, it is put back over it. The
+            // size told is then the window's as it is, read now: `lparam`'s
+            // was read before this, and before a WM_MOVE that may have put
+            // it back already.
+            if proc.fullscreen && !minimized {
+                let mut client = Rect::default();
+                // SAFETY: the window is this thread's, the rect valid to write.
+                unsafe {
+                    proc.keep_covering(hwnd);
+                    if GetClientRect(hwnd, &mut client) != 0 {
+                        (width, height) = (client.right as u32, client.bottom as u32);
+                    }
+                }
+            }
+            proc.sized(minimized, width, height);
+            0
+        }
+        // Full screen, moved to another monitor, as Win+Shift+Arrow moves it
+        // or the system does when a monitor goes.
+        WM_MOVE => {
+            // SAFETY: the window is this thread's.
+            unsafe { proc.keep_covering(hwnd) };
             0
         }
         WM_DPICHANGED => {
@@ -1041,6 +1163,13 @@ unsafe extern "system" fn window_proc(
             // The IME's windows, by the field's caret at the new scale.
             // SAFETY: a message to this thread's own window.
             unsafe { PostMessageW(hwnd, crate::ime::WM_FL_IME_CARET, 0, 0) };
+            // Full screen, it is the monitor's whole again, not the size to
+            // the eye the system suggests. Minimized, it is when restored.
+            // SAFETY: the window is this thread's.
+            if proc.fullscreen && (unsafe { IsIconic(hwnd) } != 0 || unsafe { cover_monitor(hwnd) })
+            {
+                return 0;
+            }
             // SAFETY: for WM_DPICHANGED `lparam` is a RECT, the window the
             // system suggests at the new scale: the same size to the eye.
             unsafe {
@@ -1195,9 +1324,19 @@ unsafe extern "system" fn window_proc(
             let _ = proc.events.send(Event::CloseRequested);
             0
         }
+        // Full screen, the window's size is its monitor's alone.
         WM_FL_RESIZE => {
+            if !proc.fullscreen {
+                // SAFETY: the window is this thread's.
+                unsafe { client_size(hwnd, wparam as u32, lparam as u32) };
+            }
+            0
+        }
+        // A monitor's resolution or orientation changed: full screen, the
+        // window is its monitor's whole again.
+        WM_DISPLAYCHANGE => {
             // SAFETY: the window is this thread's.
-            unsafe { client_size(hwnd, wparam as u32, lparam as u32) };
+            unsafe { proc.keep_covering(hwnd) };
             0
         }
         // The cursor the app asked for, shown now if the mouse is over the
@@ -1344,6 +1483,7 @@ const WM_ERASEBKGND: u32 = 0x0014;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_DPICHANGED: u32 = 0x02E0;
+const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -1386,6 +1526,13 @@ const IDC_HELP: u16 = 32651;
 
 const SIZE_MINIMIZED: usize = 1;
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
+const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+const GWL_STYLE: i32 = -16;
+/// A window made at the primary monitor's corner is on that one.
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+const WM_MOVE: u32 = 0x0003;
 const CW_USEDEFAULT: i32 = i32::MIN;
 const SW_HIDE: u32 = 0;
 const SW_SHOWMINNOACTIVE: u32 = 7;
@@ -1422,12 +1569,22 @@ struct WndClassExW {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(crate) struct Rect {
     pub(crate) left: i32,
     pub(crate) top: i32,
     pub(crate) right: i32,
     pub(crate) bottom: i32,
+}
+
+/// `MONITORINFO`.
+#[repr(C)]
+#[derive(Default)]
+struct MonitorInfo {
+    size: u32,
+    monitor: Rect,
+    work: Rect,
+    flags: u32,
 }
 
 #[repr(C)]
@@ -1587,6 +1744,9 @@ extern "system" {
     fn SetWindowPlacement(hwnd: isize, placement: *const WindowPlacement) -> i32;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+    fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+    fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+    fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
     fn SetCapture(hwnd: isize) -> isize;
     fn ReleaseCapture() -> i32;
     fn TrackMouseEvent(track: *mut TrackMouseEventInfo) -> i32;
