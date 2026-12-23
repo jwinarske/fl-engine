@@ -691,6 +691,20 @@ fn app_cycles_stay_flat() {
         if matches!(name, "text" | "counter") {
             assert!(r["atlas_uploads"] <= u64::from(n), "{name}: {r:?}");
         }
+        // Text that changes every frame writes the rectangle around the
+        // glyphs that are new, not the page. One rectangle around all of
+        // them, and they land on several shelves, so it is a good part of
+        // the page: a third on average here, measured, against all of it.
+        if name == "text_churn" {
+            let page = r["atlas_side"] * r["atlas_side"];
+            assert!(r["atlas_uploads"] > 0, "{name}: {r:?}");
+            assert!(
+                r["atlas_upload_bytes"] <= r["atlas_uploads"] * page / 2,
+                "{name}: atlas writes carried {} bytes over {} writes of a {page}-byte page: {r:?}",
+                r["atlas_upload_bytes"],
+                r["atlas_uploads"],
+            );
+        }
         // Text that changes every frame laid out within its time (brief M3
         // §15, UI-thread layout).
         if name == "text_churn" {
