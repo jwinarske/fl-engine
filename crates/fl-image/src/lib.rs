@@ -19,7 +19,7 @@ mod animation;
 mod worker;
 
 pub use animation::{Frames, DEFAULT_MAX_FRAMES};
-pub use worker::{Done, Job, Source, Worker};
+pub use worker::{Done, Job, Source, Worker, ALONE_PIXELS, MAX_THREADS as MAX_DECODE_THREADS};
 
 /// The default pixel limit: 64 Mpx, 256 MiB of RGBA8.
 pub const DEFAULT_MAX_PIXELS: u64 = 64 << 20;
