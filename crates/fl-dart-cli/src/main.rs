@@ -563,6 +563,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         Vec::with_capacity(10),
     );
     let mut gpu_live = Vec::with_capacity(10);
+    let mut reserved_kb = Vec::with_capacity(10);
     // Sampled with every frame drawn: one in flight holds its pixels and
     // the last frame's, a whole frame more (1,875 kB at 800x600). And with
     // what the app that ended let go of off the device: Flutter GPU's
@@ -570,12 +571,18 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     // reading before that has the 16 MiB block they were in or has not
     // (#355). Where the device did not finish in time the reading is as
     // it was before this, and counted, for the soak to refuse.
+    //
+    // With the reading, what the device has from the driver: blocks, where
+    // the pages are one driver's way of backing them.
     let unsettled = std::cell::Cell::new(0u32);
+    let reserved = std::cell::Cell::new(0u64);
     let usage = || {
         if let Some(r) = raster.as_ref() {
-            if !r.wait_settled() {
+            let settled = r.wait_settled();
+            if !settled.done {
                 unsettled.set(unsettled.get() + 1);
             }
+            reserved.set(settled.reserved);
         }
         usage_now()
     };
@@ -615,6 +622,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         }
         if ends_a_tenth(i, n) {
             tenths.push(usage().0);
+            reserved_kb.push(reserved.get() / 1024);
             kinds.push(rss_by_kind());
             threads.push(thread_count());
             faces.push(fl_ui::live_faces() as u64);
@@ -639,7 +647,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     let mid = mid.unwrap_or(end);
     let gpu = finish_raster(raster, &app)?;
     println!(
-        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_pipelines={} gpu_unsubmitted={} gpu_queued_kb={} gpu_live={} gpu_live_tenths={} device_memory_low_tenths_kb={} device_memory_high_tenths_kb={} host_memory_high_tenths_kb={} device_memory_peak_kb={} host_memory_peak_kb={} device_memory_end_kb={} host_memory_end_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} unsettled={} {}",
+        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_pipelines={} gpu_unsubmitted={} gpu_queued_kb={} gpu_live={} gpu_live_tenths={} device_memory_low_tenths_kb={} device_memory_high_tenths_kb={} host_memory_high_tenths_kb={} device_memory_peak_kb={} host_memory_peak_kb={} device_memory_end_kb={} host_memory_end_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} unsettled={} device_reserved_tenths_kb={} {}",
         warm.0,
         mid.0,
         end.0,
@@ -675,6 +683,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         gpu.atlas_placements,
         gpu.atlas_uploads,
         unsettled.get(),
+        joined(&reserved_kb),
         input_report(&mut latency, input_frames, dropped, keys),
     );
     report_unresolved();
