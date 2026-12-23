@@ -855,11 +855,14 @@ pub(crate) struct Slots<'a> {
 }
 
 /// A replay's glyphs: none (a frame with no text draws nothing for them),
-/// rasterized into the atlas, or drawn from its pages, page `i` in slot
-/// `first + i`.
+/// or drawn from the atlas's pages, page `i` in slot `first + i`. They are
+/// rasterized into the atlas before the replay, by a walk of the scene
+/// that reads them alone.
 pub(crate) enum GlyphPass<'a> {
     None,
-    Prepare(&'a mut crate::glyphs::Glyphs),
+    /// For a test: where the replay would draw each run, and nothing drawn.
+    #[cfg(test)]
+    Seen(Vec<(emblema::Transform2D, [f32; 2])>),
     Draw {
         glyphs: &'a crate::glyphs::Glyphs,
         first: u32,
@@ -874,17 +877,6 @@ impl<'a> Slots<'a> {
             index: HashMap::new(),
             textures: HashMap::new(),
             glyphs: GlyphPass::None,
-        }
-    }
-
-    /// For the replay that rasterizes the frame's glyphs.
-    pub(crate) fn preparing(
-        gpu: &'a GpuImages,
-        glyphs: &'a mut crate::glyphs::Glyphs,
-    ) -> Slots<'a> {
-        Slots {
-            glyphs: GlyphPass::Prepare(glyphs),
-            ..Slots::new(gpu)
         }
     }
 
