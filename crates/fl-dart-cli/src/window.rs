@@ -81,6 +81,10 @@ type Attached = Arc<Mutex<Option<Run>>>;
 /// loading when it was or an `app-cycle`'s next, ends at once.
 static CLOSED: AtomicBool = AtomicBool::new(false);
 
+/// The window is minimized, or its compositor draws none of it: a run
+/// attached meanwhile is told, as one attached before was.
+static HIDDEN: AtomicBool = AtomicBool::new(false);
+
 /// The window went with its compositor, not by a user's close.
 #[cfg(target_os = "linux")]
 static LOST: AtomicBool = AtomicBool::new(false);
@@ -221,6 +225,9 @@ fn open_window(options: Options, _paced: bool) -> Result<Opened, String> {
     );
     handle.hinstance = std::num::NonZeroIsize::new(window.hinstance());
     let state = window.state();
+    // Opened minimized, as a shortcut may ask: no event says so, the
+    // window having had none to send it to when it was shown.
+    HIDDEN.store(state.minimized(), Ordering::Release);
     // SAFETY: the handles are the window's, which is kept open until the
     // process ends, and so outlives the raster thread.
     let handles = unsafe {
@@ -628,6 +635,11 @@ pub(crate) fn attach(wake: &fl_shell::Wake, hold: bool, started: &fl_shell::View
                 wake.vsync(vblank.at, vblank.period);
             }
         }
+        // A run starts as resumed: one begun with the window minimized is
+        // told it is not, and when the window is back.
+        if HIDDEN.load(Ordering::Acquire) {
+            wake.lifecycle(fl_shell::Lifecycle::Hidden);
+        }
         // Read under the lock the close is told under: one or the other
         // sees it.
         if CLOSED.load(Ordering::Acquire) {
@@ -869,9 +881,26 @@ fn watch(
                             }
                         }
                     }
+                    // Nobody sees it: the framework is told, and schedules
+                    // no frame until it is back. Under the lock a run is
+                    // attached under, which is told what this left.
+                    Event::Minimized => {
+                        let attached = lock(&attached);
+                        HIDDEN.store(true, Ordering::Release);
+                        if let Some(run) = attached.as_ref() {
+                            run.wake.lifecycle(fl_shell::Lifecycle::Hidden);
+                        }
+                    }
                     // Nothing of the last frame is kept by a window.
-                    Event::Restored => redraw(),
-                    Event::Minimized => {}
+                    Event::Restored => {
+                        let attached = lock(&attached);
+                        HIDDEN.store(false, Ordering::Release);
+                        if let Some(run) = attached.as_ref() {
+                            run.wake.lifecycle(fl_shell::Lifecycle::Resumed);
+                        }
+                        drop(attached);
+                        redraw();
+                    }
                 }
             }
         })

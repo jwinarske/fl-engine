@@ -129,6 +129,36 @@ pub struct KeyCounts {
 /// and signals are kept past it, so a pointer is never left down.
 pub const INPUT_LIMIT: usize = 4096;
 
+/// The channel an embedder tells the framework the app's state on, as text.
+const LIFECYCLE_CHANNEL: &str = "flutter/lifecycle";
+
+/// The framework's `AppLifecycleState`, less `detached`, which is an engine
+/// with no view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifecycle {
+    /// Shown, and with the input focus, or taken to have it: what a run
+    /// starts as.
+    Resumed,
+    /// Shown, without the focus.
+    Inactive,
+    /// Not shown: a window minimized, or one its compositor draws none of.
+    Hidden,
+    /// Not shown, and not to run: an app the system has stopped.
+    Paused,
+}
+
+impl Lifecycle {
+    /// As the framework's `StringCodec` reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Lifecycle::Resumed => "AppLifecycleState.resumed",
+            Lifecycle::Inactive => "AppLifecycleState.inactive",
+            Lifecycle::Hidden => "AppLifecycleState.hidden",
+            Lifecycle::Paused => "AppLifecycleState.paused",
+        }
+    }
+}
+
 /// What the loop waits for: messages for the isolate, from any thread, and
 /// frame requests. Cloning shares it.
 #[derive(Clone, Default)]
@@ -452,6 +482,14 @@ impl Wake {
         p.idle = false;
         drop(p);
         self.inner.changed.notify_one();
+    }
+
+    /// The app is now in `state`: the framework is told on
+    /// `flutter/lifecycle`, as an embedder tells it, and schedules no frame
+    /// while it is hidden or paused, so that none is built for a window
+    /// nobody sees (#333). From any thread.
+    pub fn lifecycle(&self, state: Lifecycle) {
+        self.post(LIFECYCLE_CHANNEL, Some(state.name().as_bytes().to_vec()));
     }
 
     /// A frame at the next vsync: what `ScheduleFrame` does.
@@ -1595,6 +1633,34 @@ mod tests {
         set(&w);
         (w.notify())();
         assert!(!idle(&w));
+    }
+
+    /// A change of the app's state is a message for the framework on its
+    /// lifecycle channel, the state's name as text, in the order told.
+    #[test]
+    fn a_lifecycle_state_is_told_on_its_channel() {
+        let w = Wake::default();
+        w.lifecycle(Lifecycle::Hidden);
+        w.lifecycle(Lifecycle::Resumed);
+        let mut p = w.inner.lock();
+        let told: Vec<(String, Option<Vec<u8>>)> =
+            p.outbound.drain(..).map(|m| (m.channel, m.data)).collect();
+        assert_eq!(
+            told,
+            [
+                (
+                    "flutter/lifecycle".to_owned(),
+                    Some(b"AppLifecycleState.hidden".to_vec())
+                ),
+                (
+                    "flutter/lifecycle".to_owned(),
+                    Some(b"AppLifecycleState.resumed".to_vec())
+                ),
+            ]
+        );
+        for state in [Lifecycle::Inactive, Lifecycle::Paused] {
+            assert!(state.name().starts_with("AppLifecycleState."));
+        }
     }
 
     #[test]

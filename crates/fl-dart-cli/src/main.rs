@@ -2009,7 +2009,8 @@ struct AppArgs {
 /// `--window` draws to a window of its own, opened at the size given and
 /// at its display's scale unless an `@dpr` says otherwise; without `--input` the app runs
 /// until `--frames` or until the window is closed, and closing it ends a run in any case (needs the `window`
-/// feature). On Linux it is a Wayland compositor's, shown by the shell `--shell` names: `xdg`, `agl`,
+/// feature). Minimized, the app is told it is hidden and builds no frame, as under any embedder: a run for
+/// `--frames` waits there until the window is back or closed. On Linux it is a Wayland compositor's, shown by the shell `--shell` names: `xdg`, `agl`,
 /// `ivi` or `simple`, or `auto`, the one that fits. `--fullscreen` is the whole of the output
 /// `--output` names, by name or by number, the first if not given; `--app-id` is what the compositor knows the app by.
 /// `--shell-role` makes it AGL's `background` or a panel, `panel-top`, `panel-bottom`, `panel-left` or `panel-right`,
