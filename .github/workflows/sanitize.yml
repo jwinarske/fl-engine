@@ -130,6 +130,10 @@ jobs:
         run: |
           ci/annotate-on-fail.sh cargo "+$NIGHTLY" test -Zbuild-std --target "$TARGET" \
             -p fl-image --test fuzz -- --ignored
+          # And with the JPEG decoder's SIMD, the one part of it that is
+          # not built with unsafe code forbidden.
+          ci/annotate-on-fail.sh cargo "+$NIGHTLY" test -Zbuild-std --target "$TARGET" \
+            -p fl-image --features jpeg-simd --test fuzz -- --ignored
           ci/annotate-on-fail.sh cargo "+$NIGHTLY" test -Zbuild-std --target "$TARGET" \
             -p fl-text --test fuzz -- --ignored
           # Input (brief M4 §15): the script, and what the key path, the

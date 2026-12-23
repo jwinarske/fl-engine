@@ -30,6 +30,10 @@ aot = ["fl-dart-vm/aot", "fl-shell/aot", "fl-raster/aot"]
 # libraries are fetched with `cargo xtask fetch-prebuilt --mode aot-nossl`.
 no-secure-sockets = ["fl-dart-vm/no-secure-sockets"]
 jpeg = ["fl-ui/jpeg"]
+# The JPEG decoder's SIMD (fl-image's `jpeg-simd`): 22 to 31% faster on
+# x86_64 and 7 to 9% on a Raspberry Pi 5, the same pixels. Asked for,
+# because the decoder is then no longer built with unsafe code forbidden.
+jpeg-simd = ["jpeg", "fl-ui/jpeg-simd"]
 gif = ["fl-ui/gif"]
 webp = ["fl-ui/webp"]
 # ICU's dictionaries for Thai, Lao, Khmer and Burmese (fl-text's

@@ -83,6 +83,13 @@ jobs:
             cargo test -p fl-image --no-default-features --features "$formats"
           done
           cargo clippy -p fl-dart-cli --no-default-features --features aot --all-targets -- -D warnings
+      # The JPEG decoder's SIMD is asked for: with it the decoders answer
+      # as without, a photo's pixels the same.
+      - name: JPEG with SIMD
+        run: |
+          cargo clippy -p fl-image --features jpeg-simd --all-targets -- -D warnings
+          cargo test -p fl-image --features jpeg-simd
+          cargo clippy -p fl-dart-cli --features jpeg-simd --all-targets -- -D warnings
       # So are the dictionaries Thai, Lao, Khmer and Burmese break by.
       - name: Dictionaries left out
         run: |
@@ -358,6 +365,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: ci/annotate-on-fail.sh cargo test -p fl-text -p fl-image -p fl-assets -p fl-input -p fl-input-script -p fl-shader -p fl-platform-appkit -p xtask
+      # The JPEG decoder's NEON, which only an arm64 host runs: a photo's
+      # pixels as without it.
+      - name: JPEG with SIMD
+        run: ci/annotate-on-fail.sh cargo test -p fl-image --features jpeg-simd
       # They link the VM and make no device; the tests that draw are marked
       # ignored.
       - name: VM, dart:ui and shell unit tests

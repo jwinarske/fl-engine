@@ -666,6 +666,28 @@ fn the_worker_gives_an_animations_frames_in_turn() {
     assert_eq!(got, [10, 20, 10]);
 }
 
+/// A photo decodes to the same pixels with the decoder's SIMD code and
+/// without it (`jpeg-simd`): this sum is of a build without, on x86_64
+/// and on arm64, and holds for one with, which CI builds on both. The
+/// photo's chroma is at half size each way, so the upsampling and the
+/// color conversion are among what it takes. A decoder that is moved to
+/// another version may give other pixels: the sum is then read again.
+#[cfg(feature = "jpeg")]
+#[test]
+fn a_jpeg_decodes_to_the_same_pixels_with_and_without_simd() {
+    let f = decode(
+        include_bytes!("../testdata/photo.jpg"),
+        None,
+        &Limits::default(),
+    )
+    .unwrap();
+    assert_eq!((f.width, f.height), (64, 64));
+    let sum = f.pixels.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    assert_eq!(sum, 12_216_193_719_565_715_804);
+}
+
 /// With several threads a job held up does not hold the ones behind it:
 /// their results come first, each on the thread that decoded it, and the
 /// held one's when it is let go.

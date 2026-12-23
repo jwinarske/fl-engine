@@ -13,6 +13,12 @@ publish.workspace = true
 [features]
 default = ["jpeg", "gif", "webp"]
 jpeg = ["dep:zune-jpeg"]
+# The JPEG decoder's AVX2 on x86, used where the CPU it runs on has it,
+# and NEON on arm64, which every such CPU has. It has no other SIMD: an
+# x86 without AVX2, 32-bit Arm and RISC-V gain nothing. Not on by default:
+# without it the decoder is built with unsafe code forbidden, and with it
+# it is not. The pixels are the same either way.
+jpeg-simd = ["jpeg", "zune-jpeg/x86", "zune-jpeg/neon"]
 gif = ["dep:gif"]
 webp = ["dep:image-webp"]
 
