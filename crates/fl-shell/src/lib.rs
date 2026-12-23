@@ -12,7 +12,9 @@ mod frame_loop;
 mod recent;
 mod timer;
 
-pub use frame_loop::{frame_begun, run, uncaught, Input, KeyCounts, Report, Wake, INPUT_LIMIT};
+pub use frame_loop::{
+    frame_begun, run, uncaught, Input, KeyCounts, Lifecycle, Report, Wake, INPUT_LIMIT,
+};
 pub use recent::{Recent, RECENT};
 
 use fl_dart_vm::{DartError, HandleScope, IsolateConfig};

@@ -3158,6 +3158,41 @@ fn to_image_matches_its_golden() {
     matches_golden_at("to_image", (1600, 1200), 2);
 }
 
+/// An app told it is hidden, as one whose window is minimized is, builds
+/// no frame but its first: the framework's ticker asks for none, where
+/// shown it asks for each (#333).
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT"]
+fn an_app_told_it_is_hidden_builds_no_frames() {
+    let app = build_app("ticker");
+    let built = |more: &[&str]| -> u32 {
+        let mut command = common::fl_dart_cmd();
+        command.args(["run-app".as_ref(), app.as_os_str()]);
+        command.args(["100x100", "--frames", "20", "--times"]);
+        command.args(more);
+        let o = command.output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        let out = String::from_utf8_lossy(&o.stdout);
+        out.lines()
+            .find_map(|l| l.strip_prefix("build: frames="))
+            .and_then(|l| l.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no build line: {out}"))
+    };
+    assert!(built(&[]) >= 19);
+    let hidden = built(&["--message", "flutter/lifecycle=AppLifecycleState.hidden"]);
+    // The warm-up frame, begun before the message is handled.
+    assert!(hidden <= 2, "{hidden}");
+    // Told it is back after, it goes on.
+    let back = built(&[
+        "--message",
+        "flutter/lifecycle=AppLifecycleState.hidden",
+        "--message",
+        "flutter/lifecycle=AppLifecycleState.resumed",
+    ]);
+    assert!(back >= 19, "{back}");
+}
+
 /// SIGTERM ends a run as its own end does: the ticker, which animates
 /// until stopped, exits with success and prints its `--times` report, where
 /// the signal used to end the process with nothing printed. On a board this
