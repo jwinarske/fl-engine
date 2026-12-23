@@ -13,9 +13,15 @@
 //! (or its isolate group shuts down). An explicit `dispose` native [`take`]s
 //! the value out first; the finalizer then frees an empty peer. Natives that
 //! see a taken or mistyped peer get `None`, never a dangling or wrong value.
+//!
+//! What a peer holds is told to the GC apart from the peer itself, on a
+//! handle of its own that [`take`] deletes: a disposed object stops
+//! weighing on the collector at once, as the memory it held is freed at
+//! once, and not when the object is at last collected.
 
 use std::any::TypeId;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::sys;
@@ -27,6 +33,43 @@ struct Peer<T> {
     tag: TypeId,
     // A Mutex, not a Cell: the finalizer may run off the mutator thread.
     value: Mutex<Option<T>>,
+    /// What tells the GC the value's size, until [`take`] or the object's
+    /// collection: null for a value of no size, and after either.
+    counted: AtomicPtr<Weight>,
+}
+
+/// The handle an object's external size is on. Freed, and its handle
+/// deleted, once: by [`take`], or by [`uncount`] when the object is
+/// collected with its value still in it, never both, as a taken peer's
+/// handle is deleted and a deleted handle's callback is never called.
+struct Weight {
+    handle: sys::Dart_WeakPersistentHandle,
+}
+
+static LIVE_WEIGHTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Objects the GC is weighing by a size [`attach`] gave, process-wide: made
+/// with one, and neither disposed nor collected yet. For the tests and the
+/// leak lanes: nonzero after every isolate group has shut down is a leak.
+#[doc(hidden)]
+pub fn live_weights() -> usize {
+    LIVE_WEIGHTS.load(Ordering::Relaxed)
+}
+
+impl Weight {
+    /// Frees the box and deletes its handle.
+    ///
+    /// # Safety
+    /// `this` is a box [`attach`] leaked, not yet freed, its handle not yet
+    /// deleted, and an isolate group is current.
+    unsafe fn free(this: *mut Weight) {
+        // SAFETY: per this function's contract.
+        unsafe {
+            let weight = Box::from_raw(this);
+            sys::Dart_DeleteWeakPersistentHandle(weight.handle);
+        }
+        LIVE_WEIGHTS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Attaches `value` to `wrapper`, a `NativeFieldWrapperClass1` whose field 0
@@ -44,6 +87,7 @@ pub unsafe fn attach<T: Send + 'static>(
     let raw = Box::into_raw(Box::new(Peer {
         tag: TypeId::of::<T>(),
         value: Mutex::new(Some(value)),
+        counted: AtomicPtr::new(std::ptr::null_mut()),
     }));
     // SAFETY: per this function's contract; raw is a live allocation.
     unsafe {
@@ -52,17 +96,33 @@ pub unsafe fn attach<T: Send + 'static>(
             drop(Box::from_raw(raw));
             return Err(error_text(set));
         }
-        let fin = sys::Dart_NewFinalizableHandle(
-            wrapper,
-            raw as *mut c_void,
-            external_size as isize,
-            Some(finalize::<T>),
-        );
+        let fin =
+            sys::Dart_NewFinalizableHandle(wrapper, raw as *mut c_void, 0, Some(finalize::<T>));
         if fin.is_null() {
             // No finalizer, so nothing would ever free it: undo the field.
             let _ = sys::Dart_SetNativeInstanceField(wrapper, 0, 0);
             drop(Box::from_raw(raw));
             return Err("Dart_NewFinalizableHandle failed".into());
+        }
+        if external_size > 0 {
+            let counted = Box::into_raw(Box::new(Weight {
+                handle: std::ptr::null_mut(),
+            }));
+            let handle = sys::Dart_NewWeakPersistentHandle(
+                wrapper,
+                counted as *mut c_void,
+                external_size as isize,
+                Some(uncount),
+            );
+            if handle.is_null() {
+                // A size the VM refuses: the object goes unweighed.
+                drop(Box::from_raw(counted));
+            } else {
+                // The wrapper is live in this scope, so uncount has not run.
+                (*counted).handle = handle;
+                (*raw).counted.store(counted, Ordering::Release);
+                LIVE_WEIGHTS.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     Ok(())
@@ -103,14 +163,25 @@ pub unsafe fn with<T: 'static, R>(raw: *mut c_void, f: impl FnOnce(&mut T) -> R)
 }
 
 /// Takes the value out, for a `dispose` native. Later [`with`] and [`take`]
-/// see `None`; the finalizer frees the emptied peer.
+/// see `None`; the finalizer frees the emptied peer. The GC stops weighing
+/// the object by the size [`attach`] gave.
 ///
 /// # Safety
-/// As [`with`].
+/// As [`with`], in a native that is not a leaf: an isolate is current and
+/// the thread may call into the VM, as deleting the size's handle does. No
+/// `dispose` of dart:ui's is a leaf.
 pub unsafe fn take<T: 'static>(raw: *mut c_void) -> Option<T> {
     // SAFETY: per this function's contract.
     let peer = unsafe { peer::<T>(raw) }?;
     let mut value = peer.value.lock().unwrap_or_else(|e| e.into_inner());
+    let counted = peer.counted.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !counted.is_null() {
+        // SAFETY: the object is an argument of the current call, so it is
+        // not collected and uncount has not run: the box is live and its
+        // handle undeleted, and the swap leaves no second taker. An isolate
+        // is current, which the delete requires.
+        unsafe { Weight::free(counted) };
+    }
     value.take()
 }
 
@@ -129,6 +200,18 @@ unsafe fn peer<'a, T: 'static>(raw: *mut c_void) -> Option<&'a Peer<T>> {
     }
     // SAFETY: the tag says this is a Peer<T>, live for the call.
     Some(unsafe { &*(raw as *const Peer<T>) })
+}
+
+/// The collection of an object whose value was never taken: its handle is
+/// not deleted by the VM, so it is here, which a finalizer may do. The peer
+/// is not touched: its own finalizer may have freed it already.
+extern "C" fn uncount(_isolate_callback_data: *mut c_void, counted: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: counted is the Box<Weight> attach leaked, its handle
+        // live: take, the only other thing to free it, deletes the handle,
+        // and a deleted handle's callback is never called.
+        unsafe { Weight::free(counted as *mut Weight) };
+    });
 }
 
 extern "C" fn finalize<T>(_isolate_callback_data: *mut c_void, peer: *mut c_void) {
@@ -163,6 +246,7 @@ mod tests {
         Box::into_raw(Box::new(Peer {
             tag: TypeId::of::<T>(),
             value: Mutex::new(Some(v)),
+            counted: AtomicPtr::new(std::ptr::null_mut()),
         })) as *mut c_void
     }
 

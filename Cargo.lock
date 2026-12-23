@@ -644,6 +644,7 @@ dependencies = [
  "emblema",
  "emblema-hal",
  "fl-assets",
+ "fl-dart-ffi",
  "fl-dart-vm",
  "fl-input",
  "fl-input-script",
