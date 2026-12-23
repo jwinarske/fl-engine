@@ -199,6 +199,11 @@ install_fl_shader_in() {
       rm -f "$stock.part.$$"
     else
       mv -f "$stock.part.$$" "$stock"
+      # The SDK given is changed for every build from it after this one,
+      # its own `flutter build` too: said, as nothing else does (#375).
+      echo "build.sh: note: $dir's impellerc is now fl-shader, and shader_lib's runtime_effect.glsl" \
+        "fl-shader's; a stock 'flutter build' from $flutter_root compiles shaders with them until" \
+        "'flutter precache $precache --force' is run there" >&2
     fi
   fi
   # In place by rename, so a build running the old one keeps it whole.
@@ -254,6 +259,50 @@ if [[ -f "$workspace_ref" ]]; then
   packages="$(native_path "$(cd "$app/.dart_tool/pub/$workspace_root" && pwd)")/.dart_tool/package_config.json"
 fi
 [[ -f "$packages" ]] || { echo "build.sh: no package config at $packages after pub get" >&2; exit 1; }
+
+# The architecture a Windows program is built for, from its PE header:
+# arm64, x64, or nothing for anything else.
+pe_arch() {
+  local at machine
+  at="$(od -An -tu4 -j60 -N4 "$1" 2>/dev/null | tr -d ' ')"
+  [[ -n "$at" ]] || return 0
+  machine="$(od -An -tx2 -j$((at + 4)) -N2 "$1" 2>/dev/null | tr -d ' ')"
+  case "$machine" in
+    aa64) echo arm64 ;;
+    8664) echo x64 ;;
+  esac
+}
+
+# The build hooks are run by the flutter tool's Dart. One for another
+# architecture than the target's (an x64 Dart, emulated on an Arm64
+# machine) hands a hook that compiles C that Dart's compiler, whose objects
+# the target's linker refuses (LNK1112, #375). Said before the build, with
+# the packages that have hooks, as the failure names neither. A kernel's
+# hooks are run for the host's platform, and the same.
+if [[ -n "$windows" && "$platform" == windows-* ]]; then
+  tool_arch="$(pe_arch "$cache/dart-sdk/bin/dart$exe")"
+  if [[ -n "$tool_arch" && "$tool_arch" != "${platform#windows-}" ]]; then
+    hooked=()
+    while IFS= read -r root; do
+      # A URI's escapes, a space in a user's name as %20, as the path's
+      # own characters.
+      root="$(printf '%b' "${root//%/\\x}")"
+      case "$root" in
+        file:///*) root="${root#file:///}" ;;
+        # A share: file://server/share/... is //server/share/...
+        file://*) root="${root#file:}" ;;
+        /* | [A-Za-z]:*) ;;
+        *) root="$(dirname "$packages")/$root" ;;
+      esac
+      [[ -f "$root/hook/build.dart" ]] && hooked+=("$(basename "$root")")
+    done < <(sed -n 's/.*"rootUri"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$packages")
+    if [[ ${#hooked[@]} -gt 0 ]]; then
+      echo "build.sh: warning: $flutter_root's Dart is $tool_arch and the target $platform: the build hooks of" \
+        "${hooked[*]} run under it, and one that compiles C gets $tool_arch's compiler, whose objects" \
+        "${platform#windows-}'s linker refuses (LNK1112). An SDK whose Dart is ${platform#windows-} builds them." >&2
+    fi
+  fi
+fi
 
 # `flutter build bundle`, through bundle.dart beside this: the stock one
 # picks the assets a pubspec lists for some platforms alone as for Android,
