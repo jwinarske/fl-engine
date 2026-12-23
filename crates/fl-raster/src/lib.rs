@@ -159,11 +159,84 @@ const HOST_BLOCK: u64 = 8 << 20;
 /// an app allocates.
 const PASS_BUFFERS_NEED: u64 = 256 << 20;
 
+/// A device's context being made on a thread of its own, for a target that
+/// is not known of yet: a display's connector takes about as long to find
+/// as the context to make, 105 ms and 74 to 100 on a Raspberry Pi 5, and
+/// neither needs the other (#331). Given to
+/// [`RasterThread::spawn_scanout`], which waits for it.
+///
+/// Begun only once the seat holds the cards
+/// (`fl_platform_kms::Display::open_then`): a Vulkan driver that opens a
+/// card nobody holds could become its master, and the seat then could
+/// not. One that is dropped unused waits for its thread, so that no
+/// driver is at work in a process that is leaving: an error that ends the
+/// run meanwhile is told once the device is made.
+#[cfg(feature = "scanout")]
+pub struct DeviceAhead(Option<std::thread::JoinHandle<Result<Context, RasterError>>>);
+
+#[cfg(feature = "scanout")]
+impl DeviceAhead {
+    /// Begins making the context. `None` if no thread could be started:
+    /// the raster thread then makes it, as without this.
+    pub fn begin() -> Option<DeviceAhead> {
+        std::thread::Builder::new()
+            .name("fl-device".into())
+            .spawn(Device::context)
+            .ok()
+            .map(|thread| DeviceAhead(Some(thread)))
+    }
+
+    /// The context, waited for if it is not made yet.
+    fn take(mut self) -> Result<Context, RasterError> {
+        match self.0.take().map(std::thread::JoinHandle::join) {
+            Some(Ok(made)) => made,
+            _ => Err(RasterError::Unsupported(
+                "the thread making the device ended early".into(),
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "scanout")]
+impl Drop for DeviceAhead {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(feature = "scanout")]
+impl std::fmt::Debug for DeviceAhead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceAhead").finish_non_exhaustive()
+    }
+}
+
 impl Device {
+    /// The context every device draws with: Vulkan, with this crate's
+    /// memory blocks.
+    fn context() -> Result<Context, RasterError> {
+        Ok(Context::with_memory(
+            BackendPreference::Vulkan,
+            memory_blocks(),
+        )?)
+    }
+
     /// A device for a target of `width` by `height`. The size is what its
     /// line in the file of what apps have needed is found by ([`memory`]);
     /// the target's own is set by whoever makes it.
     fn new(width: u32, height: u32, memory: Option<memory::Kept>) -> Result<Device, RasterError> {
+        Device::with_context(Device::context()?, width, height, memory)
+    }
+
+    /// [`Device::new`] with a context made already ([`DeviceAhead`]).
+    fn with_context(
+        ctx: Context,
+        width: u32,
+        height: u32,
+        memory: Option<memory::Kept>,
+    ) -> Result<Device, RasterError> {
         let memory = memory.map(|kept| {
             // Before there is a device to ask: a run that names no count
             // has the default's line, whatever its driver takes for the
@@ -180,7 +253,7 @@ impl Device {
             block: blocks.device,
             memory_remembered: memory.as_ref().is_some_and(|m| m.remembered().is_some()),
             memory,
-            ctx: Context::with_memory(BackendPreference::Vulkan, blocks)?,
+            ctx,
             images: GpuImages::default(),
             glyphs: Glyphs::default(),
             gpu: gpu::Resources::default(),
@@ -2008,14 +2081,19 @@ impl RasterThread {
     /// is kept for that app at this size, when it is more than the file
     /// has, and a run that follows one that needed much makes the pass's
     /// buffers before a frame does.
+    ///
+    /// With `ahead` ([`DeviceAhead`]) the device's context is the one begun
+    /// while the display was being found, waited for here if it is not
+    /// made yet.
     #[cfg(feature = "scanout")]
     pub fn spawn_scanout(
         output: scanout::Output,
         pipelines: Option<PathBuf>,
         memory: Option<memory::Kept>,
+        ahead: Option<DeviceAhead>,
     ) -> Result<RasterThread, RasterError> {
         RasterThread::spawn_with(
-            move || scanout::Scanout::new(output, pipelines, memory),
+            move || scanout::Scanout::new(output, pipelines, memory, ahead),
             None,
         )
     }
