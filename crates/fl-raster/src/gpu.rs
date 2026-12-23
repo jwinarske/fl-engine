@@ -3,14 +3,14 @@
 //! order it was sent.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use crate::builds::{self, Builds};
 use emblema::vulkan::gpu::{
     self as device, Buffer, PixelFormat, Program, Shader, ShaderStage, StorageMode, Submission,
-    Texture, TextureDescriptor, TextureType,
+    SubmissionWaiter, Texture, TextureDescriptor, TextureType,
 };
 use emblema::vulkan::VulkanContext;
 use emblema::Context;
@@ -420,6 +420,136 @@ struct Unfinished {
     since: Instant,
 }
 
+/// How long [`Watch`]'s thread waits for the device before it looks at
+/// whether the raster thread has let go of the submission, or is closing.
+const WATCH_SLICE: Duration = Duration::from_millis(20);
+
+/// A submission for [`Watch`]'s thread: what waits for it, nothing for a
+/// submission of nothing, its callback's token, and which it is of those
+/// given to the device.
+struct Watched {
+    waiter: Option<SubmissionWaiter>,
+    done: Option<u64>,
+    seq: u64,
+}
+
+/// Tells completion callbacks from a thread of its own, as the device
+/// finishes each submission (#326). The raster thread asks what has
+/// finished between frames only, and a frame is mostly a wait for the
+/// display: a callback told from there is a frame or two late, and an
+/// application that renders again when it is told renders that much less
+/// often.
+///
+/// Only the telling is done here. The raster thread lets go of the
+/// submission when it next asks, as before, and tells the callback then
+/// if this has not: a callback is told once, by whichever is first
+/// (`fl_ui::gpu::submitted`). One the device is not seen to finish is the
+/// raster thread's to give up on.
+///
+/// What is queued for the thread is what the device has been given and
+/// has not finished, at most [`MAX_UNFINISHED`], and what the raster
+/// thread let go of before the thread came to it, which it passes over
+/// without waiting.
+#[derive(Default)]
+struct Watch {
+    /// To the thread, once a submission has needed it.
+    tx: Option<mpsc::Sender<Watched>>,
+    /// The thread could not be started: not tried again.
+    failed: bool,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// How many submissions have been given to the device.
+    given: u64,
+    /// How many of them the raster thread has let go of: the thread waits
+    /// for none of those.
+    over: Arc<AtomicU64>,
+    /// How many callbacks the thread told.
+    told: Arc<AtomicU64>,
+}
+
+impl Watch {
+    /// The device has been given `submission`: the thread waits for it,
+    /// if it `watches`. Counted either way, as [`Self::over`] counts.
+    fn given(&mut self, submission: Option<&Submission>, done: Option<u64>, watches: bool) {
+        self.given += 1;
+        if !watches || self.failed {
+            return;
+        }
+        if self.tx.is_none() {
+            let (tx, rx) = mpsc::channel::<Watched>();
+            let (over, told) = (self.over.clone(), self.told.clone());
+            // Without the thread the raster thread tells them, as before.
+            let Ok(thread) = std::thread::Builder::new()
+                .name("fl-gpu-wait".into())
+                .spawn(move || Self::run(&rx, &over, &told))
+            else {
+                self.failed = true;
+                return;
+            };
+            self.tx = Some(tx);
+            self.thread = Some(thread);
+        }
+        let watched = Watched {
+            waiter: submission.map(Submission::waiter),
+            done,
+            seq: self.given,
+        };
+        if self.tx.as_ref().is_some_and(|tx| tx.send(watched).is_err()) {
+            self.tx = None;
+        }
+    }
+
+    /// The raster thread has let go of the oldest submission.
+    fn over(&self) {
+        self.over.fetch_add(1, Ordering::Release);
+    }
+
+    fn run(rx: &mpsc::Receiver<Watched>, over: &AtomicU64, told: &AtomicU64) {
+        for watched in rx {
+            let finished = loop {
+                // Let go of already, and told there.
+                if over.load(Ordering::Acquire) >= watched.seq {
+                    break false;
+                }
+                let Some(waiter) = &watched.waiter else {
+                    // Of nothing: finished once those before it are.
+                    break true;
+                };
+                match waiter.wait(WATCH_SLICE) {
+                    Ok(true) => break true,
+                    Ok(false) => {}
+                    // A lost device, or one that cannot say: the raster
+                    // thread finds the same, says it and tells the
+                    // callback, and nothing after it is told from here
+                    // until it has. A driver may call what follows on a
+                    // lost device finished.
+                    Err(_) => {
+                        while over.load(Ordering::Acquire) < watched.seq {
+                            std::thread::sleep(WATCH_SLICE);
+                        }
+                        break false;
+                    }
+                }
+            };
+            if let (true, Some(token)) = (finished, watched.done) {
+                fl_ui::gpu::submitted(token, true);
+                told.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for Watch {
+    /// Ends the thread and waits for it: it keeps no waiter, and so no
+    /// device, past this.
+    fn drop(&mut self) {
+        self.tx = None;
+        self.over.store(u64::MAX, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// What a draw is given for a uniform block or a texture nothing is bound
 /// to (#158): zeros, made once for the device and none of the
 /// application's.
@@ -545,6 +675,12 @@ pub(crate) struct Resources {
     standing: bool,
     /// How many submissions were given up on.
     given_up: u64,
+    /// Tells completion callbacks as the device finishes.
+    watch: Watch,
+    /// A test's: whether [`Self::watch`] is used. Most tests are of what
+    /// the raster thread does when the device is not seen to finish.
+    #[cfg(test)]
+    watches: bool,
     /// A test's: the device is not asked what it has finished.
     #[cfg(test)]
     frozen: bool,
@@ -997,6 +1133,9 @@ impl Resources {
                     self.say(&format!("a submission: {e}"));
                 }
                 finished_submission(oldest.done, drawn.is_ok());
+                // After its callback: the thread passes over it only once
+                // it is told, and so tells none after it first.
+                self.watch.over();
             }
             if self.held.is_empty() {
                 return;
@@ -1022,6 +1161,19 @@ impl Resources {
     #[cfg(test)]
     pub(crate) fn freeze(&mut self, frozen: bool) {
         self.frozen = frozen;
+    }
+
+    /// From here completion callbacks are told from [`Watch`]'s thread too,
+    /// as outside tests.
+    #[cfg(test)]
+    pub(crate) fn watch_completions(&mut self) {
+        self.watches = true;
+    }
+
+    /// How many callbacks [`Watch`]'s thread told.
+    #[cfg(test)]
+    pub(crate) fn told_by_watch(&self) -> u64 {
+        self.watch.told.load(Ordering::Relaxed)
     }
 
     /// From here each submission is seen to take the device `time` or more.
@@ -1243,6 +1395,11 @@ impl Resources {
                 match submitted {
                     Ok((submission, fills)) => {
                         fl_ui::gpu::taken(sent, true);
+                        #[cfg(test)]
+                        let watches = self.watches;
+                        #[cfg(not(test))]
+                        let watches = true;
+                        self.watch.given(submission.as_ref(), done, watches);
                         self.unfinished.push_back(Unfinished {
                             submission,
                             fills,
@@ -2003,6 +2160,7 @@ impl Resources {
     pub(crate) fn abandon(&mut self) {
         for unfinished in self.unfinished.drain(..) {
             finished_submission(unfinished.done, false);
+            self.watch.over();
         }
         for held in self.held.drain(..) {
             held.refused();

@@ -254,8 +254,9 @@ pub(crate) fn awaited() -> usize {
 
 /// Says the submission whose callback `token` names is finished, and
 /// whether everything in it was carried out: from the thread that carries
-/// commands out. The callback is called on the UI thread, between its
-/// steps, if its isolate is still the one running.
+/// commands out, or from one that waits for the device, whichever is first;
+/// a second saying is ignored. The callback is called on the UI thread,
+/// between its steps, if its isolate is still the one running.
 pub fn submitted(token: u64, success: bool) {
     // Queued before it stops being counted as waiting, under the one lock:
     // the UI loop ends when nothing waits and nothing is queued, and must
