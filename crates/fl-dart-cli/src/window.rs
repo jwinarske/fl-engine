@@ -487,6 +487,7 @@ pub(crate) fn open(
     dpr_given: bool,
     hz_given: bool,
     #[cfg(target_os = "linux")] how: &How,
+    #[cfg(windows)] fullscreen: bool,
 ) -> Result<(Arc<fl_raster::RasterThread>, String), String> {
     let name = std::path::Path::new(app_path)
         .file_name()
@@ -504,6 +505,8 @@ pub(crate) fn open(
         height: view.height.round() as u32,
         #[cfg(not(target_os = "linux"))]
         visible: true,
+        #[cfg(windows)]
+        fullscreen,
         #[cfg(target_os = "linux")]
         app_id: how.app_id.clone().unwrap_or_else(|| "fl-dart".into()),
         #[cfg(target_os = "linux")]
