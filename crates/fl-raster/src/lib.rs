@@ -3356,44 +3356,16 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
             points,
             paint,
         } => {
-            let (mode, points): (_, Vec<Vec2>) = match mode {
-                fl_ui::PointMode::Points => (
-                    emblema::PointMode::Points,
-                    points.iter().copied().map(vec2).collect(),
-                ),
-                fl_ui::PointMode::Lines => (
-                    emblema::PointMode::Lines,
-                    points.iter().copied().map(vec2).collect(),
-                ),
-                // A line for each two points in a row, as Impeller draws
-                // them: each has its caps, and no join. emblema's own polygon
-                // is one path, joined.
-                fl_ui::PointMode::Polygon => (
-                    emblema::PointMode::Lines,
-                    points
-                        .windows(2)
-                        .flat_map(|p| [vec2(p[0]), vec2(p[1])])
-                        .collect(),
-                ),
+            let mode = match mode {
+                fl_ui::PointMode::Points => emblema::PointMode::Points,
+                fl_ui::PointMode::Lines => emblema::PointMode::Lines,
+                fl_ui::PointMode::Polygon => emblema::PointMode::Polygon,
             };
-            // Dots of no width are none, as Impeller draws them
-            // (`Canvas::DrawPoints`), where emblema's are a pixel across. Lines
-            // of no width are hairlines in both.
-            if mode == emblema::PointMode::Points
-                && (paint.stroke_width.is_nan() || paint.stroke_width <= 0.0)
-            {
-                return Ok(());
-            }
-            // Stroked, as a line is. A dot with a butt cap is a square, as
-            // Impeller draws it (`DlDispatcherBase::drawPoints`), where
-            // emblema, whose dot is its cap alone, draws none.
-            let stroke_cap = match (mode, paint.stroke_cap) {
-                (emblema::PointMode::Points, Cap::Butt) => Cap::Square,
-                (_, cap) => cap,
-            };
+            let points: Vec<Vec2> = points.iter().copied().map(vec2).collect();
+            // Stroked, as a line is: dart:ui reads the paint's stroke width
+            // whatever its style.
             let paint = Paint {
                 style: Style::Stroke,
-                stroke_cap,
                 ..paint.clone()
             };
             let paint = paint_of(&paint, slots, canvas.transform())?;
