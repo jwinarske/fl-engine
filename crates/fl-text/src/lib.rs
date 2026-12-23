@@ -7,6 +7,7 @@ pub(crate) mod line;
 pub mod paint;
 pub mod paragraph;
 mod query;
+mod scan;
 pub(crate) mod shape;
 pub mod style;
 pub(crate) mod unicode;

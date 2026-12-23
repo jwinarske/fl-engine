@@ -15,6 +15,7 @@ use std::cell::OnceCell;
 use std::collections::{HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -600,6 +601,10 @@ impl Stage {
 /// Where the raster thread's frames spent their time.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stages {
+    /// From a scene's being submitted to the thread's taking it to draw:
+    /// what it waited behind the one before. A frame begun only once the
+    /// one before is taken waits for little (#327).
+    pub queue: Stage,
     /// The scene walked into a recording: its glyphs found and rasterized,
     /// the atlas uploaded, its draws recorded.
     pub record: Stage,
@@ -771,14 +776,16 @@ fn canvas_of<'a>(
         images.register_program(ctx, program, *use_)?;
     }
     textures(ctx, images, scene, settle)?;
-    // The first replay finds and rasterizes the frame's glyphs; the atlas
-    // goes up once; the second draws.
+    // A walk of the scene finds and rasterizes the frame's glyphs; the
+    // atlas goes up once; the replay draws.
     glyphs.begin_frame();
-    {
-        let mut canvas = Canvas::new(Extent2D::new(width, height));
-        let mut slots = Slots::preparing(images, glyphs);
-        replay(&mut canvas, scene, &mut slots)?;
-    }
+    glyph_runs(
+        scene,
+        Extent2D::new(width, height),
+        |transform, run, origin| {
+            glyphs.prepare(transform, run, origin);
+        },
+    );
     if glyphs.frees() {
         settle(ctx)?;
     }
@@ -1551,6 +1558,8 @@ struct Ready {
 /// A scene on its way to be drawn.
 struct Queued {
     scene: Arc<Scene>,
+    /// When it was made, which is when it was submitted.
+    at: Instant,
     /// The Flutter GPU textures it shows, found the first time it is asked.
     shows: OnceCell<Vec<u64>>,
     /// What to call once it has been drawn ([`RasterThread::submit_then`]).
@@ -1564,6 +1573,7 @@ impl Queued {
     fn new(scene: Arc<Scene>) -> Queued {
         Queued {
             scene,
+            at: Instant::now(),
             shows: OnceCell::new(),
             then: None,
         }
@@ -1593,8 +1603,8 @@ enum Work {
     IfLost(Box<dyn FnOnce() + Send>),
     /// [`RasterThread::wait_settled`]: answered once all sent before it is
     /// carried out, with whether the device finished what Flutter GPU gave
-    /// it and nothing is held.
-    Settled(mpsc::Sender<bool>),
+    /// it and nothing is held, and what the device has from the driver then.
+    Settled(mpsc::Sender<Settled>),
     /// An external texture marked a frame or was unregistered: the last
     /// scene that showed a texture is drawn again, as the engine draws its
     /// last layer tree again for one, with the frame it now has.
@@ -1616,6 +1626,10 @@ enum Work {
 struct InFlight {
     n: Mutex<usize>,
     changed: Condvar,
+    /// Scenes submitted that the thread has not yet taken to draw.
+    waiting: AtomicUsize,
+    /// What to call when one is taken ([`RasterThread::on_taken`]).
+    taken: Mutex<Option<Taken>>,
     atlas: Mutex<AtlasCounts>,
     /// The device memory as of the last frame, and the least and the most
     /// of each kind at any frame since [`RasterThread::take_memory_range`].
@@ -1656,9 +1670,35 @@ impl MemoryUsed {
     }
 }
 
+/// The device memory `ctx` has from the driver now, in bytes: its blocks,
+/// whole, and the images given memory of their own. Zero where the backend
+/// places memory itself.
+fn memory_reserved_now(ctx: &Context) -> u64 {
+    #[allow(unreachable_patterns)]
+    match ctx {
+        Context::Vulkan(vulkan) => vulkan.memory_reserved(),
+        _ => 0,
+    }
+}
+
+/// What [`RasterThread::wait_settled`] found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    /// Whether the device finished what was sent and nothing is held.
+    /// False if it did not within ten seconds, or the thread is ending or
+    /// has gone.
+    pub done: bool,
+    /// The device memory taken from the driver then, in bytes: the blocks,
+    /// which are more than what is allocated in them, and the images given
+    /// memory of their own. A count of blocks, where the pages a driver
+    /// backs them with are that driver's alone to say (#355). Zero where
+    /// the backend places memory itself, or the thread has gone.
+    pub reserved: u64,
+}
+
 /// The most device memory `ctx` has had from the driver at once, in bytes:
 /// zero where the backend places memory itself.
-fn memory_reserved(ctx: &Context) -> u64 {
+fn memory_reserved_peak(ctx: &Context) -> u64 {
     #[allow(unreachable_patterns)]
     match ctx {
         Context::Vulkan(vulkan) => vulkan.memory_reserved_peak(),
@@ -1675,7 +1715,34 @@ pub struct AtlasCounts {
     pub overflow_pages: usize,
 }
 
+/// What [`RasterThread::on_taken`] is given.
+type Taken = Arc<dyn Fn() + Send + Sync>;
+
 impl InFlight {
+    /// The thread took a scene to draw: one fewer is waiting, and whoever
+    /// asked to be told is, with nothing of this locked.
+    fn took(&self) {
+        // Not below nothing: a test queues scenes it never submitted.
+        let _ = self
+            .waiting
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+        let taken = self.taken.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(taken) = taken {
+            taken();
+        }
+    }
+
+    /// The thread is gone, by its end or by a panic: nothing waits for it
+    /// any more, and whoever asked to be told a scene was taken is, so that
+    /// a frame held for it is begun and finds as much.
+    fn gone(&self) {
+        self.waiting.store(0, Ordering::Release);
+        let taken = self.taken.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(taken) = taken {
+            taken();
+        }
+    }
+
     fn done(&self) {
         let mut n = self.n.lock().unwrap_or_else(|e| e.into_inner());
         *n = n.saturating_sub(1);
@@ -2012,12 +2079,36 @@ impl RasterThread {
         drop(n);
         let mut queued = Queued::new(scene);
         queued.then = then;
+        self.scenes.waiting.fetch_add(1, Ordering::AcqRel);
         if tx.send(Work::Scene(queued)).is_ok() {
             true
         } else {
+            self.scenes.took();
             self.scenes.done();
             false
         }
+    }
+
+    /// Whether a scene submitted has yet to be taken by the thread, which
+    /// is drawing the one before or carrying out other work: for
+    /// `fl_shell::Wake::hold_frames_while`, so that no frame is begun to
+    /// wait in a queue behind another (#327). Cheap, and waits for nothing.
+    pub fn full(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+        let scenes = Arc::clone(&self.scenes);
+        move || scenes.waiting.load(Ordering::Acquire) > 0
+    }
+
+    /// `taken` is called, on the raster thread, each time it takes a scene
+    /// to draw: when [`RasterThread::full`] may have stopped being so. It
+    /// must not wait on the thread.
+    pub fn on_taken(&self, taken: impl Fn() + Send + Sync + 'static) {
+        *self.scenes.taken.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(taken));
+    }
+
+    /// What [`RasterThread::on_taken`] was given is let go of, and called
+    /// no more: for a frame loop that has ended, which it would keep.
+    pub fn forget_taken(&self) {
+        *self.scenes.taken.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Waits until every scene submitted has been drawn: for the leak
@@ -2042,18 +2133,24 @@ impl RasterThread {
     /// ended application's objects were in (#355). An image of a frame's is
     /// not: those go with the next frame.
     ///
-    /// False if the device did not finish within ten seconds, or the thread
-    /// is ending or has gone: the reading is then as likely as before to
-    /// have what was let go of. A pipeline being built is waited for, for
-    /// as long, where the target is neither a window nor a display. True at
-    /// once on a device that is lost, with nothing freed.
-    pub fn wait_settled(&self) -> bool {
+    /// Not done if the device did not finish within ten seconds, or the
+    /// thread is ending or has gone: the reading is then as likely as before
+    /// to have what was let go of. A pipeline being built is waited for, for
+    /// as long, where the target is neither a window nor a display. Done at
+    /// once on a device that is lost, with nothing freed. With it, what the
+    /// device has from the driver at that moment ([`Settled::reserved`]).
+    pub fn wait_settled(&self) -> Settled {
         self.wait_drawn();
         let (answer, settled) = mpsc::channel();
-        self.tx
+        if self
+            .tx
             .as_ref()
             .is_some_and(|tx| tx.send(Work::Settled(answer)).is_ok())
-            && settled.recv().unwrap_or(false)
+        {
+            settled.recv().unwrap_or_default()
+        } else {
+            Settled::default()
+        }
     }
 
     /// The glyph atlas's counters as of the last frame drawn; after
@@ -2485,6 +2582,14 @@ fn raster_main<T: Target>(
     ready: &mpsc::Sender<Result<Ready, RasterError>>,
     in_flight: &InFlight,
 ) -> Rastered {
+    /// Says the thread is gone when it is, a panic's unwinding included.
+    struct Gone<'a>(&'a InFlight);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            self.0.gone();
+        }
+    }
+    let _gone = Gone(in_flight);
     let masks;
     let mut target = match make() {
         Ok(mut t) => {
@@ -2710,6 +2815,8 @@ fn raster_main<T: Target>(
                 scene
             }
             Work::Scene(queued) => {
+                in_flight.took();
+                target.device().stages.queue.add(queued.at);
                 if r.error.is_none()
                     && !await_commands(&mut target, &queued)
                     && fl_ui::gpu::ending()
@@ -2796,8 +2903,11 @@ fn raster_main<T: Target>(
                 // is waited for where no one watches, as there.
                 let builds = !target.is_watched();
                 let Device { ctx, gpu, .. } = target.device();
-                let settled = gpu.settle_all(ctx, GPU_SETTLE, builds);
-                let _ = answer.send(settled);
+                let done = gpu.settle_all(ctx, GPU_SETTLE, builds);
+                let _ = answer.send(Settled {
+                    done,
+                    reserved: memory_reserved_now(ctx),
+                });
                 continue;
             }
             Work::Readback(readback) => {
@@ -2991,7 +3101,7 @@ fn raster_main<T: Target>(
         r.memory_peak = (peak.device, peak.host);
     }
     r.memory_end = MemoryUsed::of(&d.ctx);
-    r.memory_reserved = memory_reserved(&d.ctx);
+    r.memory_reserved = memory_reserved_peak(&d.ctx);
     r.fence_waits = target.fence_waits();
     r.unshown = target.unshown();
     if !settled {
@@ -3245,6 +3355,118 @@ fn replay_op(
         }
     }
     Ok(())
+}
+
+/// Every glyph run of `scene`, in the order and under the transform
+/// [`replay`] draws it with, and nothing else of the scene: no path is
+/// built, no paint or filter converted, nothing clipped or recorded (#328).
+///
+/// The transform is a canvas's own, which is what the replay reads where
+/// it draws a run: a glyph is kept by its place within a pixel, so one
+/// worked out any other way could ask for a glyph the draw then does not
+/// find. So the canvas is given every save, restore and transform the
+/// replay gives its own, and nothing to draw: a layer is the save it is
+/// to the stack, a layer op's own after the save every op has, so that a
+/// picture's restores take the same entries off both.
+fn glyph_runs(
+    scene: &Scene,
+    extent: Extent2D,
+    mut found: impl FnMut(emblema::Transform2D, &fl_text::paint::GlyphRun, [f32; 2]),
+) {
+    let mut canvas = Canvas::new(extent);
+    let mut open: Vec<usize> = Vec::new();
+    for op in &scene.ops {
+        match op {
+            LayerOp::Pop => {
+                if let Some(depth) = open.pop() {
+                    restore_to(&mut canvas, depth);
+                }
+                continue;
+            }
+            LayerOp::AddTexture { .. } => continue,
+            LayerOp::AddPicture { dx, dy, picture } => {
+                let depth = canvas.save_depth();
+                canvas.save();
+                canvas.translate(*dx as f32, *dy as f32);
+                glyph_runs_in(&mut canvas, picture, &mut found);
+                restore_to(&mut canvas, depth);
+                continue;
+            }
+            _ => {}
+        }
+        open.push(canvas.save_depth());
+        canvas.save();
+        match op {
+            LayerOp::PushTransform(m) => {
+                canvas.concat_4x4(&m.map(|v| v as f32));
+            }
+            LayerOp::PushOffset { dx, dy } => {
+                canvas.translate(*dx as f32, *dy as f32);
+            }
+            // A layer under its offset: the save a restore of a picture's
+            // with none of its own left would take, the offset kept.
+            LayerOp::PushOpacity { dx, dy, .. } | LayerOp::PushImageFilter { dx, dy, .. } => {
+                canvas.translate(*dx as f32, *dy as f32);
+                canvas.save();
+            }
+            LayerOp::PushColorFilter(_)
+            | LayerOp::PushBackdropFilter { .. }
+            | LayerOp::PushShaderMask { .. }
+            | LayerOp::PushClipRect {
+                clip: Clip::AntiAliasWithSaveLayer,
+                ..
+            }
+            | LayerOp::PushClipRRect {
+                clip: Clip::AntiAliasWithSaveLayer,
+                ..
+            }
+            | LayerOp::PushClipPath {
+                clip: Clip::AntiAliasWithSaveLayer,
+                ..
+            } => {
+                canvas.save();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// [`glyph_runs`] for a picture's draws, balanced as [`draw_picture`] is.
+fn glyph_runs_in(
+    canvas: &mut Canvas,
+    picture: &Picture,
+    found: &mut impl FnMut(emblema::Transform2D, &fl_text::paint::GlyphRun, [f32; 2]),
+) {
+    let depth = canvas.save_depth();
+    for draw in &picture.draws {
+        match draw {
+            Draw::Save | Draw::SaveLayer { .. } => {
+                canvas.save();
+            }
+            Draw::Restore => {
+                canvas.restore();
+            }
+            Draw::Translate(x, y) => {
+                canvas.translate(*x, *y);
+            }
+            Draw::Scale(x, y) => {
+                canvas.scale(*x, *y);
+            }
+            Draw::Rotate(r) => {
+                canvas.rotate(*r);
+            }
+            Draw::Skew(sx, sy) => {
+                canvas.concat(Affine2::from_cols_array(&[1.0, *sy, *sx, 1.0, 0.0, 0.0]));
+            }
+            Draw::Transform(m) => {
+                canvas.concat_4x4(&m.map(|v| v as f32));
+            }
+            Draw::Picture(p) => glyph_runs_in(canvas, p, found),
+            Draw::Glyphs { run, origin, .. } => found(canvas.transform(), run, *origin),
+            _ => {}
+        }
+    }
+    restore_to(canvas, depth);
 }
 
 /// A clip layer's own save layer, for `Clip.antiAliasWithSaveLayer`.
@@ -3758,8 +3980,8 @@ fn path_of(p: &fl_ui::Path) -> emblema::Path {
     b.build()
 }
 
-/// A paragraph's glyph run: rasterized in the first replay, drawn from
-/// the atlas in the second, or drawn as outlines.
+/// A paragraph's glyph run, drawn from the atlas, where [`glyph_runs`]
+/// had it rasterized before the replay, or as outlines.
 fn draw_glyphs(
     canvas: &mut Canvas,
     run: &fl_text::paint::GlyphRun,
@@ -3770,8 +3992,9 @@ fn draw_glyphs(
     let transform = canvas.transform();
     let drawing = match &mut slots.glyphs {
         GlyphPass::None => return Ok(()),
-        GlyphPass::Prepare(g) => {
-            g.prepare(transform, run, origin);
+        #[cfg(test)]
+        GlyphPass::Seen(seen) => {
+            seen.push((transform, origin));
             return Ok(());
         }
         GlyphPass::Draw { glyphs, first } => (*glyphs, *first),
@@ -6276,6 +6499,57 @@ mod tests {
         ALONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Each scene the thread takes is waiting no longer, and what asked to
+    /// be told is, once a scene: what a frame loop holds its next frame for
+    /// (`RasterThread::full`, `RasterThread::on_taken`, #327).
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn the_thread_says_when_it_takes_a_scene() {
+        let _alone = waits_alone();
+        let (tx, rx) = mpsc::channel();
+        let in_flight = Arc::new(InFlight::default());
+        *in_flight.n.lock().unwrap() = 3;
+        in_flight.waiting.store(3, Ordering::Release);
+        // What was still waiting each time it was told.
+        let told = Arc::new(Mutex::new(Vec::new()));
+        {
+            let (told, waiting) = (Arc::clone(&told), Arc::downgrade(&in_flight));
+            *in_flight.taken.lock().unwrap() = Some(Arc::new(move || {
+                let left = waiting.upgrade().map(|w| w.waiting.load(Ordering::Acquire));
+                told.lock().unwrap().push(left);
+            }));
+        }
+        for _ in 0..3 {
+            let scene = Queued::new(scene_of(picture(Vec::new())));
+            tx.send(Work::Scene(scene)).unwrap();
+        }
+        tx.send(Work::Finish).unwrap();
+        let raster = {
+            let in_flight = Arc::clone(&in_flight);
+            std::thread::spawn(move || {
+                let (ready, _made) = mpsc::channel();
+                let make = || Offscreen::new(4, 4);
+                raster_main(make, None, &rx, &ready, &in_flight)
+            })
+        };
+        let r = raster.join().unwrap();
+        assert_eq!(r.error, None);
+        assert_eq!(r.frames, 3);
+        // Told as each was taken, with that one off the count already,
+        // and once more when the thread was gone.
+        assert_eq!(*told.lock().unwrap(), [Some(2), Some(1), Some(0), Some(0)]);
+        assert_eq!(in_flight.waiting.load(Ordering::Acquire), 0);
+        assert_eq!(*in_flight.n.lock().unwrap(), 0);
+        // One more taken than was submitted is not one fewer than none.
+        in_flight.took();
+        assert_eq!(in_flight.waiting.load(Ordering::Acquire), 0);
+        assert_eq!(told.lock().unwrap().len(), 5);
+        // A thread gone with scenes it never took has none waiting on it.
+        in_flight.waiting.store(2, Ordering::Release);
+        in_flight.gone();
+        assert_eq!(told.lock().unwrap().last(), Some(&Some(0)));
+    }
+
     /// [`RasterThread::wait_settled`]'s work is answered in its turn, with
     /// what was sent before it carried out and finished by the device, and
     /// the thread goes on after it.
@@ -6308,8 +6582,12 @@ mod tests {
         let (answer, late) = mpsc::channel();
         let _ = tx.send(Work::Settled(answer));
         let r = raster.join().unwrap();
-        assert_eq!(first, Ok(true));
-        assert_eq!(second, Ok(true));
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(first.done && second.done, "{first:?} {second:?}");
+        // What the device has from the driver, and the same with nothing
+        // sent between the two.
+        assert!(first.reserved > 0, "{first:?}");
+        assert_eq!(second.reserved, first.reserved);
         assert_eq!(late.recv(), Err(mpsc::RecvError));
         assert_eq!(r.error, None);
     }

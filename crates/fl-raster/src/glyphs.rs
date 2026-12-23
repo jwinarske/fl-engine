@@ -2,10 +2,10 @@
 //! at the size the device shows them, packed into emblema's atlas, and drawn
 //! a run at a time with `draw_glyphs`.
 //!
-//! A frame is replayed twice: first to find and rasterize every glyph it
-//! needs, then, with the atlas uploaded once, to draw. The atlas may repack
-//! or grow while glyphs go in, and a run recorded before that would read
-//! the old places.
+//! A frame's scene is walked for its glyph runs, to find and rasterize
+//! every glyph it needs, and then, with the atlas uploaded once, replayed
+//! to draw. The atlas may repack or grow while glyphs go in, and a run
+//! recorded before that would read the old places.
 //!
 //! The atlas is the cache, kept from frame to frame. A frame that needs
 //! more glyphs than it holds at its limit puts the rest on overflow pages,
@@ -876,6 +876,208 @@ mod tests {
         assert!(g.positioned(scale(scales[0]), &r, [0.0, 0.0]).is_some());
     }
 
+    /// The walk that rasterizes a frame's glyphs reads each run where the
+    /// replay draws it: the same runs, in the same order, under the same
+    /// transform to the last bit, through every kind of layer and every
+    /// transform a picture can make, restores with no save of the picture's
+    /// own included, which take a layer's entries off the stack one by
+    /// one. A glyph is kept by its place within a pixel, so a walk that
+    /// differed would rasterize one the draw does not ask for (#328).
+    ///
+    /// Not here: color, image and backdrop filter layers and a shader
+    /// mask, which the walk gives the same two entries.
+    #[test]
+    #[ignore = "app lane: needs FLUTTER_ROOT"]
+    fn the_walk_for_glyphs_reads_them_where_the_replay_draws_them() {
+        use crate::images::{GlyphPass, GpuImages, Slots};
+        use emblema::{Canvas, Extent2D};
+        use fl_ui::{Clip, Draw, FillType, LayerOp, Paint, Path, Picture, RRect, Scene, Seg};
+        let r = run("Hi", 14.0);
+        let glyphs = |x: f32| Draw::Glyphs {
+            run: r.clone(),
+            origin: [x, 3.25],
+            paint: Paint::default(),
+        };
+        let nested = Arc::new(Picture {
+            draws: vec![Draw::Translate(0.3, 0.6), Draw::Save, glyphs(4.0)],
+        });
+        #[rustfmt::skip]
+        let sheared = [
+            1.1, 0.2, 0.0, 0.0,
+            -0.2, 0.9, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            7.5, -2.25, 0.0, 1.0,
+        ];
+        let picture = Arc::new(Picture {
+            draws: vec![
+                glyphs(1.0),
+                Draw::Save,
+                Draw::Translate(10.3, 20.7),
+                Draw::Scale(1.5, 0.75),
+                glyphs(2.0),
+                Draw::SaveLayer {
+                    bounds: Some([0.0, 0.0, 50.0, 50.0]),
+                    paint: Paint::default(),
+                },
+                Draw::Rotate(0.4),
+                Draw::Skew(0.2, 0.1),
+                glyphs(3.0),
+                Draw::Picture(nested),
+                Draw::Restore,
+                glyphs(5.0),
+                Draw::Restore,
+                Draw::Transform(sheared),
+                glyphs(6.0),
+                // No save of the picture's is left: the scene's own is taken.
+                Draw::Restore,
+                glyphs(7.0),
+                Draw::Rect {
+                    ltrb: [0.0, 0.0, 5.0, 5.0],
+                    paint: Paint::default(),
+                },
+                // Left open, for the end of the picture to close.
+                Draw::Save,
+                Draw::Translate(100.0, 0.0),
+            ],
+        });
+        let add = |dx: f64, dy: f64| LayerOp::AddPicture {
+            dx,
+            dy,
+            picture: picture.clone(),
+        };
+        // Three restores with nothing saved: the picture's own save, and
+        // then what the layer it is in has on the stack.
+        let unbalanced = Arc::new(Picture {
+            draws: vec![
+                Draw::Restore,
+                glyphs(8.0),
+                Draw::Restore,
+                glyphs(9.0),
+                Draw::Restore,
+                glyphs(10.0),
+            ],
+        });
+        let add_unbalanced = || LayerOp::AddPicture {
+            dx: 0.75,
+            dy: 0.5,
+            picture: unbalanced.clone(),
+        };
+        let rrect = RRect::from_f32s(&[
+            0.0, 0.0, 200.0, 200.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0, 8.0,
+        ])
+        .unwrap();
+        let triangle = Arc::new(Path {
+            fill: FillType::NonZero,
+            segs: vec![
+                Seg::Move([0.0, 0.0]),
+                Seg::Line([250.0, 0.0]),
+                Seg::Line([0.0, 250.0]),
+                Seg::Close,
+            ],
+        });
+        #[rustfmt::skip]
+        let turned = [
+            0.8, 0.6, 0.0, 0.0,
+            -0.6, 0.8, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            12.5, 3.125, 0.0, 1.0,
+        ];
+        let scene = Scene {
+            ops: vec![
+                add(0.0, 0.0),
+                LayerOp::PushOffset { dx: 5.5, dy: 7.25 },
+                add(1.0, 2.0),
+                LayerOp::PushTransform(turned),
+                LayerOp::PushClipRect {
+                    ltrb: [0.0, 0.0, 200.0, 200.0],
+                    clip: Clip::AntiAliasWithSaveLayer,
+                },
+                add(0.5, 0.25),
+                LayerOp::PushOpacity {
+                    alpha: 128,
+                    dx: 3.0,
+                    dy: 4.0,
+                },
+                add(0.0, 0.0),
+                LayerOp::Pop,
+                add(2.0, 0.0),
+                LayerOp::Pop,
+                LayerOp::PushClipRect {
+                    ltrb: [0.0, 0.0, 200.0, 200.0],
+                    clip: Clip::HardEdge,
+                },
+                add(0.0, 9.0),
+                LayerOp::Pop,
+                LayerOp::Pop,
+                add(0.0, 0.0),
+                LayerOp::Pop,
+                add(3.0, 3.0),
+                // A pop with nothing open.
+                LayerOp::Pop,
+                LayerOp::PushOffset { dx: 2.5, dy: 1.5 },
+                LayerOp::PushOpacity {
+                    alpha: 200,
+                    dx: 3.0,
+                    dy: 4.0,
+                },
+                add_unbalanced(),
+                LayerOp::Pop,
+                LayerOp::PushClipRRect {
+                    rrect,
+                    clip: Clip::AntiAliasWithSaveLayer,
+                },
+                add_unbalanced(),
+                LayerOp::Pop,
+                LayerOp::PushClipPath {
+                    path: triangle.clone(),
+                    clip: Clip::AntiAliasWithSaveLayer,
+                },
+                add_unbalanced(),
+                LayerOp::Pop,
+                LayerOp::PushClipPath {
+                    path: triangle,
+                    clip: Clip::AntiAlias,
+                },
+                add_unbalanced(),
+                LayerOp::Pop,
+                LayerOp::AddTexture {
+                    dx: 0.0,
+                    dy: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                    id: 1,
+                    freeze: false,
+                    quality: 1,
+                },
+                add(0.0, 0.0),
+                LayerOp::Pop,
+                // One layer never popped.
+                LayerOp::PushOffset { dx: 1.0, dy: 1.0 },
+                add(0.0, 0.0),
+            ],
+        };
+        let extent = Extent2D::new(300, 300);
+        let mut walked = Vec::new();
+        crate::glyph_runs(&scene, extent, |transform, _, origin| {
+            walked.push((transform, origin));
+        });
+        let images = GpuImages::default();
+        let mut slots = Slots::new(&images);
+        slots.glyphs = GlyphPass::Seen(Vec::new());
+        crate::replay(&mut Canvas::new(extent), &scene, &mut slots).unwrap();
+        let GlyphPass::Seen(drawn) = slots.glyphs else {
+            unreachable!()
+        };
+        // Seven runs a picture, one of them in a picture within it, and the
+        // picture ten times; three runs of the unbalanced one, four times.
+        assert_eq!(drawn.len(), 82);
+        assert_eq!(format!("{walked:?}"), format!("{drawn:?}"));
+        // And not all under one transform: the layers and the picture's own
+        // moved them.
+        let first = format!("{:?}", drawn[0].0);
+        assert!(drawn.iter().any(|d| format!("{:?}", d.0) != first));
+    }
+
     /// A frame of `run` from the origin in opaque black on transparent, as
     /// the raster thread draws it; with the glyph cache it ended with.
     fn frame(run: Arc<GlyphRun>) -> (Vec<u8>, crate::Offscreen) {
@@ -932,7 +1134,7 @@ mod tests {
     #[test]
     #[ignore = "app lane: needs FLUTTER_ROOT"]
     fn an_unprepared_run_is_drawn_as_outlines() {
-        // A run the first replay did not see never reads a missing atlas
+        // A run the walk for glyphs did not see never reads a missing atlas
         // place; it goes to outlines instead of disappearing.
         let r = run("Hi", 14.0);
         let g = Glyphs::default();

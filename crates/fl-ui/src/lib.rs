@@ -54,6 +54,7 @@ pub use color_filter::ColorFilter;
 pub use compositing::{Clip, LayerOp, Scene};
 pub use effect::Effect;
 pub use fl_text::font::live_faces;
+pub use fl_text::font::{find_system_fonts, find_system_fonts_ahead};
 pub use fragment::{
     load_program as load_fragment_program, FragmentDraw, Program as FragmentProgram,
     RUNTIME_FLOATS, RUNTIME_IMAGES,

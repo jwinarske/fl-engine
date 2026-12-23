@@ -291,6 +291,42 @@ fn assert_device_memory_flat(name: &str, r: &Report, compared: Compared) {
     );
 }
 
+/// What the device has from the driver stays as it was: no reading of the
+/// second half of a run has more than the most of the first half, the
+/// first tenth apart, which has what a first lifecycle alone makes.
+///
+/// In blocks, which emblema counts, where [`scenes_growth`] reads the
+/// pages one driver backs them with: 16 MiB a device block and 8 a host
+/// one, and an image given memory of its own by its size. Read with the
+/// device settled, every app's ten readings are one number on lavapipe,
+/// 16,384 kB for an app that draws little and 49,643 for scenes, in each
+/// of three runs. So nothing is allowed. A block more that stays is a
+/// leak, or something that outlives the cycles (the image cache, the
+/// glyph atlas) placed in a block of its own late in a run, which an
+/// allocator may do with nothing lost: either is to be looked at before
+/// this is given room (#355).
+///
+/// `drawn` is whether the app has a device: one that runs the UI side
+/// only reads zero throughout, and one that draws must not.
+#[cfg(feature = "aot")]
+fn assert_reserved_flat(name: &str, r: &Report, drawn: bool) {
+    // A reading before the device settled may have a block more.
+    assert_eq!(r["unsettled"], 0, "{name}: {r:?}");
+    let tenths = r.list("device_reserved_tenths_kb");
+    assert_eq!(tenths.len(), 10, "{name}: {r:?}");
+    let half = tenths.len() / 2;
+    let most = |s: &[u64]| s.iter().copied().max().unwrap_or(0);
+    let (first, second) = (most(&tenths[1..half]), most(&tenths[half..]));
+    assert!(
+        !drawn || first > 0,
+        "{name}: nothing reserved on a device that drew: {r:?}"
+    );
+    assert!(
+        second <= first,
+        "{name}: the device's reserved memory rose from {first} kB to {second} kB: {r:?}"
+    );
+}
+
 /// Two frames at 60 Hz (brief M4 §15, latency): from an input event to
 /// the end of the frame that shows it.
 #[cfg(feature = "aot")]
@@ -610,9 +646,6 @@ fn app_cycles_stay_flat() {
             // a step of its own. emblema's count of what is allocated from
             // the blocks is held flat below.
             let (rest, memfd) = scenes_growth(&r);
-            // Every reading with the device settled: one that was not
-            // may have a block more, and the step would say nothing.
-            assert_eq!(r["unsettled"], 0, "{name}: {r:?}");
             assert!(
                 memfd <= MEMFD_STEP_LIMIT_KB,
                 "{name}: the device's memfd pages grew {memfd} kB over half of {n} cycles: {r:?}"
@@ -628,6 +661,9 @@ fn app_cycles_stay_flat() {
                 "{name}: RSS grew {growth} kB over six tenths of {n} cycles: {r:?}"
             );
         }
+        // Every reading with the device settled, and no block more held at
+        // the end than at the start, whatever the driver backs one with.
+        assert_reserved_flat(name, &r, opts.iter().any(|o| o == "--png"));
         assert_eq!(
             r["fds_end"], r["fds_warm"],
             "{name}: descriptors leaked: {r:?}"

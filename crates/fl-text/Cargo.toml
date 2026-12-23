@@ -21,6 +21,12 @@ icu_segmenter = { version = "2.4", optional = true }
 # SIGBUS.
 fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "fontconfig"] }
 
+# Where fontconfig says the system's fonts are, for a scan that reads of
+# each file only its names (src/scan.rs). fontdb has it in the tree already,
+# for a scan of its own that reads each file whole.
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+fontconfig-parser = { version = "0.5", default-features = false }
+
 # Android's font configuration, /system/etc/fonts.xml. fontdb's fontconfig
 # reader has the crate in the tree on Linux already.
 [target.'cfg(target_os = "android")'.dependencies]

@@ -83,6 +83,11 @@ const IDLE_AFTER: Duration = Duration::from_millis(51);
 /// How long an idle period after the last frame is reported to last.
 const IDLE_FOR: Duration = Duration::from_millis(100);
 
+/// How long a frame held for room ([`Wake::hold_frames_while`]) waits
+/// before the loop asks again without having been told: what a drawing
+/// thread that has gone costs a run that is to stop, and no more.
+const HELD_CHECK: Duration = Duration::from_millis(100);
+
 /// `RuntimeController::NotifyIdle`: less than this before the deadline and
 /// the VM is not told.
 const IDLE_AT_LEAST: Duration = Duration::from_millis(1);
@@ -217,6 +222,9 @@ struct Pending {
     /// is the first from then on: computed from now instead, every wake-up
     /// just after a tick would push the frame to the next one.
     frame: Option<Instant>,
+    /// Whether what draws the frames has yet to take the last one given
+    /// it ([`Wake::hold_frames_while`]): none is begun while it says so.
+    full: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// A reply arrived from another thread.
     replies: bool,
     /// The app asked to leave (`SystemNavigator.pop`, an exit it did not
@@ -492,6 +500,30 @@ impl Wake {
         self.post(LIFECYCLE_CHANNEL, Some(state.name().as_bytes().to_vec()));
     }
 
+    /// No frame is begun while `full` says what draws them has not taken
+    /// the last one it was given, as `Animator::BeginFrame` begins none
+    /// while its pipeline is full and waits for a later vsync. A frame held
+    /// is begun at the first tick from when there was room, not at once:
+    /// begun the moment the one before is taken, frames follow the drawing
+    /// and not the display, each queued behind the last for a refresh or
+    /// two before it is shown (#327).
+    ///
+    /// [`Wake::room`] says when to ask again. `full` is called on the
+    /// loop's thread with the loop's state locked: it must not wait, nor
+    /// call this `Wake`.
+    pub fn hold_frames_while(&self, full: impl Fn() -> bool + Send + Sync + 'static) {
+        self.inner.lock().full = Some(Arc::new(full));
+    }
+
+    /// What draws the frames took one: a frame held for it may be begun.
+    /// From any thread, and not from within `full`.
+    pub fn room(&self) {
+        // Locked, so that a loop between asking `full` and waiting has the
+        // wait begun before this is told.
+        drop(self.inner.lock());
+        self.inner.changed.notify_one();
+    }
+
     /// A frame at the next vsync: what `ScheduleFrame` does.
     pub fn request_frame(&self) {
         let mut p = self.inner.lock();
@@ -579,6 +611,10 @@ pub struct Report {
     /// The exceptions the app left uncaught, and its
     /// `PlatformDispatcher.onError` unhandled.
     pub uncaught: u64,
+    /// The frames not begun at their tick, what draws them not having
+    /// taken the one before by then ([`Wake::hold_frames_while`]): each
+    /// begun at a later tick, and none of them lost.
+    pub frames_held: u64,
 }
 
 /// Runs the isolate until `stop` says so, until the app asks to leave, or
@@ -662,6 +698,8 @@ fn run_steps(
     let mut deadline: Option<Instant> = None;
     let mut awaited = false;
     let mut idle_check: Option<Instant> = None;
+    // A frame was asked for and not begun, what draws them being full.
+    let mut held = false;
     while !stop() {
         // Leaving goes before anything, a reply to the call that asked
         // for it included: the app sees nothing after it. Replies are
@@ -710,19 +748,38 @@ fn run_steps(
                 if let Some((at, period)) = p.vsync {
                     clock.sync(at, period);
                 }
-                let due = clock.tick_at_or_after(asked, last_tick);
-                let now = Instant::now();
-                if now >= due {
-                    p.frame = None;
-                    break Step::Frame(due);
+                let was_held = held;
+                match frame_due(&mut p, asked, &clock, last_tick, &mut held, Instant::now()) {
+                    Due::Begin(due) => {
+                        p.frame = None;
+                        break Step::Frame(due);
+                    }
+                    Due::Wait(wait) => {
+                        fine.begin();
+                        // A message arriving meanwhile wakes this early.
+                        p = inner
+                            .changed
+                            .wait_timeout(p, wait)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                    Due::Held => {
+                        if !was_held {
+                            report.frames_held += 1;
+                        }
+                        // Until `Wake::room` says, or anything else is to
+                        // be done; and looked at again without being told,
+                        // for a drawing thread that has gone, and for
+                        // `stop`.
+                        drop(
+                            inner
+                                .changed
+                                .wait_timeout(p, HELD_CHECK)
+                                .unwrap_or_else(|e| e.into_inner()),
+                        );
+                        break Step::Held;
+                    }
                 }
-                fine.begin();
-                // A message arriving meanwhile wakes this early.
-                p = inner
-                    .changed
-                    .wait_timeout(p, due - now)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
             }
         };
         match step {
@@ -827,6 +884,7 @@ fn run_steps(
                     .then(|| Instant::now() + IDLE_AFTER);
             }
             Step::NotifyIdle(until) => notify_idle(isolate, until),
+            Step::Held => {}
             Step::Idle => {
                 let live = isolate.with(|s| s.has_live_ports());
                 // A decode, or a platform message answered off this thread.
@@ -886,6 +944,51 @@ fn run_steps(
     Ok(report)
 }
 
+/// What the loop does about the frame asked for.
+#[derive(Debug, PartialEq, Eq)]
+enum Due {
+    /// Its tick has come, and there is room for it: begun, with that tick.
+    Begin(Instant),
+    /// Its tick is this far off.
+    Wait(Duration),
+    /// Its tick has come and what draws the frames has not taken the one
+    /// before ([`Wake::hold_frames_while`]): not begun.
+    Held,
+}
+
+/// What to do at `now` about the frame `asked` for, the last one begun at
+/// `last_tick`. `held` is whether it has been held, and is kept between
+/// calls: a frame held and then let go is asked for afresh, in `p` too, so
+/// that its tick is the first from when there was room and not its own,
+/// which has passed.
+fn frame_due(
+    p: &mut Pending,
+    asked: Instant,
+    clock: &Clock,
+    last_tick: Option<Instant>,
+    held: &mut bool,
+    now: Instant,
+) -> Due {
+    let full = p.full.as_ref().is_some_and(|full| full());
+    let asked = if !full && std::mem::take(held) {
+        p.frame = Some(now);
+        now
+    } else {
+        asked
+    };
+    let due = clock.tick_at_or_after(asked, last_tick);
+    if now < due {
+        // Full or not: there may be room by its tick, and it is no later
+        // for the wait.
+        return Due::Wait(due - now);
+    }
+    if full {
+        *held = true;
+        return Due::Held;
+    }
+    Due::Begin(due)
+}
+
 enum Step {
     Exit,
     View(crate::ViewConfig),
@@ -895,6 +998,9 @@ enum Step {
     Input(Vec<Event>),
     Frame(Instant),
     NotifyIdle(Instant),
+    /// A frame is asked for and what draws them has no room: waited, and
+    /// to be looked at again.
+    Held,
     Idle,
 }
 
@@ -1661,6 +1767,83 @@ mod tests {
         for state in [Lifecycle::Inactive, Lifecycle::Paused] {
             assert!(state.name().starts_with("AppLifecycleState."));
         }
+    }
+
+    /// A frame is begun at its tick when there is room for it, held past
+    /// it when there is not, and then begun at the first tick from when
+    /// there was (#327).
+    #[test]
+    fn a_frame_waits_for_room_and_then_for_a_tick() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let clock = Clock::new(start, ms(10));
+        let w = Wake::default();
+        let full = Arc::new(AtomicBool::new(false));
+        {
+            let full = Arc::clone(&full);
+            w.hold_frames_while(move || full.load(Ordering::Acquire));
+        }
+        let mut p = w.inner.lock();
+        let mut held = false;
+        let asked = start + ms(3);
+        p.frame = Some(asked);
+
+        // Room: waited for its tick, and begun with it.
+        let due = |p: &mut Pending, held: &mut bool, asked, at| {
+            frame_due(p, asked, &clock, Some(start), held, at)
+        };
+        assert_eq!(
+            due(&mut p, &mut held, asked, start + ms(4)),
+            Due::Wait(ms(6))
+        );
+        assert_eq!(
+            due(&mut p, &mut held, asked, start + ms(11)),
+            Due::Begin(start + ms(10))
+        );
+        assert!(!held);
+
+        // None: before its tick that is no hold, there may be room by then.
+        full.store(true, Ordering::Release);
+        assert_eq!(
+            due(&mut p, &mut held, asked, start + ms(4)),
+            Due::Wait(ms(6))
+        );
+        assert!(!held);
+        // Room by its tick: begun at it, as if it had never been full.
+        full.store(false, Ordering::Release);
+        assert_eq!(
+            due(&mut p, &mut held, asked, start + ms(10)),
+            Due::Begin(start + ms(10))
+        );
+        assert_eq!(p.frame, Some(asked));
+
+        // None at its tick: held, for as long as there is none.
+        full.store(true, Ordering::Release);
+        assert_eq!(due(&mut p, &mut held, asked, start + ms(10)), Due::Held);
+        assert!(held);
+        assert_eq!(due(&mut p, &mut held, asked, start + ms(13)), Due::Held);
+        assert_eq!(p.frame, Some(asked));
+
+        // Room, between two ticks: asked for afresh, and not begun at once
+        // with the tick that passed.
+        full.store(false, Ordering::Release);
+        let room = start + ms(24);
+        assert_eq!(due(&mut p, &mut held, asked, room), Due::Wait(ms(6)));
+        assert!(!held);
+        assert_eq!(p.frame, Some(room));
+        // As the loop does from here: with what `p` says was asked.
+        assert_eq!(
+            due(&mut p, &mut held, room, start + ms(30)),
+            Due::Begin(start + ms(30))
+        );
+
+        // Nothing says whether there is room: there always is.
+        p.full = None;
+        assert_eq!(
+            due(&mut p, &mut held, asked, start + ms(10)),
+            Due::Begin(start + ms(10))
+        );
     }
 
     #[test]
