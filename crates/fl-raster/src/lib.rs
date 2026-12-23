@@ -268,6 +268,32 @@ impl Device {
         self.images.upload(&mut self.ctx, image)
     }
 
+    /// Gives back the upload buffers emblema keeps between submissions,
+    /// and says how many bytes they were. The pass's multisample and
+    /// stencil buffers stay, which are made ahead on purpose. What the
+    /// device has finished is let go of first: a buffer is kept only once
+    /// its submission is, and nothing else asks while nothing is drawn.
+    /// Not while Flutter GPU is waited on: that would wait for it too.
+    fn release_upload_buffers(&mut self) -> u64 {
+        #[allow(unreachable_patterns)]
+        match &mut self.ctx {
+            Context::Vulkan(_) => {}
+            _ => return 0,
+        }
+        // Through the images' own count of what is recorded, which is none
+        // by now, so that one lost is known of.
+        let _ = self.images.finish(&mut self.ctx);
+        #[allow(unreachable_patterns)]
+        match &mut self.ctx {
+            Context::Vulkan(vk) => {
+                let kept = vk.kept_upload_bytes();
+                vk.release_upload_buffers();
+                kept
+            }
+            _ => 0,
+        }
+    }
+
     /// Sends the uploads no frame has taken. What is lost is asked after by
     /// the raster loop ([`GpuImages::take_lost`]).
     fn finish_uploads(&mut self) {
@@ -499,6 +525,14 @@ const PIPELINES_SETTLE: Duration = Duration::from_secs(1);
 /// How long uploads wait for a frame to take them to the device before they
 /// are sent on their own, which frees the copies they are sent from.
 const UPLOADS_IDLE: Duration = Duration::from_millis(100);
+
+/// How long the raster thread has nothing to do before it gives back the
+/// upload buffers emblema keeps for the next upload, up to 32 MiB of host
+/// memory. emblema lets go of one that 16 submissions have finished
+/// without, which an app that loads a large image and then stays still
+/// never reaches (#352). Long enough that a page still loading its images
+/// keeps them, and no shorter than [`PIPELINES_SETTLE`], which comes first.
+const UPLOAD_BUFFERS_IDLE: Duration = Duration::from_secs(1);
 
 /// How long the end of a run waits for the device to finish what Flutter
 /// GPU gave it, so that what was held behind it is carried out and what
@@ -1985,6 +2019,10 @@ pub struct Rastered {
     /// a run before kept what this app needed ([`memory`]).
     pub memory_block: u64,
     pub memory_remembered: bool,
+    /// The bytes of upload buffers given back while there was nothing to
+    /// do, which emblema had kept for the next upload
+    /// (`Device::release_upload_buffers`).
+    pub upload_buffers_released: u64,
     /// How long making the pass's buffers took once the app was first idle,
     /// where a frame of a run before clipped or the run needed much, and
     /// this run had not made them by then (`Device::make_pass_buffers`).
@@ -2717,6 +2755,9 @@ fn raster_main<T: Target>(
     // The readbacks asked for while Flutter GPU's commands were held.
     let mut kept_back: Vec<fl_ui::Readback> = Vec::new();
     let mut idle_since = Instant::now();
+    // Whether anything was done since the kept upload buffers were last
+    // given back: once an idle spell, not once a second of it.
+    let mut upload_buffers_due = false;
     // What to call if the device is lost, and whether it has been.
     let mut if_lost: Option<Box<dyn FnOnce() + Send>> = None;
     let mut lost = false;
@@ -2840,6 +2881,16 @@ fn raster_main<T: Target>(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+        } else if upload_buffers_due {
+            match rx.recv_timeout(UPLOAD_BUFFERS_IDLE.saturating_sub(idle_since.elapsed())) {
+                Ok(work) => work,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    upload_buffers_due = false;
+                    r.upload_buffers_released += target.device().release_upload_buffers();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         } else {
             match rx.recv() {
                 Ok(work) => work,
@@ -2847,6 +2898,7 @@ fn raster_main<T: Target>(
             }
         };
         idle_since = Instant::now();
+        upload_buffers_due = true;
         if let Some(ahead) = &mut ahead {
             ahead.interrupted();
         }
@@ -8846,6 +8898,36 @@ mod tests {
         images.retire(ctx, 0);
         assert_eq!(images.bytes(), 0);
         assert!(!images.take_lost());
+    }
+
+    /// The upload buffers emblema keeps are given back once the thread has
+    /// had nothing to do for a while, and not before: an image of 16 MiB
+    /// sent to a thread that is then left alone, against one that is ended
+    /// at once (#352).
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn kept_upload_buffers_are_given_back_while_idle() {
+        let _alone = waits_alone();
+        let run = |rest: Duration| {
+            let (tx, rx) = mpsc::channel();
+            let (ready, made) = mpsc::channel();
+            let raster = std::thread::spawn(move || {
+                let make = || Offscreen::new(4, 4);
+                raster_main(make, None, &rx, &ready, &InFlight::default())
+            });
+            // The rest is counted from when there is a device.
+            assert!(made.recv().unwrap().is_ok());
+            let image = Arc::new(ImageData::new(2048, 2048, vec![7; 2048 * 2048 * 4]));
+            tx.send(Work::Upload(image)).unwrap();
+            std::thread::sleep(rest);
+            tx.send(Work::Finish).unwrap();
+            let r = raster.join().unwrap();
+            assert_eq!(r.error, None);
+            r.upload_buffers_released
+        };
+        assert_eq!(run(Duration::ZERO), 0);
+        let released = run(UPLOAD_BUFFERS_IDLE + UPLOADS_IDLE + Duration::from_secs(1));
+        assert!(released >= 16 << 20, "{released} bytes given back");
     }
 
     /// What is built ahead waits for the thread to be idle, goes on until

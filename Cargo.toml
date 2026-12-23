@@ -159,9 +159,9 @@ naga = { version = "23", default-features = false }
 # nothing for them.
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "22b23c7b35395e77da9340488e2de917254849a9", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "22b23c7b35395e77da9340488e2de917254849a9" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "22b23c7b35395e77da9340488e2de917254849a9" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "525e28c609932d8513c5286e81689c497b4ec08a", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "525e28c609932d8513c5286e81689c497b4ec08a" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "525e28c609932d8513c5286e81689c497b4ec08a" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
