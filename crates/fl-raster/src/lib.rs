@@ -534,6 +534,12 @@ const UPLOADS_IDLE: Duration = Duration::from_millis(100);
 /// keeps them, and no shorter than [`PIPELINES_SETTLE`], which comes first.
 const UPLOAD_BUFFERS_IDLE: Duration = Duration::from_secs(1);
 
+/// How many times in one idle spell the kept upload buffers are given
+/// back: again while a frame the device had not finished may still hold
+/// one. A frame is finished in milliseconds, so the second is the last in
+/// practice; the bound is for a device that has stopped.
+const UPLOAD_BUFFERS_TRIES: u32 = 4;
+
 /// How long the end of a run waits for the device to finish what Flutter
 /// GPU gave it, so that what was held behind it is carried out and what
 /// the application let go of is seen to be gone.
@@ -959,6 +965,16 @@ trait Target {
     /// drawing still.
     fn settle(&mut self) -> bool {
         true
+    }
+    /// Lets go of what the frames the device has finished still hold,
+    /// without waiting for any and without acquiring one, and says how
+    /// many are not finished yet. A window and a display retire a frame
+    /// only on the way to another, so the last drawn before an app goes
+    /// still keep what their submissions used, an upload's buffer
+    /// among it (#352). None for a target that holds nothing of a frame
+    /// once it is drawn.
+    fn retire_finished(&mut self) -> usize {
+        0
     }
     /// [`Rastered::fence_waits`].
     fn fence_waits(&self) -> u64 {
@@ -2758,6 +2774,9 @@ fn raster_main<T: Target>(
     // Whether anything was done since the kept upload buffers were last
     // given back: once an idle spell, not once a second of it.
     let mut upload_buffers_due = false;
+    // Times in this idle spell that a frame was not finished when they
+    // were: asked again a second later, [`UPLOAD_BUFFERS_TRIES`] at most.
+    let mut upload_buffers_tries = 0;
     // What to call if the device is lost, and whether it has been.
     let mut if_lost: Option<Box<dyn FnOnce() + Send>> = None;
     let mut lost = false;
@@ -2885,8 +2904,18 @@ fn raster_main<T: Target>(
             match rx.recv_timeout(UPLOAD_BUFFERS_IDLE.saturating_sub(idle_since.elapsed())) {
                 Ok(work) => work,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    upload_buffers_due = false;
+                    // What the last frames hold first, so that it is
+                    // among what is given back.
+                    let unfinished = target.retire_finished();
                     r.upload_buffers_released += target.device().release_upload_buffers();
+                    upload_buffers_tries += 1;
+                    upload_buffers_due =
+                        unfinished > 0 && upload_buffers_tries < UPLOAD_BUFFERS_TRIES;
+                    // The next try is a spell from this one. Nothing else
+                    // reads the time here: every branch before this one
+                    // was not due, and becomes due only with work, which
+                    // sets it again.
+                    idle_since = Instant::now();
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -2899,6 +2928,7 @@ fn raster_main<T: Target>(
         };
         idle_since = Instant::now();
         upload_buffers_due = true;
+        upload_buffers_tries = 0;
         if let Some(ahead) = &mut ahead {
             ahead.interrupted();
         }
@@ -8928,6 +8958,82 @@ mod tests {
         assert_eq!(run(Duration::ZERO), 0);
         let released = run(UPLOAD_BUFFERS_IDLE + UPLOADS_IDLE + Duration::from_secs(1));
         assert!(released >= 16 << 20, "{released} bytes given back");
+    }
+
+    /// Before the kept upload buffers are given back the target is asked
+    /// to let go of what its finished frames hold, once an idle spell where
+    /// every frame is finished, and again a second later while one is not:
+    /// here two frames unfinished, then one, then none (#352).
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn finished_frames_are_retired_before_upload_buffers_are_given_back() {
+        struct Holding {
+            target: Offscreen,
+            unfinished: Arc<Mutex<Vec<usize>>>,
+            /// What emblema kept of uploads each time it was asked.
+            asked: Arc<Mutex<Vec<u64>>>,
+        }
+        impl Target for Holding {
+            fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
+                self.target.render(scene).map(Some)
+            }
+            fn device(&mut self) -> &mut Device {
+                &mut self.target.device
+            }
+            fn format(&self) -> PixelFormat {
+                self.target.format()
+            }
+            fn retire_finished(&mut self) -> usize {
+                let kept = match &self.target.device.ctx {
+                    Context::Vulkan(vk) => vk.kept_upload_bytes(),
+                    #[allow(unreachable_patterns)]
+                    _ => 0,
+                };
+                self.asked.lock().unwrap().push(kept);
+                self.unfinished.lock().unwrap().pop().unwrap_or(0)
+            }
+        }
+        let _alone = waits_alone();
+        let run = |unfinished: Vec<usize>, rest: Duration| {
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let (tx, rx) = mpsc::channel();
+            let (ready, made) = mpsc::channel();
+            let raster = {
+                let asked = Arc::clone(&asked);
+                std::thread::spawn(move || {
+                    let make = move || {
+                        Ok(Holding {
+                            target: Offscreen::new(4, 4)?,
+                            unfinished: Arc::new(Mutex::new(unfinished)),
+                            asked,
+                        })
+                    };
+                    raster_main(make, None, &rx, &ready, &InFlight::default())
+                })
+            };
+            assert!(made.recv().unwrap().is_ok());
+            let image = Arc::new(ImageData::new(64, 64, vec![7; 64 * 64 * 4]));
+            tx.send(Work::Upload(image)).unwrap();
+            std::thread::sleep(rest);
+            tx.send(Work::Finish).unwrap();
+            assert_eq!(raster.join().unwrap().error, None);
+            let asked = asked.lock().unwrap().clone();
+            // Asked first, while the upload's buffer was still kept, and
+            // with none kept at any later try.
+            assert!(asked[0] > 0, "{asked:?}");
+            assert!(asked[1..].iter().all(|kept| *kept == 0), "{asked:?}");
+            asked.len() as u32
+        };
+        let spell = UPLOAD_BUFFERS_IDLE;
+        // Every frame finished: asked once, however long the spell.
+        assert_eq!(run(Vec::new(), spell * 3 + spell / 2), 1);
+        // Popped from the end: one unfinished, then two, then none.
+        assert_eq!(run(vec![0, 2, 1], spell * 4 + spell / 2), 3);
+        // Never finished: no more than the tries allowed.
+        assert_eq!(
+            run(vec![1; 16], spell * (UPLOAD_BUFFERS_TRIES + 2)),
+            UPLOAD_BUFFERS_TRIES
+        );
     }
 
     /// What is built ahead waits for the thread to be idle, goes on until

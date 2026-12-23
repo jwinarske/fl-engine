@@ -112,6 +112,8 @@ The JPEG, GIF and WebP decoders are the features `jpeg`, `gif` and `webp`, on by
 
     cargo build --release -p fl-dart-cli --no-default-features --features aot,jpeg
 
+Images are decoded off the UI thread by half the CPUs, from one thread to four; `--decode-threads N` sets it, from 1 to 8, and an embedder calls `fl_ui::set_decode_threads` before the first image. Each decode in flight holds its image whole, so the count bounds the memory a page's images take while they load: one is the least. An image of more than 8 megapixels is decoded with no other in flight, so the threads together take no more than one such image may. An animation's frames are decoded by one thread whatever the count.
+
 The JPEG decoder is built without its SIMD code, which keeps it a crate with unsafe code forbidden. The feature `jpeg-simd` turns it on, for a build that would have the speed: a photo of 1800 by 2064 decodes in 13 to 21 ms where it took 18 to 27 on an x86_64 desktop, and in 40 to 55 where it took 44 to 59 on a Raspberry Pi 5. The pixels are the same. It is AVX2 on x86, used where the CPU has it, and NEON on arm64; other CPUs gain nothing:
 
     cargo build --release -p fl-dart-cli --features jpeg-simd

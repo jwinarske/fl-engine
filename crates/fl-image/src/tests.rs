@@ -688,6 +688,213 @@ fn a_jpeg_decodes_to_the_same_pixels_with_and_without_simd() {
     assert_eq!(sum, 12_216_193_719_565_715_804);
 }
 
+/// With several threads a job held up does not hold the ones behind it:
+/// their results come first, each on the thread that decoded it, and the
+/// held one's when it is let go.
+#[test]
+fn a_pool_answers_as_jobs_finish_not_as_they_were_queued() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate_rx);
+    let w = Worker::spawn_pool(2, move |d| {
+        // The first job's thread waits here; the other thread goes on.
+        if d.id == 0 {
+            let _ = gate.lock().unwrap().recv();
+        }
+        let _ = tx.send(d.id);
+    })
+    .unwrap();
+    // Dropped before the worker if an assertion fails, which lets the
+    // held thread go: the worker's drop waits for it.
+    let gate_tx = gate_tx;
+    let wait = std::time::Duration::from_secs(60);
+    assert_eq!(w.threads(), 2);
+    let job = |id| Job {
+        id,
+        tag: 0,
+        bytes: include_bytes!("../testdata/gray.png")[..].into(),
+        source: Source::Encoded,
+        target: None,
+        layout: None,
+        limits: Limits::default(),
+    };
+    for id in 0..4 {
+        assert!(w.submit(job(id)));
+    }
+    // A pool that decoded in a row would never answer these: a failure
+    // then, and not a wait without end.
+    let mut first: Vec<u64> = (0..3)
+        .map(|_| rx.recv_timeout(wait).expect("held behind the first job"))
+        .collect();
+    first.sort_unstable();
+    assert_eq!(first, [1, 2, 3]);
+    gate_tx.send(()).unwrap();
+    assert_eq!(rx.recv_timeout(wait), Ok(0));
+}
+
+/// An animation's frames are decoded in the order they were asked for
+/// whatever the threads, by the first of them, and other jobs go on
+/// meanwhile.
+#[test]
+fn a_pool_gives_an_animations_frames_in_turn() {
+    let frames = Arc::new(std::sync::Mutex::new(frames_of(animated_gif(
+        (1, 1),
+        None,
+        &[([0, 0, 1, 1], 0, Any, 1), ([0, 0, 1, 1], 1, Any, 2)],
+    ))));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let w = Worker::spawn_pool(4, move |d| {
+        let on = std::thread::current().name().map(str::to_owned);
+        tx.send((d, on)).unwrap();
+    })
+    .unwrap();
+    for id in 0..40 {
+        let frame = id % 2 == 0;
+        assert!(w.submit(Job {
+            id,
+            tag: 0,
+            bytes: if frame {
+                Arc::from(&[][..])
+            } else {
+                include_bytes!("../testdata/gray.png")[..].into()
+            },
+            source: if frame {
+                Source::Next(Arc::clone(&frames))
+            } else {
+                Source::Encoded
+            },
+            target: None,
+            layout: None,
+            limits: Limits::default(),
+        }));
+    }
+    let mut got: Vec<(u64, u32, Option<String>)> = (0..40)
+        .map(|_| {
+            let (d, on) = rx.recv().unwrap();
+            (d.id, d.result.unwrap().duration_ms, on)
+        })
+        .collect();
+    got.sort();
+    for (n, (id, duration, on)) in got.iter().filter(|g| g.0 % 2 == 0).enumerate() {
+        assert_eq!(*duration, if n % 2 == 0 { 10 } else { 20 }, "job {id}");
+        assert_eq!(on.as_deref(), Some("fl-image"), "job {id}");
+    }
+}
+
+/// An image over [`ALONE_PIXELS`] is decoded with no other decode in
+/// flight, whatever the threads, and is not kept waiting by the smaller
+/// ones queued behind it; those are decoded several at once.
+#[test]
+fn a_pool_decodes_a_large_image_alone() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const LARGE: u64 = 6;
+    let (width, height) = (4096u32, 2049u32);
+    assert!(u64::from(width) * u64::from(height) > ALONE_PIXELS);
+    let large: Arc<[u8]> = vec![9u8; width as usize * height as usize * 4].into();
+    // In the sink a job is still in flight: how many are, and the most
+    // there were with the large one and without it.
+    let active = Arc::new(AtomicUsize::new(0));
+    let beside_large = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let w = {
+        let (active, beside_large, most) = (
+            Arc::clone(&active),
+            Arc::clone(&beside_large),
+            Arc::clone(&most),
+        );
+        Worker::spawn_pool(4, move |d| {
+            let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+            if d.id == LARGE {
+                // Long enough for another thread to begin one if it could.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                beside_large.fetch_max(active.load(Ordering::Acquire), Ordering::AcqRel);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                most.fetch_max(now, Ordering::AcqRel);
+            }
+            active.fetch_sub(1, Ordering::AcqRel);
+            let _ = tx.send((d.id, d.result.map(|f| f.width)));
+        })
+        .unwrap()
+    };
+    for id in 0..13 {
+        let job = if id == LARGE {
+            Job {
+                id,
+                tag: 0,
+                bytes: Arc::clone(&large),
+                source: Source::Raw(Raw {
+                    width,
+                    height,
+                    row_bytes: width as usize * 4,
+                    pixels: RawPixels::Rgba8888,
+                }),
+                target: None,
+                layout: None,
+                limits: Limits::default(),
+            }
+        } else {
+            Job {
+                id,
+                tag: 0,
+                bytes: include_bytes!("../testdata/gray.png")[..].into(),
+                source: Source::Encoded,
+                target: None,
+                layout: None,
+                limits: Limits::default(),
+            }
+        };
+        assert!(w.submit(job));
+    }
+    let wait = std::time::Duration::from_secs(60);
+    let got: Vec<(u64, Result<u32, ImageError>)> = (0..13)
+        .map(|_| rx.recv_timeout(wait).expect("every job answered"))
+        .collect();
+    assert!(
+        got.iter().all(|(id, r)| r.is_ok() || *id != LARGE),
+        "{got:?}"
+    );
+    assert_eq!(
+        got.iter().find(|g| g.0 == LARGE).map(|g| g.1.clone()),
+        Some(Ok(width))
+    );
+    // Alone, itself the one in flight.
+    assert_eq!(beside_large.load(Ordering::Acquire), 1);
+    // Not last: the six queued behind it waited for it.
+    let at = got.iter().position(|g| g.0 == LARGE).unwrap();
+    assert!(at <= 6, "answered {at} of 13: {got:?}");
+    // And the small ones went several at once.
+    assert!(most.load(Ordering::Acquire) > 1);
+}
+
+/// A pool has at least one thread and at most [`MAX_DECODE_THREADS`],
+/// and finishes what is queued when it is dropped.
+#[test]
+fn a_pool_is_held_to_its_limits_and_finishes_what_is_queued() {
+    let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for (asked, has) in [(0, 1), (3, 3), (usize::MAX, MAX_DECODE_THREADS)] {
+        let count = Arc::clone(&done);
+        let w = Worker::spawn_pool(asked, move |_| {
+            count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        })
+        .unwrap();
+        assert_eq!(w.threads(), has);
+        for id in 0..16 {
+            assert!(w.submit(Job {
+                id,
+                tag: 0,
+                bytes: include_bytes!("../testdata/gray.png")[..].into(),
+                source: Source::Encoded,
+                target: None,
+                layout: None,
+                limits: Limits::default(),
+            }));
+        }
+    }
+    assert_eq!(done.load(std::sync::atomic::Ordering::Acquire), 48);
+}
+
 /// A reservation the allocator refuses is `OutOfMemory`, not an abort
 /// (§15): the size past any heap, and a size past `usize`.
 #[test]

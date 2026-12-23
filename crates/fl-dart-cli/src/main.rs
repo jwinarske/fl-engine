@@ -3,7 +3,7 @@
 //! ```text
 //! fl-dart run hello.dill [args...]       # JIT, dev hosts (--features jit)
 //! fl-dart run-aot hello.aot [args...]    # precompiled runtime, every target
-//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
+//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
 //!                                       # a Flutter app, through dart:ui (M2);
 //!                                       # JIT takes the app's kernel instead
 //! fl-dart app-cycle libapp.so <n> [run-app options]
@@ -334,7 +334,7 @@ fn usage() -> u8 {
         "libapp.so"
     };
     eprintln!(
-        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
+        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
     );
     64
 }
@@ -449,6 +449,9 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
     let program = load_app(path)?;
     let native_assets = set_assets(path, &app)?;
     fl_ui::set_style_report(app.styles);
+    if let Some(threads) = app.decode_threads {
+        fl_ui::set_decode_threads(threads);
+    }
     let vm = AppVm(Some(start_vm(app.io_concurrency)?));
     // Dropped before `vm`: no poster is in the VM when it is cleaned up.
     let _posters = ffi::Posters;
@@ -539,6 +542,9 @@ fn report_unresolved() {
 /// churns too; it is made once, as a device is.
 fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     let program = load_app(path)?;
+    if let Some(threads) = app.decode_threads {
+        fl_ui::set_decode_threads(threads);
+    }
     let vm = start_vm(app.io_concurrency)?;
     // Dropped before `vm`: no poster is in the VM when it is cleaned up.
     let _posters = ffi::Posters;
@@ -2010,9 +2016,12 @@ struct AppArgs {
     /// `--io-concurrency`: how many of dart:io's blocking calls run at
     /// once; [`fl_dart_vm::default_io_concurrency`] if not given.
     io_concurrency: Option<usize>,
+    /// `--decode-threads`: how many threads decode images;
+    /// [`fl_ui::default_decode_threads`] if not given.
+    decode_threads: Option<usize>,
 }
 
-/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
+/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
 /// in any order; no size is the default view. Sizes are physical pixels.
 /// `--assets` names the app's asset bundle; without it, `<app>.assets` beside
 /// the program is used if it is there, as `tools/flutter-app/build.sh` puts
@@ -2025,6 +2034,8 @@ struct AppArgs {
 /// `--io-concurrency` sets how many of dart:io's blocking calls (files,
 /// directories, DNS lookups) run at once, each on a VM worker; twice the
 /// CPUs, from 4 to 32, if not given.
+/// `--decode-threads` sets how many threads decode images, from 1 to 8;
+/// half the CPUs, from 1 to 4, if not given.
 /// `--frames-dir` writes every frame there, `frame-NNNN.png`, as `--png`
 /// writes the last. `--ops` prints each frame's [`outline`]; `--natives`, at the end, every
 /// dart:ui native the app called; `--styles`, each paragraph and text
@@ -2123,6 +2134,14 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
             "--open-urls" => app.open_urls = true,
             "--io-concurrency" => {
                 app.io_concurrency = Some(it.next()?.parse().ok().filter(|n| *n > 0)?)
+            }
+            "--decode-threads" => {
+                app.decode_threads = Some(
+                    it.next()?
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=fl_ui::MAX_DECODE_THREADS).contains(n))?,
+                )
             }
             "--capture" => app.capture = Some(std::path::PathBuf::from(it.next()?)),
             "--mode" => {

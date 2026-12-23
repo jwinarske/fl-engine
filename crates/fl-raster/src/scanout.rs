@@ -413,6 +413,14 @@ impl Scanout {
 }
 
 impl Target for Scanout {
+    fn retire_finished(&mut self) -> usize {
+        match (&mut self.target, &mut self.device.ctx) {
+            (Some(target), Context::Vulkan(vk)) => target.retire_finished_frames(vk),
+            #[allow(unreachable_patterns)]
+            _ => 0,
+        }
+    }
+
     fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
         self.draw_unshown(scene)?;
         self.show(scene)?;
