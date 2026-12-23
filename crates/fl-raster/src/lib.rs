@@ -5945,6 +5945,40 @@ mod tests {
         gpu.give_up_after(Duration::from_secs(60));
         gpu.finish(ctx);
 
+        // A callback is told as the device finishes, from a thread of its
+        // own, where the raster thread is not asking (#326): frozen, it
+        // sees nothing finish, and the callback is told all the same. The
+        // submission is still the raster thread's to let go of.
+        gpu.watch_completions();
+        gpu.freeze(true);
+        gpu.apply(
+            ctx,
+            Command::Submit {
+                steps: vec![Step::Pass(Pass {
+                    colors: vec![over(2, [0.0, 1.0, 0.0, 1.0])],
+                    depth_stencil: None,
+                    draws: vec![copy.clone()],
+                })],
+                sent: 0,
+                done: Some(u64::MAX - 1),
+                presents: Vec::new(),
+            },
+        );
+        let begun = std::time::Instant::now();
+        while gpu.told_by_watch() == 0 && begun.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            gpu.told_by_watch(),
+            1,
+            "told while the raster thread sees nothing"
+        );
+        assert_eq!(gpu.unfinished(), 1, "and not let go of");
+        gpu.freeze(false);
+        gpu.finish(ctx);
+        assert_eq!(gpu.unfinished(), 0);
+        assert_eq!(gpu.told_by_watch(), 1, "once");
+
         // More than the device may have unfinished, one after another; and
         // a submission of nothing, which is over once those before it are.
         for _ in 0..12 {
