@@ -155,11 +155,13 @@ naga = { version = "23", default-features = false }
 # draws wrong can be turned on and off with EMBLEMA_WORKAROUNDS (emblema #503).
 # Glyphs and sprites of one call that overlap keep each other in an advanced
 # blend mode (emblema #505).
+# Points are drawn as Impeller draws them (emblema #547), so fl-raster adjusts
+# nothing for them.
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "b126d351426f27f89502cc1a4bc4a1a03d6f3727", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "b126d351426f27f89502cc1a4bc4a1a03d6f3727" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "b126d351426f27f89502cc1a4bc4a1a03d6f3727" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "2ce6eddc38d2361a859c69793a96e6264247c638", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "2ce6eddc38d2361a859c69793a96e6264247c638" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "2ce6eddc38d2361a859c69793a96e6264247c638" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
