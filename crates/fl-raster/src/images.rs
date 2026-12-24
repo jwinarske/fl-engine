@@ -129,7 +129,16 @@ const MAX_BURIED_BYTES: u64 = 64 << 20;
 
 /// What uploads may hold copied at once before they are sent and waited for:
 /// each is held twice, here and on the device, until a frame takes it.
-const MAX_RECORDED_BYTES: u64 = 64 << 20;
+///
+/// The host's block ([`crate::HOST_BLOCK`]), so one full-HD image. What is
+/// copied is staged in the host's memory, and on a driver with one kind of
+/// memory (V3D's on a Pi, lavapipe's) a burst staged at once lies among
+/// the blocks the images are made in, and leaves them part empty when it
+/// goes (emblema #510). At 64 MiB the AGL `flutter-ics-homescreen`, about
+/// 129 images as it starts, reserved 1957 to 1989 MiB on a Raspberry Pi 5
+/// for 1726 allocated at the most; at this, 1840 to 1856, in the same 13
+/// s, with as many late frames.
+const MAX_RECORDED_BYTES: u64 = crate::HOST_BLOCK;
 
 /// Fills `image`, with the next submission: the frame that draws it, most
 /// often. `pixels` are copied. Nothing waits, and on a display or a window
