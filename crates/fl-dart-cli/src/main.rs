@@ -502,6 +502,13 @@ fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
         if rastered.frames > 0 {
             println!("{}", raster_line(&rastered));
             println!("{}", memory_line(&rastered));
+            println!(
+                "fills: hits={} misses={} evictions={} kept_kib={}",
+                rastered.fill_hits,
+                rastered.fill_misses,
+                rastered.fill_evictions,
+                rastered.fill_kept_bytes.div_ceil(1024)
+            );
         }
     }
     report_unresolved();

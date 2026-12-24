@@ -72,6 +72,16 @@ pub struct GpuImages {
     recorded: u64,
     /// Whether sending uploads failed, until asked.
     lost: bool,
+    /// The triangles of filled paths, kept from frame to frame: a canvas
+    /// lasts one frame, and without this a path that does not change, an
+    /// icon or an outline, is flattened and triangulated again in each.
+    /// Not the device's, but it goes where every frame's canvas is made,
+    /// as these do, and it is not emptied when the images are: triangles
+    /// are of the path alone and hold nothing of the device. Bounded by
+    /// emblema's default budget, 4 MiB of triangles and their keys beside
+    /// the table they are found through, past which it discards what was
+    /// used longest ago.
+    fills: emblema::TessellationCache,
     _raster_thread: PhantomData<*const ()>,
 }
 
@@ -203,6 +213,7 @@ impl Default for GpuImages {
             bytes: 0,
             recorded: 0,
             lost: false,
+            fills: emblema::TessellationCache::new(),
             _raster_thread: PhantomData,
         }
     }
@@ -363,6 +374,16 @@ impl GpuImages {
     /// device with nothing in it, its pixels gone.
     pub(crate) fn take_lost(&mut self) -> bool {
         std::mem::take(&mut self.lost)
+    }
+
+    /// A handle on the fills kept across frames, for a frame's canvas.
+    pub(crate) fn fills(&self) -> emblema::TessellationCache {
+        self.fills.clone()
+    }
+
+    /// What the fills kept across frames hold and how they have served.
+    pub fn fill_stats(&self) -> emblema::CacheStats {
+        self.fills.stats()
     }
 
     /// Whether uploads are waiting for a frame to take them.

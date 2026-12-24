@@ -1779,7 +1779,12 @@ fn times_are_reported_when_asked_for() {
     assert!(o.status.success(), "{o:?}");
     let out = String::from_utf8_lossy(&o.stdout);
     let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with("frame ")).collect();
-    assert_eq!(lines.len(), 3, "{out}");
+    assert_eq!(lines.len(), 4, "{out}");
+    // A box is no path worth keeping: nothing looked for, nothing kept.
+    assert_eq!(
+        lines[3], "fills: hits=0 misses=0 evictions=0 kept_kib=0",
+        "{out}"
+    );
     assert!(lines[0].starts_with("build: frames=1 median_us="), "{out}");
     assert!(lines[1].starts_with("raster: frames=2 record_us="), "{out}");
     assert!(lines[1].contains(" wait_us=0/0 draw_us="), "{out}");
