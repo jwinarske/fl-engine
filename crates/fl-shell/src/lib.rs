@@ -13,7 +13,7 @@ mod recent;
 mod timer;
 
 pub use frame_loop::{
-    frame_begun, run, uncaught, Input, KeyCounts, Lifecycle, Report, Wake, INPUT_LIMIT,
+    frame_begun, run, uncaught, Input, KeyCounts, Lifecycle, PassOver, Report, Wake, INPUT_LIMIT,
 };
 pub use recent::{Recent, RECENT};
 
