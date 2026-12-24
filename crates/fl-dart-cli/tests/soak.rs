@@ -490,22 +490,44 @@ fn input_cycles_stay_flat() {
 }
 
 /// The handles Windows may count at the end of a run past those after its
-/// first cycle with nothing leaked. A thread is one there while it runs, and
-/// threads come and go: scenes' builds pipelines on its own, and its count
-/// moved from 13 to 16 from one tenth to the next, its handles one above at
-/// the end. Each soak runs at least 20 cycles, so a handle leaked in each
-/// is still more than this.
+/// first cycle with nothing leaked. Each soak runs at least 20 cycles, so a
+/// handle leaked in each is still more than this.
 const WINDOWS_HANDLE_SLACK: u64 = 4;
+
+/// The threads a run may end with past those after its first cycle, on
+/// Windows, a handle each: a driver's, not yet gone. A thread leaked each
+/// of 20 cycles is more.
+const WINDOWS_THREAD_SLACK: u64 = 16;
 
 /// The run ends with the descriptors it held after its first cycle: as many
 /// on Linux and macOS, and on Windows, whose handles stand for them, up to
-/// [`WINDOWS_HANDLE_SLACK`] more.
+/// [`WINDOWS_HANDLE_SLACK`] more, and one for each thread more; and its
+/// threads no more than [`WINDOWS_THREAD_SLACK`] above.
+///
+/// A thread is a handle on Windows while it runs, and a driver's come and
+/// go: lavapipe's, drawing scenes on an x86_64 runner, from 19 to 69
+/// between tenths, the handles 18 more at the end than after the first
+/// cycle. So an app's report gives its threads at both readings, taken
+/// with the handles: the first at the quietest moment over a fifth of a
+/// second, the last when there are no more than then, if that is within
+/// ten seconds, else at the fewest seen.
 fn assert_descriptors_level(name: &str, r: &Report) {
     let (warm, end) = (r["fds_warm"], r["fds_end"]);
     if cfg!(windows) {
+        let threads = |k: &str| r.values.get(k).copied().unwrap_or(0);
+        let (tw, te) = (threads("threads_warm"), threads("threads_end"));
+        let more = if tw == 0 || te == 0 {
+            0
+        } else {
+            te.saturating_sub(tw)
+        };
         assert!(
-            end <= warm + WINDOWS_HANDLE_SLACK,
-            "{name}: handles leaked, {warm} to {end}: {r:?}"
+            more <= WINDOWS_THREAD_SLACK,
+            "{name}: threads leaked, {tw} to {te}: {r:?}"
+        );
+        assert!(
+            end <= warm + WINDOWS_HANDLE_SLACK + more,
+            "{name}: handles leaked, {warm} to {end}, threads {tw} to {te}: {r:?}"
         );
     } else {
         assert_eq!(end, warm, "{name}: descriptors leaked: {r:?}");

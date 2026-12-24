@@ -137,6 +137,12 @@ impl Stop {
     pub(crate) fn handles(&self) -> usize {
         usize::from(cfg!(windows) && self.watcher.is_some())
     }
+
+    /// The threads the watcher itself adds to a count of the process's: its
+    /// own, while it runs.
+    pub(crate) fn threads(&self) -> u64 {
+        u64::from(self.watcher.is_some())
+    }
 }
 
 impl Drop for Stop {
