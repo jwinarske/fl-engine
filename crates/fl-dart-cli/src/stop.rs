@@ -130,6 +130,15 @@ fn watch(wake: Option<fl_shell::Wake>) -> Stop {
     Stop { done, watcher }
 }
 
+impl Stop {
+    /// The handles the watcher itself holds open, which a count of the
+    /// process's includes: on Windows its thread's. Elsewhere a thread opens
+    /// no descriptor.
+    pub(crate) fn handles(&self) -> usize {
+        usize::from(cfg!(windows) && self.watcher.is_some())
+    }
+}
+
 impl Drop for Stop {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Release);

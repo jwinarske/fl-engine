@@ -10,6 +10,12 @@
 #
 # The soak tests are #[ignore]d, so the L2 lanes list them as ignored. Here
 # they run with --ignored.
+#
+# Windows runs them too, AOT only (there is no Windows JIT archive), on
+# x86_64 and Arm64, apps drawn on lavapipe as in ci.yml's Windows job. Not
+# valgrind's, which has no Windows build, nor the sanitizer lanes': those
+# are JIT, and TSan has no Windows runtime. RSS there is the working set,
+# and handles stand for descriptors (fl-dart-cli/src/process.rs).
 name: soak
 
 on:
@@ -98,3 +104,98 @@ jobs:
         run: >-
           ci/annotate-on-fail.sh cargo test --release -p fl-dart-cli
           ${{ matrix.features }} --test soak -- --ignored --nocapture
+
+  windows:
+    name: soak aot ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-pc-windows-msvc, os: windows-2022, sdk: x64, mesa: x64, mesa_sha256: edbf9dc491e346f725730a7cc264e16baba1a7e8df9789153bbd38fb26ab9d3d }
+          - { target: aarch64-pc-windows-msvc, os: windows-11-arm, sdk: arm64, mesa: arm64, mesa_sha256: bbf2deb5e5e3ea5a1e117a60ca6ed49c155e0dc62eed9c72db32ca2d201ccec1 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      # As ci.yml's Windows job: the Arm64 image may come without rustup.
+      - name: rustup
+        run: |
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL --retry 3 -o rustup-init.exe "https://static.rust-lang.org/rustup/dist/${{ matrix.target }}/rustup-init.exe"
+            ./rustup-init.exe -y --default-toolchain none --profile minimal
+            rm rustup-init.exe
+            echo "${CARGO_HOME:-$USERPROFILE/.cargo}/bin" >> "$GITHUB_PATH"
+          fi
+      - run: rustup toolchain install && rustup show
+      - name: Fetch the prebuilt VM
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ci/annotate-on-fail.sh cargo xtask fetch-prebuilt --target ${{ matrix.target }} --mode aot
+      - name: Fetch the pinned stock SDK
+        run: |
+          zip="dartsdk-windows-${{ matrix.sdk }}-release.zip"
+          base="https://storage.googleapis.com/dart-archive/channels/stable/release/3.14.2/sdk"
+          curl -fsSL --retry 3 -O "$base/$zip"
+          curl -fsSL --retry 3 -O "$base/$zip.sha256sum"
+          sha256sum -c "$zip.sha256sum"
+          if command -v unzip >/dev/null; then
+            unzip -q "$zip"
+          else
+            /c/Windows/System32/tar.exe -xf "$zip"
+          fi
+          ./dart-sdk/bin/dart.exe --version 2>&1 | grep -F "3.14.2" \
+            || { echo "SDK is not the pinned 3.14.2"; exit 1; }
+      # lavapipe registered as ci.yml's Windows job has it: the apps and
+      # the GPU soak draw on it.
+      - name: Install the Vulkan loader
+        uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # v1.8.1
+        with:
+          vulkan_version: 1.4.363.1
+          install_runtime: true
+      - name: Install and register lavapipe
+        shell: pwsh
+        run: |
+          $ver = '26.3.1'
+          $dir = Join-Path $env:RUNNER_TEMP 'lavapipe'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $url = "https://github.com/mmozeiko/build-mesa/releases/download/$ver/mesa-lavapipe-${{ matrix.mesa }}-$ver.7z"
+          Invoke-WebRequest -Uri $url -OutFile (Join-Path $dir 'lvp.7z')
+          $hash = (Get-FileHash -Algorithm SHA256 (Join-Path $dir 'lvp.7z')).Hash.ToLower()
+          if ($hash -ne '${{ matrix.mesa_sha256 }}') { throw "lavapipe archive is $hash, not the pinned ${{ matrix.mesa_sha256 }}" }
+          & 7z x -y "-o$dir" (Join-Path $dir 'lvp.7z') | Out-Null
+          $icd = Get-ChildItem -Path $dir -Filter 'lvp_icd.*.json' | Select-Object -First 1
+          if (-not $icd) { throw 'no lavapipe ICD in the archive' }
+          New-Item -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Force | Out-Null
+          New-ItemProperty -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Name $icd.FullName -PropertyType DWord -Value 0 -Force | Out-Null
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.FLUTTER_ROOT }}
+            ~/AppData/Local/Pub/Cache
+          key: flutter-${{ env.FLUTTER_VERSION }}-${{ env.FLUTTER_COMMIT }}-${{ matrix.target }}
+      - name: Pinned Flutter release
+        run: |
+          if [[ ! -x "$FLUTTER_ROOT/bin/flutter" ]]; then
+            git clone -q --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$FLUTTER_ROOT"
+          fi
+          head="$(git -C "$FLUTTER_ROOT" rev-parse HEAD)"
+          [[ "$head" == "$FLUTTER_COMMIT" ]] || { echo "Flutter is at $head, not $FLUTTER_COMMIT"; exit 1; }
+          "$FLUTTER_ROOT/bin/flutter" --disable-analytics >/dev/null
+          "$FLUTTER_ROOT/bin/flutter" precache --windows --no-android --no-ios --no-web --no-macos --no-linux --no-fuchsia
+      # One test at a time: the working set moves more with the others
+      # drawing at once, and fragment_wide's grew 584 kB of a 512 kB limit
+      # so, where six runs alone grew -220 to 360. The release gen_snapshot
+      # is chosen as ci.yml's Windows app step chooses it.
+      - name: Soak
+        env:
+          FL_DART_SDK_BIN: ${{ github.workspace }}/dart-sdk/bin/dart.exe
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! -e "$FLUTTER_ROOT/bin/cache/artifacts/engine/windows-${{ matrix.sdk }}-release/gen_snapshot.exe" ]]; then
+            export FL_GEN_SNAPSHOT="$GITHUB_WORKSPACE/dart-sdk/bin/utils/gen_snapshot.exe"
+          fi
+          ci/annotate-on-fail.sh cargo test --release -p fl-dart-cli --test soak -- \
+            --ignored --nocapture --test-threads=1 --skip valgrind --skip sanitizer

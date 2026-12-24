@@ -673,8 +673,13 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
             }
         }
     }
-    let _stop = stop::while_finishing();
-    let end = usage();
+    let stop = stop::while_finishing();
+    // Read with the watcher there, for an interrupt to end the device's
+    // wait; the handle of its thread is not one the app left.
+    let end = {
+        let (kb, handles) = usage();
+        (kb, handles.saturating_sub(stop.handles()))
+    };
     let warm = warm.unwrap_or(end);
     let mid = mid.unwrap_or(end);
     let gpu = finish_raster(raster, &app)?;
