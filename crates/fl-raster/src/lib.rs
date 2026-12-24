@@ -248,13 +248,16 @@ impl Device {
             memory::Record::load(memory::Kept { key, ..kept }, width, height)
         });
         let blocks = memory_blocks();
+        // As a run before found this app's images drawn (#344).
+        let mut images = GpuImages::default();
+        images.chains_on_demand(memory.as_ref().is_some_and(memory::Record::plain_images));
         Ok(Device {
             compiled: None,
             block: blocks.device,
             memory_remembered: memory.as_ref().is_some_and(|m| m.remembered().is_some()),
             memory,
             ctx,
-            images: GpuImages::default(),
+            images,
             glyphs: Glyphs::default(),
             gpu: gpu::Resources::default(),
             width: 0,
@@ -399,14 +402,22 @@ impl Device {
     /// Whether more memory has been allocated at once than the file says
     /// this app needs.
     fn memory_stale(&self) -> bool {
-        self.memory
-            .as_ref()
-            .is_some_and(|m| m.stale(memory::need(&self.ctx, HOST_BLOCK), self.clipped))
+        self.memory.as_ref().is_some_and(|m| {
+            m.stale(
+                memory::need(&self.ctx, HOST_BLOCK),
+                self.clipped,
+                self.images.chains_learned(),
+            )
+        })
     }
 
     fn save_memory(&mut self) {
         if let Some(memory) = &mut self.memory {
-            memory.save(memory::need(&self.ctx, HOST_BLOCK), self.clipped);
+            memory.save(
+                memory::need(&self.ctx, HOST_BLOCK),
+                self.clipped,
+                self.images.chains_learned(),
+            );
         }
     }
 
@@ -881,17 +892,23 @@ fn canvas_of<'a>(
         images.settled(ctx);
     }
     let mut found = Vec::new();
+    let mut chained = Vec::new();
     let mut programs = Vec::new();
     for op in &scene.ops {
         match op {
             LayerOp::AddPicture { picture, .. } => {
                 images_in(picture, &mut found);
+                chains_in(picture, &mut chained);
                 programs_in(picture, &mut programs);
             }
             LayerOp::PushShaderMask {
                 shader: Some(shader),
+                quality,
                 ..
-            } => images_of_shader(shader, &mut found),
+            } => {
+                images_of_shader(shader, &mut found);
+                chain_of_shader(shader, *quality, &mut chained);
+            }
             LayerOp::PushImageFilter {
                 filter: Some(f), ..
             }
@@ -905,6 +922,12 @@ fn canvas_of<'a>(
     lend_textures(ctx, images, gpu, &found)?;
     for image in &found {
         images.upload(ctx, image)?;
+        images.drawn(image);
+    }
+    // After the uploads, so that one first seen by this frame has its chain
+    // by the time the frame draws it.
+    for image in &chained {
+        images.read_chain(ctx, image)?;
     }
     for (program, use_) in &programs {
         images.register_program(ctx, program, *use_)?;
@@ -1637,6 +1660,53 @@ fn images_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
             out.extend(f.images.iter().flatten().cloned());
         }
     }
+}
+
+/// Every image `picture` samples through its mip chain, its nested
+/// pictures' included, into `out`: what [`sampling_of`] its draw's or its
+/// shader's quality reads the chain for. The draws [`images_in`] finds
+/// images on, and the shaders [`paint_of`] draws.
+fn chains_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
+    for d in &picture.draws {
+        match d {
+            Draw::Image { image, quality, .. }
+            | Draw::ImageNine { image, quality, .. }
+            | Draw::Atlas { image, quality, .. }
+                if reads_chain(*quality) =>
+            {
+                out.push(Arc::clone(image));
+            }
+            Draw::Picture(p) => chains_in(p, out),
+            _ => {}
+        }
+        let paint = match d {
+            Draw::Glyphs { paint, .. } | Draw::Vertices { paint, .. } => Some(paint),
+            d => paint_in(d),
+        };
+        if let Some((paint, shader)) = paint.and_then(|p| Some((p, p.shader.as_ref()?))) {
+            chain_of_shader(shader, paint.filter_quality, out);
+        }
+    }
+}
+
+/// `shader`'s images into `out`, where they are sampled through their mip
+/// chains: an image shader's at its own quality, or `filter_quality`, its
+/// paint's, where it has none; a fragment shader's always, whose samplers
+/// filter between an image's levels where it has them (emblema's
+/// `Material::Runtime`).
+fn chain_of_shader(shader: &Shader, filter_quality: i32, out: &mut Vec<Arc<ImageData>>) {
+    match shader {
+        Shader::Image(s) if reads_chain(s.quality.unwrap_or(filter_quality)) => {
+            out.push(Arc::clone(&s.image));
+        }
+        Shader::Fragment(f) => out.extend(f.images.iter().flatten().cloned()),
+        _ => {}
+    }
+}
+
+/// Whether a draw at this `FilterQuality` reads an image's mip chain.
+fn reads_chain(quality: i32) -> bool {
+    matches!(sampling_of(quality), Sampling::Mipmap)
 }
 
 /// A fragment program and what it is drawn as.
@@ -8946,6 +9016,116 @@ mod tests {
         let drawn = target.render(&scene).unwrap();
         assert_eq!(pixel(&drawn, 16, 8, 8), [0, 0, 0, 0]);
         assert_eq!(target.device.gpu.textures(), 0);
+    }
+
+    /// For an app whose images were found drawn without their mip chains,
+    /// an image is uploaded with none, and drawn at FilterQuality.low it
+    /// never has one. The first frame that draws it at medium gives it
+    /// one, made on the device from what was uploaded, and it is sampled
+    /// through it in that frame; the image with no chain is held for the
+    /// frames that may draw it, and no longer. What the frames drew says
+    /// which kind of app this is, once its images come to enough (#344).
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn an_image_has_its_mip_chain_from_the_first_draw_that_reads_it() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        // Uploaded with its chain where nothing is known of the app.
+        let usual = Arc::new(ImageData::new(8, 8, vec![255; 8 * 8 * 4]));
+        let Device { ctx, images, .. } = &mut target.device;
+        images.upload(ctx, &usual).unwrap();
+        assert_eq!(images.bytes(), 8 * 8 * 4 * 4 / 3);
+        drop(usual);
+        images.finish(ctx).unwrap();
+        images.retire(ctx, u64::MAX);
+        assert_eq!(images.bytes(), 0);
+        images.chains_on_demand(true);
+        // White, but for the four texels about the middle of each 4x4
+        // block: all a draw at a quarter the size reads of level 0, and a
+        // quarter of what the chain's level for it holds.
+        let mut texels = vec![255u8; 8 * 8 * 4];
+        for (x, y) in (0..8).flat_map(|y| (0..8).map(move |x| (x, y))) {
+            if matches!(x % 4, 1 | 2) && matches!(y % 4, 1 | 2) {
+                texels[(y * 8 + x) * 4..][..3].fill(0);
+            }
+        }
+        let level0 = texels.len() as u64;
+        let image = Arc::new(ImageData::new(8, 8, texels));
+        let drawn_at = |quality: i32| Scene {
+            ops: vec![LayerOp::AddPicture {
+                dx: 0.0,
+                dy: 0.0,
+                picture: Arc::new(Picture {
+                    draws: vec![Draw::Image {
+                        image: Arc::clone(&image),
+                        src: [0.0, 0.0, 8.0, 8.0],
+                        dst: [0.0, 0.0, 2.0, 2.0],
+                        paint: Paint::default(),
+                        quality,
+                    }],
+                }),
+            }],
+        };
+
+        let low = target.render(&drawn_at(1)).unwrap();
+        assert_eq!(pixel(&low, 16, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(target.device.images.bytes(), level0, "no chain");
+
+        let medium = target.render(&drawn_at(2)).unwrap();
+        let [r, g, b, a] = pixel(&medium, 16, 1, 1);
+        assert!((186..=196).contains(&r) && r == g && g == b, "{r} {g} {b}");
+        assert_eq!(a, 255);
+        // Its chain a third again. The frame is finished by the time an
+        // offscreen target has its pixels, and the image with no chain
+        // gone with it.
+        let chained = level0 * 4 / 3;
+        assert_eq!(target.device.images.bytes(), chained);
+
+        // Once.
+        let again = target.render(&drawn_at(3)).unwrap();
+        assert_eq!(pixel(&again, 16, 1, 1), [r, g, b, a]);
+        let Device { ctx, images, .. } = &mut target.device;
+        images.read_chain(ctx, &image).unwrap();
+        assert_eq!(images.bytes(), chained);
+
+        // The one with no chain is held for the frame that takes the
+        // copy, and goes when that frame is done.
+        let other = Arc::new(ImageData::new(8, 8, vec![255; 8 * 8 * 4]));
+        images.upload(ctx, &other).unwrap();
+        images.read_chain(ctx, &other).unwrap();
+        assert_eq!(images.bytes(), chained * 2 + level0);
+        images.settled(ctx);
+        assert_eq!(images.bytes(), chained * 2 + level0, "held");
+        images.finish(ctx).unwrap();
+        images.retire(ctx, u64::MAX);
+        assert_eq!(images.bytes(), chained * 2);
+
+        // Nothing for one never uploaded.
+        let unseen = Arc::new(ImageData::new(1, 1, vec![0; 4]));
+        images.read_chain(ctx, &unseen).unwrap();
+        assert_eq!(images.len(), 2);
+
+        // Too little drawn to say. Then a megapixel drawn and its chain
+        // not read says no chains; two such and one read is between the
+        // two, and says nothing. One that is gone still counts. More read
+        // than not, by the two small ones above, says chains.
+        assert_eq!(images.chains_learned(), None);
+        let big = || Arc::new(ImageData::new(1024, 1024, vec![0; 1024 * 1024 * 4]));
+        let (low, also_low, medium, more) = (big(), big(), big(), big());
+        for image in [&low, &also_low, &medium, &more] {
+            images.upload(ctx, image).unwrap();
+        }
+        assert_eq!(images.chains_learned(), None, "uploaded, and not drawn");
+        images.drawn(&low);
+        assert_eq!(images.chains_learned(), Some(true));
+        images.drawn(&also_low);
+        images.drawn(&medium);
+        images.read_chain(ctx, &medium).unwrap();
+        assert_eq!(images.chains_learned(), None);
+        drop(low);
+        images.retire(ctx, 0);
+        assert_eq!(images.chains_learned(), None);
+        images.read_chain(ctx, &more).unwrap();
+        assert_eq!(images.chains_learned(), Some(false));
     }
 
     /// An image nothing refers to any more, or one replaced, is held until

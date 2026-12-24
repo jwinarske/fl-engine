@@ -255,7 +255,7 @@ fn frames_go_to_the_output_and_the_ring_is_rebuilt_when_it_says_so() {
     let need = device + host.min(8 << 20);
     assert_eq!(
         std::fs::read_to_string(&memory.path).expect("the memory's file"),
-        format!("{:016x} 320 240 {need} 0\n", 7)
+        format!("{:016x} 320 240 {need} 0 0\n", 7)
     );
     let meta = std::fs::metadata(&memory.path).expect("the memory's file");
     assert_eq!(
