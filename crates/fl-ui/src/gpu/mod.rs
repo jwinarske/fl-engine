@@ -24,6 +24,7 @@
 //! [`NATIVES`] lists them with their parameter counts, to be checked against
 //! what the Dart side declares.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -445,8 +446,23 @@ pub fn set_device(device: Option<GpuDevice>) {
     // Another device, or none: the one that was lost is no longer the one
     // spoken of.
     LOST.store(false, Ordering::Release);
-    *DEVICE.lock().unwrap_or_else(|e| e.into_inner()) =
-        device.map(|d| (Arc::new(d), std::thread::current().id()));
+    let mut named = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    *named = device.map(|d| (Arc::new(d), std::thread::current().id()));
+    // While the lock is held, so whoever reads the count after it reads
+    // this device or a later one.
+    DEVICE_NAMED.fetch_add(1, Ordering::Release);
+}
+
+/// Changed each time [`set_device`] is called: what a thread's copy of
+/// the device ([`device`]) is good for. Never 0, which is a thread that
+/// has found nothing yet.
+static DEVICE_NAMED: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// What [`device`] last found for this thread, and the
+    /// [`DEVICE_NAMED`] it found it at; 0 for nothing found yet.
+    static DEVICE_HERE: RefCell<(u64, Result<Arc<GpuDevice>, NoDevice>)> =
+        const { RefCell::new((0, Err(NoDevice::None))) };
 }
 
 /// Whether the device was lost ([`lost`]).
@@ -484,6 +500,26 @@ pub(crate) enum NoDevice {
 /// gets no context, and with no context it can make nothing: every other
 /// native takes one, or something made with one.
 pub(crate) fn device() -> Result<Arc<GpuDevice>, NoDevice> {
+    // Asked for by nearly every native, several times a draw: the answer
+    // is kept by the thread until another device is named, so the lock is
+    // taken once a device and not once a call.
+    let named = DEVICE_NAMED.load(Ordering::Acquire);
+    DEVICE_HERE
+        .try_with(|here| {
+            let mut here = here.borrow_mut();
+            if here.0 != named {
+                // Named again between the count and this: kept under the
+                // older count, and found again by the next call.
+                *here = (named, device_named());
+            }
+            here.1.clone()
+        })
+        // A thread on its way out, with nothing left to keep it in.
+        .unwrap_or_else(|_| device_named())
+}
+
+/// [`device`], asked of the device itself.
+fn device_named() -> Result<Arc<GpuDevice>, NoDevice> {
     match &*DEVICE.lock().unwrap_or_else(|e| e.into_inner()) {
         None => Err(NoDevice::None),
         Some((_, ui)) if *ui != std::thread::current().id() => Err(NoDevice::OffTheUiThread),
@@ -965,6 +1001,12 @@ pub(crate) fn new_id() -> u64 {
 /// refused it.
 static LIVE: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
 
+/// How many of [`LIVE`] the device refused. Changed with the lock held;
+/// read without it by [`has_failed`], which a draw asks of everything it
+/// names: while it is 0, as it is in an application nothing was refused
+/// to, there is nothing to look up.
+static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
 fn live<R>(f: impl FnOnce(&mut HashMap<u64, bool>) -> R) -> R {
     f(LIVE
         .lock()
@@ -980,6 +1022,9 @@ fn live<R>(f: impl FnOnce(&mut HashMap<u64, bool>) -> R) -> R {
 pub fn failed(id: u64) {
     live(|l| {
         if let Some(failed) = l.get_mut(&id) {
+            if !*failed {
+                REFUSED.fetch_add(1, Ordering::Release);
+            }
             *failed = true;
         }
     });
@@ -990,6 +1035,9 @@ pub fn failed(id: u64) {
 
 /// Whether [`failed`] was said of `id`.
 pub(crate) fn has_failed(id: u64) -> bool {
+    if REFUSED.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     live(|l| l.get(&id).copied().unwrap_or(false))
 }
 
@@ -997,14 +1045,18 @@ pub(crate) fn has_failed(id: u64) -> bool {
 #[cfg(test)]
 pub(crate) fn new_failed_for_test(id: u64) {
     live(|l| {
-        l.insert(id, true);
+        if l.insert(id, true) != Some(true) {
+            REFUSED.fetch_add(1, Ordering::Release);
+        }
     });
 }
 
 /// A resource is gone, and what was said of it with it.
 pub(crate) fn forget(id: u64) {
     live(|l| {
-        l.remove(&id);
+        if l.remove(&id) == Some(true) {
+            REFUSED.fetch_sub(1, Ordering::Release);
+        }
     });
 }
 
@@ -1197,6 +1249,36 @@ mod tests {
         failed(u64::MAX);
         assert!(!has_failed(id), "nothing kept of one that is gone");
         assert!(!has_failed(u64::MAX));
+        // Counted once however often it is said, so one that goes does not
+        // take another's with it.
+        let (twice, other) = (new_id(), new_id());
+        failed(twice);
+        failed(twice);
+        failed(other);
+        forget(twice);
+        assert!(has_failed(other));
+        forget(other);
+        assert!(!has_failed(other));
+    }
+
+    /// A thread keeps the device it found, and no longer than it is the
+    /// one named: another named, or none, is what it finds next.
+    #[test]
+    fn a_thread_finds_the_device_that_is_named_now() {
+        // On a thread of its own, which is the UI thread of this test: the
+        // one test that names a device, so none is named when it starts.
+        std::thread::spawn(|| {
+            assert_eq!(device().err(), Some(NoDevice::None));
+            set_device(Some(texture::tests::device()));
+            assert!(device().is_ok());
+            assert!(device().is_ok(), "the kept one");
+            let elsewhere = std::thread::spawn(|| device().err()).join().unwrap();
+            assert_eq!(elsewhere, Some(NoDevice::OffTheUiThread));
+            set_device(None);
+            assert_eq!(device().err(), Some(NoDevice::None));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
