@@ -26,6 +26,13 @@ struct Entry {
     /// A Flutter GPU texture's, lent by `crate::gpu::Resources`: the
     /// image is the texture, and destroying it lets go of nothing.
     lent: bool,
+    /// Uploaded with no mip chain, and to be given one by the first frame
+    /// that samples it through one ([`GpuImages::read_chain`]).
+    plain: bool,
+    /// What a mip chain is for: the bytes of its first level, for an image
+    /// [`GpuImages::upload`] put on the device with a chain or with one to
+    /// come, and whether a frame has drawn it, and read its chain.
+    chain: Option<ChainUse>,
     /// What its texels are held as: what a readback finds.
     format: PixelFormat,
     /// The frame whose submission, or one before it, takes its upload to
@@ -33,6 +40,21 @@ struct Entry {
     /// frame has finished, though no frame draws it.
     written: u64,
 }
+
+/// What is known of the use of one image's mip chain.
+#[derive(Debug, Clone, Copy)]
+struct ChainUse {
+    level0: u64,
+    drawn: bool,
+    read: bool,
+    /// The device would not make its chain: not asked again.
+    refused: bool,
+}
+
+/// What an app's images came to at least before its draws say anything of
+/// their mip chains ([`GpuImages::chains_learned`]): under it a chain is a
+/// third of little.
+const CHAINS_SAY_FROM: u64 = 4 << 20;
 
 /// The device's copies of the images frames draw.
 ///
@@ -72,6 +94,13 @@ pub struct GpuImages {
     recorded: u64,
     /// Whether sending uploads failed, until asked.
     lost: bool,
+    /// Whether an image is uploaded with no mip chain, and has one from the
+    /// first frame that reads it ([`GpuImages::chains_on_demand`]).
+    on_demand: bool,
+    /// Of the images no longer here that a frame drew, the bytes of the
+    /// first level of those whose chain was read, and of those whose chain
+    /// was not: two sums, whatever the number of images.
+    gone: [u64; 2],
     /// The triangles of filled paths, kept from frame to frame: a canvas
     /// lasts one frame, and without this a path that does not change, an
     /// icon or an outline, is flattened and triangulated again in each.
@@ -119,6 +148,20 @@ pub(crate) fn write(
         _ => ctx.write_image(image, pixels)?,
     }
     Ok(())
+}
+
+/// Copies `source` into `target` on the device, and fills `target`'s mip
+/// chain from it. Recorded as a [`write`] is, behind the write of
+/// `source` where that has not gone yet; `source` is still to outlive the
+/// frames that may draw it.
+fn copy(ctx: &mut Context, source: &Image, target: &mut Image) -> emblema::Result<()> {
+    match (&mut *ctx, source, &mut *target) {
+        (Context::Vulkan(vk), Image::Vulkan(from), Image::Vulkan(to)) => {
+            vk.record_copy_texture(from, to)
+        }
+        #[allow(unreachable_patterns)]
+        _ => ctx.copy_image(source, target),
+    }
 }
 
 /// [`write`] for a rectangle of `image`, `extent` texels from `origin`,
@@ -213,6 +256,8 @@ impl Default for GpuImages {
             bytes: 0,
             recorded: 0,
             lost: false,
+            on_demand: false,
+            gone: [0; 2],
             fills: emblema::TessellationCache::new(),
             _raster_thread: PhantomData,
         }
@@ -262,14 +307,19 @@ impl GpuImages {
             return Err(RasterError::Unsupported("an image with no pixels".into()));
         }
         // Mipmapped, for FilterQuality.medium, the framework's default for
-        // images: a third again in memory. A float image is data, read texel
-        // by texel, and has no chain (emblema refuses one).
-        let (format, mipmapped) = match data.format {
+        // images: a third again in memory. Unless this app's images were
+        // found not to be read through their chains
+        // ([`GpuImages::chains_on_demand`]): then with none, and the first
+        // frame that reads one's chain gives it one
+        // ([`GpuImages::read_chain`]). A float image is data, read texel by
+        // texel, and never has one (emblema refuses it).
+        let (format, chained) = match data.format {
             TexelFormat::Rgba8 => (PixelFormat::Rgba8Unorm, true),
             TexelFormat::Rgba32Float => (PixelFormat::Rgba32Float, false),
             TexelFormat::R32Float => (PixelFormat::R32Float, false),
         };
-        let made = if mipmapped {
+        let plain = chained && self.on_demand;
+        let made = if chained && !plain {
             ctx.create_mipmapped_image(size, format)
         } else {
             ctx.create_image(size, format)
@@ -279,7 +329,7 @@ impl GpuImages {
             // A float image on a device that cannot hold one draws as
             // nothing, as a snapshot it cannot draw does, rather than
             // failing every frame that draws it.
-            Err(e) if !mipmapped => {
+            Err(e) if !chained => {
                 eprintln!("fl-raster: a {format:?} image draws as nothing: {e}");
                 let _ = data.take_pixels();
                 return self.insert_failed(ctx, data);
@@ -296,11 +346,18 @@ impl GpuImages {
             ctx.destroy_image(image);
             return Err(e);
         }
-        let bytes = if mipmapped {
-            pixels.len() as u64 * 4 / 3
+        let level0 = pixels.len() as u64;
+        let bytes = if chained && !plain {
+            level0 * 4 / 3
         } else {
-            pixels.len() as u64
+            level0
         };
+        let chain = chained.then_some(ChainUse {
+            level0,
+            drawn: false,
+            read: false,
+            refused: false,
+        });
         self.bytes += bytes;
         let written = self.next();
         self.map.insert(
@@ -312,11 +369,145 @@ impl GpuImages {
                 bytes,
                 failed: false,
                 lent: false,
+                plain,
+                chain,
                 format,
                 written,
             },
         );
         Ok(())
+    }
+
+    /// Whether images are uploaded with no mip chain from now on, each to
+    /// have one from the first frame that reads it: for an app whose
+    /// images were found not to be read through theirs
+    /// ([`GpuImages::chains_learned`], in a run before). Otherwise each is
+    /// uploaded with its chain, which for an image that is read through it
+    /// costs nothing more, where one given a chain afterward is on the
+    /// device twice for the frames in between.
+    pub(crate) fn chains_on_demand(&mut self, yes: bool) {
+        self.on_demand = yes;
+    }
+
+    /// Notes that a frame draws `data`'s image.
+    pub(crate) fn drawn(&mut self, data: &Arc<ImageData>) {
+        if let Some(use_) = self.live(data).and_then(|e| e.chain.as_mut()) {
+            use_.drawn = true;
+        }
+    }
+
+    /// `data`'s entry, unless it is another image's at a reused address.
+    fn live(&mut self, data: &Arc<ImageData>) -> Option<&mut Entry> {
+        self.map
+            .get_mut(&key(data))
+            .filter(|e| e.data.strong_count() > 0)
+    }
+
+    /// Notes that a frame samples `data`'s image through its mip chain, at
+    /// FilterQuality.medium or high, and gives it one before the frame
+    /// draws where it was uploaded with none. Nothing for an image that
+    /// was never uploaded, or is not this cache's to replace.
+    ///
+    /// The chain is made on the device, from a copy of the image there: its
+    /// pixels on the host went when it was uploaded. The image with no
+    /// chain is held for the frames that may still draw it, as one taken
+    /// out of the cache is, so for those few frames the image is held
+    /// twice.
+    pub(crate) fn read_chain(
+        &mut self,
+        ctx: &mut Context,
+        data: &Arc<ImageData>,
+    ) -> Result<(), RasterError> {
+        let next = self.next();
+        // What is held already for frames to finish, the images with no
+        // chain of this frame's among it.
+        let held: u64 = self.buried.iter().map(|b| b.bytes).sum();
+        let Some(e) = self.live(data) else {
+            return Ok(());
+        };
+        let e_size = e.size;
+        let Some(use_) = &mut e.chain else {
+            return Ok(());
+        };
+        use_.read = true;
+        if !e.plain || use_.refused {
+            return Ok(());
+        }
+        // Each is on the device twice until this frame is done, so a frame
+        // that first reads many gives chains to some, and the frames after
+        // to the rest: meanwhile one is sampled without, as emblema samples
+        // an image that has no chain, which is its first level filtered.
+        if held > 0 && held.saturating_add(e.bytes) > MAX_BURIED_BYTES {
+            return Ok(());
+        }
+        let made = ctx
+            .create_mipmapped_image(e.size, e.format)
+            .and_then(|mut chained| match copy(ctx, &e.image, &mut chained) {
+                Ok(()) => Ok(chained),
+                Err(e) => {
+                    ctx.destroy_image(chained);
+                    Err(e)
+                }
+            });
+        let chained = match made {
+            Ok(chained) => chained,
+            Err(e @ emblema::Error::DeviceLost) => return Err(e.into()),
+            // No room for it, most likely: the image draws without, and is
+            // not asked for one every frame.
+            Err(e) => {
+                eprintln!(
+                    "fl-raster: an image of {}x{} is drawn with no mip chain: {e}",
+                    e_size.width, e_size.height
+                );
+                use_.refused = true;
+                return Ok(());
+            }
+        };
+        let without = std::mem::replace(&mut e.image, chained);
+        // The copy goes with the frame that takes what is recorded, as a
+        // write does, and what it reads is held until that frame is done:
+        // `next`, which nothing this entry was written with is after.
+        let held = Buried {
+            frame: next,
+            image: without,
+            bytes: e.bytes,
+        };
+        e.bytes = e.bytes * 4 / 3;
+        e.plain = false;
+        e.written = next;
+        self.bytes += e.bytes;
+        self.buried.push(held);
+        // Something is recorded, for whoever sends what no frame has taken.
+        self.recorded += 1;
+        Ok(())
+    }
+
+    /// Whether this app's images are better uploaded with no mip chain, by
+    /// what its frames have drawn: `Some(true)` where three quarters of
+    /// them, by size, were drawn and never read through a chain, as an app
+    /// that draws at FilterQuality.low is; `Some(false)` where under half
+    /// were. `None` between the two, which leaves whatever a run before
+    /// found, and while the images drawn come to under
+    /// [`CHAINS_SAY_FROM`].
+    pub(crate) fn chains_learned(&self) -> Option<bool> {
+        let [mut read, mut unread] = self.gone;
+        for use_ in self.map.values().filter_map(|e| e.chain.as_ref()) {
+            match (use_.drawn, use_.read) {
+                (_, true) => read += use_.level0,
+                (true, false) => unread += use_.level0,
+                (false, false) => {}
+            }
+        }
+        let drawn = read.saturating_add(unread);
+        if drawn < CHAINS_SAY_FROM {
+            None
+        } else if unread >= drawn / 4 * 3 {
+            Some(true)
+        } else if unread < drawn / 2 {
+            Some(false)
+        } else {
+            None
+        }
     }
 
     /// [`write`], counted.
@@ -434,6 +625,8 @@ impl GpuImages {
                 bytes,
                 failed: false,
                 lent: false,
+                plain: false,
+                chain: None,
                 format,
                 written: 0,
             },
@@ -494,6 +687,8 @@ impl GpuImages {
                 bytes: 0,
                 failed: false,
                 lent: true,
+                plain: false,
+                chain: None,
                 format,
                 written: 0,
             },
@@ -701,6 +896,15 @@ impl GpuImages {
     /// frames submitted so far have finished.
     fn bury(&mut self, k: usize) {
         if let Some(e) = self.map.remove(&k) {
+            match e.chain {
+                Some(use_) if use_.read => {
+                    self.gone[0] = self.gone[0].saturating_add(use_.level0);
+                }
+                Some(use_) if use_.drawn => {
+                    self.gone[1] = self.gone[1].saturating_add(use_.level0);
+                }
+                _ => {}
+            }
             self.buried.push(Buried {
                 frame: self.submitted.max(self.floor).max(e.written),
                 image: e.image,

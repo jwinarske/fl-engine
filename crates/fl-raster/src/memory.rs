@@ -12,8 +12,15 @@
 //! that clips, and on a Pi 5 at 1280x1440 that frame, the `counter`'s
 //! first hover, took 8.8 ms to hand to the GPU where it takes under 3.
 //!
-//! A build from before the fifth field takes a line that has it for no
-//! line, and writes the file without it: going back to one starts again.
+//! And whether its images were drawn without their mip chains being read,
+//! as an app that draws them at FilterQuality.low does: the next run
+//! uploads them with none, a quarter less of the device's memory for each
+//! (`GpuImages::chains_on_demand`). The first run cannot know, and uploads
+//! each with its chain, as the framework's default quality reads it.
+//!
+//! A build from before the fifth field, or the sixth, takes a line that
+//! has it for no line, and writes the file without it: going back to one
+//! starts again.
 //!
 //! The figure sized the device's block once, and does not: a block of what
 //! an app needed held up to as much again unused, of each kind of memory
@@ -22,8 +29,9 @@
 //! The file is lines of text, one for an app at a size, and is kept as the
 //! pipelines' is: read only if it is a regular file no larger than such a
 //! file could be, a line taken only if every field of it reads, written
-//! beside itself and renamed. A line is only ever raised, so a run that
-//! needed less does not make the next one short. Removing the file starts
+//! beside itself and renamed. A line's need and its clip are only ever
+//! raised, so a run that needed less does not make the next one short; how
+//! its images were drawn is as the last run to say found it. Removing the file starts
 //! again.
 
 use std::fs;
@@ -107,6 +115,10 @@ struct Line {
     height: u32,
     need: u64,
     clipped: bool,
+    /// Whether its images were drawn without their mip chains being read,
+    /// so that the next run uploads them with none
+    /// (`GpuImages::chains_on_demand`).
+    plain_images: bool,
 }
 
 impl Line {
@@ -119,6 +131,13 @@ impl Line {
             need: fields.next()?.parse().ok()?,
             // Not in a line written before it was kept: not clipped.
             clipped: match fields.next() {
+                None => false,
+                Some("0") => false,
+                Some("1") => true,
+                Some(_) => return None,
+            },
+            // Nor this one.
+            plain_images: match fields.next() {
                 None => false,
                 Some("0") => false,
                 Some("1") => true,
@@ -174,10 +193,12 @@ impl Record {
             height,
             need: 0,
             clipped: false,
+            plain_images: false,
         };
         if let Some(had) = read(&kept.path).iter().find(|l| l.is_of(&line)) {
             line.need = had.need;
             line.clipped = had.clipped;
+            line.plain_images = had.plain_images;
         }
         Record {
             path: kept.path,
@@ -195,23 +216,35 @@ impl Record {
         self.line.clipped
     }
 
-    /// Whether this run has needed more than the file says, or has clipped
-    /// where the file says it did not.
-    pub(crate) fn stale(&self, need: u64, clipped: bool) -> bool {
-        need > self.line.need || (clipped && !self.line.clipped)
+    /// Whether a run before found this app's images drawn without their
+    /// mip chains being read, if one is kept.
+    pub(crate) fn plain_images(&self) -> bool {
+        self.line.plain_images
     }
 
-    /// Raises the line to `need`, and to `clipped`, and writes the file,
-    /// this line first and
+    /// Whether this run has needed more than the file says, or has clipped
+    /// where the file says it did not, or has found its images drawn
+    /// otherwise than the file says: `plain_images` is what it found, if
+    /// its draws have said (`GpuImages::chains_learned`).
+    pub(crate) fn stale(&self, need: u64, clipped: bool, plain_images: Option<bool>) -> bool {
+        need > self.line.need
+            || (clipped && !self.line.clipped)
+            || plain_images.is_some_and(|plain| plain != self.line.plain_images)
+    }
+
+    /// Raises the line to `need`, and to `clipped`, sets it to
+    /// `plain_images` where that is known, the one thing of a line a run
+    /// may take back, and writes the file, this line first and
     /// the others as they were read now, not at the start: another app's
     /// run may have written since. A file that cannot be written is tried
     /// again when more is needed.
-    pub(crate) fn save(&mut self, need: u64, clipped: bool) {
-        if !self.stale(need, clipped) {
+    pub(crate) fn save(&mut self, need: u64, clipped: bool, plain_images: Option<bool>) {
+        if !self.stale(need, clipped, plain_images) {
             return;
         }
         self.line.need = self.line.need.max(need);
         self.line.clipped |= clipped;
+        self.line.plain_images = plain_images.unwrap_or(self.line.plain_images);
         let mut lines = vec![self.line];
         lines.extend(
             read(&self.path)
@@ -223,12 +256,13 @@ impl Record {
             .iter()
             .map(|l| {
                 format!(
-                    "{:016x} {} {} {} {}\n",
+                    "{:016x} {} {} {} {} {}\n",
                     l.key,
                     l.width,
                     l.height,
                     l.need,
-                    u8::from(l.clipped)
+                    u8::from(l.clipped),
+                    u8::from(l.plain_images)
                 )
             })
             .collect();
@@ -274,7 +308,7 @@ mod tests {
         let path = file("raised");
         let mut a = Record::load(kept(&path, 1), 1280, 720);
         assert_eq!(a.remembered(), None);
-        a.save(40 << 20, false);
+        a.save(40 << 20, false, None);
         assert_eq!(
             Record::load(kept(&path, 1), 1280, 720).remembered(),
             Some(40 << 20)
@@ -284,13 +318,13 @@ mod tests {
         assert_eq!(Record::load(kept(&path, 2), 1280, 720).remembered(), None);
         // A run that needed less leaves it; one that needed more raises it.
         let mut again = Record::load(kept(&path, 1), 1280, 720);
-        assert!(!again.stale(30 << 20, false));
-        again.save(30 << 20, false);
+        assert!(!again.stale(30 << 20, false, None));
+        again.save(30 << 20, false, None);
         assert_eq!(
             Record::load(kept(&path, 1), 1280, 720).remembered(),
             Some(40 << 20)
         );
-        again.save(50 << 20, false);
+        again.save(50 << 20, false, None);
         assert_eq!(
             Record::load(kept(&path, 1), 1280, 720).remembered(),
             Some(50 << 20)
@@ -298,23 +332,56 @@ mod tests {
     }
 
     #[test]
+    fn how_images_were_drawn_is_kept_and_may_be_taken_back() {
+        let path = file("plain");
+        let mut a = Record::load(kept(&path, 1), 1280, 720);
+        assert!(!a.plain_images());
+        // Nothing known is no news, and leaves what is kept.
+        assert!(!a.stale(0, false, None));
+        assert!(!a.stale(0, false, Some(false)));
+        assert!(a.stale(0, false, Some(true)));
+        a.save(40 << 20, false, Some(true));
+        let mut b = Record::load(kept(&path, 1), 1280, 720);
+        assert!(b.plain_images());
+        b.save(50 << 20, true, None);
+        let mut c = Record::load(kept(&path, 1), 1280, 720);
+        assert!(c.plain_images() && c.clipped());
+        // Taken back, where a need and a clip are not.
+        assert!(c.stale(0, false, Some(false)));
+        c.save(0, false, Some(false));
+        let d = Record::load(kept(&path, 1), 1280, 720);
+        assert!(!d.plain_images() && d.clipped());
+        assert_eq!(d.remembered(), Some(50 << 20));
+        // A line from before this was kept reads, as not.
+        fs::write(
+            &path,
+            "0000000000000001 4 5 6 1\n0000000000000002 4 5 6 0 1\n",
+        )
+        .unwrap();
+        assert!(!Record::load(kept(&path, 1), 4, 5).plain_images());
+        assert!(Record::load(kept(&path, 2), 4, 5).plain_images());
+        assert_eq!(Line::parse("0000000000000002 4 5 6 0 2"), None);
+        assert_eq!(Line::parse("0000000000000002 4 5 6 0 1 0"), None);
+    }
+
+    #[test]
     fn that_a_frame_clipped_is_kept_and_not_taken_back() {
         let path = file("clipped");
         let mut a = Record::load(kept(&path, 1), 1280, 720);
         assert!(!a.clipped());
-        a.save(40 << 20, false);
+        a.save(40 << 20, false, None);
         assert!(!Record::load(kept(&path, 1), 1280, 720).clipped());
         // Clipping with no more needed is news all the same.
         let mut b = Record::load(kept(&path, 1), 1280, 720);
-        assert!(b.stale(40 << 20, true));
-        b.save(30 << 20, true);
+        assert!(b.stale(40 << 20, true, None));
+        b.save(30 << 20, true, None);
         let c = Record::load(kept(&path, 1), 1280, 720);
         assert!(c.clipped());
         assert_eq!(c.remembered(), Some(40 << 20));
         // A run that did not clip leaves it, and writes nothing.
         let mut d = Record::load(kept(&path, 1), 1280, 720);
-        assert!(!d.stale(40 << 20, false));
-        d.save(40 << 20, false);
+        assert!(!d.stale(40 << 20, false, None));
+        d.save(40 << 20, false, None);
         assert!(Record::load(kept(&path, 1), 1280, 720).clipped());
         // Another size is another line.
         assert!(!Record::load(kept(&path, 1), 1920, 1080).clipped());
@@ -328,7 +395,7 @@ mod tests {
             Some(false)
         );
         // Another app's save keeps both, the old line's and the flag.
-        Record::load(kept(&path, 3), 4, 5).save(9, true);
+        Record::load(kept(&path, 3), 4, 5).save(9, true, None);
         assert_eq!(Record::load(kept(&path, 1), 4, 5).remembered(), Some(6));
         assert!(Record::load(kept(&path, 2), 4, 5).clipped());
         assert!(Record::load(kept(&path, 3), 4, 5).clipped());
@@ -338,7 +405,11 @@ mod tests {
     fn a_file_of_the_longest_lines_is_within_the_limit() {
         let path = file("longest");
         for key in 0..LINES as u64 {
-            Record::load(kept(&path, u64::MAX - key), u32::MAX, u32::MAX).save(u64::MAX, true);
+            Record::load(kept(&path, u64::MAX - key), u32::MAX, u32::MAX).save(
+                u64::MAX,
+                true,
+                None,
+            );
         }
         assert!(fs::metadata(&path).unwrap().len() <= LIMIT as u64);
         assert_eq!(read(&path).len(), LINES);
@@ -349,8 +420,8 @@ mod tests {
         let path = file("meanwhile");
         let mut a = Record::load(kept(&path, 1), 800, 600);
         let mut b = Record::load(kept(&path, 2), 800, 600);
-        b.save(7, false);
-        a.save(9, false);
+        b.save(7, false, None);
+        a.save(9, false, None);
         assert_eq!(Record::load(kept(&path, 1), 800, 600).remembered(), Some(9));
         assert_eq!(Record::load(kept(&path, 2), 800, 600).remembered(), Some(7));
     }
@@ -359,7 +430,7 @@ mod tests {
     fn the_file_holds_so_many_lines_the_newest() {
         let path = file("many");
         for key in 0..(LINES as u64 + 8) {
-            Record::load(kept(&path, key), 1, 1).save(key + 1, false);
+            Record::load(kept(&path, key), 1, 1).save(key + 1, false, None);
         }
         assert!(fs::metadata(&path).unwrap().len() <= LIMIT as u64);
         assert_eq!(read(&path).len(), LINES);
@@ -377,7 +448,7 @@ mod tests {
             "",
             "1 2 3",
             "1 2 3 4 5",
-            "1 2 3 4 1 1",
+            "1 2 3 4 1 1 1",
             "1 2 3 4 true",
             "1 2 3 4 ",
             "zz 2 3 4",
