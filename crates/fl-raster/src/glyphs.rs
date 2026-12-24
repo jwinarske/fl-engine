@@ -71,6 +71,10 @@ const MAX_OVERFLOW: usize = 3;
 struct Page {
     atlas: Atlas,
     image: Option<(Image, u32)>,
+    /// Whether the image has been written whole since it was made: until
+    /// then a rectangle of it cannot be written alone, the rest being
+    /// whatever the device had there.
+    whole: bool,
 }
 
 impl Page {
@@ -78,7 +82,17 @@ impl Page {
         Page {
             atlas: Atlas::with_limit(ATLAS_START, ATLAS_LIMIT),
             image: None,
+            whole: false,
         }
+    }
+
+    /// An empty atlas in place of this one, the device's image kept for
+    /// it. The image holds the old atlas's glyphs, so it is written whole
+    /// before any rectangle of it is: a rectangle alone would leave them
+    /// around the new ones, in the padding a filter reads.
+    fn restart(&mut self) {
+        self.atlas = Atlas::with_limit(ATLAS_START, ATLAS_LIMIT);
+        self.whole = false;
     }
 
     /// Whether [`Page::upload`] would destroy the device's image for one of
@@ -88,25 +102,52 @@ impl Page {
         self.image.as_ref().is_some_and(|(_, s)| *s != size)
     }
 
-    /// Puts the atlas on the device if anything went in; whether it wrote.
-    fn upload(&mut self, ctx: &mut Context) -> Result<bool, RasterError> {
+    /// Puts the atlas on the device if anything went in; the texels it
+    /// wrote, 0 for none. A new image, or one of another size, is written
+    /// whole, and so is a page the atlas compacted, all of which is then
+    /// dirty; after that only the rectangle around what went in since
+    /// (`Atlas::dirty_texels`), which for a few new glyphs is a few hundred
+    /// bytes where the page is a megabyte or sixteen. A rectangle of more
+    /// than half the page goes as the page: its texels are copied out to be
+    /// packed, where the page's are lent, so past half it costs more.
+    ///
+    /// The write goes with the frame's submission. A frame that fails is
+    /// the last one drawn, so no later rectangle meets an image whose whole
+    /// write was lost with it.
+    fn upload(&mut self, ctx: &mut Context) -> Result<usize, RasterError> {
         let size = self.atlas.size();
         let stale = self.image.as_ref().is_none_or(|(_, s)| *s != size);
         if stale {
             if let Some((old, _)) = self.image.take() {
                 ctx.destroy_image(old);
             }
+            self.whole = false;
             let image = ctx.create_image(Extent2D::new(size, size), PixelFormat::R8Unorm)?;
             self.image = Some((image, size));
         }
-        let mut wrote = false;
-        if stale || self.atlas.is_dirty() {
-            if let Some((image, _)) = self.image.as_mut() {
-                crate::images::write(ctx, image, self.atlas.texels())?;
-                wrote = true;
-            }
-            self.atlas.mark_clean();
-        }
+        let Some((image, _)) = self.image.as_mut() else {
+            return Ok(0);
+        };
+        let large = self.atlas.dirty_rect().is_some_and(|rect| {
+            u64::from(rect.width) * u64::from(rect.height) > u64::from(size) * u64::from(size) / 2
+        });
+        let wrote = if !self.whole || large {
+            crate::images::write(ctx, image, self.atlas.texels())?;
+            self.whole = true;
+            self.atlas.texels().len()
+        } else if let Some((rect, texels)) = self.atlas.dirty_texels() {
+            crate::images::write_region(
+                ctx,
+                image,
+                [rect.x, rect.y],
+                Extent2D::new(rect.width, rect.height),
+                &texels,
+            )?;
+            texels.len()
+        } else {
+            0
+        };
+        self.atlas.mark_clean();
         Ok(wrote)
     }
 
@@ -114,6 +155,7 @@ impl Page {
         if let Some((image, _)) = self.image.take() {
             ctx.destroy_image(image);
         }
+        self.whole = false;
     }
 }
 
@@ -184,6 +226,8 @@ pub struct Glyphs {
     scratch: Scratch,
     /// Atlas writes to the device, for the soak lane.
     uploads: u64,
+    /// The texels those writes carried.
+    uploaded_bytes: u64,
     _raster_thread: PhantomData<*const ()>,
 }
 
@@ -200,6 +244,7 @@ impl Default for Glyphs {
             hinting: HashMap::new(),
             scratch: Scratch::new(),
             uploads: 0,
+            uploaded_bytes: 0,
             _raster_thread: PhantomData,
         }
     }
@@ -330,6 +375,18 @@ impl Glyphs {
         self.uploads
     }
 
+    /// The texels those writes carried, in bytes: a page whole when it is
+    /// new, has changed size or was compacted, or when most of it is new,
+    /// and the rectangle around what went in otherwise.
+    pub fn uploaded_bytes(&self) -> u64 {
+        self.uploaded_bytes
+    }
+
+    fn wrote(&mut self, bytes: usize) {
+        self.uploads += u64::from(bytes > 0);
+        self.uploaded_bytes += bytes as u64;
+    }
+
     /// Placements kept, those of glyphs evicted since included until the
     /// next prune.
     pub fn placements(&self) -> usize {
@@ -343,7 +400,7 @@ impl Glyphs {
         // Their device images are, until upload knows whether this frame
         // needs as many.
         for page in &mut self.overflow {
-            page.atlas = Atlas::with_limit(ATLAS_START, ATLAS_LIMIT);
+            page.restart();
         }
         self.overflow_used = 0;
         self.refused.clear();
@@ -538,9 +595,11 @@ impl Glyphs {
     /// written if anything went in: once a frame. Overflow pages this frame
     /// did not need are freed.
     pub(crate) fn upload(&mut self, ctx: &mut Context) -> Result<(), RasterError> {
-        self.uploads += u64::from(self.cache.upload(ctx)?);
-        for page in &mut self.overflow[..self.overflow_used] {
-            self.uploads += u64::from(page.upload(ctx)?);
+        let wrote = self.cache.upload(ctx)?;
+        self.wrote(wrote);
+        for i in 0..self.overflow_used {
+            let wrote = self.overflow[i].upload(ctx)?;
+            self.wrote(wrote);
         }
         for mut page in self.overflow.drain(self.overflow_used..) {
             page.clear(ctx);
@@ -1099,6 +1158,21 @@ mod tests {
         let mut target = crate::Offscreen::new(300, 300).unwrap();
         let pixels = target.render(&scene).unwrap();
         (pixels, target)
+    }
+
+    /// An overflow page's image outlives its atlas: the next frame's atlas
+    /// is a new one, so the image is written whole again, not a rectangle
+    /// of it around last frame's glyphs.
+    #[test]
+    fn an_overflow_page_kept_for_the_next_frame_is_written_whole_again() {
+        let mut g = Glyphs::default();
+        let mut page = Page::new();
+        page.whole = true;
+        g.overflow.push(page);
+        g.cache.whole = true;
+        g.begin_frame();
+        assert!(!g.overflow[0].whole);
+        assert!(g.cache.whole, "the cache keeps its atlas, and its image");
     }
 
     /// The second pass on the device: a glyph the cache had no room for is

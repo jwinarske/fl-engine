@@ -111,6 +111,26 @@ pub(crate) fn write(
     Ok(())
 }
 
+/// [`write`] for a rectangle of `image`, `extent` texels from `origin`,
+/// tightly packed: the rest is left as it was, so the image must have been
+/// written whole before.
+pub(crate) fn write_region(
+    ctx: &mut Context,
+    image: &mut Image,
+    origin: [u32; 2],
+    extent: Extent2D,
+    pixels: &[u8],
+) -> Result<(), RasterError> {
+    match (&mut *ctx, &mut *image) {
+        (Context::Vulkan(vk), Image::Vulkan(texture)) => {
+            vk.record_write_texture_region(texture, origin, extent, pixels)?
+        }
+        #[allow(unreachable_patterns)]
+        _ => ctx.write_image_region(image, origin, extent, pixels)?,
+    }
+    Ok(())
+}
+
 /// Sends what [`write`] recorded and waits for it.
 pub(crate) fn finish(ctx: &mut Context) -> Result<(), RasterError> {
     #[allow(irrefutable_let_patterns)]

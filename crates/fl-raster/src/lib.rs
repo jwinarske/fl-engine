@@ -2017,6 +2017,8 @@ pub struct Rastered {
     pub atlas_glyphs: usize,
     pub atlas_placements: usize,
     pub atlas_uploads: u64,
+    /// The texels those writes carried, in bytes.
+    pub atlas_upload_bytes: u64,
     /// Where the frames' time went.
     pub stages: Stages,
     /// Frames a display committed after waiting for their drawing itself,
@@ -3251,6 +3253,7 @@ fn raster_main<T: Target>(
     r.atlas_glyphs = d.glyphs.atlas().len();
     r.atlas_placements = d.glyphs.placements();
     r.atlas_uploads = d.glyphs.uploads();
+    r.atlas_upload_bytes = d.glyphs.uploaded_bytes();
     r.stages = d.stages;
     d.save_pipelines();
     r.pipelines_loaded = d.compiled.as_ref().is_some_and(|c| c.loaded);
