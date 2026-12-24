@@ -119,6 +119,20 @@ jobs:
           Architectures: ${{ matrix.deb }}
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
           EOF
+          # The runner reads the security pocket from Azure's mirror, which
+          # can trail the archive itself by hours: on 2026-12-23 it carried
+          # libc6 2.39-0ubuntu8.13 while the ports archive had 8.14 for the
+          # target, and nothing below could bring amd64 up to it, the mirror
+          # being all it knew. The pocket's own home is read beside it, so
+          # the version the target has is one amd64 can be given.
+          sudo tee /etc/apt/sources.list.d/security.sources >/dev/null <<'EOF'
+          Types: deb
+          URIs: http://security.ubuntu.com/ubuntu
+          Suites: noble-security
+          Components: main universe
+          Architectures: amd64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
           ci/apt-update.sh
           deb=${{ matrix.deb }}
           packages="pkg-config libseat-dev:${{ matrix.deb }} libinput-dev:${{ matrix.deb }} libudev-dev:${{ matrix.deb }} libxkbcommon-dev:${{ matrix.deb }}"
@@ -137,7 +151,9 @@ jobs:
           # install is tried again, never removing a package. This works
           # while amd64 noble-updates still carries the older version;
           # otherwise nothing is pinned and the step fails with each
-          # attempt's account. A no-op once the archives agree.
+          # attempt's account. A no-op once the archives agree. The same
+          # serves when it is amd64 that trails, its mirror behind: the
+          # version is then a newer one, from the pocket's home above.
           pins=""
           for attempt in 1 2 3; do
             downgrade=""
