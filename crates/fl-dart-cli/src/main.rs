@@ -2100,7 +2100,9 @@ struct AppArgs {
 /// half the CPUs, from 1 to 4, if not given.
 /// `--old-gen-mib` limits the Dart heap's old generation, in MiB: past it
 /// the app gets an `OutOfMemoryError` it may catch, where without one the
-/// heap grows until the system has no more.
+/// heap grows until the system has no more. Where the VM itself finds no
+/// room, its collector moving an object or the error being made, it ends
+/// the run: a limit is for the large allocation refused, not a guarantee.
 /// `--low-memory` says memory is short once N frames have been drawn, as
 /// the kernel's report of it would: to see what an app does when told.
 /// `--frames-dir` writes every frame there, `frame-NNNN.png`, as `--png`

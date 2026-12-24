@@ -1806,9 +1806,14 @@ fn an_app_is_told_when_memory_is_short() {
 }
 
 /// `--old-gen-mib` holds the Dart heap's old generation to that much: an
-/// app that takes 96 MiB a megabyte at a time is refused part way with an
+/// app that takes 256 MiB, 32 at a time, is refused part way with an
 /// `OutOfMemoryError`, catches it, and draws its frame. Without the
 /// option it takes them all. Nothing and zero are no limit to ask for.
+///
+/// The pieces are large so that the one refused leaves the heap room.
+/// Taken a megabyte at a time against 32 MiB, the heap was full when the
+/// error came, and on CI the VM then ended the run itself (`Out of
+/// memory`, fatal) when its collector had nowhere to move an object to.
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn the_dart_heap_is_held_to_its_limit() {
@@ -1828,13 +1833,13 @@ fn the_dart_heap_is_held_to_its_limit() {
     let o = run(&[]);
     assert!(o.status.success(), "{o:?}");
     assert!(
-        String::from_utf8_lossy(&o.stdout).contains("held 96 MiB"),
+        String::from_utf8_lossy(&o.stdout).contains("held 256 MiB"),
         "{o:?}"
     );
-    let o = run(&["--old-gen-mib", "32"]);
+    let o = run(&["--old-gen-mib", "128"]);
     assert!(o.status.success(), "{o:?}");
     assert!(
-        String::from_utf8_lossy(&o.stdout).contains("out of memory before 96 MiB: true"),
+        String::from_utf8_lossy(&o.stdout).contains("out of memory before 256 MiB: true"),
         "{o:?}"
     );
     // The frame after it: the app's green, corner to corner.
