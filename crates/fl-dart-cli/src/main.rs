@@ -1724,12 +1724,32 @@ fn drawn_to(
 ) -> Result<Raster, Failure> {
     let (w, h) = display.size();
     let hz = display.refresh_hz();
-    display.on_flip(|flip| {
-        let kms = KMS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(wake) = kms.as_ref().and_then(|k| k.wake.as_ref()) {
+    let waiting = fl_raster::FrameWait::default();
+    let flips = {
+        let waiting = waiting.clone();
+        let passing = fl_shell::PassOver::default();
+        move |flip: fl_platform_kms::Flip| {
+            let kms = KMS.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(wake) = kms.as_ref().and_then(|k| k.wake.as_ref()) else {
+                return;
+            };
             wake.vsync(flip.at, flip.period);
+            // One frame more in flight than the display needs (#339): the
+            // frame held for this flip was finished at least half a period
+            // before it, and so were those before. The blank after this
+            // one is passed over, which lets the held frame out with
+            // nothing behind it; frames then go out as they are drawn. A
+            // run whose frames take longer keeps the one in hand, and its
+            // threads go on overlapping.
+            let sat_idle = waiting.since().is_some_and(|since| {
+                fl_shell::PassOver::idle_long_enough(since, flip.at, flip.period)
+            });
+            if passing.at_flip(sat_idle) {
+                wake.skip_tick(flip.at + flip.period);
+            }
         }
-    });
+    };
+    display.on_flip(flips);
     let screen = Screen {
         kind: "kms",
         what: format!("card={} mode={w}x{h}@{hz:.3}", display.path().display()),
@@ -1752,11 +1772,12 @@ fn drawn_to(
         path,
         key: fl_raster::memory::key(std::path::Path::new(app_path)),
     });
-    let raster = fl_raster::RasterThread::spawn_scanout(
+    let raster = fl_raster::RasterThread::spawn_scanout_paced(
         Box::new(display),
         fl_raster::compiled::default_path(),
         memory,
         ahead,
+        waiting,
     )
     .map_err(|e| {
         give_back();

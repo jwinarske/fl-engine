@@ -190,6 +190,8 @@ pub(crate) struct Scanout {
     reconfigured: Arc<AtomicBool>,
     /// The current ring's flip, made again with the ring.
     flip: Arc<Mutex<Flip>>,
+    /// Told when a drawn frame waits for that flip.
+    waiting: crate::FrameWait,
 }
 
 impl Scanout {
@@ -199,6 +201,7 @@ impl Scanout {
         pipelines: Option<std::path::PathBuf>,
         memory: Option<crate::memory::Kept>,
         ahead: Option<crate::DeviceAhead>,
+        waiting: crate::FrameWait,
     ) -> Result<Scanout, RasterError> {
         let extent = output.mode().extent;
         let mut device = match ahead {
@@ -216,6 +219,7 @@ impl Scanout {
             output: Arc::new(Mutex::new(output)),
             reconfigured: Arc::default(),
             flip: Arc::default(),
+            waiting,
         };
         scanout.build()?;
         Ok(scanout)
@@ -456,6 +460,20 @@ impl Target for Scanout {
 
     fn fence_waits(&self) -> u64 {
         self.target.as_ref().map_or(0, DrmScanoutTarget::cpu_waits)
+    }
+
+    fn frame_drawn(&mut self) -> bool {
+        match (&self.target, &self.device.ctx) {
+            (Some(target), Context::Vulkan(vk)) => target
+                .completed_serial(vk)
+                .is_ok_and(|done| done.get() >= target.last_serial().get()),
+            #[allow(unreachable_patterns)]
+            _ => true,
+        }
+    }
+
+    fn drawn_and_waiting(&mut self, at: Option<Instant>) {
+        self.waiting.set(at);
     }
 
     fn flip_pending(&mut self) -> bool {

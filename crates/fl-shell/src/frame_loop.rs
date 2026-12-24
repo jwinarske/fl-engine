@@ -63,6 +63,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -232,6 +233,9 @@ struct Pending {
     /// Whether what draws the frames has yet to take the last one given
     /// it ([`Wake::hold_frames_while`]): none is begun while it says so.
     full: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// A vertical blank no frame is to begin on ([`Wake::skip_tick`]): one
+    /// due then takes the blank after. Forgotten once a frame is due later.
+    skip: Option<Instant>,
     /// A reply arrived from another thread.
     replies: bool,
     /// The app asked to leave (`SystemNavigator.pop`, an exit it did not
@@ -452,6 +456,20 @@ impl Wake {
         if let Some(respond) = respond {
             respond(data);
         }
+    }
+
+    /// No frame begins on the vertical blank at `at`, a blank still to come:
+    /// the frame that would have takes the one after it.
+    ///
+    /// What a display asks when the frames it is given are finished long
+    /// before the flip each waits for. A frame begun on a blank is then
+    /// drawn at once and held a whole period for the frame before it to
+    /// reach the screen, so it is seen two periods after its tick. With one
+    /// blank passed over, the frame held is shown, nothing waits, and each
+    /// frame after is committed as soon as it is drawn and seen one period
+    /// after its tick. From any thread.
+    pub fn skip_tick(&self, at: Instant) {
+        self.inner.lock().skip = Some(at);
     }
 
     /// The display's vertical blanks: one was at `at`, and they are
@@ -997,6 +1015,89 @@ enum Due {
     Held,
 }
 
+/// Flips in a row a finished frame must have sat idle at before a blank is
+/// passed over: one slow frame among quick ones is not a run of quick ones.
+const IDLE_FLIPS: u32 = 3;
+
+/// The most flips in a row [`PassOver`] comes to ask for: 6.4 s at 60 Hz.
+const IDLE_FLIPS_AT_MOST: u32 = IDLE_FLIPS << 7;
+
+/// Flips with no blank passed over after which [`PassOver`] asks for
+/// [`IDLE_FLIPS`] again: 10 s at 60 Hz.
+const QUIET_FLIPS: u32 = 600;
+
+/// When a display's blank is passed over ([`Wake::skip_tick`]), to let out
+/// the frame held for a flip with nothing behind it (#339).
+///
+/// A run of `IDLE_FLIPS` flips at which the held frame sat idle asks for
+/// it. A run that needs it again soon is one that does better with a frame
+/// in hand: an app that is quick but for a frame now and then, each of
+/// which takes a period more, has it covered by the frame held, and
+/// passing a blank over after each would cost it a step of its animation
+/// every time. So each one that follows another within `QUIET_FLIPS`
+/// doubles the run asked for, up to `IDLE_FLIPS_AT_MOST`: such a run is
+/// soon left as it was.
+pub struct PassOver {
+    /// Flips in a row at which a finished frame had sat idle.
+    idle: AtomicU32,
+    /// How many of them ask for a blank to be passed over.
+    needed: AtomicU32,
+    /// Flips since one was, to [`QUIET_FLIPS`] and no further.
+    quiet: AtomicU32,
+}
+
+impl Default for PassOver {
+    fn default() -> PassOver {
+        PassOver {
+            idle: 0.into(),
+            needed: IDLE_FLIPS.into(),
+            quiet: QUIET_FLIPS.into(),
+        }
+    }
+}
+
+impl PassOver {
+    /// At a flip, `sat_idle` being whether the frame held for it had sat
+    /// finished long enough: whether the blank after it is to be passed
+    /// over. From the one thread that hears the flips.
+    pub fn at_flip(&self, sat_idle: bool) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let quiet = self.quiet.load(Relaxed);
+        if quiet < QUIET_FLIPS {
+            self.quiet.store(quiet + 1, Relaxed);
+        } else {
+            self.needed.store(IDLE_FLIPS, Relaxed);
+        }
+        if !sat_idle {
+            self.idle.store(0, Relaxed);
+            return false;
+        }
+        let idle = self.idle.load(Relaxed) + 1;
+        let needed = self.needed.load(Relaxed);
+        if idle < needed {
+            self.idle.store(idle, Relaxed);
+            return false;
+        }
+        self.idle.store(0, Relaxed);
+        // The first of a run asks for no more of the next; one that
+        // follows another does.
+        if quiet < QUIET_FLIPS {
+            self.needed
+                .store((needed * 2).min(IDLE_FLIPS_AT_MOST), Relaxed);
+        }
+        self.quiet.store(0, Relaxed);
+        true
+    }
+
+    /// Whether a frame finished at `since` sat idle long enough before the flip
+    /// at `flip` it waited for, the display's blanks `period` apart: half a
+    /// period, which leaves a frame begun on a blank as long again to spare.
+    pub fn idle_long_enough(since: Instant, flip: Instant, period: Duration) -> bool {
+        // A mode that says no rate has no half of a period to have sat for.
+        !period.is_zero() && flip.saturating_duration_since(since) >= period / 2
+    }
+}
+
 /// What to do at `now` about the frame `asked` for, the last one begun at
 /// `last_tick`. `held` is whether it has been held, and is kept between
 /// calls: a frame held and then let go is asked for afresh, in `p` too, so
@@ -1017,7 +1118,18 @@ fn frame_due(
     } else {
         asked
     };
-    let due = clock.tick_at_or_after(asked, last_tick);
+    let mut due = clock.tick_at_or_after(asked, last_tick);
+    if let Some(skip) = p.skip {
+        // The blank passed over, by half a period either way: a display's
+        // blanks move by its jitter, and the clock's are reckoned from one
+        // of them.
+        let half = clock.period / 2;
+        if due >= skip + half {
+            p.skip = None;
+        } else if due + half > skip {
+            due = clock.tick_at_or_after(skip + half, last_tick);
+        }
+    }
     if now < due {
         // Full or not: there may be room by its tick, and it is no later
         // for the wait.
@@ -1919,6 +2031,90 @@ mod tests {
             due(&mut p, &mut held, asked, start + ms(10)),
             Due::Begin(start + ms(10))
         );
+    }
+
+    /// A blank is passed over after a run of flips at which the held frame
+    /// sat idle, and after longer and longer runs when it is needed again
+    /// soon; after a long while with none, after a short run again (#339).
+    #[test]
+    fn a_blank_is_passed_over_less_often_when_it_is_needed_again_soon() {
+        let p = PassOver::default();
+        // Flips until one says to pass a blank over, the frame idle at each.
+        let run = |p: &PassOver| (1..).find(|_| p.at_flip(true)).unwrap();
+        // One that did not sit idle starts the run again.
+        assert!(!p.at_flip(true));
+        assert!(!p.at_flip(true));
+        assert!(!p.at_flip(false));
+        assert_eq!(run(&p), IDLE_FLIPS);
+        // Needed again at once: twice as long a run each time, to the most.
+        assert_eq!(run(&p), IDLE_FLIPS);
+        assert_eq!(run(&p), IDLE_FLIPS * 2);
+        assert_eq!(run(&p), IDLE_FLIPS * 4);
+        for _ in 0..12 {
+            run(&p);
+        }
+        assert_eq!(run(&p), IDLE_FLIPS_AT_MOST);
+        // A long while with nothing held, and it is as at first.
+        for _ in 0..QUIET_FLIPS {
+            assert!(!p.at_flip(false));
+        }
+        assert_eq!(run(&p), IDLE_FLIPS);
+
+        // Half a period idle is long enough, and a mode with no rate has
+        // none.
+        let ms = Duration::from_millis;
+        let at = Instant::now();
+        assert!(PassOver::idle_long_enough(at, at + ms(8), ms(16)));
+        assert!(!PassOver::idle_long_enough(at, at + ms(7), ms(16)));
+        assert!(!PassOver::idle_long_enough(at + ms(1), at, ms(16)));
+        assert!(!PassOver::idle_long_enough(at, at + ms(8), Duration::ZERO));
+    }
+
+    /// A frame due on a blank that is passed over begins on the one after,
+    /// and only that frame: the next is due as it would have been (#339).
+    #[test]
+    fn a_frame_due_on_a_blank_passed_over_takes_the_next() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let clock = Clock::new(start, ms(10));
+        let w = Wake::default();
+        // The blank at 20 ms, as a display says it: a little off the
+        // clock's reckoning.
+        w.skip_tick(start + ms(20) + Duration::from_micros(300));
+        let mut p = w.inner.lock();
+        let mut held = false;
+        let due = |p: &mut Pending, held: &mut bool, asked, last, at| {
+            frame_due(p, asked, &clock, Some(last), held, at)
+        };
+        // Due before it: begun as ever, and the blank is still passed over.
+        let asked = start + ms(3);
+        assert_eq!(
+            due(&mut p, &mut held, asked, start, start + ms(10)),
+            Due::Begin(start + ms(10))
+        );
+        assert!(p.skip.is_some());
+        // Due on it: waits for the one after, however often it is asked.
+        let asked = start + ms(12);
+        let last = start + ms(10);
+        assert_eq!(
+            due(&mut p, &mut held, asked, last, start + ms(20)),
+            Due::Wait(ms(10))
+        );
+        assert_eq!(
+            due(&mut p, &mut held, asked, last, start + ms(25)),
+            Due::Wait(ms(5))
+        );
+        assert_eq!(
+            due(&mut p, &mut held, asked, last, start + ms(30)),
+            Due::Begin(start + ms(30))
+        );
+        // The next is due on its own blank, and nothing is passed over.
+        let asked = start + ms(32);
+        assert_eq!(
+            due(&mut p, &mut held, asked, start + ms(30), start + ms(40)),
+            Due::Begin(start + ms(40))
+        );
+        assert!(p.skip.is_none());
     }
 
     #[test]

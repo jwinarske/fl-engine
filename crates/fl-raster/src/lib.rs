@@ -1032,6 +1032,37 @@ trait Target {
     }
     /// Waits up to `timeout` for that flip.
     fn wait_flip(&mut self, _timeout: Duration) {}
+    /// Whether the device has finished the frame [`Target::draw_unshown`]
+    /// drew last. Asked without waiting; one that cannot say says it has.
+    fn frame_drawn(&mut self) -> bool {
+        true
+    }
+    /// The frame drawn last was finished at `at` and waits for the flip
+    /// before it, or with `None` waits no longer: what a display's frame
+    /// loop is told ([`FrameWait`]).
+    fn drawn_and_waiting(&mut self, _at: Option<Instant>) {}
+}
+
+/// When the frame a display's raster thread has drawn, and holds until the
+/// flip before it is done, was finished by the device; nothing while none
+/// waits. Read at a flip, it says how long a finished frame sat idle: a run
+/// whose frames are finished long before the flip they wait for has one
+/// more of them in flight than it needs, and each is shown a refresh later
+/// for it (#339). Shared between the thread that draws
+/// (`RasterThread::spawn_scanout_paced`) and whoever hears the flips.
+#[derive(Debug, Clone, Default)]
+pub struct FrameWait(Arc<Mutex<Option<Instant>>>);
+
+impl FrameWait {
+    /// When the frame that waits now was finished, if one waits.
+    pub fn since(&self) -> Option<Instant> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg_attr(not(feature = "scanout"), allow(dead_code))]
+    pub(crate) fn set(&self, at: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = at;
+    }
 }
 
 /// An offscreen target of one size, on Vulkan (decision D4).
@@ -2150,8 +2181,21 @@ impl RasterThread {
         memory: Option<memory::Kept>,
         ahead: Option<DeviceAhead>,
     ) -> Result<RasterThread, RasterError> {
+        RasterThread::spawn_scanout_paced(output, pipelines, memory, ahead, FrameWait::default())
+    }
+
+    /// [`RasterThread::spawn_scanout`], saying through `waiting` when a
+    /// frame it has drawn waits for the flip before it ([`FrameWait`]).
+    #[cfg(feature = "scanout")]
+    pub fn spawn_scanout_paced(
+        output: scanout::Output,
+        pipelines: Option<PathBuf>,
+        memory: Option<memory::Kept>,
+        ahead: Option<DeviceAhead>,
+        waiting: FrameWait,
+    ) -> Result<RasterThread, RasterError> {
         RasterThread::spawn_with(
-            move || scanout::Scanout::new(output, pipelines, memory, ahead),
+            move || scanout::Scanout::new(output, pipelines, memory, ahead, waiting),
             None,
         )
     }
@@ -2645,6 +2689,7 @@ fn draw_frame<T: Target>(
     if target.flip_pending() {
         let begun = Instant::now();
         await_flip(target, r, rx, backlog);
+        target.drawn_and_waiting(None);
         target.device().stages.flip.add(begun);
         if fl_ui::gpu::ending() && target.flip_pending() {
             return Ok(pixels);
@@ -2731,6 +2776,17 @@ fn await_flip<T: Target>(
     let begun = Instant::now();
     let given = target.device().gpu.given();
     let mut since = begun;
+    // Said before each wait, in which the flip may be heard: to the
+    // length of a wait, and never early, so a frame is at worst taken for
+    // one finished later than it was.
+    let mut drawn = false;
+    let mut note_drawn = |target: &mut T| {
+        if !drawn && target.frame_drawn() {
+            drawn = true;
+            target.drawn_and_waiting(Some(Instant::now()));
+        }
+    };
+    note_drawn(target);
     while target.flip_pending() && !target.device().ctx.is_lost() && !fl_ui::gpu::ending() {
         let gpu = &mut target.device().gpu;
         since = gpu.progressed(given).map_or(since, |p| p.max(since));
@@ -2761,6 +2817,7 @@ fn await_flip<T: Target>(
             gpu.poll(ctx);
         }
         let long = begun.elapsed() >= Duration::from_secs(1);
+        note_drawn(target);
         target.wait_flip(if long { LONG_FLIP_SLICE } else { FLIP_SLICE });
     }
 }
@@ -7817,6 +7874,10 @@ mod tests {
         target: Offscreen,
         lands: Option<Instant>,
         shown: u32,
+        /// When the device has finished the frame, and what was said of
+        /// its wait ([`Target::drawn_and_waiting`]), in order.
+        drawn: Instant,
+        waits: Vec<Option<Instant>>,
     }
 
     impl Target for LateDisplay {
@@ -7839,20 +7900,33 @@ mod tests {
         fn wait_flip(&mut self, timeout: Duration) {
             std::thread::sleep(timeout);
         }
+        fn frame_drawn(&mut self) -> bool {
+            Instant::now() >= self.drawn
+        }
+        fn drawn_and_waiting(&mut self, at: Option<Instant>) {
+            self.waits.push(at);
+        }
     }
 
     /// A frame waits for a display that is late, and Flutter GPU's commands
     /// are carried out meanwhile; it is shown once the flip before it has
     /// landed. One whose flip never lands is given up on, and the commit
     /// left to say so. A run that is to end does not wait, nor show it.
+    /// While it waits, the display is told when the device finished it,
+    /// once, and that it waits no longer when it does not (#339).
     #[test]
     #[ignore = "app lane: needs a Vulkan driver"]
     fn a_late_display_is_waited_for_and_a_stopped_one_is_not() {
         let _alone = waits_alone();
+        // Made first: the times below are from when it is there.
+        let target = Offscreen::new(4, 4).unwrap();
+        let lands = Instant::now() + Duration::from_millis(600);
         let mut display = LateDisplay {
-            target: Offscreen::new(4, 4).unwrap(),
-            lands: Some(Instant::now() + Duration::from_millis(600)),
+            target,
+            lands: Some(lands),
             shown: 0,
+            drawn: Instant::now() + Duration::from_millis(200),
+            waits: Vec::new(),
         };
         let scene = Scene { ops: Vec::new() };
         let (tx, rx) = mpsc::channel();
@@ -7870,6 +7944,14 @@ mod tests {
         assert!(begun.elapsed() >= Duration::from_millis(500));
         assert_eq!(display.shown, 1);
         assert_eq!(display.device().gpu.buffers(), 1, "carried out meanwhile");
+        // Finished 200 ms in and said so then, not when the wait began;
+        // and no longer waiting once the flip had landed.
+        let [Some(finished), None] = display.waits[..] else {
+            panic!("said {:?}", display.waits);
+        };
+        assert!(finished >= display.drawn);
+        assert!(finished < lands);
+        display.waits.clear();
 
         display.lands = None;
         let gpu = &mut display.device().gpu;
