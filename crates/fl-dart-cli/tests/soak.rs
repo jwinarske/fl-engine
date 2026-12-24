@@ -791,6 +791,7 @@ fn valgrind_finds_no_errors_or_leaks() {
     let valgrind = |args: &[&std::ffi::OsStr]| {
         let log = common::out_dir().join("valgrind.log");
         let o = Command::new("valgrind")
+            .env("FL_MEMORY_PRESSURE", "off")
             .args([
                 "--leak-check=full",
                 "--show-leak-kinds=definite,indirect",
@@ -854,6 +855,7 @@ fn valgrind_finds_no_errors_or_leaks_in_app_cycles() {
         let app = common::build_app(name);
         let log = common::out_dir().join(format!("valgrind-{name}.log"));
         let o = Command::new("valgrind")
+            .env("FL_MEMORY_PRESSURE", "off")
             .args([
                 "--leak-check=full",
                 "--show-leak-kinds=definite,indirect",

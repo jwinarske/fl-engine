@@ -618,6 +618,49 @@ impl Glyphs {
         Ok(())
     }
 
+    /// Memory is short: the cache keeps only the glyphs the last
+    /// recording drew, a snapshot's if that was the last, in the smallest
+    /// atlas they half fill (`Atlas::trim`), and the overflow pages, the
+    /// hinting set up and the placements of glyphs no longer on a page go.
+    /// Whether the cache changed. Between frames only: every glyph kept
+    /// moves, so nothing recorded before this may be drawn after it. What
+    /// went is rasterized again when next drawn.
+    ///
+    /// `settled` says no frame is still being drawn, so the device's
+    /// images go now. Without it one may be sampling them: they are left
+    /// for the next [`Glyphs::upload`], which the caller settles before
+    /// ([`Glyphs::frees`]), and only what is held here goes now.
+    pub(crate) fn trim(&mut self, ctx: &mut Context, settled: bool) -> bool {
+        let changed = self.cache.atlas.trim();
+        if changed {
+            // Every glyph moved: no rectangle of the image is as it was.
+            self.cache.whole = false;
+        }
+        if settled {
+            if self.cache.outgrown() {
+                // Now, not when the next frame with text writes the smaller.
+                self.cache.clear(ctx);
+            }
+            for mut page in self.overflow.drain(..) {
+                page.clear(ctx);
+            }
+            self.overflow.shrink_to_fit();
+        } else {
+            // Their texels go; their images when the next frame's are up.
+            for page in &mut self.overflow {
+                page.restart();
+            }
+        }
+        self.overflow_used = 0;
+        self.refused = std::collections::HashSet::new();
+        self.hinting = HashMap::new();
+        self.styles = HashMap::new();
+        let cache = &self.cache;
+        self.placed.retain(|k, _| cache.atlas.get(*k).is_some());
+        self.placed.shrink_to_fit();
+        changed
+    }
+
     /// Makes the cache's device image and writes it, empty, ahead of the
     /// first frame with text in it. A device's first image write is not as
     /// the ones after: 40 ms for this megabyte on a VisionFive 2 and 2.4 ms
@@ -1158,6 +1201,114 @@ mod tests {
         let mut target = crate::Offscreen::new(300, 300).unwrap();
         let pixels = target.render(&scene).unwrap();
         (pixels, target)
+    }
+
+    /// Memory short, after a frame of a thousand large glyphs and one of
+    /// two small: the cache keeps the two, in an atlas back at the size it
+    /// started at, its device image and the overflow pages gone and the
+    /// hinting with them. The frame after draws the two as the one before
+    /// did, from a page written whole.
+    #[test]
+    #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+    fn a_trimmed_cache_keeps_the_last_frame_and_draws_it_the_same() {
+        use fl_ui::{Draw, LayerOp, Paint, Picture, Scene};
+        let scene = |run: Arc<GlyphRun>| Scene {
+            ops: vec![LayerOp::AddPicture {
+                dx: 20.0,
+                dy: 60.0,
+                picture: Arc::new(Picture {
+                    draws: vec![Draw::Glyphs {
+                        run,
+                        origin: [0.0, 0.0],
+                        paint: Paint::default(),
+                    }],
+                }),
+            }],
+        };
+        let mut target = crate::Offscreen::new(300, 300).unwrap();
+        target.render(&scene(large_glyphs(1000))).unwrap();
+        assert_eq!(target.device.glyphs.atlas().size(), ATLAS_LIMIT);
+        assert!(!target.device.glyphs.overflow.is_empty());
+        let small = run("Hi", 40.0);
+        let before = target.render(&scene(Arc::clone(&small))).unwrap();
+        assert!(
+            before.chunks_exact(4).any(|p| p[3] != 0),
+            "nothing was drawn"
+        );
+        let g = &target.device.glyphs;
+        assert_eq!(
+            g.atlas().size(),
+            ATLAS_LIMIT,
+            "an atlas halves only when trimmed"
+        );
+        assert!(g.atlas().len() > 2 && !g.hinting.is_empty());
+
+        target.device.trim(true);
+        let g = &target.device.glyphs;
+        assert_eq!(g.atlas().size(), ATLAS_START);
+        assert_eq!(g.atlas().len(), 2);
+        assert_eq!(g.placements(), 2);
+        assert!(g.cache.image.is_none() && !g.cache.whole);
+        assert!(g.overflow.is_empty() && g.hinting.is_empty() && g.styles.is_empty());
+
+        let uploads = target.device.glyphs.uploads();
+        let after = target.render(&scene(small)).unwrap();
+        assert!(before == after, "the frame after a trim differs");
+        let g = &target.device.glyphs;
+        assert!(g.cache.whole && g.cache.image.is_some());
+        assert_eq!(g.uploads(), uploads + 1);
+        // With nothing stale and nothing to halve, a second changes nothing.
+        assert!(!target.device.glyphs.trim(&mut target.device.ctx, true));
+    }
+
+    /// Trimmed while a frame may still be drawing, no device image is
+    /// destroyed: the cache's outgrown one and the overflow pages' wait
+    /// for the next upload, which says it frees so that its caller waits
+    /// for the frames first. What is held here goes at once.
+    #[test]
+    #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+    fn a_cache_trimmed_with_frames_unfinished_keeps_its_images() {
+        use fl_ui::{Draw, LayerOp, Paint, Picture, Scene};
+        let scene = |run: Arc<GlyphRun>| Scene {
+            ops: vec![LayerOp::AddPicture {
+                dx: 20.0,
+                dy: 60.0,
+                picture: Arc::new(Picture {
+                    draws: vec![Draw::Glyphs {
+                        run,
+                        origin: [0.0, 0.0],
+                        paint: Paint::default(),
+                    }],
+                }),
+            }],
+        };
+        let mut target = crate::Offscreen::new(300, 300).unwrap();
+        target.render(&scene(large_glyphs(1000))).unwrap();
+        let pages = target.device.glyphs.overflow.len();
+        assert!(pages > 0);
+        let small = run("Hi", 40.0);
+        target.render(&scene(Arc::clone(&small))).unwrap();
+        // The frame of two glyphs needed no overflow, and freed it.
+        target.render(&scene(large_glyphs(1000))).unwrap();
+        let before = target.render(&scene(Arc::clone(&small))).unwrap();
+        // Overflow pages again, as a frame that used them leaves them.
+        target.device.glyphs.overflow.push(Page::new());
+
+        target.device.trim(false);
+        let g = &target.device.glyphs;
+        assert_eq!(g.atlas().size(), ATLAS_START);
+        assert!(
+            matches!(g.cache.image, Some((_, ATLAS_LIMIT))),
+            "the image a frame may sample went"
+        );
+        assert_eq!(g.overflow.len(), 1);
+        assert!(g.frees(), "the next upload is not waited for");
+
+        let after = target.render(&scene(small)).unwrap();
+        assert!(before == after, "the frame after a trim differs");
+        let g = &target.device.glyphs;
+        assert!(matches!(g.cache.image, Some((_, ATLAS_START))) && g.cache.whole);
+        assert!(g.overflow.is_empty() && !g.frees());
     }
 
     /// An overflow page's image outlives its atlas: the next frame's atlas

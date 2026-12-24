@@ -83,6 +83,15 @@ pub fn compile(name: &str, kind: &str) -> PathBuf {
 
 /// `fl-dart`, wrapped in `FL_DART_TEST_RUNNER` when a cross lane sets it.
 pub fn fl_dart_cmd() -> Command {
+    let mut c = fl_dart_bare();
+    // What a run does when the machine is short of memory is not what a
+    // test is of: a trimmed glyph cache is written whole again, and a
+    // collection comes when no test asked. `--low-memory` says it for a test.
+    c.env("FL_MEMORY_PRESSURE", "off");
+    c
+}
+
+fn fl_dart_bare() -> Command {
     let bin = env!("CARGO_BIN_EXE_fl-dart");
     match std::env::var("FL_DART_TEST_RUNNER") {
         Ok(r) if !r.trim().is_empty() => {

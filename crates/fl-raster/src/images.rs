@@ -381,6 +381,12 @@ impl GpuImages {
         self.fills.clone()
     }
 
+    /// Forgets the fills kept across frames, for when memory is short: a
+    /// path drawn again is triangulated again, and kept once drawn twice.
+    pub(crate) fn trim_fills(&self) {
+        self.fills.clear();
+    }
+
     /// What the fills kept across frames hold and how they have served.
     pub fn fill_stats(&self) -> emblema::CacheStats {
         self.fills.stats()
