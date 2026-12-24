@@ -1886,8 +1886,25 @@ fn times_are_reported_when_asked_for() {
     assert!(lines[1].starts_with("raster: frames=2 record_us="), "{out}");
     assert!(lines[1].contains(" wait_us=0/0 draw_us="), "{out}");
     // No frame held for the raster thread, which had none to take, and
-    // each scene's wait for it timed.
-    assert!(lines[0].ends_with(" held=0"), "{out}");
+    // each scene's wait for it timed. Unless it was still drawing the
+    // warm-up frame at the tick, as a slow machine building its first
+    // pipelines is: 633 ms on a Windows Arm64 runner, on lavapipe. Then
+    // the one frame is held, and rightly.
+    let longest_draw: u64 = lines[1]
+        .split_once(" draw_us=")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .and_then(|(_, rest)| rest.split(' ').next())
+        .and_then(|max| max.parse().ok())
+        .unwrap_or_else(|| panic!("{out}"));
+    let a_period_us = 1_000_000 / 60;
+    if longest_draw < a_period_us {
+        assert!(lines[0].ends_with(" held=0"), "{out}");
+    } else {
+        assert!(
+            lines[0].ends_with(" held=0") || lines[0].ends_with(" held=1"),
+            "{out}"
+        );
+    }
     assert!(lines[1].contains(" queue_us="), "{out}");
     assert!(lines[2].starts_with("memory: block_mib=16 "), "{out}");
     // No run before, so no figure, and nothing made ahead of a frame.
