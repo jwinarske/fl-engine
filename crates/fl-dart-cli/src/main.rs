@@ -808,6 +808,14 @@ fn native_assets(
 
 fn load_app(path: &str) -> Result<AppProgram, Failure> {
     let program_path = bundle_program(path);
+    // A bundle's own plugins, and never wherever else a program named alone
+    // happens to be: the current directory's libraries are not the app's.
+    #[cfg(windows)]
+    if std::path::Path::new(path).is_dir() {
+        if let Some(dir) = program_path.parent() {
+            load_libraries_in(&dir.join("plugins"));
+        }
+    }
     let path = program_path.to_string_lossy();
     #[cfg(feature = "aot")]
     let program = std::sync::Arc::new(fl_dart_vm::AotSnapshot::open(path.as_ref().as_ref())?);
@@ -815,6 +823,71 @@ fn load_app(path: &str) -> Result<AppProgram, Failure> {
     let program =
         std::fs::read(path.as_ref()).map_err(|e| Failure::Other(format!("{path}: {e}")))?;
     Ok(program)
+}
+
+/// Loads the libraries in `dir`, a bundle's lib/plugins/, by their whole
+/// paths, so that one named without a path later
+/// (`DynamicLibrary.open('foo.dll')`) is found: Windows hands back a library
+/// already loaded under that name. A stock runner's directory holds its
+/// plugins' libraries (rive_common_plugin.dll); tools/flutter-app/build.sh
+/// puts them there instead. Only those: a library loaded this way is the one
+/// any later load of its name in the process gets. Adding `dir` to the search with
+/// `SetDllDirectoryW` was not enough: by the time the app asks, something
+/// else in the process has set the search again.
+#[cfg(windows)]
+fn load_libraries_in(dir: &std::path::Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryExW(path: *const u16, file: *mut std::ffi::c_void, flags: u32) -> isize;
+    }
+    // A library's own dependencies are looked for in its directory.
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x8;
+    // Whole and with backslashes alone: the flag's search starts from the
+    // library's directory only in a path written that way, and a bundle may
+    // be named relatively or with forward slashes (C:/out/app).
+    let Ok(dir) = std::path::absolute(dir) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|e| dir.join(e.file_name())) {
+        let is_dll = path
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("dll"));
+        if !is_dll {
+            continue;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .map(|c| {
+                if c == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    c
+                }
+            })
+            .chain([0])
+            .collect();
+        // SAFETY: `wide` is NUL-terminated and outlives the call. The library
+        // stays loaded for the life of the process, as the app's would.
+        let handle = unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_WITH_ALTERED_SEARCH_PATH,
+            )
+        };
+        if handle == 0 {
+            eprintln!(
+                "fl-dart: {} did not load: {}",
+                path.display(),
+                std::io::Error::last_os_error()
+            );
+        }
+    }
 }
 
 /// The program an app path names: the path itself, or for a directory, a
