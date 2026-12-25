@@ -389,13 +389,20 @@ private_sdk() {
     # SDK; else the whole of it. A link copy that fails (a file the flutter
     # tool makes and renames away meanwhile, its stamp's .tmp, or one it
     # may not link) is tried once more, then made whole.
-    local flags=-a probe="$repo/target/sdk/.probe.$$" try
+    local flags=-a whole=-a probe="$repo/target/sdk/.probe.$$" try
     if [[ "$(uname -s)" == Darwin ]]; then
       cp -c "$given_root/bin/flutter" "$probe" 2>/dev/null && flags=-ac
     else
       cp -l "$given_root/bin/flutter" "$probe" 2>/dev/null && flags=-al
     fi
     rm -f "$probe"
+    # On Windows a symbolic link in the given SDK (a Flutter checkout has
+    # two, where git makes them) is followed, and what it names copied or
+    # linked in its place: Git Bash's cp cannot make one there, and fails.
+    if [[ -n "$windows" ]]; then
+      whole=-aL
+      [[ "$flags" == -a ]] || flags="${flags}L"
+    fi
     if [[ "$flags" != -a ]]; then
       for try in 1 2; do
         cp "$flags" "$given_root/." "$sdk_part" 2>/dev/null && break
@@ -406,9 +413,9 @@ private_sdk() {
     if [[ "$flags" == -a ]]; then
       echo "build.sh: note: $given_root cannot be linked from $repo/target, so it is copied whole;" \
         "old copies in $repo/target/sdk can be removed" >&2
-      if ! cp -a "$given_root/." "$sdk_part" 2>/dev/null; then
+      if ! cp "$whole" "$given_root/." "$sdk_part" 2>/dev/null; then
         rm -rf "$sdk_part" 2>/dev/null || true
-        cp -a "$given_root/." "$sdk_part"
+        cp "$whole" "$given_root/." "$sdk_part"
       fi
     fi
     # A directory of the cache the given SDK has by a symbolic link (on a
