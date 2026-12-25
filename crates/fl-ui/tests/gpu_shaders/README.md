@@ -16,14 +16,16 @@ it does not have.
 second into the library made of the first, and `apps/gpu_passes/assets` and
 `apps/gpu_churn/assets` a copy of the first.
 
-It is the pinned SDK's impellerc (3.50.2). `tools/flutter-app/build.sh` puts
-fl-shader in the release's cache as `impellerc`, keeping the stock one as
-`impellerc.stock`, which is the one to run, here:
+It is the pinned SDK's impellerc (3.50.2). `tools/flutter-app/build.sh`
+leaves the SDK given as it is, putting fl-shader in a copy of its own, so
+the SDK's `impellerc` is the stock one to run; in an SDK an earlier build.sh
+changed, it is `impellerc.stock`. Here:
 
 ```sh
 I=$FLUTTER_ROOT/bin/cache/artifacts/engine/linux-x64
+S=$I/impellerc; grep -qa fl-shader $S && S=$I/impellerc.stock
 for b in fixture reloaded; do
-  $I/impellerc.stock --sl=$b.shaderbundle \
+  $S --sl=$b.shaderbundle \
     --shader-bundle="$(tr -d '\n' < $b.shaderbundle.json)" \
     --include=. --include=$I/shader_lib
   cp $b.shaderbundle ../../../../apps/gpu_shaders/assets/

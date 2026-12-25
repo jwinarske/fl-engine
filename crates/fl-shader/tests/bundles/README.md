@@ -33,15 +33,18 @@ flutter_scene is under the MIT license, [LICENSE-flutter_scene](../../../../LICE
 shaders include, from the pinned SDK (3.50.2). Flutter's files are under its
 BSD-3-Clause license, [LICENSE-flutter](../../../../LICENSES/LICENSE-flutter).
 
-The reference is the pinned SDK's impellerc (3.50.2), which
-`tools/flutter-app/build.sh` keeps as `impellerc.stock`. It needs
+The reference is the pinned SDK's impellerc (3.50.2).
+`tools/flutter-app/build.sh` leaves the SDK given as it is, putting
+fl-shader in a copy of its own, so the SDK's `impellerc` is the stock one;
+in an SDK an earlier build.sh changed, it is `impellerc.stock`. It needs
 `--gles-language-version=300`, as flutter_scene's hook passes it, or it
 aborts compiling the GLES stages:
 
 ```sh
 I=$FLUTTER_ROOT/bin/cache/artifacts/engine/linux-x64
+S=$I/impellerc; grep -qa fl-shader $S && S=$I/impellerc.stock
 cd crates/fl-shader/tests/bundles
-$I/impellerc.stock --sl=/tmp/corpus.shaderbundle \
+$S --sl=/tmp/corpus.shaderbundle \
   --shader-bundle="$(tr -d '\n' < flutter_scene.shaderbundle.json)" \
   --include=flutter_scene/shaders --include=shader_lib --gles-language-version=300
 cd -

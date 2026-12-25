@@ -157,11 +157,23 @@ Flutter app, through dart:ui. Built with the pinned Flutter release's compilers;
     tools/flutter-app/build.sh /path/to/flutter apps/colored_box out
     fl-dart run-app out/colored_box.so 800x600@2
 
-An app's shaders are compiled by fl-shader, not the engine's `impellerc`:
-`build.sh` builds it for the host and puts it where the flutter tool runs
-`impellerc` from (`bin/cache/artifacts/engine/linux-x64/impellerc` in the
-Flutter release given), keeping the stock one beside it as `impellerc.stock`.
-Each run puts it back if `flutter precache` has restored the stock one.
+An app's shaders are compiled by fl-shader, not the engine's `impellerc`.
+`build.sh` builds it for the host and builds the app in a copy of the
+Flutter release given, `target/sdk/<key>/sdk`, its files hard links to the
+release's: fl-shader goes where the flutter tool runs `impellerc` from in
+the copy (`bin/cache/artifacts/engine/linux-x64/impellerc`), the stock one
+kept beside it as `impellerc.stock`. The release given is not changed,
+past its flutter tool brought up to date as any of its commands would, and
+a stock `flutter build` from it compiles with its own `impellerc`. Its
+artifacts must be its engine's: `build.sh` says the `flutter precache` to
+run if not. A new
+copy is made when the release or its cache changes, after a `flutter
+precache`, which is best not run while builds are: it rewrites files the
+copies share. Old copies can be removed; an app built in one names it in
+its package config until its next `pub get`. An app built by the stock tool and
+then by `build.sh` has its build caches made again, its build hooks' shader
+bundles among them; the stock tool does not know to, so `flutter clean` an
+app `build.sh` built before a stock build of it.
 `FL_SHADER=/path/to/fl-shader` takes one built elsewhere. It compiles a
 Flutter GPU shader bundle too, which a build hook asks for (`impellerc
 --shader-bundle`, as `flutter_gpu_shaders` and flutter_scene run it): each

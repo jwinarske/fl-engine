@@ -189,7 +189,7 @@ jobs:
           path: |
             ${{ env.FLUTTER_ROOT }}
             ~/.pub-cache
-          key: flutter-${{ env.FLUTTER_VERSION }}-${{ env.FLUTTER_COMMIT }}
+          key: flutter-sdk2-${{ env.FLUTTER_VERSION }}-${{ env.FLUTTER_COMMIT }}
       - name: Pinned Flutter release
         run: |
           if [[ ! -x "$FLUTTER_ROOT/bin/flutter" ]]; then

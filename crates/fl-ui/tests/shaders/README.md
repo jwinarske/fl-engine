@@ -2,13 +2,14 @@
 
 Each `.iplr` is the stock impellerc's output for the `.frag` beside it,
 compiled with the stages `flutter build` asks for on Linux.
-`tools/flutter-app/build.sh` puts fl-shader in the release's cache as
-`impellerc` and keeps the stock one as `impellerc.stock`, which is the one
-to run:
+`tools/flutter-app/build.sh` leaves the SDK given as it is, putting
+fl-shader in a copy of its own, so the SDK's `impellerc` is the stock one to
+run; in an SDK an earlier build.sh changed, it is `impellerc.stock`:
 
 ```sh
 I=.flutter/bin/cache/artifacts/engine/linux-x64
-$I/impellerc.stock --sksl --runtime-stage-gles --runtime-stage-gles3 \
+S=$I/impellerc; grep -qa fl-shader $S && S=$I/impellerc.stock
+$S --sksl --runtime-stage-gles --runtime-stage-gles3 \
   --runtime-stage-vulkan --iplr --sl=<name>.iplr --spirv=/tmp/<name>.spirv \
   --input=<name>.frag --input-type=frag --include=. --include=$I/shader_lib
 ```
