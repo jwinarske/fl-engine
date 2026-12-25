@@ -532,3 +532,36 @@ fn an_input_method_that_reads_the_field_is_told_it() {
     input.clear_client();
     assert_eq!(told.lock().unwrap().last(), Some(&(None, true)));
 }
+
+/// The framework setting the field with no composing range while it is
+/// composing is told: not with a range sent, nor with nothing composed.
+#[test]
+fn the_framework_ending_a_composition_is_told() {
+    type Told = Arc<Mutex<u32>>;
+    struct Ends(Told);
+    impl InputMethod for Ends {
+        fn filter_key(&mut self, _: &XkbKey, events: &mut Vec<ImEvent>) -> bool {
+            events.push(ImEvent::PreeditStart);
+            events.push(ImEvent::PreeditChanged {
+                text: "に".into(),
+                cursor: 1,
+            });
+            true
+        }
+        fn framework_ended_composing(&mut self) {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+    let told = Told::default();
+    let mut input = TextInput::new(Box::new(Ends(Arc::clone(&told))));
+    client(&mut input, InputType::Text, "TextInputAction.done", false);
+    input.set_editing_state("a", 1, 1, -1, -1);
+    assert_eq!(*told.lock().unwrap(), 0, "nothing composed");
+    send(&mut input, 0x6e, 0);
+    assert!(input.model().composing());
+    input.set_editing_state("aに", 2, 2, 1, 2);
+    assert_eq!(*told.lock().unwrap(), 0, "a range sent");
+    send(&mut input, 0x6e, 0);
+    input.set_editing_state("", 0, 0, -1, -1);
+    assert_eq!(*told.lock().unwrap(), 1, "the app's clear");
+}

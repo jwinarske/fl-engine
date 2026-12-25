@@ -39,6 +39,10 @@ impl Typing {
     }
 
     fn post(&self, msg: u32) {
+        self.post_with(msg, 0);
+    }
+
+    fn post_with(&self, msg: u32, wparam: usize) {
         // The window's thread sets `destroyed` before the handle is freed,
         // as for `Cursor`.
         if self.shared.destroyed.load(Ordering::Acquire) {
@@ -46,7 +50,7 @@ impl Typing {
         }
         // SAFETY: a message posted to a window that may have gone is
         // refused, not undefined.
-        unsafe { PostMessageW(self.hwnd, msg, 0, 0) };
+        unsafe { PostMessageW(self.hwnd, msg, wparam, 0) };
     }
 }
 
@@ -74,6 +78,26 @@ impl InputMethod for Typing {
         self.post(WM_FL_IME_CARET);
     }
 
+    /// The framework set the field with no composing range while it was
+    /// composing (`controller.clear()`, a value set in place of what was
+    /// composed, or an input mask's `controller.text = ...`): whatever the
+    /// IME is composing is given up, as macOS's `set_surrounding` does.
+    /// Left, it would come back with the next letter typed, in place of
+    /// what the field holds. The window's thread knows
+    /// whether the IME is composing, and does nothing if not. The stock
+    /// embedder tells the IME nothing here.
+    ///
+    /// The cancel is posted: IME text the window had already sent before
+    /// it may still reach the field. And one set from an older state as
+    /// the user begins composing cancels what was begun.
+    ///
+    /// The composition there is now is the one cancelled, not one the IME
+    /// begins before the window takes the cancel.
+    fn framework_ended_composing(&mut self) {
+        let composition = self.shared.compositions.load(Ordering::Acquire);
+        self.post_with(WM_FL_IME_CANCEL, cancel_for(composition));
+    }
+
     /// No field has the keyboard (`clearClient`): whatever the IME has is
     /// given up, as the stock embedder does, not left to land in the next
     /// field. A field's own state is not looked at: one set while an IME is
@@ -83,11 +107,20 @@ impl InputMethod for Typing {
     }
 }
 
+/// `WM_FL_IME_CANCEL`'s wparam for the composition `n` counts to: never 0,
+/// which is a cancel of whatever composition there is.
+fn cancel_for(n: u32) -> usize {
+    n as usize % (usize::MAX - 1) + 1
+}
+
 /// What the window's thread knows of composing.
 #[derive(Default)]
 pub(crate) struct State {
     /// Between the IME's start and end, as the holder was told.
     composing: Cell<bool>,
+    /// The compositions begun, counted: [`Shared::compositions`], which is
+    /// set from it as events are sent.
+    begun: Cell<u32>,
     /// The holder was told composing text, not yet taken back or committed.
     preedit: Cell<bool>,
     /// A character's first half (`WM_CHAR`), until its second comes.
@@ -110,6 +143,7 @@ pub(crate) struct State {
 impl State {
     fn start(&self) {
         if !self.composing.replace(true) {
+            self.begun.set(self.begun.get().wrapping_add(1));
             self.made.borrow_mut().push(ImEvent::PreeditStart);
         }
     }
@@ -146,7 +180,12 @@ impl State {
         self.made.borrow_mut().push(ImEvent::PreeditEnd);
     }
 
-    fn send(&self, events: &std::sync::mpsc::Sender<Event>) {
+    fn send(&self, shared: &Shared, events: &std::sync::mpsc::Sender<Event>) {
+        // The compositions begun, where the app's text input reads them,
+        // before it is told of one: a cancel it sends is for that one.
+        shared
+            .compositions
+            .store(self.begun.get(), Ordering::Release);
         let made = std::mem::take(&mut *self.made.borrow_mut());
         if !made.is_empty() {
             let _ = events.send(Event::Text(made));
@@ -301,7 +340,9 @@ pub(crate) unsafe fn message(
         }
         // The app's field gave up on what was being composed.
         WM_FL_IME_CANCEL => {
-            if state.composing.get() {
+            // One meant for a composition before this one is not taken.
+            let now = cancel_for(state.begun.get());
+            if state.composing.get() && (wparam == 0 || wparam == now) {
                 // Taken back from the field, if it is still the one: as
                 // the IME's answer to the cancel would, which is not told.
                 state.end();
@@ -372,7 +413,7 @@ pub(crate) unsafe fn message(
                                 _ => (0, false),
                             });
                     if let Some(keycode) = crate::keycode(scan, extended) {
-                        state.send(events);
+                        state.send(shared, events);
                         // One told before, still down as far as is known: let
                         // go now, as there is no telling which of two comes
                         // up with no scan code.
@@ -401,7 +442,7 @@ pub(crate) unsafe fn message(
         }
         _ => return None,
     };
-    state.send(events);
+    state.send(shared, events);
     Some(answer)
 }
 
@@ -779,6 +820,25 @@ mod tests {
             (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
         ]);
         assert_eq!(key(&events), [(enter, true)]);
+    }
+
+    #[test]
+    fn a_cancel_meant_for_an_earlier_composition_is_not_taken() {
+        let events = through(&[
+            (WM_IME_STARTCOMPOSITION, 0, 0),
+            // Meant for before the first: not taken.
+            (WM_FL_IME_CANCEL, cancel_for(0), 0),
+            // Meant for this one: taken back from the field.
+            (WM_FL_IME_CANCEL, cancel_for(1), 0),
+        ]);
+        assert_eq!(
+            events,
+            [
+                Event::Text(vec![ImEvent::PreeditStart]),
+                Event::Text(vec![ImEvent::PreeditEnd]),
+            ]
+        );
+        assert_ne!(cancel_for(u32::MAX), 0);
     }
 
     #[test]
