@@ -10,7 +10,7 @@ use std::ffi::c_void;
 
 type Handle = *mut c_void;
 
-/// `PROCESS_MEMORY_COUNTERS`, psapi.h.
+/// `PROCESS_MEMORY_COUNTERS_EX`, psapi.h.
 #[repr(C)]
 struct MemoryCounters {
     cb: u32,
@@ -23,6 +23,7 @@ struct MemoryCounters {
     quota_non_paged_pool_usage: usize,
     pagefile_usage: usize,
     peak_pagefile_usage: usize,
+    private_usage: usize,
 }
 
 /// `THREADENTRY32`, tlhelp32.h.
@@ -51,19 +52,29 @@ extern "system" {
     fn CloseHandle(handle: Handle) -> i32;
 }
 
-/// The working set in kB: the pages of the process that are in memory, as
-/// `VmRSS` is. Zero if it cannot be read.
-pub fn resident_kb() -> u64 {
+/// The process's memory counters, or `None` if they cannot be read.
+fn memory() -> Option<MemoryCounters> {
     // SAFETY: MemoryCounters is plain integers, for which zero is a value.
     let mut counters: MemoryCounters = unsafe { std::mem::zeroed() };
     counters.cb = std::mem::size_of::<MemoryCounters>() as u32;
     // SAFETY: the pseudo-handle is always valid and is not closed; counters
     // is writable for the cb bytes it says it has.
     let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
-    if ok == 0 {
-        return 0;
-    }
-    counters.working_set_size as u64 / 1024
+    (ok != 0).then_some(counters)
+}
+
+/// The working set in kB: the pages of the process that are in memory, as
+/// `VmRSS` is. Zero if it cannot be read.
+pub fn resident_kb() -> u64 {
+    memory().map_or(0, |c| c.working_set_size as u64 / 1024)
+}
+
+/// The private commit in kB: the memory the process has allocated for
+/// itself, in memory or paged out. The system trimming the working set does
+/// not move it, nor do files and other processes' pages mapped in. Zero if
+/// it cannot be read.
+pub fn private_kb() -> u64 {
+    memory().map_or(0, |c| c.private_usage as u64 / 1024)
 }
 
 /// The handles the process has open, which is what there is of procfs's

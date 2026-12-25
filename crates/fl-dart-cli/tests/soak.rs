@@ -254,8 +254,14 @@ fn scenes_growth(r: &Report) -> (u64, u64) {
 /// runs that ended within 200 kB of their first tenth.
 #[cfg(feature = "aot")]
 fn app_growth(r: &Report) -> u64 {
-    let tenths = r.list("rss_tenths_kb");
-    assert_eq!(tenths.len(), 10, "{r:?}");
+    growth_of(r, "rss_tenths_kb")
+}
+
+/// [`app_growth`] of the tenths under `key`.
+#[cfg(feature = "aot")]
+fn growth_of(r: &Report, key: &str) -> u64 {
+    let tenths = r.list(key);
+    assert_eq!(tenths.len(), 10, "{key}: {r:?}");
     let middle = |three: &[u64]| {
         let mut three = three.to_vec();
         three.sort_unstable();
@@ -748,6 +754,20 @@ fn app_cycles_stay_flat() {
             );
         } else {
             let growth = app_growth(&r);
+            if cfg!(windows) {
+                // Beside it, the private commit, which the working set's
+                // trimming and pages mapped in do not move: what a step
+                // in the working set is.
+                println!(
+                    "{name}: working set grew {growth} kB, private commit {} kB; private tenths {}",
+                    growth_of(&r, "rss_private_tenths_kb"),
+                    r.list("rss_private_tenths_kb")
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
             assert!(
                 growth <= APP_RSS_GROWTH_LIMIT_KB,
                 "{name}: RSS grew {growth} kB over six tenths of {n} cycles: {r:?}"
