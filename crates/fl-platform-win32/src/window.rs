@@ -1384,6 +1384,36 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+/// The scan code of a virtual key, and whether it is extended, for a key
+/// message some source gave no scan code: 0 for none.
+pub(crate) fn scan_of_virtual_key(vk: usize) -> (u16, bool) {
+    // SAFETY: plain values.
+    let code = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
+    match code & 0xff00 {
+        // Pause, which alone has the 0xE1 prefix: as Windows gives it with
+        // a scan code.
+        0xe100 => (0x45, false),
+        prefix => ((code & 0xff) as u16, prefix == 0xe000),
+    }
+}
+
+/// Whether a virtual key is down, as of the message being handled.
+///
+/// # Safety
+///
+/// On the window's thread.
+pub(crate) unsafe fn key_down(vk: u16) -> bool {
+    // SAFETY: a plain call, for this thread's own input state.
+    unsafe { GetKeyState(i32::from(vk)) < 0 }
+}
+
+/// The virtual key of a scan code, Left and Right told apart: 0 for none.
+pub(crate) fn virtual_key_of_scan(scan: u16, extended: bool) -> u16 {
+    let code = u32::from(scan) | if extended { 0xe000 } else { 0 };
+    // SAFETY: plain values.
+    unsafe { MapVirtualKeyW(code, MAPVK_VSC_TO_VK_EX) as u16 }
+}
+
 /// The XKB keycode of the key a key message is of, or `None` for one that
 /// is not told: no key evdev names, or the Left Control a Windows layout
 /// with AltGr sends just before its Right Alt, at the same time.
@@ -1401,14 +1431,7 @@ unsafe fn key_of(hwnd: isize, msg: u32, wparam: usize, lparam: isize, altgr: boo
     let (mut scan, mut extended) = (((lparam >> 16) & 0xff) as u16, (lparam >> 24) & 1 != 0);
     if scan == 0 {
         // A key some source gave no scan code: its virtual key's.
-        // SAFETY: plain values.
-        let code = unsafe { MapVirtualKeyW(wparam as u32, MAPVK_VK_TO_VSC_EX) };
-        (scan, extended) = match code & 0xff00 {
-            // Pause, which alone has the 0xE1 prefix: as Windows gives it
-            // with a scan code.
-            0xe100 => (0x45, false),
-            prefix => ((code & 0xff) as u16, prefix == 0xe000),
-        };
+        (scan, extended) = scan_of_virtual_key(wparam);
     }
     if altgr && scan == 0x1d && !extended {
         let mut next = Msg::default();
@@ -1477,6 +1500,7 @@ const PM_QS_SENDMESSAGE: u32 = 0x0040 << 16;
 /// `PM_QS_INPUT` for keys alone: `QS_KEY` in the high word.
 const PM_QS_KEY: u32 = 0x0001 << 16;
 const MAPVK_VK_TO_VSC_EX: u32 = 4;
+const MAPVK_VSC_TO_VK_EX: u32 = 3;
 const VK_PROCESSKEY: usize = 0xe5;
 const VK_PACKET: usize = 0xe7;
 const WM_ENTERMENULOOP: u32 = 0x0211;

@@ -128,9 +128,11 @@ pub(crate) struct State {
     /// The last key down was one an IME took (`VK_PROCESSKEY`), which is
     /// not told going down: its scan code and whether it is extended.
     processed: Cell<Option<(u16, bool)>>,
-    /// The keycode told going down for a key an IME gave back, until it
-    /// comes up: told then, if its release has no scan code to tell it by.
-    told: Cell<Option<u16>>,
+    /// The keys an IME gave back, told going down, until each comes up.
+    told: RefCell<Vec<Told>>,
+    /// Whether a virtual key is down, in place of the thread's key state:
+    /// for tests.
+    held: Option<fn(u16) -> bool>,
     /// The IME is being told to give up what it composed: the commit some
     /// IMEs make of it as they are, in place of a cancel, is not told.
     cancelling: Cell<bool>,
@@ -140,7 +142,48 @@ pub(crate) struct State {
     made: RefCell<Vec<ImEvent>>,
 }
 
+/// A key an IME gave back, told going down.
+#[derive(Clone, Copy)]
+struct Told {
+    keycode: u16,
+    /// Its virtual key, by which it is seen to be up: 0 for none known.
+    vk: u16,
+    /// Its keycode was the character's guess, with no scan code: a release
+    /// of its virtual key may be it under another keycode.
+    guessed: bool,
+}
+
 impl State {
+    /// Whether a virtual key is down, as of the message being handled.
+    fn down(&self, vk: u16) -> bool {
+        match self.held {
+            Some(held) => held(vk),
+            // SAFETY: on the window's thread.
+            None => unsafe { crate::window::key_down(vk) },
+        }
+    }
+
+    /// Lets go of the told keys `keep` says are not still down.
+    fn let_go(&self, events: &std::sync::mpsc::Sender<Event>, keep: impl Fn(&Told) -> bool) {
+        let mut up = Vec::new();
+        self.told.borrow_mut().retain(|told| {
+            let kept = keep(told);
+            if !kept {
+                up.push(told.keycode);
+            }
+            kept
+        });
+        for keycode in up {
+            let _ = events.send(Event::Key {
+                keycode,
+                pressed: false,
+                modifiers: crate::Modifiers::now(),
+                // SAFETY: on the window's thread.
+                locks: unsafe { crate::window::locks_now() },
+            });
+        }
+    }
+
     fn start(&self) {
         if !self.composing.replace(true) {
             self.begun.set(self.begun.get().wrapping_add(1));
@@ -231,43 +274,60 @@ pub(crate) unsafe fn message(
         }
         WM_KEYUP | WM_SYSKEYUP => {
             state.processed.set(None);
+            // A character a touch keyboard or the like sent (`VK_PACKET`) is
+            // no key, and the window tells none: its scan byte is the
+            // character's, not a key's.
+            if wparam == VK_PACKET {
+                return None;
+            }
             let (scan, extended) = scan_of(lparam);
-            // Its scan code, or the one of the key a character is.
-            let scan = match (scan, wparam) {
-                (0, VK_RETURN) => 0x1c,
-                (0, VK_BACK) => 0x0e,
-                (0, VK_TAB) => 0x0f,
-                (0, VK_ESCAPE) => 0x01,
-                (scan, _) => scan,
-            };
-            let told = state.told.get();
-            // The told key coming up as itself: the window's own key
-            // handling tells it.
-            if told.is_some() && told == crate::keycode(scan, extended) {
-                state.told.set(None);
+            // The key coming up, by its scan code or its virtual key's: its
+            // keycode, which the window's own key handling tells, and its
+            // virtual key. None for a key the IME took with no scan code.
+            let named = (wparam != VK_PROCESSKEY || scan != 0).then(|| {
+                let (scan, extended) = if scan == 0 {
+                    crate::window::scan_of_virtual_key(wparam)
+                } else {
+                    (scan, extended)
+                };
+                let vk = if wparam == VK_PROCESSKEY {
+                    crate::window::virtual_key_of_scan(scan, extended)
+                } else {
+                    wparam as u16
+                };
+                (crate::keycode(scan, extended), vk)
+            });
+            // Told keys coming up as themselves are the window's to tell.
+            if let Some((Some(keycode), _)) = named {
+                state
+                    .told
+                    .borrow_mut()
+                    .retain(|told| told.keycode != keycode);
             }
-            // The told key coming up as the IME's, with no scan code: the
-            // window's own key handling has nothing to tell it by. Another
-            // key's release, Shift's of Shift and Enter, is not the told
-            // key's.
-            let told = (wparam == VK_PROCESSKEY && scan == 0)
-                .then(|| state.told.take())
-                .flatten();
-            if let Some(keycode) = told {
-                let _ = events.send(Event::Key {
-                    keycode,
-                    pressed: false,
-                    modifiers: crate::Modifiers::now(),
-                    // SAFETY: on the window's thread.
-                    locks: unsafe { crate::window::locks_now() },
-                });
-            }
+            state.let_go(events, |told| match named {
+                // One told as the character's guess, its virtual key coming
+                // up under another keycode (Numpad Enter told as Enter):
+                // what the window tells is not it.
+                Some((_, vk)) if told.guessed && told.vk != 0 && told.vk == vk => false,
+                // Another key of its virtual key coming up (Numpad Enter's,
+                // of Enter): the key state is that one's, not this one's,
+                // so it is kept until it comes up itself.
+                Some((_, vk)) if told.vk == vk => true,
+                // Another key's release (Shift's, of Shift and Enter), or
+                // one with nothing to tell which: a told key is let go once
+                // it is seen to be up, and still down is kept, as the window
+                // tells it as it comes up. One with no virtual key known is
+                // let go with nothing to tell which.
+                _ if told.vk != 0 => state.down(told.vk),
+                Some(_) => true,
+                None => false,
+            });
             return None;
         }
         // Every key down is let go with the keyboard, as the window's own
         // key handling has it.
         WM_KILLFOCUS => {
-            state.told.set(None);
+            state.told.borrow_mut().clear();
             state.processed.set(None);
             return None;
         }
@@ -402,30 +462,53 @@ pub(crate) unsafe fn message(
                     // or, with neither, the key the character is.
                     let went_down = processed.filter(|(scan, _)| *scan != 0);
                     let here = scan_of(lparam);
-                    let (scan, extended) =
-                        went_down
-                            .or((here.0 != 0).then_some(here))
-                            .unwrap_or(match unit {
-                                0x08 => (0x0e, false),
-                                0x09 => (0x0f, false),
-                                0x0d => (0x1c, false),
-                                0x1b => (0x01, false),
-                                _ => (0, false),
-                            });
+                    let known = went_down.or((here.0 != 0).then_some(here));
+                    let (scan, extended) = known.unwrap_or(match unit {
+                        0x08 => (0x0e, false),
+                        0x09 => (0x0f, false),
+                        0x0d => (0x1c, false),
+                        0x1b => (0x01, false),
+                        _ => (0, false),
+                    });
+                    // Its virtual key: its scan code's, or the character's.
+                    let guessed = known.is_none();
+                    let vk = match (known, unit) {
+                        (Some((scan, extended)), _) => {
+                            crate::window::virtual_key_of_scan(scan, extended)
+                        }
+                        (None, 0x08 | 0x7f) => VK_BACK,
+                        (None, 0x09) => VK_TAB,
+                        (None, 0x0d) => VK_RETURN,
+                        (None, 0x1b) => VK_ESCAPE,
+                        (None, 0x01..=0x1a) => 0x40 + unit,
+                        (None, _) => 0,
+                    };
                     if let Some(keycode) = crate::keycode(scan, extended) {
                         state.send(shared, events);
-                        // One told before, still down as far as is known: let
-                        // go now, as there is no telling which of two comes
-                        // up with no scan code.
-                        if let Some(earlier) = state.told.replace(Some(keycode)) {
+                        // Told keys seen to be up are let go: one whose
+                        // release named neither its keycode nor its virtual
+                        // key (Control and M told as Enter).
+                        state.let_go(events, |told| told.vk == 0 || state.down(told.vk));
+                        // The same key told before, still down as far as is
+                        // known: let go first, as before it went down again.
+                        // Other keys stay down until they come up.
+                        let mut told = state.told.borrow_mut();
+                        if told.iter().any(|told| told.keycode == keycode) {
                             let _ = events.send(Event::Key {
-                                keycode: earlier,
+                                keycode,
                                 pressed: false,
                                 modifiers: crate::Modifiers::now(),
                                 // SAFETY: on the window's thread.
                                 locks: unsafe { crate::window::locks_now() },
                             });
+                        } else {
+                            told.push(Told {
+                                keycode,
+                                vk,
+                                guessed,
+                            });
                         }
+                        drop(told);
                         let _ = events.send(Event::Key {
                             keycode,
                             pressed: true,
@@ -581,10 +664,10 @@ pub(crate) const WM_FL_IME_CANCEL: u32 = 0x8000 + 4;
 pub(crate) const WM_FL_IME_CARET: u32 = 0x8000 + 5;
 const VK_PACKET: usize = 0xe7;
 const VK_PROCESSKEY: usize = 0xe5;
-const VK_BACK: usize = 0x08;
-const VK_TAB: usize = 0x09;
-const VK_RETURN: usize = 0x0d;
-const VK_ESCAPE: usize = 0x1b;
+const VK_BACK: u16 = 0x08;
+const VK_TAB: u16 = 0x09;
+const VK_RETURN: u16 = 0x0d;
+const VK_ESCAPE: u16 = 0x1b;
 const ISC_SHOWUICOMPOSITIONWINDOW: u32 = 0x8000_0000;
 const GCS_COMPSTR: u32 = 0x0008;
 const GCS_CURSORPOS: u32 = 0x0080;
@@ -719,15 +802,41 @@ mod tests {
         assert_eq!(told(&state), []);
     }
 
+    /// A key held down, for [`through`]'s keyboard: not a message.
+    const HOLD: u32 = 0xffff_0000;
+    /// A key let go of, for [`through`]'s keyboard: not a message.
+    const LET: u32 = 0xffff_0001;
+
+    thread_local! {
+        /// The virtual keys down, as [`HOLD`] and [`LET`] have them.
+        static DOWN: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn down(vk: u16) -> bool {
+        DOWN.with(|down| down.borrow().contains(&vk))
+    }
+
     /// Key and character messages through [`message`], as the window's
-    /// thread has them, and the events it sent.
+    /// thread has them, and the events it sent. The keyboard's keys are up
+    /// but for those [`HOLD`] holds until [`LET`] lets go.
     fn through(messages: &[(u32, usize, isize)]) -> Vec<Event> {
-        let (state, shared) = (State::default(), Shared::for_tests());
+        DOWN.with(|down| down.borrow_mut().clear());
+        let state = State {
+            held: Some(down),
+            ..State::default()
+        };
+        let shared = Shared::for_tests();
         let (tx, rx) = std::sync::mpsc::channel();
         for &(msg, wparam, lparam) in messages {
-            // SAFETY: key and character messages, which no window is asked
-            // anything for.
-            unsafe { message(&state, &shared, &tx, 0, msg, wparam, lparam) };
+            match msg {
+                HOLD => DOWN.with(|down| down.borrow_mut().push(wparam as u16)),
+                LET => DOWN.with(|down| down.borrow_mut().retain(|&vk| vk != wparam as u16)),
+                // SAFETY: key and character messages, which no window is
+                // asked anything for.
+                _ => unsafe {
+                    message(&state, &shared, &tx, 0, msg, wparam, lparam);
+                },
+            }
         }
         drop(tx);
         rx.into_iter().collect()
@@ -773,50 +882,144 @@ mod tests {
 
     #[test]
     fn a_key_given_back_is_let_go_after_another_key() {
+        const R: usize = VK_RETURN as usize;
+        const B: usize = VK_BACK as usize;
         let enter = crate::keycode(0x1c, false).unwrap();
+        let backspace = crate::keycode(0x0e, false).unwrap();
+        // Shift's release while Enter is still down: Enter stays down, and
+        // is let go as it comes up with nothing to tell which.
         let events = through(&[
+            (HOLD, R, 0),
             (WM_KEYDOWN, VK_PROCESSKEY, 1),
             (WM_CHAR, 0x0d, 1),
-            // Shift's release first.
             (WM_KEYUP, 0x10, scan(0x2a) | 3 << 30),
+            (LET, R, 0),
             (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
         ]);
         assert_eq!(key(&events), [(enter, true), (enter, false)]);
         // Coming up as itself, it is the window's to tell; a later key the
         // IME took, with no scan code, is not it.
         let events = through(&[
+            (HOLD, R, 0),
             (WM_KEYDOWN, VK_PROCESSKEY, 1),
             (WM_CHAR, 0x0d, 1),
-            (WM_KEYUP, VK_RETURN, 1 | 3 << 30),
+            (LET, R, 0),
+            (WM_KEYUP, R, 1 | 3 << 30),
             (WM_KEYDOWN, VK_PROCESSKEY, 1),
             (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
         ]);
         assert_eq!(key(&events), [(enter, true)]);
-        // Two given back at once: the first let go as the second goes down,
-        // and the second as a key comes up with no scan code.
-        let backspace = crate::keycode(0x0e, false).unwrap();
+        // Two given back at once, both down: a key coming up with nothing
+        // to tell which lets go of the one seen to be up alone, and the
+        // other, still down, is the window's to tell as it comes up.
         let events = through(&[
+            (HOLD, R, 0),
+            (WM_KEYDOWN, VK_PROCESSKEY, 1),
+            (WM_CHAR, 0x0d, 1),
+            (HOLD, B, 0),
+            (WM_KEYDOWN, VK_PROCESSKEY, 1),
+            (WM_CHAR, 0x08, 1),
+            (LET, B, 0),
+            (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
+            (LET, R, 0),
+            (WM_KEYUP, R, 1 | 3 << 30),
+        ]);
+        assert_eq!(
+            key(&events),
+            [(enter, true), (backspace, true), (backspace, false)]
+        );
+        // Two given back, each coming up as itself by its virtual key: the
+        // window tells each.
+        let events = through(&[
+            (HOLD, R, 0),
+            (WM_KEYDOWN, VK_PROCESSKEY, 1),
+            (WM_CHAR, 0x0d, 1),
+            (HOLD, B, 0),
+            (WM_KEYDOWN, VK_PROCESSKEY, 1),
+            (WM_CHAR, 0x08, 1),
+            (LET, B, 0),
+            (WM_KEYUP, B, 1 | 3 << 30),
+            (LET, R, 0),
+            (WM_KEYUP, R, 1 | 3 << 30),
+            (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
+        ]);
+        assert_eq!(key(&events), [(enter, true), (backspace, true)]);
+        // Control and a letter, coming up as that letter's virtual key.
+        let a = crate::keycode(0x1e, false).unwrap();
+        let events = through(&[
+            (HOLD, 0x41, 0),
+            (WM_KEYDOWN, VK_PROCESSKEY, 1),
+            (WM_CHAR, 0x01, scan(0x1e)),
+            (LET, 0x41, 0),
+            (WM_KEYUP, 0x41, 1 | 3 << 30),
+            (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
+        ]);
+        assert_eq!(key(&events), [(a, true)]);
+        // Numpad Enter going down with no scan code is told as Enter, by its
+        // character; coming up by its own scan code, Enter is let go here,
+        // as what the window tells is Numpad Enter's.
+        let events = through(&[
+            (HOLD, R, 0),
+            (WM_KEYDOWN, VK_PROCESSKEY, 1),
+            (WM_CHAR, 0x0d, 1),
+            (LET, R, 0),
+            (WM_KEYUP, VK_PROCESSKEY, scan(0x1c) | 1 << 24 | 3 << 30),
+            (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
+        ]);
+        assert_eq!(key(&events), [(enter, true), (enter, false)]);
+        // Enter, known by its scan code and still down, is not let go as
+        // Numpad Enter, the same virtual key, comes up: the key state then
+        // has the virtual key up.
+        let events = through(&[
+            (HOLD, R, 0),
+            (WM_KEYDOWN, VK_PROCESSKEY, scan(0x1c)),
+            (WM_CHAR, 0x0d, scan(0x1c)),
+            (LET, R, 0),
+            (WM_KEYUP, R, scan(0x1c) | 1 << 24 | 3 << 30),
+        ]);
+        assert_eq!(key(&events), [(enter, true)]);
+        // Control and M told as Enter, by its character: M's release names
+        // neither, and Enter, seen to be up, is let go.
+        let events = through(&[
+            (HOLD, 0x4d, 0),
+            (WM_KEYDOWN, VK_PROCESSKEY, 1),
+            (WM_CHAR, 0x0d, 1),
+            (LET, 0x4d, 0),
+            (WM_KEYUP, 0x4d, scan(0x32) | 3 << 30),
+        ]);
+        assert_eq!(key(&events), [(enter, true), (enter, false)]);
+        // The same key given back again while down: let go, then down.
+        let events = through(&[
+            (HOLD, R, 0),
             (WM_KEYDOWN, VK_PROCESSKEY, 1),
             (WM_CHAR, 0x0d, 1),
             (WM_KEYDOWN, VK_PROCESSKEY, 1),
-            (WM_CHAR, 0x08, 1),
-            (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
+            (WM_CHAR, 0x0d, 1),
+            (LET, R, 0),
             (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
         ]);
         assert_eq!(
             key(&events),
-            [
-                (enter, true),
-                (enter, false),
-                (backspace, true),
-                (backspace, false)
-            ]
+            [(enter, true), (enter, false), (enter, true), (enter, false)]
         );
+        // A character's release (`VK_PACKET`), its scan byte Enter's, is
+        // not Enter's.
+        let events = through(&[
+            (HOLD, R, 0),
+            (WM_KEYDOWN, VK_PROCESSKEY, scan(0x1c)),
+            (WM_CHAR, 0x0d, scan(0x1c)),
+            (WM_KEYUP, VK_PACKET, scan(0x1c) | 3 << 30),
+            (LET, R, 0),
+            (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
+        ]);
+        assert_eq!(key(&events), [(enter, true), (enter, false)]);
         // With the keyboard gone between, the window lets it go.
         let events = through(&[
+            (HOLD, R, 0),
             (WM_KEYDOWN, VK_PROCESSKEY, 1),
             (WM_CHAR, 0x0d, 1),
             (WM_KILLFOCUS, 0, 0),
+            (LET, R, 0),
             (WM_KEYUP, VK_PROCESSKEY, 1 | 3 << 30),
         ]);
         assert_eq!(key(&events), [(enter, true)]);
