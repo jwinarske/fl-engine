@@ -168,6 +168,12 @@ pub trait InputMethod: Send {
     /// No text field has the keyboard any more (`TextInput.clearClient`).
     fn client_cleared(&mut self) {}
 
+    /// The framework set the field (`TextInput.setEditingState`) with no
+    /// composing range while it was composing: it ended what an input
+    /// method had begun (`controller.clear()`, or a value set in its place).
+    /// Told before [`InputMethod::edited`].
+    fn framework_ended_composing(&mut self) {}
+
     /// Where the composing text ends in the view, in logical pixels, for
     /// an input method that shows a window of its own beside it
     /// (`gtk_im_context_set_cursor_location`).
@@ -449,6 +455,8 @@ impl TextInput {
         composing_base: i64,
         composing_extent: i64,
     ) {
+        // Composing text, not a composing range collapsed after a commit.
+        let was_composing = self.model.composing() && !self.model.composing_range().collapsed();
         self.model.set_text(text);
         // Flutter's -1/-1 is the model's 0/0.
         let (base, extent) = if selection_base == -1 && selection_extent == -1 {
@@ -458,12 +466,16 @@ impl TextInput {
         };
         self.model
             .set_selection(TextRange::new(index(base), index(extent)));
-        if composing_base == -1 && composing_extent == -1 {
+        let ended = composing_base == -1 && composing_extent == -1;
+        if ended {
             self.model.end_composing();
         } else {
             let range = TextRange::new(index(composing_base), index(composing_extent));
             let cursor_offset = index(base).wrapping_sub(range.start());
             self.model.set_composing_range(range, cursor_offset);
+        }
+        if was_composing && ended {
+            self.im.framework_ended_composing();
         }
         self.tell_surrounding(true);
         self.tell_edited(EditedBy::Framework);

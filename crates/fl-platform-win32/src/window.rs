@@ -221,6 +221,9 @@ pub(crate) struct Shared {
     pub(crate) caret: Mutex<([f64; 4], Option<f64>)>,
     /// A resize held until a frame of its size is shown.
     pub(crate) held: crate::hold::Held,
+    /// The IME's compositions begun, counted: a cancel meant for one is not
+    /// taken by the next.
+    pub(crate) compositions: AtomicU32,
 }
 
 #[cfg(test)]
@@ -235,6 +238,7 @@ impl Shared {
             destroyed: AtomicBool::new(true),
             caret: Mutex::new(([0.0; 4], None)),
             held: crate::hold::Held::default(),
+            compositions: AtomicU32::new(0),
         }
     }
 }
@@ -332,6 +336,7 @@ impl Window {
             destroyed: AtomicBool::new(false),
             caret: Mutex::new(([0.0; 4], None)),
             held: crate::hold::Held::default(),
+            compositions: AtomicU32::new(0),
         });
         let on_thread = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
