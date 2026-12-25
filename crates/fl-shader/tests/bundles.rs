@@ -186,11 +186,12 @@ fn flutter_scene_s_shaders_are_compiled_as_impellerc_compiles_them() {
         .any(|f| f.ends_with("flutter_scene_skinned.vert")));
 }
 
-/// The stock reflection, from impellerc's bundle of the corpus:
+/// The stock reflection, from impellerc's bundle of the corpus, `$S` the
+/// stock impellerc as tests/bundles/README.md finds it:
 ///
 /// ```sh
 /// cd crates/fl-shader/tests/bundles
-/// $I/impellerc.stock --sl=/tmp/corpus.shaderbundle \
+/// $S --sl=/tmp/corpus.shaderbundle \
 ///   --shader-bundle="$(tr -d '\n' < flutter_scene.shaderbundle.json)" \
 ///   --include=flutter_scene/shaders --include=shader_lib --gles-language-version=300
 /// FL_STOCK_BUNDLE=/tmp/corpus.shaderbundle cargo test -p fl-shader \
