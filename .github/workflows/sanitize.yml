@@ -15,6 +15,10 @@
 #
 # JIT only: a sanitized VM's AOT snapshot feature string names the sanitizer,
 # so AOT would need a matching gen_snapshot. AOT has valgrind (soak.yml).
+#
+# Not on Windows: there is no Windows JIT archive, sanitized or not, and
+# TSan has no Windows runtime. Windows has the soak lane (soak.yml), and
+# the decoders and fonts fuzzed here are the same Rust on every platform.
 name: sanitize
 
 on:

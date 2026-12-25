@@ -30,6 +30,20 @@ const PROGRAMS: [&str; 4] = ["hello", "loop", "ffi", "burst"];
 /// (docs/m2-status.md); this limit is what would catch it coming back.
 const RSS_GROWTH_LIMIT_KB: u64 = 512;
 
+/// How far an app's RSS may grow by [`app_growth`], drawn or typed into:
+/// [`RSS_GROWTH_LIMIT_KB`], and on Windows twice that. Its working set moves
+/// with nothing leaked: gif's 20 cycles grew 112 to 608 kB over five runs,
+/// and private commit no less, -348 to 560; fragment_wide's 300 grew -220
+/// to 360 alone, and 584 with the other soaks drawing at once. 1 MB over six
+/// tenths is about 6 kB a cycle at 300, and at gif's 20 about 85 kB, a
+/// fifth of one of its 470 kB frames.
+#[cfg(feature = "aot")]
+const APP_RSS_GROWTH_LIMIT_KB: u64 = if cfg!(windows) {
+    2 * RSS_GROWTH_LIMIT_KB
+} else {
+    RSS_GROWTH_LIMIT_KB
+};
+
 /// text_churn's mean build time a frame, `_beginFrame` to `render` as the
 /// engine's `FrameTiming` counts it, over 10,000 frames of text never the
 /// same: a quarter of a 60 Hz frame. Raster time is not in it; a full
@@ -127,8 +141,20 @@ const DART_HEAP_STEP_LIMIT_KB: u64 = 2048;
 /// each cycle, so nothing in its heap outlives one; what a leak across
 /// cycles grows is everything else, held to the limit as before, with the
 /// heap held to a step of its own.
+///
+/// Where RSS is not read by kind, as on Windows, the heap cannot be taken
+/// out: the whole RSS by [`app_growth`], whose middle samples stand for the
+/// tenths where one alone may be off, and no step of the heap's.
 #[cfg(feature = "aot")]
 fn growth_apart_from_dart(r: &Report) -> (u64, u64) {
+    let by_kind = ["heap", "anon", "dart", "memfd", "file"].iter().any(|k| {
+        r.list(&format!("rss_{k}_tenths_kb"))
+            .iter()
+            .any(|&kb| kb != 0)
+    });
+    if !by_kind {
+        return (app_growth(r), 0);
+    }
     let dart = r.list("rss_dart_tenths_kb");
     let (first, last) = (
         dart.first().copied().unwrap_or(0),
@@ -204,13 +230,13 @@ fn scenes_growth(r: &Report) -> (u64, u64) {
             *sum += kb;
         }
     }
+    let memfd = kind("memfd");
     let median = |tenths: &[u64]| {
         let mut four = tenths.to_vec();
         four.sort_unstable();
         (four[1] + four[2]) / 2
     };
     let most = |tenths: &[u64]| tenths.iter().copied().max().unwrap_or(0);
-    let memfd = kind("memfd");
     (
         median(&rest[6..]).saturating_sub(median(&rest[1..5])),
         most(&memfd[6..]).saturating_sub(most(&memfd[1..5])),
@@ -415,17 +441,14 @@ fn input_cycles_stay_flat() {
         assert!(r["frames"] >= n, "{name}: {r:?}");
         let (growth, dart) = growth_apart_from_dart(&r);
         assert!(
-            growth <= RSS_GROWTH_LIMIT_KB,
-            "{name}: RSS apart from the Dart heap grew {growth} kB over the last nine tenths of {n} cycles: {r:?}"
+            growth <= APP_RSS_GROWTH_LIMIT_KB,
+            "{name}: RSS apart from the Dart heap grew {growth} kB over {n} cycles (the whole RSS where it is not read by kind): {r:?}"
         );
         assert!(
             dart <= DART_HEAP_STEP_LIMIT_KB,
             "{name}: the Dart heap ended {dart} kB above its tenth over {n} cycles: {r:?}"
         );
-        assert_eq!(
-            r["fds_end"], r["fds_warm"],
-            "{name}: descriptors leaked: {r:?}"
-        );
+        assert_descriptors_level(name, &r);
         // A key's two answers, and a message's, are kept by id until the
         // framework responds or the isolate goes: none outlives it.
         assert_eq!(r["persistent_handles"], 0, "{name}: {r:?}");
@@ -466,21 +489,82 @@ fn input_cycles_stay_flat() {
     }
 }
 
+/// The handles Windows may count at the end of a run past those after its
+/// first cycle with nothing leaked. Each soak runs at least 20 cycles, so a
+/// handle leaked in each is still more than this.
+const WINDOWS_HANDLE_SLACK: u64 = 4;
+
+/// The threads a run may end with past those after its first cycle, on
+/// Windows, a handle each: a driver's, not yet gone. A thread leaked each
+/// of 20 cycles is more.
+const WINDOWS_THREAD_SLACK: u64 = 16;
+
+/// The run ends with the descriptors it held after its first cycle: as many
+/// on Linux and macOS, and on Windows, whose handles stand for them, up to
+/// [`WINDOWS_HANDLE_SLACK`] more, and one for each thread more; and its
+/// threads no more than [`WINDOWS_THREAD_SLACK`] above.
+///
+/// A thread is a handle on Windows while it runs, and a driver's come and
+/// go: lavapipe's, drawing scenes on an x86_64 runner, from 19 to 69
+/// between tenths, the handles 18 more at the end than after the first
+/// cycle. So an app's report gives its threads at both readings, taken
+/// with the handles: the first at the quietest moment over a fifth of a
+/// second, the last when there are no more than then, if that is within
+/// ten seconds, else at the fewest seen.
+fn assert_descriptors_level(name: &str, r: &Report) {
+    let (warm, end) = (r["fds_warm"], r["fds_end"]);
+    if cfg!(windows) {
+        let threads = |k: &str| r.values.get(k).copied().unwrap_or(0);
+        let (tw, te) = (threads("threads_warm"), threads("threads_end"));
+        let more = if tw == 0 || te == 0 {
+            0
+        } else {
+            te.saturating_sub(tw)
+        };
+        assert!(
+            more <= WINDOWS_THREAD_SLACK,
+            "{name}: threads leaked, {tw} to {te}: {r:?}"
+        );
+        assert!(
+            end <= warm + WINDOWS_HANDLE_SLACK + more,
+            "{name}: handles leaked, {warm} to {end}, threads {tw} to {te}: {r:?}"
+        );
+    } else {
+        assert_eq!(end, warm, "{name}: descriptors leaked: {r:?}");
+    }
+}
+
+/// The cycles a soak program runs, and how far its RSS may grow over the
+/// last nine tenths of them, in kB.
+///
+/// burst on Windows runs longer, to a wider limit. Its working set swings
+/// about 3 MB from one tenth to the next: 1,000 cycles grew 2.5 MB, and two
+/// runs of 10,000 grew 2.3 and 1.6 MB. That is not a leak. Private commit
+/// moves the same way, and 30,000 cycles of it ended where their tenth was,
+/// 13.8 MB to 13.7, with 16.3 MB the highest sample. 4 MB over 9,000 cycles
+/// catches about 450 bytes leaked a cycle, near what 512 kB over 900 does.
+fn cycles_and_limit(name: &str) -> (u32, u64) {
+    if cfg!(windows) && name == "burst" {
+        (10_000, 4096)
+    } else {
+        (1000, RSS_GROWTH_LIMIT_KB)
+    }
+}
+
 #[test]
 #[ignore = "soak lane: cargo test --release -p fl-dart-cli --test soak -- --ignored"]
 fn isolate_cycles_stay_flat() {
     for name in PROGRAMS {
         let prog = compile(name, MODE.0);
-        let r = cycle_report(&prog, 1000);
+        let (cycles, limit) = cycles_and_limit(name);
+        let r = cycle_report(&prog, cycles);
         let growth = r["rss_end_kb"].saturating_sub(r["rss_tenth_kb"]);
         assert!(
-            growth <= RSS_GROWTH_LIMIT_KB,
-            "{name}: RSS grew {growth} kB over the last 900 cycles: {r:?}"
+            growth <= limit,
+            "{name}: RSS grew {growth} kB over the last {} cycles: {r:?}",
+            cycles - cycles / 10
         );
-        assert_eq!(
-            r["fds_end"], r["fds_warm"],
-            "{name}: descriptors leaked: {r:?}"
-        );
+        assert_descriptors_level(name, &r);
         assert_eq!(r["persistent_handles"], 0, "{name}: {r:?}");
         println!("{name}: {r:?}");
     }
@@ -640,7 +724,15 @@ fn app_cycles_stay_flat() {
             Frames::Exactly(f) => assert_eq!(r["frames"], u64::from(n) * f, "{name}: {r:?}"),
             Frames::AtLeastOne => assert!(r["frames"] >= u64::from(n), "{name}: {r:?}"),
         }
-        if name == "scenes" {
+        if name == "scenes" && cfg!(windows) {
+            // Not by RSS on Windows. The driver's device memory is in the
+            // working set there, not apart from it, and moves with nothing
+            // leaked: on lavapipe 168 to 198 MB from one tenth to the next,
+            // ending 17 MB below its first, and on an Adreno X1-85 one step
+            // of 17 MB, with emblema's reserved and allocated memory flat
+            // through both. Those are held below, as everywhere.
+            println!("{name}: RSS not held on Windows, the device's memory in it");
+        } else if name == "scenes" {
             // lavapipe's device memory is memfd pages, and flutter_scene's
             // passes take and give back whole blocks of it: held apart, to
             // a step of its own. emblema's count of what is allocated from
@@ -657,17 +749,14 @@ fn app_cycles_stay_flat() {
         } else {
             let growth = app_growth(&r);
             assert!(
-                growth <= RSS_GROWTH_LIMIT_KB,
+                growth <= APP_RSS_GROWTH_LIMIT_KB,
                 "{name}: RSS grew {growth} kB over six tenths of {n} cycles: {r:?}"
             );
         }
         // Every reading with the device settled, and no block more held at
         // the end than at the start, whatever the driver backs one with.
         assert_reserved_flat(name, &r, opts.iter().any(|o| o == "--png"));
-        assert_eq!(
-            r["fds_end"], r["fds_warm"],
-            "{name}: descriptors leaked: {r:?}"
-        );
+        assert_descriptors_level(name, &r);
         assert_eq!(r["persistent_handles"], 0, "{name}: {r:?}");
         // Every image freed with its isolate is gone from the device too,
         // and so is everything made through Flutter GPU.

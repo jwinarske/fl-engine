@@ -576,6 +576,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     let mut tenths = Vec::with_capacity(10);
     let mut kinds = Vec::with_capacity(10);
     let mut threads = Vec::with_capacity(10);
+    let mut warm_threads = 0;
     let mut faces = Vec::with_capacity(10);
     let mut atlas = Vec::with_capacity(10);
     let (mut device_low_kb, mut device_kb, mut host_kb) = (
@@ -614,6 +615,22 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         vm.notify_low_memory();
         usage_now()
     };
+    // A reading after `usage`'s, again without its settling, with the
+    // process's threads, counted just before and just after the handles
+    // and taken only where the two agree, so that the count is of the
+    // threads the handles were read with; 0 for the threads where they
+    // never did or could not be counted. A thread is a handle on Windows
+    // while it runs, and a driver's come and go.
+    let with_threads = |settled: (u64, usize)| {
+        for _ in 0..20 {
+            let before = thread_count();
+            let now = usage_now();
+            if before != 0 && thread_count() == before {
+                return (now, before);
+            }
+        }
+        (settled, 0)
+    };
     for i in 0..n {
         // Each lifecycle an engine's: the bundle and fonts afresh, so the
         // fonts an app loaded go with it, as with the engine.
@@ -647,7 +664,19 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
             // over before what the process holds is first read: its open
             // files and that thread are no part of what an app leaves.
             fl_ui::find_system_fonts();
-            warm = Some(usage());
+            // The quietest moment over a fifth of a second: a driver's
+            // threads come and go, and their handles with them.
+            let settled = usage();
+            let (mut u, mut t) = with_threads(settled);
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let (u2, t2) = with_threads(settled);
+                if t2 != 0 && (t == 0 || t2 < t) {
+                    (u, t) = (u2, t2);
+                }
+            }
+            warm = Some(u);
+            warm_threads = t;
         }
         if i + 1 == tenth {
             mid = Some(usage());
@@ -673,19 +702,44 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
             }
         }
     }
-    let _stop = stop::while_finishing();
-    let end = usage();
+    let stop = stop::while_finishing();
+    // Read with the watcher there, for an interrupt to end the device's
+    // wait; the handle of its thread is not one the app left.
+    // On Windows, read when the threads are no more than at the warm
+    // reading, if they are within ten seconds, for handles that are as
+    // comparable as they can be; else the reading with the fewest of those
+    // seen, as the warm one was taken.
+    let settled = usage();
+    let waited = std::time::Instant::now();
+    let mut fewest: Option<((u64, usize), u64)> = None;
+    let (end, end_threads) = loop {
+        let ((kb, handles), t) = with_threads(settled);
+        let t = t.saturating_sub(stop.threads());
+        let reading = ((kb, handles.saturating_sub(stop.handles())), t);
+        if !cfg!(windows) || warm_threads == 0 || (t != 0 && t <= warm_threads) {
+            break reading;
+        }
+        if t != 0 && fewest.is_none_or(|(_, f)| t < f) {
+            fewest = Some(reading);
+        }
+        if waited.elapsed() >= std::time::Duration::from_secs(10) {
+            break fewest.unwrap_or(reading);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     let warm = warm.unwrap_or(end);
     let mid = mid.unwrap_or(end);
     let gpu = finish_raster(raster, &app)?;
     println!(
-        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_pipelines={} gpu_unsubmitted={} gpu_queued_kb={} gpu_live={} gpu_live_tenths={} device_memory_low_tenths_kb={} device_memory_high_tenths_kb={} host_memory_high_tenths_kb={} device_memory_peak_kb={} host_memory_peak_kb={} device_memory_end_kb={} host_memory_end_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} atlas_upload_bytes={} unsettled={} device_reserved_tenths_kb={} {}",
+        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} threads_warm={} threads_end={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_pipelines={} gpu_unsubmitted={} gpu_queued_kb={} gpu_live={} gpu_live_tenths={} device_memory_low_tenths_kb={} device_memory_high_tenths_kb={} host_memory_high_tenths_kb={} device_memory_peak_kb={} host_memory_peak_kb={} device_memory_end_kb={} host_memory_end_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} atlas_upload_bytes={} unsettled={} device_reserved_tenths_kb={} {}",
         warm.0,
         mid.0,
         end.0,
         joined(&tenths),
         kinds_report(&kinds),
         joined(&threads),
+        warm_threads,
+        end_threads,
         joined(&faces),
         atlas_report(&atlas),
         builds_report(&mut builds),
