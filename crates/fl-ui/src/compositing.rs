@@ -15,7 +15,7 @@ use crate::painting::{self, Picture, Shader};
 use crate::path::{self, Path, RRect};
 
 /// One SceneBuilder call.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LayerOp {
     /// A column-major 4x4, as `Float64List` carries it.
     PushTransform([f64; 16]),
@@ -111,8 +111,9 @@ impl Clip {
     }
 }
 
-/// A built scene: the layer operations, balanced.
-#[derive(Debug, Default)]
+/// A built scene: the layer operations, balanced. Two are equal where they
+/// draw the same, but for what a texture they show holds by then.
+#[derive(Debug, Default, PartialEq)]
 pub struct Scene {
     pub ops: Vec<LayerOp>,
 }

@@ -2024,17 +2024,19 @@ fn build_line(builds_us: &fl_shell::Recent<u64>, held: u64) -> String {
 }
 
 /// `raster: frames=… record_us=… wait_us=… draw_us=… flip_us=… show_us=…
-/// queue_us=… fence_waits=…`: the raster thread's time a frame by stage, each
-/// the median and the longest of its last frames (`fl_raster::Stages`), and
-/// the frames a display committed only after waiting for their drawing
-/// itself. `flip_us` is a display's wait for the frame before, counted when
-/// there was one; `queue_us` a scene's wait to be taken by the thread, which
-/// comes before the others.
+/// queue_us=… fence_waits=… pipelines=… unchanged=…`: the raster thread's
+/// time a frame by stage, each the median and the longest of its last frames
+/// (`fl_raster::Stages`), and the frames a display committed only after
+/// waiting for their drawing itself. `flip_us` is a display's wait for the
+/// frame before, counted when there was one; `queue_us` a scene's wait to be
+/// taken by the thread, which comes before the others. `unchanged` is how
+/// many of the frames were not drawn, being the same as the one on the
+/// screen (#335): no stage but the queue counts them.
 fn raster_line(r: &fl_raster::Rastered) -> String {
     let stage = |s: &fl_raster::Stage| format!("{}/{}", s.median_us(), s.max_us());
     let s = &r.stages;
     format!(
-        "raster: frames={} record_us={} wait_us={} draw_us={} flip_us={} show_us={} queue_us={} fence_waits={} pipelines={}",
+        "raster: frames={} record_us={} wait_us={} draw_us={} flip_us={} show_us={} queue_us={} fence_waits={} pipelines={} unchanged={}",
         r.frames,
         stage(&s.record),
         stage(&s.wait),
@@ -2043,7 +2045,8 @@ fn raster_line(r: &fl_raster::Rastered) -> String {
         stage(&s.show),
         stage(&s.queue),
         r.fence_waits,
-        if r.pipelines_loaded { "kept" } else { "new" }
+        if r.pipelines_loaded { "kept" } else { "new" },
+        r.unchanged
     )
 }
 

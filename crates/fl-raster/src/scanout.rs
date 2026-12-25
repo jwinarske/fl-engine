@@ -458,6 +458,12 @@ impl Target for Scanout {
         true
     }
 
+    /// Not once the output says its buffers are to be made again: the next
+    /// frame does that.
+    fn still_shows(&self) -> bool {
+        self.target.is_some() && !self.reconfigured.load(Ordering::Acquire)
+    }
+
     fn fence_waits(&self) -> u64 {
         self.target.as_ref().map_or(0, DrmScanoutTarget::cpu_waits)
     }

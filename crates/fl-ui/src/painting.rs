@@ -310,9 +310,17 @@ impl Paint {
 }
 
 /// A finished recording. Immutable, shared by every layer that adds it.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub struct Picture {
     pub draws: Vec<Draw>,
+}
+
+impl PartialEq for Picture {
+    /// The same recording, or one draw for draw the same. A picture kept
+    /// from frame to frame is the first, which is not walked.
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || self.draws == other.draws
+    }
 }
 
 impl Picture {
