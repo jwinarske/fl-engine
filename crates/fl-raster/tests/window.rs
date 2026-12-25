@@ -121,6 +121,48 @@ fn the_window_resized_is_still_drawn_to() {
     assert_eq!((done.width, done.height), (320, 200));
 }
 
+/// A scene the same as the one in the window is not drawn again, until the
+/// window is of another size, or has had no area since.
+#[test]
+fn a_scene_the_same_as_the_one_shown_is_drawn_again_only_for_a_new_size() {
+    let window = open(640, 400);
+    let client: Client = Arc::new(Mutex::new(Some(window.size())));
+    let Some(raster) = raster(&window, &client) else {
+        return;
+    };
+    let draw = || {
+        assert!(raster.submit(scene(0.5)));
+        raster.wait_drawn();
+    };
+    // Drawn, and not again.
+    draw();
+    draw();
+    window.resize(800, 500);
+    assert_eq!(
+        window.events().recv_timeout(Duration::from_secs(10)),
+        Ok(Event::Resized {
+            width: 800,
+            height: 500
+        })
+    );
+    *client.lock().unwrap() = Some((800, 500));
+    // Drawn at the new size, and not again.
+    draw();
+    draw();
+    // With no area it is not shown, so it is not left out.
+    *client.lock().unwrap() = None;
+    draw();
+    draw();
+    // Drawn with its area back, and not again.
+    *client.lock().unwrap() = Some((800, 500));
+    draw();
+    draw();
+    let done = raster.finish();
+    assert_eq!(done.error, None);
+    assert_eq!((done.width, done.height), (800, 500));
+    assert_eq!((done.frames, done.unchanged), (8, 3));
+}
+
 /// Each frame draws an image no other does, let go of once it is drawn while
 /// the device may be drawing from it still: each is destroyed once its frame
 /// has finished, across swapchains made again at another size, and between
@@ -266,8 +308,8 @@ fn a_window_minimized_before_the_platform_says_so_is_not_a_failure() {
         window.events().recv_timeout(Duration::from_secs(10)),
         Ok(Event::Minimized)
     );
-    for _ in 0..3 {
-        assert!(raster.submit(scene(0.4)));
+    for i in 0..3 {
+        assert!(raster.submit(scene(0.4 + i as f32 / 20.0)));
         raster.wait_drawn();
     }
     // SAFETY: the window is live.

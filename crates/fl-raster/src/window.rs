@@ -143,6 +143,9 @@ pub(crate) struct Window {
     unshown_all: u64,
     /// Frames presented, each shown.
     presented: u64,
+    /// The window's size when the last frame was presented; `None` where the
+    /// last one was not.
+    showing: Option<(u32, u32)>,
 }
 
 /// Frames in a row a window may fail to show, its swapchain made again
@@ -209,6 +212,7 @@ impl Window {
             unshown: 0,
             unshown_all: 0,
             presented: 0,
+            showing: None,
         };
         let vk = vulkan(&mut window.offscreen.device.ctx)?;
         let surface = match handles.on {
@@ -282,6 +286,8 @@ impl Window {
     /// and the next frame makes another, as it does after the window had no
     /// area. One that cannot be drawn is.
     fn frame(&mut self, scene: &Scene) -> Result<(), RasterError> {
+        self.showing = None;
+        let before = self.presented;
         let Some(client) = (self.client)() else {
             return self.unseen(scene);
         };
@@ -304,6 +310,7 @@ impl Window {
         match failed {
             None => {
                 self.unshown = 0;
+                self.showing = (self.presented > before).then_some(client);
                 // A swapchain out of date takes a frame and shows none.
                 if self.shown.is_some()
                     && self
@@ -697,6 +704,7 @@ impl Window {
             unshown: 0,
             unshown_all: 0,
             presented: 0,
+            showing: None,
         }
     }
 
@@ -754,6 +762,12 @@ impl Target for Window {
 
     fn unshown(&self) -> u64 {
         self.unshown_all
+    }
+
+    /// Not once the window is of another size, or has no area: the frame is
+    /// drawn, at the size it has.
+    fn still_shows(&self) -> bool {
+        self.target.is_some() && self.showing.is_some() && self.showing == (self.client)()
     }
 
     fn presented(&self) -> Option<u64> {

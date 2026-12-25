@@ -320,3 +320,59 @@ fn a_pending_flip_is_waited_for_by_the_raster_loop_not_in_the_present() {
         "the longest flip wait was {flip} us"
     );
 }
+
+/// A scene the same as the one on the screen is not drawn: nothing is
+/// committed, and it counts as a frame all the same. One that differs is,
+/// and so is the last one drawn again, for a screen that lost it, and the
+/// scene after that whatever it is.
+#[test]
+#[ignore = "needs a Vulkan driver that exports dma-bufs"]
+fn a_scene_the_same_as_the_one_shown_is_not_drawn_again() {
+    let log = Arc::new(Mutex::new(Log::default()));
+    let fake = Fake::new(&log, None, None);
+    let raster = match RasterThread::spawn_scanout(Box::new(fake), None, None, None) {
+        Ok(r) => r,
+        Err(e)
+            if e.to_string()
+                .contains("cannot allocate its own scanout buffers") =>
+        {
+            println!("SKIPPED: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let told = Arc::new(Mutex::new(0));
+    let first = scene(0.1);
+    // Drawn; the same object; made again the same; another; the first.
+    for s in [
+        Arc::clone(&first),
+        Arc::clone(&first),
+        scene(0.1),
+        scene(0.2),
+        first,
+    ] {
+        let told = Arc::clone(&told);
+        assert!(raster.submit_then(s, Some(Box::new(move || *told.lock().unwrap() += 1))));
+    }
+    // Drawn again, and then the same scene, which is drawn too, and not
+    // the one after. Waited for in between: a scene already queued goes
+    // before the last is drawn again.
+    let committed = |n: usize| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while log.lock().unwrap().commits < n {
+            assert!(Instant::now() < until, "{n} commits in time");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    committed(3);
+    raster.redrawer()();
+    committed(4);
+    assert!(raster.submit(scene(0.1)));
+    assert!(raster.submit(scene(0.1)));
+    let done = raster.finish();
+    assert_eq!(done.error, None);
+    assert_eq!((done.frames, done.unchanged), (7, 3));
+    assert_eq!(log.lock().unwrap().commits, 5);
+    // Whoever waits for a frame to be shown is told of one that is already.
+    assert_eq!(*told.lock().unwrap(), 5);
+}

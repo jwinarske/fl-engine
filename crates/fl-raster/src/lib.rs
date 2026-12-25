@@ -558,6 +558,14 @@ const PIPELINES_SETTLE: Duration = Duration::from_secs(1);
 /// are sent on their own, which frees the copies they are sent from.
 const UPLOADS_IDLE: Duration = Duration::from_millis(100);
 
+/// How long the picture on the screen stands for scenes the same as it
+/// before one is drawn all the same. Some things come only with a frame: a
+/// display that was not back when its session was is tried again, a window
+/// takes what its system said of it, images let go of are destroyed, and the
+/// frame clock hears when a blank was. Each frame did them while every frame
+/// was drawn; one a second still does, for a sixtieth of what is saved.
+const SAME_FOR: Duration = Duration::from_secs(1);
+
 /// How long the raster thread has nothing to do before it gives back the
 /// upload buffers emblema keeps for the next upload, up to 32 MiB of host
 /// memory. emblema lets go of one that 16 submissions have finished
@@ -1002,6 +1010,14 @@ trait Target {
     /// in place of what waits for it ([`gpu::Resources::stand_in`]). Not
     /// where each frame is kept, and is to be what the application drew.
     fn is_watched(&self) -> bool {
+        false
+    }
+    /// Whether the last frame drawn is on the screen, as far as the target
+    /// knows, and stays there with nothing drawn after it, so that a scene
+    /// the same as its need not be drawn ([`same_picture`]). A display may
+    /// have dropped it, having no card then, which [`SAME_FOR`] is for. Not
+    /// where each frame's pixels are kept.
+    fn still_shows(&self) -> bool {
         false
     }
     /// Waits for the frames it is still drawing, before an image one of
@@ -1648,16 +1664,15 @@ fn images_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
             Draw::Picture(p) => images_in(p, out),
             _ => {}
         }
-        if let Some(Shader::Image(shader)) = paint_in(d).and_then(|p| p.shader.as_ref()) {
-            out.push(Arc::clone(&shader.image));
-        }
-        // A fragment shader's images, from every paint one can be on.
+        // A shader's images, from every paint one can be on.
         let paint = match d {
             Draw::Glyphs { paint, .. } | Draw::Vertices { paint, .. } => Some(paint),
             d => paint_in(d),
         };
-        if let Some(Shader::Fragment(f)) = paint.and_then(|p| p.shader.as_ref()) {
-            out.extend(f.images.iter().flatten().cloned());
+        match paint.and_then(|p| p.shader.as_ref()) {
+            Some(Shader::Image(shader)) => out.push(Arc::clone(&shader.image)),
+            Some(Shader::Fragment(f)) => out.extend(f.images.iter().flatten().cloned()),
+            _ => {}
         }
     }
 }
@@ -2113,8 +2128,12 @@ fn supported_samples(requested: u32, supports: impl Fn(u32) -> bool) -> u32 {
 /// What a raster thread did, from [`RasterThread::finish`].
 #[derive(Debug, Default)]
 pub struct Rastered {
-    /// Frames drawn.
+    /// Frames drawn, and those that needed no drawing
+    /// ([`Rastered::unchanged`]).
     pub frames: u64,
+    /// Frames not drawn, their scene the same as the one still on the
+    /// screen (#335). 0 offscreen.
+    pub unchanged: u64,
     /// The last frame's pixels, as [`Offscreen::render`] returns them.
     pub last: Option<Vec<u8>>,
     /// The size frames were drawn at, at the end: a window's, which
@@ -2351,6 +2370,8 @@ impl RasterThread {
     /// once the scene has been drawn, and presented if the target is a
     /// window: not if it is not drawn, a newer having passed it, the drawing
     /// failed, or a window did not show it, minimized or its present failing.
+    /// Also where it was not drawn as the screen shows the same already
+    /// ([`Rastered::unchanged`]).
     pub fn submit_then(&self, scene: Arc<Scene>, then: Option<Then>) -> bool {
         let Some(tx) = self.tx.as_ref() else {
             return false;
@@ -2583,6 +2604,24 @@ impl Drop for RasterThread {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+/// Whether `scene` draws just what `shown`, the last scene drawn, does.
+/// Pictures kept from frame to frame are one object, and are not walked.
+///
+/// Never of a scene that shows an external texture or one of Flutter GPU's:
+/// the scene names the texture, and what it holds may be new.
+fn same_picture(shown: &Scene, scene: &Scene, gpu_textures: bool) -> bool {
+    let textured = |op: &LayerOp| matches!(op, LayerOp::AddTexture { .. });
+    !scene.ops.iter().any(textured)
+        && shown == scene
+        && (!gpu_textures || textures_in_scene(scene).is_empty())
+}
+
+/// `FL_RASTER_DRAW_ALL` as read once: whether every frame is drawn, one the
+/// same as the last among them. Unset, empty or `0`, no.
+fn draws_all() -> bool {
+    std::env::var("FL_RASTER_DRAW_ALL").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
 }
 
 /// `FL_RASTER_LOSE_DEVICE` as read once: the frame after which the device
@@ -2952,6 +2991,12 @@ fn raster_main<T: Target>(
     // dropped, so the UI thread is never left waiting on a full queue.
     let keeps = target.loses_its_frame();
     let mut last_scene: Option<Arc<Scene>> = None;
+    // The scene on the screen, where the target says it stays there, and
+    // when it was drawn: one the same as it is not drawn, for [`SAME_FOR`].
+    // Not in a run told to lose its device, which
+    // counts the frames drawn until then.
+    let skips = lose_device_at().is_none() && !draws_all();
+    let mut on_screen: Option<(Arc<Scene>, Instant)> = None;
     // The last scene that showed an external texture, while it is the last
     // scene: what a texture's new frame draws again.
     let mut textured: Option<Arc<Scene>> = None;
@@ -3150,6 +3195,9 @@ fn raster_main<T: Target>(
         }
         // What the scene drawn below asked to be called once it is.
         let mut drawn_then = None;
+        // Whether it is a frame of the app's, and not one drawn again for
+        // what a scene shows having changed under it.
+        let app_frame = matches!(work, Work::Scene(_));
         let scene = match work {
             Work::Built(scene) => {
                 while let Ok(next) = rx.try_recv() {
@@ -3235,7 +3283,9 @@ fn raster_main<T: Target>(
             Work::Again => {
                 // Not a frame of the app's, and its failing is not the
                 // run's: the card may not be back, and the next scene, or
-                // the next of these, finds out.
+                // the next of these, finds out. That scene is drawn whatever
+                // it is: this may not have been.
+                on_screen = None;
                 if let (None, Some(scene)) = (&r.error, &last_scene) {
                     // A loss it meets is the context's, and found above.
                     if let Err(RasterError::Emblema(emblema::Error::DeviceLost)) =
@@ -3285,6 +3335,29 @@ fn raster_main<T: Target>(
                 continue;
             }
         };
+        // Let go of before the frame is drawn, as `last_scene` is.
+        if let Some((shown, drawn_at)) = on_screen.take() {
+            let gpu_textures = target.device().gpu.textures() > 0;
+            if app_frame
+                && r.error.is_none()
+                && waiting.is_none()
+                && drawn_at.elapsed() < SAME_FOR
+                // A frame is what takes them to the device.
+                && !target.device().images.recorded()
+                && target.still_shows()
+                && same_picture(&shown, &scene, gpu_textures)
+            {
+                on_screen = Some((scene, drawn_at));
+                r.frames += 1;
+                r.unchanged += 1;
+                // On the screen already.
+                if let Some(then) = drawn_then {
+                    then();
+                }
+                in_flight.done();
+                continue;
+            }
+        }
         let presented = target.presented();
         let drawn = if r.error.is_some() {
             None
@@ -3297,7 +3370,11 @@ fn raster_main<T: Target>(
                 .then(|| Queued::new(Arc::clone(&scene)));
             Some(drawn)
         };
-        drop(scene);
+        if skips && matches!(drawn, Some(Ok(_))) && target.still_shows() {
+            on_screen = Some((scene, Instant::now()));
+        } else {
+            drop(scene);
+        }
         let Some(drawn) = drawn else {
             in_flight.done();
             continue;
@@ -3383,6 +3460,7 @@ fn raster_main<T: Target>(
     // what was said to no one is found below, so the texture goes with
     // the application and not with the device.
     drop(last_scene);
+    drop(on_screen);
     drop(textured);
     drop(waiting);
     let rest = backlog
@@ -6900,6 +6978,108 @@ mod tests {
             done: None,
             presents: Vec::new(),
         }
+    }
+
+    /// A triangle of `image`, by its paint's shader.
+    fn mesh_of_image(image: &Arc<ImageData>) -> Draw {
+        let mut matrix = [0.0; 16];
+        for i in [0, 5, 10, 15] {
+            matrix[i] = 1.0;
+        }
+        Draw::Vertices {
+            vertices: Arc::new(fl_ui::Vertices {
+                mode: 0,
+                positions: vec![[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]],
+                texture_coordinates: Vec::new(),
+                colors: Vec::new(),
+                indices: Vec::new(),
+            }),
+            blend_mode: 3,
+            paint: Paint {
+                shader: Some(Shader::Image(Arc::new(fl_ui::ImageShader {
+                    image: Arc::clone(image),
+                    tile: [0, 0],
+                    quality: None,
+                    matrix,
+                }))),
+                ..Paint::default()
+            },
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Vulkan driver"]
+    fn an_image_only_a_mesh_s_shader_shows_is_put_on_the_device() {
+        let mut target = Offscreen::new(8, 8).unwrap();
+        let red = [255u8, 0, 0, 255].repeat(16);
+        let image = Arc::new(ImageData::new(4, 4, red));
+        let drawn = target
+            .render(&scene_of(picture(vec![mesh_of_image(&image)])))
+            .unwrap();
+        assert_eq!(drawn[..4], [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_scene_is_the_same_picture_but_where_a_texture_may_have_changed() {
+        let rect = |x| Draw::Rect {
+            ltrb: [x, 0.0, 4.0, 4.0],
+            paint: Paint::default(),
+        };
+        let one = scene_of(picture(vec![rect(0.0)]));
+        // The same object, and one made again draw for draw.
+        assert!(same_picture(&one, &one, false));
+        assert!(same_picture(
+            &one,
+            &scene_of(picture(vec![rect(0.0)])),
+            true
+        ));
+        assert!(!same_picture(
+            &one,
+            &scene_of(picture(vec![rect(1.0)])),
+            false
+        ));
+        // The same picture elsewhere, and under a layer.
+        let kept = picture(vec![rect(0.0)]);
+        let under = |alpha, dx| Scene {
+            ops: vec![
+                LayerOp::PushOpacity {
+                    alpha,
+                    dx: 0.0,
+                    dy: 0.0,
+                },
+                LayerOp::AddPicture {
+                    dx,
+                    dy: 0.0,
+                    picture: Arc::clone(&kept),
+                },
+                LayerOp::Pop,
+            ],
+        };
+        assert!(same_picture(&under(9, 0.0), &under(9, 0.0), false));
+        assert!(!same_picture(&under(9, 0.0), &under(8, 0.0), false));
+        assert!(!same_picture(&under(9, 0.0), &under(9, 1.0), false));
+        // A Flutter GPU texture's own image, though the scene is the same;
+        // and an external texture.
+        let image = Arc::new(ImageData::of_texture(
+            fl_ui::gpu::TextureRef::for_test(3, DRAWN).unwrap(),
+        ));
+        let gpu = scene_of(picture(vec![draw_image(&image, [0.0, 0.0, 4.0, 4.0])]));
+        assert!(!same_picture(&gpu, &gpu, true));
+        // And one only a mesh's shader shows.
+        let mesh = scene_of(picture(vec![mesh_of_image(&image)]));
+        assert!(!same_picture(&mesh, &mesh, true));
+        let external = Scene {
+            ops: vec![LayerOp::AddTexture {
+                dx: 0.0,
+                dy: 0.0,
+                width: 1.0,
+                height: 1.0,
+                id: 1,
+                freeze: true,
+                quality: 0,
+            }],
+        };
+        assert!(!same_picture(&external, &external, false));
     }
 
     /// A scene that shows Flutter GPU texture `id`, and an external texture
