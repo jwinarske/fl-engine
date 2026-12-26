@@ -1805,6 +1805,33 @@ fn an_app_is_told_when_memory_is_short() {
     assert!(told == untold, "the last frame differs once told");
 }
 
+/// `SchedulerBinding.addTimingsCallback`: the app is told of every frame it
+/// drew, in order, its times in the order they came; in batches; the last
+/// of them with nothing more drawn; and of none once it stops listening.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn an_app_is_told_its_frames_timings() {
+    let app = build_app("frame_timings");
+    let o = common::fl_dart(&[
+        "run-app".as_ref(),
+        app.as_os_str(),
+        "200x100".as_ref(),
+        "--png".as_ref(),
+        common::NULL_DEVICE.as_ref(),
+    ]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let told = out
+        .lines()
+        .find(|l| l.starts_with("timings: "))
+        .unwrap_or_else(|| panic!("no timings in {out}"));
+    assert!(
+        told.ends_with("batched=true ordered=true numbered=true slow=true drawn=true wall=true"),
+        "{told}"
+    );
+    assert!(out.lines().any(|l| l == "after: 0"), "{out}");
+}
+
 /// `--old-gen-mib` holds the Dart heap's old generation to that much: an
 /// app that takes 256 MiB, 32 at a time, is refused part way with an
 /// `OutOfMemoryError`, catches it, and draws its frame. Without the

@@ -11,11 +11,14 @@
 mod frame_loop;
 mod recent;
 mod timer;
+mod timings;
 
 pub use frame_loop::{
-    frame_begun, run, uncaught, Input, KeyCounts, Lifecycle, PassOver, Report, Wake, INPUT_LIMIT,
+    frame_begun, run, uncaught, Begun, Input, KeyCounts, Lifecycle, PassOver, Report, Wake,
+    INPUT_LIMIT,
 };
 pub use recent::{Recent, RECENT};
+pub use timings::FrameTiming;
 
 use fl_dart_vm::{DartError, HandleScope, IsolateConfig};
 
@@ -53,6 +56,11 @@ pub const DISPLAY_ID: i64 = 0;
 pub fn isolate_config(script_uri: &str, wake: &Wake) -> IsolateConfig {
     frame_loop::connect(wake);
     frame_loop::forget_uncaught();
+    // What an isolate asks for of the engine, a new one has not. Here and
+    // not as [`run`] begins: a plugin registered before `main` may have
+    // asked by then.
+    fl_ui::reset_performance_mode();
+    fl_ui::reset_needs_timings();
     IsolateConfig {
         script_uri: script_uri.to_owned(),
         natives: Some(fl_ui::resolve),

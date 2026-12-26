@@ -63,7 +63,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,7 @@ use fl_ui::pointer::{Converter, PointerData};
 use fl_ui::text_input::TEXT_INPUT_CHANNEL;
 
 use crate::timer::FineWaits;
+use crate::timings::{FrameTiming, Unreported};
 use crate::Recent;
 
 /// `Animator`'s `kNotifyIdleTaskWaitTime`: a tad more than three frames at
@@ -187,6 +188,8 @@ struct Inner {
     idled: Condvar,
     /// The frame clock's zero.
     epoch: Instant,
+    /// Frames numbered so far ([`Wake::number_frame`]).
+    frames: AtomicI64,
     /// Continuations of dispatched messages, by response id.
     waiting: Mutex<Waiting>,
 }
@@ -209,6 +212,7 @@ impl Default for Inner {
             changed: Condvar::new(),
             idled: Condvar::new(),
             epoch: Instant::now(),
+            frames: AtomicI64::new(0),
             waiting: Mutex::default(),
         }
     }
@@ -270,6 +274,8 @@ struct Pending {
     /// The view's size or scale changed, to this: the latest, not yet told
     /// to the framework ([`Wake::set_view`]).
     view: Option<crate::ViewConfig>,
+    /// Frames drawn whose timings the app has yet to be told.
+    timings: Unreported,
 }
 
 /// A source's way in to the loop ([`Wake::input`]). While one is alive the
@@ -528,6 +534,36 @@ impl Wake {
         self.post(LIFECYCLE_CHANNEL, Some(state.name().as_bytes().to_vec()));
     }
 
+    /// The next frame's number, from 1: that of a frame the loop begins,
+    /// and of a scene rendered outside one, which the engine numbers as a
+    /// frame of its own.
+    pub fn number_frame(&self) -> i64 {
+        self.inner.frames.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// A frame of the app's was drawn, at these times: told to the app, if
+    /// it asked ([`fl_ui::needs_timings`]), in batches as the engine tells
+    /// them (`Shell::OnFrameRasterized`). From any thread. What has not been
+    /// told as the loop ends is not.
+    pub fn frame_drawn(&self, timing: &FrameTiming) {
+        if !fl_ui::needs_timings() {
+            return;
+        }
+        let row = timing.row(self.inner.epoch);
+        let mut p = self.inner.lock();
+        if p.closed {
+            return;
+        }
+        // Only a loop waiting with nothing to do is woken, and only where
+        // the next report is due sooner for it: one with a frame to begin
+        // looks again as it begins it.
+        let wakes = p.timings.push(row, Instant::now()) && p.frame.is_none();
+        drop(p);
+        if wakes {
+            self.inner.changed.notify_one();
+        }
+    }
+
     /// The system is short of memory. The VM is told, which frees what it
     /// keeps for reuse and has each isolate collect its garbage
     /// (`Dart_NotifyLowMemory`); the runs of text shaped so far are
@@ -631,15 +667,27 @@ impl Drop for Inner {
     }
 }
 
-/// When the frame in hand was begun, before `_beginFrame`.
-static FRAME_BEGUN: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// The frame the loop has begun and not ended.
+static FRAME_BEGUN: std::sync::Mutex<Option<Begun>> = std::sync::Mutex::new(None);
 
-/// When the frame being built was begun: from this to the scene's `render`
+/// A frame the loop has begun ([`frame_begun`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Begun {
+    /// Its vsync tick.
+    pub tick: Instant,
+    /// Just before `_beginFrame`.
+    pub at: Instant,
+    /// Its number ([`Wake::number_frame`]), as `_beginFrame` was told it.
+    pub number: i64,
+}
+
+/// The frame being built: from its [`Begun::at`] to the scene's `render`
 /// is the frame's build time, as the engine's `FrameTiming` counts it,
 /// `buildStart` to `buildFinish`. A frame sink reads it as the scene
-/// arrives, before anything it does with the scene waits. `None` before
-/// the first frame.
-pub fn frame_begun() -> Option<Instant> {
+/// arrives, before anything it does with the scene waits. `None` outside a
+/// frame: `render` may be called there too, as the framework's warm-up
+/// frame does.
+pub fn frame_begun() -> Option<Begun> {
     *FRAME_BEGUN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -712,9 +760,8 @@ pub(crate) fn connect(wake: &Wake) {
     fl_ui::system::set_framework_sender(move |channel, data, respond| {
         sender.send(channel, Some(data), respond)
     });
-    // Nor has it said it is ready, nor asked for a performance mode.
+    // Nor has it said it is ready.
     fl_ui::system::reset();
-    fl_ui::reset_performance_mode();
     // A new isolate has been told of no key, and has no text field.
     fl_ui::key::reset_keyboard_state();
     fl_ui::text_input::reset();
@@ -777,6 +824,11 @@ fn run_steps(
                 if p.messages > 0 {
                     p.messages -= 1;
                     break Step::Message;
+                }
+                if let Some(timings) = p.timings.take_due(Instant::now) {
+                    // The app may do anything on hearing them.
+                    p.idle = false;
+                    break Step::Timings(timings);
                 }
                 // The VM first, as the engine tells it before anything
                 // else. Its isolates collect when they take its message,
@@ -920,9 +972,8 @@ fn run_steps(
                 last_tick = Some(tick);
                 let us = clock.micros(tick);
                 report.frame_times_us.push(us);
-                // The frame's number: of them all, not of those kept.
-                let n = i64::try_from(report.frame_times_us.count()).unwrap_or(i64::MAX);
-                isolate.with(|s| frame(s, us, n))?;
+                let n = wake.number_frame();
+                isolate.with(|s| frame(s, tick, us, n))?;
                 if let Some(since) = undrawn_input.take() {
                     let latency = inner.epoch.elapsed().saturating_sub(since);
                     report
@@ -943,7 +994,15 @@ fn run_steps(
                 fl_ui::trim_text_caches();
                 isolate.with(|s| s.notify_low_memory());
             }
-            Step::Held => {}
+            // Not to an app that has stopped listening meanwhile.
+            Step::Timings(rows) if fl_ui::needs_timings() => {
+                isolate.with(|s| {
+                    let ui = s.lookup_library("dart:ui")?;
+                    let list = s.new_i64_list(&rows)?;
+                    call(s, ui, "_reportTimings", &[list])
+                })?;
+            }
+            Step::Timings(_) | Step::Held => {}
             Step::Idle => {
                 let live = isolate.with(|s| s.has_live_ports());
                 // A decode, or a platform message answered off this thread.
@@ -969,19 +1028,23 @@ fn run_steps(
                     p.idle = true;
                     inner.idled.notify_all();
                 }
+                // Where frames' timings are yet to be told, no longer than
+                // until they are due.
+                let now = Instant::now();
+                let report = p.timings.due().map(|at| at.saturating_duration_since(now));
                 match idle_check {
-                    Some(at) if Instant::now() >= at => {
+                    Some(at) if now >= at => {
                         // Still none asked for, and the last frame's
                         // deadline is past: idle for a while.
                         drop(p);
                         idle_check = None;
-                        let now = Instant::now();
                         if deadline.is_none_or(|d| now > d) {
                             notify_idle(isolate, now + IDLE_FOR);
                         }
                     }
                     Some(at) => {
-                        let wait = at.saturating_duration_since(Instant::now());
+                        let wait = at.saturating_duration_since(now);
+                        let wait = report.map_or(wait, |r| r.min(wait));
                         drop(
                             inner
                                 .changed
@@ -993,7 +1056,17 @@ fn run_steps(
                         // Idle for good, as far as is known: no wait here
                         // is for a time.
                         fine.end();
-                        drop(inner.changed.wait(p).unwrap_or_else(|e| e.into_inner()));
+                        match report {
+                            None => {
+                                drop(inner.changed.wait(p).unwrap_or_else(|e| e.into_inner()));
+                            }
+                            Some(wait) => drop(
+                                inner
+                                    .changed
+                                    .wait_timeout(p, wait)
+                                    .unwrap_or_else(|e| e.into_inner()),
+                            ),
+                        }
                     }
                 }
             }
@@ -1153,6 +1226,8 @@ enum Step {
     NotifyIdle(Instant),
     /// Memory is short: the VM is to be told.
     LowMemory,
+    /// Frames' timings are due to be told: [`FrameTiming::row`]s, end to end.
+    Timings(Vec<i64>),
     /// A frame is asked for and what draws them has no room: waited, and
     /// to be looked at again.
     Held,
@@ -1352,14 +1427,30 @@ fn dispatch_pointers(s: &mut HandleScope<'_>, packet: &[u8]) -> Result<(), DartE
     call(s, ui, "_dispatchPointerDataPacket", &[data])
 }
 
-/// One frame, as the engine runs it.
-fn frame(s: &mut HandleScope<'_>, time_us: i64, number: i64) -> Result<(), DartError> {
-    *FRAME_BEGUN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-    let ui = s.lookup_library("dart:ui")?;
-    let t = s.new_int(time_us);
-    let n = s.new_int(number);
-    call(s, ui, "_beginFrame", &[t, n])?;
-    call(s, ui, "_drawFrame", &[])
+/// One frame, as the engine runs it: begun for `tick`, which is `time_us`
+/// of the loop's clock.
+fn frame(
+    s: &mut HandleScope<'_>,
+    tick: Instant,
+    time_us: i64,
+    number: i64,
+) -> Result<(), DartError> {
+    let begun = |frame| *FRAME_BEGUN.lock().unwrap_or_else(|e| e.into_inner()) = frame;
+    begun(Some(Begun {
+        tick,
+        at: Instant::now(),
+        number,
+    }));
+    let mut build = || {
+        let ui = s.lookup_library("dart:ui")?;
+        let t = s.new_int(time_us);
+        let n = s.new_int(number);
+        call(s, ui, "_beginFrame", &[t, n])?;
+        call(s, ui, "_drawFrame", &[])
+    };
+    let built = build();
+    begun(None);
+    built
 }
 
 /// Calls dart:ui's `name`, and runs the microtasks it queued.

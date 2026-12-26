@@ -49,7 +49,8 @@ From `main()` to the first `FlutterView.render`, for `runApp(ColoredBox(color: �
 | Native | Needs |
 |---|---|
 | `PlatformConfigurationNativeApi::GetRootIsolateToken` | a non-zero token. 0 sends the framework down the background-isolate path, which throws |
-| `…::SendChannelUpdate`, `SetSemanticsTreeEnabled`, `SetNeedsReportTimings`, `EndWarmUpFrame` | stub |
+| `…::SendChannelUpdate`, `SetSemanticsTreeEnabled`, `EndWarmUpFrame` | stub |
+| `…::SetNeedsReportTimings` | a stub at first; frames' timings since, once the app listens |
 | `…::SendPlatformMessage` | return Dart null. Reply asynchronously to `flutter/platform` with JSON `[null]` |
 | `…::ScheduleFrame` | stub for the first frame; a vsync request after |
 | `PictureRecorder::Create`, `Canvas::Create` | attach a native peer (`Dart_SetNativeInstanceField`, field 0) |

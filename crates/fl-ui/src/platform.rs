@@ -1,6 +1,6 @@
 //! `PlatformConfigurationNativeApi`: the dispatcher's way out to the engine.
 
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fl_dart_ffi::{args, guard, peer, sys};
@@ -615,8 +615,24 @@ pub(crate) extern "C" fn schedule_frame() {
     });
 }
 
-/// `Void Function(Bool)`.
-pub(crate) extern "C" fn set_needs_report_timings(_needed: bool) {}
+/// Whether the application asked for its frames' timings.
+static NEEDS_TIMINGS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the application listens for its frames' timings
+/// (`PlatformDispatcher.onReportTimings`): only then need any be taken.
+pub fn needs_timings() -> bool {
+    NEEDS_TIMINGS.load(Ordering::Relaxed)
+}
+
+/// No timings are asked for, for a new isolate: none has asked yet.
+pub fn reset_needs_timings() {
+    NEEDS_TIMINGS.store(false, Ordering::Relaxed);
+}
+
+/// `Void Function(Bool)`: `onReportTimings` was set, or set to null.
+pub(crate) extern "C" fn set_needs_report_timings(needed: bool) {
+    NEEDS_TIMINGS.store(needed, Ordering::Relaxed);
+}
 
 /// `Void Function()`. The engine drops its caches, offscreen render targets
 /// among them, so that one test's do not reach the next; an application is
