@@ -255,7 +255,7 @@ The first part of stage 6, with the Pi 5 back: `fl-dart run-app --kms` draws an 
 * **fl-raster, feature `scanout`**: the raster thread's device with emblema's `DrmScanoutTarget` for a target, in the offscreen surface's place. What both share (the context, the images, the glyph atlas, the recording of a scene) is one `Device`. The thread waits on the display's flips, not on a clock
 * **Vsync is the display's** (`Wake::vsync`): each flip gives the loop the time of a vertical blank, from the kernel, and the mode's period, and frames are begun on the blanks from then on. A blank that moves by its jitter from one flip to the next is not begun twice: the next tick is at least half a period after the last
 * **A switch of terminals** takes the card: frames drawn meanwhile are dropped and counted, at the clock's rate; on the switch back the card is taken again on the seat's new descriptor, the output says everything is to be rebuilt, and the ring is made again. A commit refused for want of DRM master ahead of the seat's saying so is the same; one refused before any flip is an error naming a compositor
-* `run-app --kms [--connector NAME] [@dpr]`: the view is the mode's size and rate. `kms: card=… mode=WxH@Hz flips=… vblanks=… dropped=…` at the end
+* `run-app --kms [--connector NAME] [@dpr]`: the view is the mode's size and rate. `kms: card=… mode=WxH@Hz flips=… vblanks=… dropped=… passed_over=…` at the end
 
 Measured on the Pi 5 (Raspberry Pi 5 Model B Rev 1.0, Debian 13, Mesa 26.2.2 V3D 7.1.7.0, seatd 0.9.1, over ssh), cross-built on x64:
 

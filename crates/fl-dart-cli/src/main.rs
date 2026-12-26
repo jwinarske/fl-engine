@@ -1533,21 +1533,27 @@ struct Screen {
     /// A display's flips; none for a window.
     #[cfg(feature = "kms")]
     pacing: Option<std::sync::Arc<fl_platform_kms::Pacing>>,
+    /// The blanks asked to be passed over ([`fl_shell::PassOver`]).
+    #[cfg(feature = "kms")]
+    passed_over: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Screen {
-    /// `kms: card=… mode=WxH@Hz flips=… vblanks=… dropped=…`: the frames
-    /// that reached the screen, the vertical blanks from the first of
-    /// them to the last, one fewer when none was missed between, and the
-    /// frames drawn while another session had the card.
+    /// `kms: card=… mode=WxH@Hz flips=… vblanks=… dropped=… passed_over=…`:
+    /// the frames that reached the screen, the vertical blanks from the
+    /// first of them to the last, one fewer when none was missed between,
+    /// the frames drawn while another session had the card, and the blanks
+    /// asked to be passed over, no frame begun on them, so that those after
+    /// are seen sooner. One asked for counts though no frame was due on it.
     fn line(&self) -> String {
         #[cfg(feature = "kms")]
         let did = match &self.pacing {
             Some(pacing) => format!(
-                " flips={} vblanks={} dropped={}",
+                " flips={} vblanks={} dropped={} passed_over={}",
                 pacing.flips(),
                 pacing.vblanks(),
-                pacing.dropped()
+                pacing.dropped(),
+                self.passed_over.load(std::sync::atomic::Ordering::Relaxed)
             ),
             None => String::new(),
         };
@@ -1762,6 +1768,8 @@ fn window_for(app_path: &str, app: &mut AppArgs) -> Result<Raster, Failure> {
         what,
         #[cfg(feature = "kms")]
         pacing: None,
+        #[cfg(feature = "kms")]
+        passed_over: std::sync::Arc::default(),
     };
     Ok((Some(raster), Some(screen)))
 }
@@ -1852,9 +1860,11 @@ fn drawn_to(
     let (w, h) = display.size();
     let hz = display.refresh_hz();
     let waiting = fl_raster::FrameWait::default();
+    let passed_over = std::sync::Arc::<std::sync::atomic::AtomicU64>::default();
     let flips = {
         let waiting = waiting.clone();
         let passing = fl_shell::PassOver::default();
+        let passed_over = std::sync::Arc::clone(&passed_over);
         move |flip: fl_platform_kms::Flip| {
             let kms = KMS.lock().unwrap_or_else(|e| e.into_inner());
             let Some(wake) = kms.as_ref().and_then(|k| k.wake.as_ref()) else {
@@ -1873,6 +1883,7 @@ fn drawn_to(
             });
             if passing.at_flip(sat_idle) {
                 wake.skip_tick(flip.at + flip.period);
+                passed_over.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
     };
@@ -1881,6 +1892,7 @@ fn drawn_to(
         kind: "kms",
         what: format!("card={} mode={w}x{h}@{hz:.3}", display.path().display()),
         pacing: Some(display.pacing()),
+        passed_over,
     };
     app.view.width = f64::from(w);
     app.view.height = f64::from(h);
