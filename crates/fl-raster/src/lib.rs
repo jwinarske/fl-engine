@@ -1044,8 +1044,19 @@ trait Target {
     fn repaints(&self) -> bool {
         false
     }
-    /// What the scene about to be drawn changes of the one drawn before it.
+    /// What the scene about to be drawn changes of the one drawn before it:
+    /// everything, where it was not compared with that one.
     fn changed(&mut self, _damage: damage::Damage) {}
+    /// Whether it is to be compared with it, which takes time and finds
+    /// nothing where all of a scene moves. Asked once a frame, where there
+    /// is one to compare with.
+    fn compares(&mut self) -> bool {
+        true
+    }
+    /// It was compared, and changes this.
+    fn compared(&mut self, damage: damage::Damage) {
+        self.changed(damage);
+    }
     /// [`Rastered::repainted`] and [`Rastered::repainted_wrong`].
     fn repainted(&self) -> (u64, u64) {
         (0, 0)
@@ -3450,10 +3461,12 @@ fn raster_main<T: Target>(
                 had_textures |= device.gpu.textures() > 0;
                 let size = (device.width, device.height);
                 // Let go of here, before the frame is drawn.
-                let changed = drawn_last.take().map_or(damage::Damage::All, |last| {
-                    damage::damage(&last, &scene, size, had_textures)
-                });
-                target.changed(changed);
+                match drawn_last.take() {
+                    Some(last) if target.compares() => {
+                        target.compared(damage::damage(&last, &scene, size, had_textures));
+                    }
+                    _ => target.changed(damage::Damage::All),
+                }
             }
             let drawn = draw_frame(&mut target, &r, rx, &mut backlog, &scene);
             waiting = target
