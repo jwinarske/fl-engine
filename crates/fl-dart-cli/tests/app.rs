@@ -2595,11 +2595,14 @@ fn gif_matches_its_golden() {
 /// frame when the next is due, so the color changes in order, each after
 /// its frame's duration, to within a few vsync periods.
 ///
-/// Run once untimed first. With Mesa's shader cache empty, the driver's
-/// first compile lands in a frame: on lavapipe the first draw of the
-/// decoded image, 0.4 s, 1.4 to 2.4 s under the lane's parallel load
-/// (m3-status.md, first-use compiles). The first run fills the cache;
-/// the timed run measures the engine.
+/// The steps are timed from the animation's second loop on. lavapipe
+/// compiles a shader at its first draw, and two are first drawn in the
+/// first loop: the sheet's images are read plainly and the steps from
+/// their mip chain, each by a shader of its own. On the Windows Arm64
+/// runner those are 1.0 s and 0.4 s of frames, in every run: its Mesa
+/// keeps no compiled shader from one run to the next. Where Mesa does, a
+/// run before the timed one fills its cache (m3-status.md, first-use
+/// compiles).
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn gif_advances_at_its_durations() {
@@ -2652,16 +2655,18 @@ fn gif_advances_at_its_durations() {
             seen.push((t, step));
         }
     }
-    // The first step is shown when the load completes, not at a frame's
-    // due time; the steps are timed from the first change on.
+    let durations_us = [100_000, 200_000, 150_000];
+    // One loop, its first draws in it, and each step timed once after it.
     assert!(
-        seen.len() >= 5,
+        seen.len() > 2 * durations_us.len(),
         "too few steps in 16 frames: {seen:?} ({vsync})"
     );
-    let durations_us = [100_000, 200_000, 150_000];
-    for pair in seen[1..].windows(2) {
+    for (i, pair) in seen.windows(2).enumerate() {
         let ((t0, a), (t1, b)) = (pair[0], pair[1]);
         assert_eq!(b, (a + 1) % 3, "out of order: {seen:?}");
+        if i < durations_us.len() {
+            continue;
+        }
         let (shown, due) = (t1 - t0, durations_us[a]);
         // Never early; late by the vsync it waits for, and a little.
         assert!(
