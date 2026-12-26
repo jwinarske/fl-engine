@@ -601,8 +601,9 @@ enum Ahead {
     Masks,
 }
 
-/// What is built ahead, in order: rounded rectangles and shadows, images and
-/// layers, images under a color filter, gradients, then what the first frame
+/// What is built ahead, in order: rounded rectangles and shadows, layers and
+/// images read plainly, those under a color filter, images read from their
+/// mip chains, those under a color filter, gradients, then what the first frame
 /// has most likely built, solid colors and text. Each at the sample count of
 /// a frame and, for its layers, at one.
 ///
@@ -616,6 +617,8 @@ fn ahead_steps(samples: u32) -> impl Iterator<Item = Ahead> {
     };
     [
         shader(MaterialVariant::Shape, false),
+        shader(MaterialVariant::PlainImage, false),
+        shader(MaterialVariant::PlainImage, true),
         shader(MaterialVariant::Image, false),
         shader(MaterialVariant::Image, true),
         shader(MaterialVariant::Gradient, false),
@@ -1211,8 +1214,13 @@ impl Offscreen {
         ] {
             ctx.prepare_pipelines(format, samples)?;
             // What a Material app's first frames draw with besides: rounded
-            // rectangles and shadows, and a layer or an image composited.
-            for material in [MaterialVariant::Shape, MaterialVariant::Image] {
+            // rectangles and shadows, a layer composited or an image, and an
+            // image read from its mip chain.
+            for material in [
+                MaterialVariant::Shape,
+                MaterialVariant::PlainImage,
+                MaterialVariant::Image,
+            ] {
                 let variant = ShaderVariant {
                     material,
                     ..ShaderVariant::CORE
@@ -1224,6 +1232,7 @@ impl Offscreen {
                     MaterialVariant::Core,
                     MaterialVariant::Gradient,
                     MaterialVariant::Shape,
+                    MaterialVariant::PlainImage,
                     MaterialVariant::Image,
                 ] {
                     let variant = ShaderVariant {
