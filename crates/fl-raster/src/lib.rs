@@ -1862,10 +1862,16 @@ struct Queued {
     shows: OnceCell<Vec<u64>>,
     /// What to call once it has been drawn ([`RasterThread::submit_then`]).
     then: Option<Then>,
+    /// What to tell when it was drawn ([`RasterThread::submit_timed`]).
+    timed: Option<Timed>,
 }
 
 /// What [`RasterThread::submit_then`] calls once its scene is drawn.
 pub type Then = Box<dyn FnOnce() + Send>;
+
+/// What [`RasterThread::submit_timed`] tells when the thread took its scene
+/// up, and when it was done with it.
+pub type Timed = Box<dyn FnOnce(Instant, Instant) + Send>;
 
 impl Queued {
     fn new(scene: Arc<Scene>) -> Queued {
@@ -1874,6 +1880,7 @@ impl Queued {
             at: Instant::now(),
             shows: OnceCell::new(),
             then: None,
+            timed: None,
         }
     }
 
@@ -2416,6 +2423,20 @@ impl RasterThread {
     /// Also where it was not drawn as the screen shows the same already
     /// ([`Rastered::unchanged`]).
     pub fn submit_then(&self, scene: Arc<Scene>, then: Option<Then>) -> bool {
+        self.submit_timed(scene, then, None)
+    }
+
+    /// [`RasterThread::submit_then`], and `timed` is told on the raster
+    /// thread when it took the scene up and when it was done with it, its
+    /// waits for the screen included, whether or not a window could show it. It is not told of a scene that is
+    /// not drawn or whose drawing failed; one that needed no drawing, the
+    /// screen showing the same already, counts as drawn, in no time.
+    pub fn submit_timed(
+        &self,
+        scene: Arc<Scene>,
+        then: Option<Then>,
+        timed: Option<Timed>,
+    ) -> bool {
         let Some(tx) = self.tx.as_ref() else {
             return false;
         };
@@ -2431,6 +2452,7 @@ impl RasterThread {
         drop(n);
         let mut queued = Queued::new(scene);
         queued.then = then;
+        queued.timed = timed;
         self.scenes.waiting.fetch_add(1, Ordering::AcqRel);
         if tx.send(Work::Scene(queued)).is_ok() {
             true
@@ -3244,6 +3266,8 @@ fn raster_main<T: Target>(
         }
         // What the scene drawn below asked to be called once it is.
         let mut drawn_then = None;
+        // And what to tell of the time it took.
+        let mut timed = None;
         // Whether it is a frame of the app's, and not one drawn again for
         // what a scene shows having changed under it.
         let app_frame = matches!(work, Work::Scene(_));
@@ -3260,6 +3284,7 @@ fn raster_main<T: Target>(
             }
             Work::Scene(queued) => {
                 in_flight.took();
+                let taken = Instant::now();
                 target.device().stages.queue.add(queued.at);
                 if r.error.is_none()
                     && !await_commands(&mut target, &queued)
@@ -3270,6 +3295,7 @@ fn raster_main<T: Target>(
                     continue;
                 }
                 drawn_then = queued.then;
+                timed = queued.timed.map(|timed| (timed, taken));
                 let s = queued.scene;
                 if keeps {
                     last_scene = Some(Arc::clone(&s));
@@ -3408,6 +3434,9 @@ fn raster_main<T: Target>(
                 if let Some(then) = drawn_then {
                     then();
                 }
+                if let Some((timed, taken)) = timed {
+                    timed(taken, Instant::now());
+                }
                 in_flight.done();
                 continue;
             }
@@ -3461,6 +3490,9 @@ fn raster_main<T: Target>(
                 };
                 if let (Some(then), true) = (drawn_then, shown) {
                     then();
+                }
+                if let Some((timed, taken)) = timed {
+                    timed(taken, Instant::now());
                 }
                 r.frames += 1;
                 if lose_at == Some(r.frames) {
