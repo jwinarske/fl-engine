@@ -203,6 +203,13 @@ pub(crate) struct Scanout {
 /// than it (emblema's figures).
 const REPAINT_AT_MOST: u64 = 4;
 
+/// How long only what changes is drawn before every buffer is drawn whole
+/// again. Nothing calls for it but a fault: a pixel once wrong, by a driver
+/// that lost what a buffer held, say, would otherwise stay for as long as
+/// the application changes little. Seldom, as an application whose whole
+/// frames are slow is late with each.
+const WHOLE_EVERY: Duration = Duration::from_secs(5);
+
 /// How far, of 255, a pixel of a frame drawn in part may be from the same
 /// drawn whole. The part is drawn in a layer, so its edges are smoothed
 /// there and not in place: up to 2. And where a 10-bit display's whole frame
@@ -238,7 +245,7 @@ fn levels_off(format: PixelFormat, a: &[u8], b: &[u8]) -> u32 {
 /// frames ago its picture was shown; what those since changed is kept here.
 #[derive(Default)]
 struct Repaint {
-    /// `FL_RASTER_REPAINT=1`: not done unless asked for.
+    /// Unless `FL_RASTER_REPAINT=0`.
     on: bool,
     /// `FL_RASTER_CHECK_DAMAGE=1`: each such frame held to a whole one.
     check: bool,
@@ -248,6 +255,9 @@ struct Repaint {
     /// What was changed since: by the frame being drawn, and those before
     /// it that were drawn and not shown.
     since: Option<Damage>,
+    /// When a frame was last shown that changed everything, after which
+    /// each buffer is drawn whole.
+    whole_at: Option<Instant>,
     steady: damage::Steady,
     frames: u64,
     /// Of those, the ones not as a whole frame, where that was looked at.
@@ -259,10 +269,10 @@ impl Repaint {
     const KEPT: usize = 8;
 
     fn asked() -> Repaint {
-        let set = |name| std::env::var(name).is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+        let var = |name| std::env::var(name).unwrap_or_default();
         Repaint {
-            on: set("FL_RASTER_REPAINT"),
-            check: set("FL_RASTER_CHECK_DAMAGE"),
+            on: var("FL_RASTER_REPAINT").trim() != "0",
+            check: !matches!(var("FL_RASTER_CHECK_DAMAGE").trim(), "" | "0"),
             ..Repaint::default()
         }
     }
@@ -293,10 +303,23 @@ impl Repaint {
         }
     }
 
+    /// The frame about to be drawn changes `damage`, or everything, where
+    /// it is time for that ([`WHOLE_EVERY`]).
+    fn changed(&mut self, damage: Damage, now: Instant) {
+        let due = self
+            .whole_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= WHOLE_EVERY);
+        let damage = if due { Damage::All } else { damage };
+        self.since = Some(self.since.unwrap_or(Damage::Nothing).and(damage));
+    }
+
     /// The frame drawn last is shown.
-    fn presented(&mut self) {
-        self.shown
-            .push_front(self.since.take().unwrap_or(Damage::All));
+    fn presented(&mut self, now: Instant) {
+        let changed = self.since.take().unwrap_or(Damage::All);
+        if changed == Damage::All {
+            self.whole_at = Some(now);
+        }
+        self.shown.push_front(changed);
         self.shown.truncate(Self::KEPT);
     }
 }
@@ -608,7 +631,7 @@ impl Scanout {
         } else {
             patiently(gpu.unfinished(), || target.present(vk))?;
         }
-        self.repaint.presented();
+        self.repaint.presented(Instant::now());
         stages.show.add(begun);
         Ok(())
     }
@@ -690,8 +713,7 @@ impl Target for Scanout {
     }
 
     fn changed(&mut self, damage: Damage) {
-        let before = self.repaint.since.unwrap_or(Damage::Nothing);
-        self.repaint.since = Some(before.and(damage));
+        self.repaint.changed(damage, Instant::now());
     }
 
     fn repainted(&self) -> (u64, u64) {
@@ -794,9 +816,44 @@ impl Drop for Scanout {
 
 #[cfg(test)]
 mod tests {
-    use super::{Flip, OutputEvent};
+    use std::time::{Duration, Instant};
+
+    use super::{Flip, OutputEvent, Repaint, WHOLE_EVERY};
+    use crate::damage::Damage;
     use crate::patiently;
     use emblema::drm::FbHandle;
+
+    /// An application that never changes but a little: each buffer of a
+    /// ring of three is drawn whole once in [`WHOLE_EVERY`], and no more.
+    #[test]
+    fn every_buffer_is_drawn_whole_now_and_then() {
+        let size = (1280, 1440);
+        let scene = fl_ui::Scene { ops: Vec::new() };
+        let mut repaint = Repaint {
+            on: true,
+            ..Repaint::default()
+        };
+        let begun = Instant::now();
+        let mut whole = Vec::new();
+        // At 60 Hz, for two turns of it and a little.
+        for frame in 0..620_u32 {
+            let now = begun + Duration::from_micros(16_667) * frame;
+            repaint.changed(Damage::Rect([64, 64, 128, 128]), now);
+            // A buffer comes round again after the other two.
+            let age = if frame < 3 { 0 } else { 3 };
+            let only = repaint
+                .small(size)
+                .then(|| repaint.of(&scene, age, size))
+                .flatten();
+            if only.is_none() {
+                whole.push(frame);
+            }
+            repaint.presented(now);
+        }
+        let turn = (WHOLE_EVERY.as_micros() / 16_667 + 1) as u32;
+        let of = |first: u32| [first, first + 1, first + 2];
+        assert_eq!(whole, [of(0), of(turn), of(2 * turn)].concat());
+    }
 
     /// A device begun ahead and never asked for is waited for where it is
     /// dropped, made or not, and one asked for gives what making it gave:
