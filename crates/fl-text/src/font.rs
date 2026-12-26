@@ -31,6 +31,7 @@ pub struct Face {
     pub(crate) font: Font,
     pub(crate) data: Arc<Vec<u8>>,
     pub(crate) index: u32,
+    reach: f32,
 }
 
 /// Faces alive in the process, for the soak's report.
@@ -71,13 +72,22 @@ impl Face {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         // The tables every face needs, as FreeType needs them before Skia
         // has a typeface: a table directory alone is no font.
-        {
+        let reach = {
             use skrifa::raw::TableProvider;
             let f = skrifa::FontRef::from_index(data.as_slice(), index).ok()?;
-            if f.head().is_err() || f.maxp().is_err() || f.cmap().is_err() {
+            if f.maxp().is_err() || f.cmap().is_err() {
                 return None;
             }
-        }
+            let head = f.head().ok()?;
+            let sides = [head.x_min(), head.y_min(), head.x_max(), head.y_max()];
+            let most = sides
+                .map(|s| f32::from(s).abs())
+                .into_iter()
+                .fold(0.0, f32::max);
+            // Twice an em at the least, for the glyphs the table leaves
+            // out: a bitmap's, a variation's, one made bold.
+            (1.25 * most / f32::from(head.units_per_em().max(1))).max(2.0)
+        };
         let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
         let font = Font::new(blob, index)?;
         let attrs = font.default_attributes();
@@ -100,12 +110,19 @@ impl Face {
             font,
             data,
             index,
+            reach,
         }))
     }
 
     /// The glyph for `c`, if the face has one.
     pub(crate) fn has_char(&self, c: char) -> bool {
         self.font.charmap().map_unicode(c as u32).is_some()
+    }
+
+    /// How far from its origin a glyph may be drawn, any way, in ems: by the
+    /// font's own box around all of its glyphs, with room to spare.
+    pub fn reach(&self) -> f32 {
+        self.reach
     }
 
     /// The bytes and the index within them, for a rasterizer.

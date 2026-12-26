@@ -45,6 +45,7 @@ skrifa = "0.49"
 fl-text = { workspace = true }
 
 [dev-dependencies]
+fl-assets = { workspace = true }
 trybuild = { workspace = true }
 # The effect limits fl-ui refuses a program over, checked against emblema's.
 emblema-hal = { workspace = true }

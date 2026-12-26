@@ -447,6 +447,7 @@ impl Window {
             self.format,
             scene,
             finished,
+            None,
             &mut |ctx| Ok(settled(target, ctx, behind)?),
         )?;
         if !self.opaque {
@@ -527,6 +528,7 @@ impl Window {
             format,
             scene,
             finished,
+            None,
             &mut |ctx| match target {
                 Some(target) => Ok(settled(target, ctx, behind)?),
                 None => Ok(()),

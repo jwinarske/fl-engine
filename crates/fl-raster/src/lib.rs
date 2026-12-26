@@ -35,6 +35,7 @@ use fl_ui::{
 
 mod builds;
 pub mod compiled;
+mod damage;
 mod glyphs;
 mod gpu;
 mod gradients;
@@ -872,15 +873,18 @@ fn record<'a>(
     format: PixelFormat,
     scene: &Scene,
     finished: u64,
+    only: Option<[u32; 4]>,
     settle: &mut Settle<'_>,
 ) -> Result<(emblema::Recording, Slots<'a>), RasterError> {
     let (canvas, slots) = canvas_of(
-        ctx, images, glyphs, gpu, size, format, scene, finished, settle,
+        ctx, images, glyphs, gpu, size, format, scene, finished, only, settle,
     )?;
     Ok((canvas.finish(), slots))
 }
 
 /// [`record`]'s canvas, for a target with something to draw after the scene.
+/// With `only`, a rectangle of the target's pixels, that much of the scene
+/// alone, in place of what the target has there; the rest stays as it is.
 #[allow(clippy::too_many_arguments)]
 fn canvas_of<'a>(
     ctx: &mut Context,
@@ -891,6 +895,7 @@ fn canvas_of<'a>(
     format: PixelFormat,
     scene: &Scene,
     finished: u64,
+    only: Option<[u32; 4]>,
     settle: &mut Settle<'_>,
 ) -> Result<(Canvas, Slots<'a>), RasterError> {
     images.retire_before(ctx, finished);
@@ -966,9 +971,23 @@ fn canvas_of<'a>(
         .with_advanced_blends_in_shader(in_shader)
         .with_samples(canvas_samples(ctx))
         .with_tessellation_cache(images.fills());
-    canvas.clear(Color::TRANSPARENT);
+    match only {
+        None => {
+            canvas.clear(Color::TRANSPARENT);
+        }
+        // Not cleared, the target's picture is loaded. The layer takes the
+        // place of what is there, so it may be drawn at as many samples as
+        // a whole frame is.
+        Some([l, t, r, b]) => {
+            let layer = Layer::opacity(1.0).with_blend(BlendMode::Src);
+            canvas.save_layer_bounds(layer, rect([l, t, r, b].map(|v| v as f32)));
+        }
+    }
     let mut slots = Slots::drawing(images, glyphs);
     replay(&mut canvas, scene, &mut slots)?;
+    if only.is_some() {
+        canvas.restore();
+    }
     Ok((canvas, slots))
 }
 
@@ -1019,6 +1038,17 @@ trait Target {
     /// where each frame's pixels are kept.
     fn still_shows(&self) -> bool {
         false
+    }
+    /// Whether it draws only what of a scene has changed, where it can, and
+    /// so is to be told of it ([`Target::changed`]).
+    fn repaints(&self) -> bool {
+        false
+    }
+    /// What the scene about to be drawn changes of the one drawn before it.
+    fn changed(&mut self, _damage: damage::Damage) {}
+    /// [`Rastered::repainted`] and [`Rastered::repainted_wrong`].
+    fn repainted(&self) -> (u64, u64) {
+        (0, 0)
     }
     /// Waits for the frames it is still drawing, before an image one of
     /// them may be drawn from is destroyed. Nothing, for a target that waits
@@ -1322,6 +1352,12 @@ impl Offscreen {
     /// Images nothing refers to any more are destroyed first; images the
     /// scene draws and [`Offscreen::upload`] has not seen are uploaded.
     pub fn render(&mut self, scene: &Scene) -> Result<Vec<u8>, RasterError> {
+        self.render_in(scene, None)
+    }
+
+    /// [`Offscreen::render`], or with `only` what [`canvas_of`] draws of the
+    /// scene in it, over the frame before.
+    fn render_in(&mut self, scene: &Scene, only: Option<[u32; 4]>) -> Result<Vec<u8>, RasterError> {
         let Device {
             ctx,
             images,
@@ -1345,6 +1381,7 @@ impl Offscreen {
             scene,
             // Each frame is read back, and so finished, before the next.
             u64::MAX,
+            only,
             &mut |_| Ok(()),
         )?;
         Device::note_clip(clipped, &recording, canvas_samples(ctx));
@@ -1557,7 +1594,7 @@ fn draw_snapshot(
     let mut surface = ctx.create_surface(Extent2D::new(size.0, size.1), format)?;
     let drawn = (|| {
         let (recording, slots) = record(
-            ctx, images, glyphs, gpu, size, target, scene, finished, settle,
+            ctx, images, glyphs, gpu, size, target, scene, finished, None, settle,
         )?;
         // On their own first: a snapshot that cannot be drawn is drawn as
         // nothing and the run goes on, which must not lose them.
@@ -2134,6 +2171,12 @@ pub struct Rastered {
     /// Frames not drawn, their scene the same as the one still on the
     /// screen (#335). 0 offscreen.
     pub unchanged: u64,
+    /// Frames of which only what had changed was drawn, over a picture a
+    /// buffer of the display still held (#335).
+    pub repainted: u64,
+    /// Of those, the ones that were not as the whole frame drawn: found
+    /// only with `FL_RASTER_CHECK_DAMAGE=1`.
+    pub repainted_wrong: u64,
     /// The last frame's pixels, as [`Offscreen::render`] returns them.
     pub last: Option<Vec<u8>>,
     /// The size frames were drawn at, at the end: a window's, which
@@ -2997,6 +3040,12 @@ fn raster_main<T: Target>(
     // counts the frames drawn until then.
     let skips = lose_device_at().is_none() && !draws_all();
     let mut on_screen: Option<(Arc<Scene>, Instant)> = None;
+    let mut damage_check = damage::Check::asked();
+    // The scene drawn last, for a target that draws what changes of it; and
+    // whether Flutter GPU ever had a texture, which one let go of since may
+    // have shown.
+    let mut drawn_last: Option<Arc<Scene>> = None;
+    let mut had_textures = false;
     // The last scene that showed an external texture, while it is the last
     // scene: what a texture's new frame draws again.
     let mut textured: Option<Arc<Scene>> = None;
@@ -3286,6 +3335,8 @@ fn raster_main<T: Target>(
                 // the next of these, finds out. That scene is drawn whatever
                 // it is: this may not have been.
                 on_screen = None;
+                drawn_last = None;
+                target.changed(damage::Damage::All);
                 if let (None, Some(scene)) = (&r.error, &last_scene) {
                     // A loss it meets is the context's, and found above.
                     if let Err(RasterError::Emblema(emblema::Error::DeviceLost)) =
@@ -3347,6 +3398,9 @@ fn raster_main<T: Target>(
                 && target.still_shows()
                 && same_picture(&shown, &scene, gpu_textures)
             {
+                if drawn_last.is_some() {
+                    drawn_last = Some(Arc::clone(&scene));
+                }
                 on_screen = Some((scene, drawn_at));
                 r.frames += 1;
                 r.unchanged += 1;
@@ -3362,6 +3416,16 @@ fn raster_main<T: Target>(
         let drawn = if r.error.is_some() {
             None
         } else {
+            if target.repaints() {
+                let device = target.device();
+                had_textures |= device.gpu.textures() > 0;
+                let size = (device.width, device.height);
+                // Let go of here, before the frame is drawn.
+                let changed = drawn_last.take().map_or(damage::Damage::All, |last| {
+                    damage::damage(&last, &scene, size, had_textures)
+                });
+                target.changed(changed);
+            }
             let drawn = draw_frame(&mut target, &r, rx, &mut backlog, &scene);
             waiting = target
                 .device()
@@ -3370,6 +3434,14 @@ fn raster_main<T: Target>(
                 .then(|| Queued::new(Arc::clone(&scene)));
             Some(drawn)
         };
+        if let (Some(check), Some(Ok(Some(pixels)))) = (&mut damage_check, &drawn) {
+            let device = target.device();
+            let size = (device.width, device.height);
+            check.frame(&scene, pixels, size, device.gpu.textures() > 0);
+        }
+        if target.repaints() && matches!(drawn, Some(Ok(_))) {
+            drawn_last = Some(Arc::clone(&scene));
+        }
         if skips && matches!(drawn, Some(Ok(_))) && target.still_shows() {
             on_screen = Some((scene, Instant::now()));
         } else {
@@ -3460,6 +3532,7 @@ fn raster_main<T: Target>(
     // what was said to no one is found below, so the texture goes with
     // the application and not with the device.
     drop(last_scene);
+    drop(drawn_last);
     drop(on_screen);
     drop(textured);
     drop(waiting);
@@ -3551,6 +3624,7 @@ fn raster_main<T: Target>(
     r.memory_end = MemoryUsed::of(&d.ctx);
     r.memory_reserved = memory_reserved_peak(&d.ctx);
     r.fence_waits = target.fence_waits();
+    (r.repainted, r.repainted_wrong) = target.repainted();
     r.unshown = target.unshown();
     if !settled {
         drop(target);

@@ -638,4 +638,7 @@ jobs:
           # Skipped, saying so, until the runner's lavapipe exports dma-bufs
           # (25.2 does not, 26.2 does); it runs on a developer's driver.
           ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,scanout --test scanout -- --ignored --nocapture
+          # The same display with only what changed drawn, each frame held
+          # to the whole one. Skipped where the one above is.
+          ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,scanout --test repaint -- --ignored --nocapture
           ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,scanout --lib -- scanout::
