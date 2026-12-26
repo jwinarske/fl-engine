@@ -265,10 +265,10 @@ jobs:
             exit 1
           fi
       # The raster thread's tests that draw, as the `app` lane runs them on
-      # Linux's lavapipe; the glyph tests, which shape with the pinned
-      # Flutter's fonts, run once it is fetched, below.
+      # Linux's lavapipe; the glyph tests and the random scenes, which shape
+      # with the pinned Flutter's fonts, run once it is fetched, below.
       - name: Drawing tests, on lavapipe
-        run: ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --lib -- --ignored --skip "glyphs::tests"
+        run: ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --lib -- --ignored --skip "glyphs::tests" --skip "damage::tests"
       # The pinned Flutter release the apps are built with, as the `app`
       # lane has it: a clone at its tag, checked against the commit, with
       # the Windows artifacts precached. Its launcher hands off to
@@ -291,7 +291,7 @@ jobs:
           "$FLUTTER_ROOT/bin/flutter" --version 2>&1 | grep -F "Dart 3.14.2" \
             || { echo "Flutter's Dart is not the pinned 3.14.2"; exit 1; }
       - name: Glyph tests, on lavapipe
-        run: ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --lib -- --ignored glyphs::tests
+        run: ci/annotate-on-fail.sh cargo test -p fl-raster --features aot,window --lib -- --ignored glyphs::tests damage::tests
       # Flutter framework apps, each built by tools/flutter-app/build.sh and
       # drawn on lavapipe, as the `app` lane runs them on Linux. The release
       # gen_snapshot is Flutter's where its cache has one for the lane's
