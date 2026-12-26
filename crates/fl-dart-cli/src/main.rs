@@ -1113,10 +1113,14 @@ fn app_once(
     #[cfg(not(target_os = "macos"))]
     let say_frames = echo;
     let (sink_count, sink_builds, ops) = (Arc::clone(&rendered), Arc::clone(&builds), app.ops);
+    let wake = fl_shell::Wake::default();
+    let sink_wake = wake.clone();
     fl_ui::set_frame_sink(move |f| {
         // First, before printing or a full pipeline makes the scene wait.
-        if let Some(begun) = fl_shell::frame_begun() {
-            let us = u64::try_from(begun.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let built = std::time::Instant::now();
+        let begun = fl_shell::frame_begun();
+        if let Some(begun) = begun {
+            let us = u64::try_from((built - begun.at).as_micros()).unwrap_or(u64::MAX);
             sink_builds
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1145,7 +1149,29 @@ fn app_once(
             let then = window::then_shown(f.width, f.height);
             #[cfg(not(all(feature = "window", windows)))]
             let then = None;
-            let _ = raster.submit_then(Arc::clone(&f.scene), then);
+            // Rendered outside a frame, as the framework's warm-up frame is,
+            // it is a frame of its own, with no build to time.
+            let begun = begun.unwrap_or_else(|| fl_shell::Begun {
+                tick: built,
+                at: built,
+                number: sink_wake.number_frame(),
+            });
+            let timed = fl_ui::needs_timings().then(|| {
+                let wake = sink_wake.clone();
+                let told = move |raster_start, raster_finish| {
+                    wake.frame_drawn(&fl_shell::FrameTiming {
+                        vsync: begun.tick,
+                        build_start: begun.at,
+                        build_finish: built,
+                        raster_start,
+                        raster_finish,
+                        raster_finish_wall: std::time::SystemTime::now(),
+                        number: begun.number,
+                    });
+                };
+                Box::new(told) as fl_raster::Timed
+            });
+            let _ = raster.submit_timed(Arc::clone(&f.scene), then, timed);
         }
     });
     // Decoded images go to the device as they arrive, not with the frame.
@@ -1159,7 +1185,6 @@ fn app_once(
         // raster thread, which draws the last scene that showed one again.
         fl_ui::texture::set_texture_wake(Some(Box::new(r.texture_waker())));
     }
-    let wake = fl_shell::Wake::default();
     // Held to the end of the run: a signal before then ends the loop.
     let _stop = stop::on_signal(&wake);
     // A GPU device that is lost draws nothing more: the run ends, with

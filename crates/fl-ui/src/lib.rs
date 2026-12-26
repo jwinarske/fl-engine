@@ -70,8 +70,8 @@ pub use painting::{Cap, ClipOp, Draw, Join, Paint, Picture, PointMode, Shader, S
 pub use path::{Affine, FillType, Path, Point, RRect, Seg};
 pub use platform::{
     awaiting_replies, deliver_replies, discard_replies, has_pending_replies, latency_mode,
-    reset_performance_mode, set_device_pixel_ratio, set_frame_scheduler, set_frame_sink,
-    set_reply_waker, set_response_sink, Frame,
+    needs_timings, reset_needs_timings, reset_performance_mode, set_device_pixel_ratio,
+    set_frame_scheduler, set_frame_sink, set_reply_waker, set_response_sink, Frame,
 };
 pub use readback::{clear_readback_sink, convert, set_readback_sink, ByteFormat, Readback, Texels};
 pub use text::{load_font, set_style_report, trim_text_caches};
