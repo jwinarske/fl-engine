@@ -533,8 +533,87 @@ impl Ellipse {
     }
 }
 
-/// The `Path` peer: a path under construction.
-struct NativePath(Path);
+/// The `Path` peer: a path under construction. Its geometry is its own
+/// until something draws or clips with it, and then shared with what did
+/// until it is next edited, so that a path drawn again as it was is not
+/// copied. An edit of its own geometry costs no atomic operation: a long
+/// path is made of thousands.
+enum NativePath {
+    Own(Path),
+    Shared(Arc<Path>),
+}
+
+/// Segments [`NativePath::reset`] leaves room for at the most: 14 KiB.
+const KEPT_SEGS: usize = 512;
+
+/// Segments of room a drawn path may keep beyond twice what it holds.
+const SPARE_SEGS: usize = 16;
+
+impl NativePath {
+    fn get(&self) -> &Path {
+        match self {
+            NativePath::Own(p) => p,
+            NativePath::Shared(p) => p,
+        }
+    }
+
+    /// The geometry, shared from here on. What was reset from a longer path
+    /// gives back the room it does not use first: a draw may be kept long.
+    fn share(&mut self) -> Arc<Path> {
+        let shared = match self {
+            NativePath::Shared(p) => return Arc::clone(p),
+            NativePath::Own(p) => {
+                let mut p = std::mem::take(p);
+                if p.segs.capacity() > 2 * p.segs.len() + SPARE_SEGS {
+                    p.segs.shrink_to_fit();
+                }
+                Arc::new(p)
+            }
+        };
+        *self = NativePath::Shared(Arc::clone(&shared));
+        shared
+    }
+
+    /// The path to edit, its own again: a copy where a draw still has it,
+    /// with room for a few segments more, as an application that draws a
+    /// growing path adds a few a frame.
+    fn edit(&mut self) -> &mut Path {
+        if let NativePath::Shared(_) = self {
+            let own = match std::mem::replace(self, NativePath::Own(Path::default())) {
+                NativePath::Own(p) => p,
+                NativePath::Shared(p) => Arc::try_unwrap(p).unwrap_or_else(|p| {
+                    let len = p.segs.len();
+                    let mut segs = Vec::with_capacity(len + len / 8 + 8);
+                    segs.extend_from_slice(&p.segs);
+                    Path { fill: p.fill, segs }
+                }),
+            };
+            *self = NativePath::Own(own);
+        }
+        match self {
+            NativePath::Own(p) => p,
+            NativePath::Shared(_) => unreachable!("made its own above"),
+        }
+    }
+
+    /// Emptied, with room for about as many segments as it held: a path an
+    /// application makes again each frame is most often about as long.
+    fn reset(&mut self) {
+        match self {
+            NativePath::Own(p) if p.segs.capacity() <= KEPT_SEGS => {
+                p.segs.clear();
+                p.fill = FillType::default();
+            }
+            _ => {
+                let room = self.get().segs.len().min(KEPT_SEGS);
+                *self = NativePath::Own(Path {
+                    fill: FillType::default(),
+                    segs: Vec::with_capacity(room),
+                });
+            }
+        }
+    }
+}
 
 /// The geometry of a path argument, for draws and clips that keep it.
 ///
@@ -542,7 +621,7 @@ struct NativePath(Path);
 /// `raw` is a `_NativePath` argument's native field.
 pub(crate) unsafe fn snapshot(raw: *mut c_void) -> Option<Arc<Path>> {
     // SAFETY: per this function's contract.
-    unsafe { peer::with::<NativePath, _>(raw, |p| Arc::new(p.0.clone())) }
+    unsafe { peer::with::<NativePath, _>(raw, NativePath::share) }
 }
 
 /// Runs `f` on the path behind `raw`, as each path native does.
@@ -551,7 +630,7 @@ pub(crate) unsafe fn snapshot(raw: *mut c_void) -> Option<Arc<Path>> {
 /// As [`snapshot`].
 unsafe fn edit(raw: *mut c_void, what: &str, f: impl FnOnce(&mut Path)) {
     // SAFETY: per this function's contract.
-    if unsafe { peer::with::<NativePath, _>(raw, |p| f(&mut p.0)) }.is_none() {
+    if unsafe { peer::with::<NativePath, _>(raw, |p| f(p.edit())) }.is_none() {
         eprintln!("fl-ui: Path::{what}: not a live Path");
     }
 }
@@ -563,7 +642,8 @@ unsafe fn edit(raw: *mut c_void, what: &str, f: impl FnOnce(&mut Path)) {
 /// `raw` is the receiver's native field.
 pub(crate) unsafe fn replace(raw: *mut c_void, what: &str, path: Path) -> bool {
     // SAFETY: per this function's contract.
-    let done = unsafe { peer::with::<NativePath, _>(raw, |p| p.0 = path) }.is_some();
+    let done =
+        unsafe { peer::with::<NativePath, _>(raw, |p| *p = NativePath::Own(path)) }.is_some();
     if !done {
         eprintln!("fl-ui: Path::{what}: not a live Path");
     }
@@ -574,9 +654,9 @@ pub(crate) unsafe fn replace(raw: *mut c_void, what: &str, path: Path) -> bool {
 ///
 /// # Safety
 /// A Handle-parameter native: isolate current, scope open.
-unsafe fn attach(out: sys::Dart_Handle, path: Path, what: &str) {
+unsafe fn attach(out: sys::Dart_Handle, path: NativePath, what: &str) {
     // SAFETY: per this function's contract.
-    if let Err(e) = unsafe { peer::attach(out, NativePath(path), 0) } {
+    if let Err(e) = unsafe { peer::attach(out, path, 0) } {
         eprintln!("fl-ui: Path::{what}: {e}");
     }
 }
@@ -584,7 +664,9 @@ unsafe fn attach(out: sys::Dart_Handle, path: Path, what: &str) {
 /// `Void Function(Handle)`.
 pub(crate) extern "C" fn create(wrapper: sys::Dart_Handle) {
     // SAFETY: a Handle-parameter native.
-    guard((), || unsafe { attach(wrapper, Path::default(), "Create") });
+    guard((), || unsafe {
+        attach(wrapper, NativePath::Own(Path::default()), "Create")
+    });
 }
 
 /// `Void Function(Pointer<Void>, Handle outPath)`.
@@ -593,8 +675,8 @@ pub(crate) extern "C" fn clone(raw: *mut c_void, out: sys::Dart_Handle) {
         // SAFETY: raw is the receiver's native field; a Handle-parameter
         // native.
         unsafe {
-            let p = peer::with::<NativePath, _>(raw, |p| p.0.clone()).unwrap_or_default();
-            attach(out, p, "clone");
+            let p = snapshot(raw).unwrap_or_default();
+            attach(out, NativePath::Shared(p), "clone");
         }
     });
 }
@@ -605,8 +687,9 @@ pub(crate) extern "C" fn shift(raw: *mut c_void, out: sys::Dart_Handle, dx: f64,
         let m = Affine::translate(dx as f32, dy as f32);
         // SAFETY: as clone.
         unsafe {
-            let p = peer::with::<NativePath, _>(raw, |p| p.0.transformed(&m)).unwrap_or_default();
-            attach(out, p, "shift");
+            let p =
+                peer::with::<NativePath, _>(raw, |p| p.get().transformed(&m)).unwrap_or_default();
+            attach(out, NativePath::Own(p), "shift");
         }
     });
 }
@@ -618,11 +701,12 @@ pub(crate) extern "C" fn transform(raw: *mut c_void, out: sys::Dart_Handle, m: s
         unsafe {
             let Some(m) = args::f64s(m).as_deref().and_then(Affine::from_4x4) else {
                 eprintln!("fl-ui: Path::transform: not an affine matrix4");
-                attach(out, Path::default(), "transform");
+                attach(out, NativePath::Own(Path::default()), "transform");
                 return;
             };
-            let p = peer::with::<NativePath, _>(raw, |p| p.0.transformed(&m)).unwrap_or_default();
-            attach(out, p, "transform");
+            let p =
+                peer::with::<NativePath, _>(raw, |p| p.get().transformed(&m)).unwrap_or_default();
+            attach(out, NativePath::Own(p), "transform");
         }
     });
 }
@@ -631,7 +715,7 @@ pub(crate) extern "C" fn transform(raw: *mut c_void, out: sys::Dart_Handle, m: s
 pub(crate) extern "C" fn get_fill_type(raw: *mut c_void) -> i32 {
     guard(0, || {
         // SAFETY: raw is the receiver's native field.
-        unsafe { peer::with::<NativePath, _>(raw, |p| p.0.fill as i32) }.unwrap_or(0)
+        unsafe { peer::with::<NativePath, _>(raw, |p| p.get().fill as i32) }.unwrap_or(0)
     })
 }
 
@@ -717,7 +801,16 @@ path_native!(add_arc, "addArc", (l: f64, t: f64, r: f64, b: f64, start: f64, swe
     p.add_arc(ltrb(l, t, r, b), start as f32, sweep as f32)
 });
 path_native!(close, "close", (), p => p.close());
-path_native!(reset, "reset", (), p => *p = Path::default());
+
+/// `Void Function(Pointer<Void>)`, a leaf call.
+pub(crate) extern "C" fn reset(raw: *mut c_void) {
+    guard((), || {
+        // SAFETY: raw is the receiver's native field.
+        if unsafe { peer::with::<NativePath, _>(raw, NativePath::reset) }.is_none() {
+            eprintln!("fl-ui: Path::reset: not a live Path");
+        }
+    });
+}
 
 /// `Void Function(Pointer<Void>, Handle Float32List points, Bool close)`.
 pub(crate) extern "C" fn add_polygon(raw: *mut c_void, points: sys::Dart_Handle, close: bool) {
@@ -794,7 +887,7 @@ pub(crate) extern "C" fn add_path_with_matrix(
 pub(crate) extern "C" fn contains(raw: *mut c_void, x: f64, y: f64) -> bool {
     guard(false, || {
         // SAFETY: raw is the receiver's native field.
-        unsafe { peer::with::<NativePath, _>(raw, |p| p.0.contains(pt(x, y))) }.unwrap_or(false)
+        unsafe { peer::with::<NativePath, _>(raw, |p| p.get().contains(pt(x, y))) }.unwrap_or(false)
     })
 }
 
@@ -805,7 +898,8 @@ pub(crate) extern "C" fn get_bounds(raw: *mut c_void) -> sys::Dart_Handle {
     let null = unsafe { args::null() };
     guard(null, || {
         // SAFETY: raw is the receiver's native field.
-        let b = unsafe { peer::with::<NativePath, _>(raw, |p| p.0.bounds()) }.unwrap_or([0.0; 4]);
+        let b =
+            unsafe { peer::with::<NativePath, _>(raw, |p| p.get().bounds()) }.unwrap_or([0.0; 4]);
         // SAFETY: a Handle-result native.
         unsafe { args::new_f32s(&b) }
     })
@@ -817,6 +911,82 @@ mod tests {
 
     fn close_to(a: Point, b: Point) -> bool {
         (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4
+    }
+
+    fn lines(p: &mut NativePath, n: u16) {
+        for i in 0..n {
+            p.edit().line_to([f32::from(i), 1.0]);
+        }
+    }
+
+    #[test]
+    fn a_drawn_path_is_shared_until_it_is_edited() {
+        let mut p = NativePath::Own(Path::default());
+        lines(&mut p, 1);
+        let at = p.get().segs.as_ptr();
+        let drawn = p.share();
+        assert!(Arc::ptr_eq(&drawn, &p.share()), "drawn again, not copied");
+        assert_eq!(drawn.segs.as_ptr(), at, "nor the first time");
+
+        p.edit().line_to([5.0, 6.0]);
+        assert_eq!(drawn.segs.len(), 2, "what was drawn stays as it was");
+        assert_eq!(p.get().segs.len(), 3);
+        let drawn = p.share();
+        p.edit().fill = FillType::EvenOdd;
+        assert_eq!(drawn.fill, FillType::NonZero);
+
+        // A draw that has gone leaves the path its geometry.
+        let drawn = p.share();
+        let at = drawn.segs.as_ptr();
+        drop(drawn);
+        assert_eq!(p.edit().segs.as_ptr(), at);
+    }
+
+    /// A clone, as `Path.from` makes, and its source each go their own way.
+    #[test]
+    fn a_clone_and_its_source_are_edited_apart() {
+        let mut p = NativePath::Own(Path::default());
+        lines(&mut p, 3);
+        let mut q = NativePath::Shared(p.share());
+        q.edit().close();
+        assert_eq!((p.get().segs.len(), q.get().segs.len()), (4, 5));
+        lines(&mut p, 2);
+        p.reset();
+        assert_eq!((p.get().segs.len(), q.get().segs.len()), (0, 5));
+    }
+
+    #[test]
+    fn a_reset_path_is_empty_with_the_room_it_used() {
+        let mut p = NativePath::Own(Path::default());
+        lines(&mut p, 100);
+        p.edit().fill = FillType::EvenOdd;
+        let drawn = p.share();
+        p.reset();
+        assert_eq!(*p.get(), Path::default());
+        assert_eq!((drawn.segs.len(), drawn.fill), (101, FillType::EvenOdd));
+        assert!(p.get().segs.capacity() >= 101);
+
+        // Never drawn, it is emptied where it is.
+        lines(&mut p, 100);
+        let at = p.get().segs.as_ptr();
+        p.reset();
+        assert_eq!(p.get().segs.as_ptr(), at);
+        assert_eq!(*p.get(), Path::default());
+    }
+
+    /// The room of a long path stays with neither the empty one after it nor
+    /// a short one drawn, whose draw may be kept.
+    #[test]
+    fn a_long_path_s_room_is_given_back() {
+        let mut p = NativePath::Own(Path::default());
+        for drawn in [false, true] {
+            lines(&mut p, 10_000);
+            let _drawn = drawn.then(|| p.share());
+            p.reset();
+            assert!(p.get().segs.capacity() <= KEPT_SEGS);
+        }
+        lines(&mut p, 2);
+        assert!(p.share().segs.capacity() <= 2 * 3 + SPARE_SEGS);
     }
 
     #[test]

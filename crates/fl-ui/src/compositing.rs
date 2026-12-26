@@ -172,7 +172,7 @@ pub(crate) extern "C" fn push_transform(
 ) {
     guard((), || {
         // SAFETY: a Handle-parameter native, matrix4 a live handle.
-        let m = unsafe { float64x16(matrix4) }.unwrap_or(IDENTITY);
+        let m = unsafe { args::f64_array(matrix4) }.unwrap_or(IDENTITY);
         // SAFETY: builder is the receiver's native field; Handle parameters.
         unsafe {
             push_layer(
@@ -515,32 +515,3 @@ pub(crate) extern "C" fn layer_dispose(layer: *mut c_void) {
 const IDENTITY: [f64; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
-
-/// The 16 doubles of a `Float64List` of length 16.
-///
-/// # Safety
-/// The isolate is current with a scope open; `h` is a live handle.
-unsafe fn float64x16(h: sys::Dart_Handle) -> Option<[f64; 16]> {
-    let mut ty = sys::Dart_TypedData_Type::Dart_TypedData_kFloat64;
-    let mut data: *mut c_void = std::ptr::null_mut();
-    let mut len: isize = 0;
-    // SAFETY: per this function's contract; between acquire and release no
-    // other API call is made.
-    unsafe {
-        if sys::Dart_IsError(sys::Dart_TypedDataAcquireData(
-            h, &mut ty, &mut data, &mut len,
-        )) {
-            return None;
-        }
-        let m = (ty == sys::Dart_TypedData_Type::Dart_TypedData_kFloat64
-            && len == 16
-            && !data.is_null())
-        .then(|| {
-            let mut m = [0.0; 16];
-            std::ptr::copy_nonoverlapping(data as *const f64, m.as_mut_ptr(), 16);
-            m
-        });
-        let _ = sys::Dart_TypedDataReleaseData(h);
-        m
-    }
-}

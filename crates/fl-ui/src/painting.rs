@@ -650,7 +650,7 @@ pub(crate) extern "C" fn get_save_count(canvas: *mut c_void) -> i32 {
 pub(crate) extern "C" fn transform(canvas: *mut c_void, matrix4: sys::Dart_Handle) {
     guard((), || {
         // SAFETY: a Handle-parameter native; matrix4 is a live handle.
-        let Some(m) = unsafe { args::f64s(matrix4) }.and_then(|v| v.try_into().ok()) else {
+        let Some(m) = (unsafe { args::f64_array(matrix4) }) else {
             eprintln!("fl-ui: Canvas::transform: not a matrix4");
             return;
         };
