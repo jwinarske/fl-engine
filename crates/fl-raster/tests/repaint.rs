@@ -1,6 +1,6 @@
 //! A display's frames of which only what changed is drawn (#335), over an
 //! output that is no card, each held to the same frame drawn whole. A test
-//! of its own process, as what turns it on is read from the environment.
+//! of its own process, as what holds them is read from the environment.
 //!
 //!     cargo test -p fl-raster --features aot,scanout --test repaint -- --ignored
 #![cfg(feature = "scanout")]
@@ -203,7 +203,6 @@ fn scene(ground: &Arc<Picture>, frame: usize) -> Arc<Scene> {
 #[test]
 #[ignore = "needs a Vulkan driver that exports dma-bufs"]
 fn a_frame_of_what_changed_is_the_whole_frame() {
-    std::env::set_var("FL_RASTER_REPAINT", "1");
     std::env::set_var("FL_RASTER_CHECK_DAMAGE", "1");
     let log = Arc::new(Mutex::new(Log::default()));
     // The card is lost once on the way, a commit refused and every buffer
