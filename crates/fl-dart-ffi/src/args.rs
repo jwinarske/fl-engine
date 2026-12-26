@@ -81,8 +81,11 @@ pub unsafe fn bytes(h: sys::Dart_Handle) -> Option<Vec<u8>> {
 /// As [`bytes`].
 pub unsafe fn f32s(h: sys::Dart_Handle) -> Option<Vec<f32>> {
     // SAFETY: per this function's contract.
-    unsafe { typed::<4>(h, sys::Dart_TypedData_Type::Dart_TypedData_kFloat32) }
-        .map(|b| b.iter().map(|c| f32::from_ne_bytes(*c)).collect())
+    unsafe {
+        typed(h, sys::Dart_TypedData_Type::Dart_TypedData_kFloat32, |b| {
+            b.iter().map(|c| f32::from_ne_bytes(*c)).collect()
+        })
+    }
 }
 
 /// The elements of a `Float64List`, or `None` for null or any other type.
@@ -91,8 +94,11 @@ pub unsafe fn f32s(h: sys::Dart_Handle) -> Option<Vec<f32>> {
 /// As [`bytes`].
 pub unsafe fn f64s(h: sys::Dart_Handle) -> Option<Vec<f64>> {
     // SAFETY: per this function's contract.
-    unsafe { typed::<8>(h, sys::Dart_TypedData_Type::Dart_TypedData_kFloat64) }
-        .map(|b| b.iter().map(|c| f64::from_ne_bytes(*c)).collect())
+    unsafe {
+        typed(h, sys::Dart_TypedData_Type::Dart_TypedData_kFloat64, |b| {
+            b.iter().map(|c| f64::from_ne_bytes(*c)).collect()
+        })
+    }
 }
 
 /// The elements of an `Int32List`, or `None` for null or any other type.
@@ -101,8 +107,11 @@ pub unsafe fn f64s(h: sys::Dart_Handle) -> Option<Vec<f64>> {
 /// As [`bytes`].
 pub unsafe fn i32s(h: sys::Dart_Handle) -> Option<Vec<i32>> {
     // SAFETY: per this function's contract.
-    unsafe { typed::<4>(h, sys::Dart_TypedData_Type::Dart_TypedData_kInt32) }
-        .map(|b| b.iter().map(|c| i32::from_ne_bytes(*c)).collect())
+    unsafe {
+        typed(h, sys::Dart_TypedData_Type::Dart_TypedData_kInt32, |b| {
+            b.iter().map(|c| i32::from_ne_bytes(*c)).collect()
+        })
+    }
 }
 
 /// The elements of a `Uint16List`, or `None` for null or any other type.
@@ -111,18 +120,43 @@ pub unsafe fn i32s(h: sys::Dart_Handle) -> Option<Vec<i32>> {
 /// As [`bytes`].
 pub unsafe fn u16s(h: sys::Dart_Handle) -> Option<Vec<u16>> {
     // SAFETY: per this function's contract.
-    unsafe { typed::<2>(h, sys::Dart_TypedData_Type::Dart_TypedData_kUint16) }
-        .map(|b| b.iter().map(|c| u16::from_ne_bytes(*c)).collect())
+    unsafe {
+        typed(h, sys::Dart_TypedData_Type::Dart_TypedData_kUint16, |b| {
+            b.iter().map(|c| u16::from_ne_bytes(*c)).collect()
+        })
+    }
 }
 
-/// The elements of typed data of type `want`, as `N`-byte chunks.
+/// The elements of a `Float64List` of exactly `L`, or `None` for null, any
+/// other type or any other length. Allocates nothing, where [`f64s`] does:
+/// for a list of a known length read many times a frame, a matrix.
 ///
 /// # Safety
 /// As [`bytes`].
-unsafe fn typed<const N: usize>(
+pub unsafe fn f64_array<const L: usize>(h: sys::Dart_Handle) -> Option<[f64; L]> {
+    // SAFETY: per this function's contract.
+    unsafe {
+        typed(h, sys::Dart_TypedData_Type::Dart_TypedData_kFloat64, |b| {
+            <[[u8; 8]; L]>::try_from(b)
+                .ok()
+                .map(|b| b.map(f64::from_ne_bytes))
+        })
+    }
+    .flatten()
+}
+
+/// What `read` makes of the elements of typed data of type `want`, given as
+/// `N` bytes each; `N` is that type's size. `None` for null or any other
+/// type. `read` copies what it keeps, and calls nothing of the VM's: the
+/// data is the VM's own, and lent.
+///
+/// # Safety
+/// As [`bytes`].
+unsafe fn typed<const N: usize, R>(
     h: sys::Dart_Handle,
     want: sys::Dart_TypedData_Type,
-) -> Option<Vec<[u8; N]>> {
+    read: impl FnOnce(&[[u8; N]]) -> R,
+) -> Option<R> {
     let mut ty = want;
     let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut len: isize = 0;
@@ -136,14 +170,28 @@ unsafe fn typed<const N: usize>(
         {
             return None;
         }
+        let lent = Lent(h);
         let out = (ty == want && !data.is_null() && len >= 0).then(|| {
-            std::slice::from_raw_parts(data as *const u8, len as usize * N)
-                .chunks_exact(N)
-                .filter_map(|c| c.try_into().ok())
-                .collect()
+            read(
+                std::slice::from_raw_parts(data as *const u8, len as usize * N)
+                    .as_chunks()
+                    .0,
+            )
         });
-        let _ = sys::Dart_TypedDataReleaseData(h);
+        drop(lent);
         out
+    }
+}
+
+/// Typed data the VM has lent, given back when this goes, also where what
+/// reads it panics.
+struct Lent(sys::Dart_Handle);
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        // SAFETY: made with the data acquired, in the scope the handle is
+        // of, which it does not leave.
+        let _ = unsafe { sys::Dart_TypedDataReleaseData(self.0) };
     }
 }
 
