@@ -44,6 +44,32 @@ const APP_RSS_GROWTH_LIMIT_KB: u64 = if cfg!(windows) {
     RSS_GROWTH_LIMIT_KB
 };
 
+/// How far a drawn app's working set and private commit may each rise on
+/// Windows by [`trend_of`], over six tenths, in runs of at least
+/// [`TREND_MIN_CYCLES`]: 2 MB.
+///
+/// On the Arm64 runners text, text_churn's and fragment_wide's working set
+/// and private commit swing 2 to 4 MB from one tenth to the next, device
+/// memory flat, and [`app_growth`]'s medians of three land on either side of
+/// it by chance: failing at 1,140 to 4,188 kB on runs whose private commit's
+/// trend was 152 to 738, and passing at -216 to 720 on runs whose trend was
+/// -175 to 619. With nine tenths and a swing that large no measure both
+/// passes a run with nothing leaked and catches a small leak: against a
+/// swing of ±2 MB at random, this fails about 1 in 100 runs with nothing
+/// leaked, and catches a leak of 20 kB a cycle over 300 cycles in about 19
+/// of 20, of 12 kB in half, of 6 kB in one in six. The median check at 1 MB
+/// failed one in five with nothing leaked. In the 100 cycles text_churn's
+/// and ticker's runs are, 2 MB is about 34 kB a cycle, where it was 17. More
+/// tenths a run would catch more.
+#[cfg(all(feature = "aot", windows))]
+const DRAWN_TREND_LIMIT_KB: u64 = 4 * RSS_GROWTH_LIMIT_KB;
+
+/// The fewest cycles a drawn app's run is held by its trend in, on Windows:
+/// in a shorter one, 2 MB is too much a cycle (gif's 20 would let 170 kB a
+/// cycle through), and [`app_growth`] holds it as elsewhere.
+#[cfg(all(feature = "aot", windows))]
+const TREND_MIN_CYCLES: u32 = 100;
+
 /// text_churn's mean build time a frame, `_beginFrame` to `render` as the
 /// engine's `FrameTiming` counts it, over 10,000 frames of text never the
 /// same: a quarter of a 60 Hz frame. Raster time is not in it; a full
@@ -255,6 +281,33 @@ fn scenes_growth(r: &Report) -> (u64, u64) {
 #[cfg(feature = "aot")]
 fn app_growth(r: &Report) -> u64 {
     growth_of(r, "rss_tenths_kb")
+}
+
+/// How far the tenths under `key` rose over a run, in kB: their trend from
+/// the second to the tenth over six tenths, the median of the slopes between
+/// every two of them (Theil-Sen). A swing that comes and goes from one tenth
+/// to the next moves it little, where it moves a median of three by all of
+/// it, and no one tenth read high or low moves it much, at either end or
+/// between, as one moves a least-squares fit; a leak moves every tenth after
+/// it, and the slopes with them. Every tenth is read: none is 0.
+#[cfg(all(feature = "aot", windows))]
+fn trend_of(r: &Report, key: &str) -> u64 {
+    let tenths = r.list(key);
+    assert_eq!(tenths.len(), 10, "{key}: {r:?}");
+    assert!(tenths.iter().all(|&kb| kb > 0), "{key} not read: {r:?}");
+    let kb = &tenths[1..];
+    let mut slopes: Vec<f64> = (0..kb.len())
+        .flat_map(|i| (i + 1..kb.len()).map(move |j| (i, j)))
+        .map(|(i, j)| (kb[j] as f64 - kb[i] as f64) / (j - i) as f64)
+        .collect();
+    slopes.sort_unstable_by(f64::total_cmp);
+    let mid = slopes.len() / 2;
+    let median = if slopes.len().is_multiple_of(2) {
+        (slopes[mid - 1] + slopes[mid]) / 2.0
+    } else {
+        slopes[mid]
+    };
+    (median * 6.0).max(0.0).round() as u64
 }
 
 /// [`app_growth`] of the tenths under `key`.
@@ -754,24 +807,37 @@ fn app_cycles_stay_flat() {
             );
         } else {
             let growth = app_growth(&r);
-            if cfg!(windows) {
-                // Beside it, the private commit, which the working set's
-                // trimming and pages mapped in do not move: what a step
-                // in the working set is.
+            // On Windows, a drawn app's run long enough is held by the
+            // trend of its working set and of its private commit, which a
+            // swing from tenth to tenth does not move as it moves a median
+            // of three.
+            #[cfg(windows)]
+            let by_trend = opts.iter().any(|o| o == "--png") && n >= TREND_MIN_CYCLES;
+            #[cfg(not(windows))]
+            let by_trend = false;
+            #[cfg(windows)]
+            if by_trend {
+                let working = trend_of(&r, "rss_tenths_kb");
+                let private = trend_of(&r, "rss_private_tenths_kb");
                 println!(
-                    "{name}: working set grew {growth} kB, private commit {} kB; private tenths {}",
-                    growth_of(&r, "rss_private_tenths_kb"),
+                    "{name}: working set grew {growth} kB; trends: working set {working} kB, private commit {private} kB; private tenths {}",
                     r.list("rss_private_tenths_kb")
                         .iter()
                         .map(u64::to_string)
                         .collect::<Vec<_>>()
                         .join(",")
                 );
+                assert!(
+                    working <= DRAWN_TREND_LIMIT_KB && private <= DRAWN_TREND_LIMIT_KB,
+                    "{name}: over six tenths of {n} cycles the working set's trend rose {working} kB and private commit's {private}: {r:?}"
+                );
             }
-            assert!(
-                growth <= APP_RSS_GROWTH_LIMIT_KB,
-                "{name}: RSS grew {growth} kB over six tenths of {n} cycles: {r:?}"
-            );
+            if !by_trend {
+                assert!(
+                    growth <= APP_RSS_GROWTH_LIMIT_KB,
+                    "{name}: RSS grew {growth} kB over six tenths of {n} cycles: {r:?}"
+                );
+            }
         }
         // Every reading with the device settled, and no block more held at
         // the end than at the start, whatever the driver backs one with.
