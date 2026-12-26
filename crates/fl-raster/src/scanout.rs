@@ -21,6 +21,7 @@ pub use emblema::drm::{CommitRequest, DmaBufPlanes, FbHandle, Mode, OutputEvent,
 pub use emblema::{Error, Extent2D};
 pub use emblema_hal::{DmaBufPlane, FormatModifierSet, Fourcc, Modifier};
 
+use crate::damage::{self, Damage};
 use crate::{patiently, record, Device, RasterError, Target};
 
 /// The display side, made by the platform and used on the raster thread.
@@ -192,6 +193,122 @@ pub(crate) struct Scanout {
     flip: Arc<Mutex<Flip>>,
     /// Told when a drawn frame waits for that flip.
     waiting: crate::FrameWait,
+    repaint: Repaint,
+}
+
+/// The most of a buffer drawn alone, one in this many: the frame's pass
+/// loads and stores all of it however little is drawn, and past some size
+/// drawing everything is the less work. On a Raspberry Pi 5 at 1280x1440 a
+/// twentieth takes under half a whole frame's time and a half takes more
+/// than it (emblema's figures).
+const REPAINT_AT_MOST: u64 = 4;
+
+/// How far, of 255, a pixel of a frame drawn in part may be from the same
+/// drawn whole. The part is drawn in a layer, so its edges are smoothed
+/// there and not in place: up to 2. And where a 10-bit display's whole frame
+/// keeps ten bits, a layer keeps eight, rounded again by each thing blended:
+/// up to 4 there, as measured on a Raspberry Pi 5.
+fn levels_allowed(format: PixelFormat) -> u32 {
+    match format {
+        PixelFormat::Rgb10A2Unorm => 4,
+        _ => 2,
+    }
+}
+
+/// The furthest apart two pixels of `format` are in any channel, in levels
+/// of 255, the nearest.
+fn levels_off(format: PixelFormat, a: &[u8], b: &[u8]) -> u32 {
+    if let (PixelFormat::Rgb10A2Unorm, Ok(a), Ok(b)) = (format, a.try_into(), b.try_into()) {
+        let (a, b) = (u32::from_le_bytes(a), u32::from_le_bytes(b));
+        let apart = |shift: u32, most: u32| {
+            let of = |v: u32| v >> shift & most;
+            (of(a).abs_diff(of(b)) * 255 + most / 2) / most
+        };
+        return apart(0, 1023)
+            .max(apart(10, 1023))
+            .max(apart(20, 1023))
+            .max(apart(30, 3));
+    }
+    let apart = a.iter().zip(b).map(|(a, b)| u32::from(a.abs_diff(*b)));
+    apart.max().unwrap_or(0)
+}
+
+/// What is known of the buffers' pictures, for a frame to draw only what
+/// has changed of the one it is given (#335). The buffer says how many
+/// frames ago its picture was shown; what those since changed is kept here.
+#[derive(Default)]
+struct Repaint {
+    /// `FL_RASTER_REPAINT=1`: not done unless asked for.
+    on: bool,
+    /// `FL_RASTER_CHECK_DAMAGE=1`: each such frame held to a whole one.
+    check: bool,
+    /// What each frame shown changed, the last first. No more than a ring
+    /// has buffers are asked for.
+    shown: std::collections::VecDeque<Damage>,
+    /// What was changed since: by the frame being drawn, and those before
+    /// it that were drawn and not shown.
+    since: Option<Damage>,
+    steady: damage::Steady,
+    frames: u64,
+    /// Of those, the ones not as a whole frame, where that was looked at.
+    wrong: u64,
+}
+
+impl Repaint {
+    /// More than any ring's buffers.
+    const KEPT: usize = 8;
+
+    fn asked() -> Repaint {
+        let set = |name| std::env::var(name).is_ok_and(|v| !matches!(v.trim(), "" | "0"));
+        Repaint {
+            on: set("FL_RASTER_REPAINT"),
+            check: set("FL_RASTER_CHECK_DAMAGE"),
+            ..Repaint::default()
+        }
+    }
+
+    /// Whether the frame changes little enough to be worth waiting for its
+    /// buffer first, which says what else it lacks.
+    fn small(&self, size: (u32, u32)) -> bool {
+        self.on && is_small(self.since.unwrap_or(Damage::All), size)
+    }
+
+    /// The rectangle to draw `scene` in, over a picture shown `age` frames
+    /// ago, or `None` for all of it. Also where nothing changed: such a
+    /// frame is asked for because something may be amiss with the last.
+    fn of(&mut self, scene: &Scene, age: u32, size: (u32, u32)) -> Option<[u32; 4]> {
+        let missed = usize::try_from(age).ok()?.checked_sub(1)?;
+        if missed > self.shown.len() {
+            return None;
+        }
+        let changed = self
+            .shown
+            .iter()
+            .take(missed)
+            .fold(self.since?, |all, one| all.and(*one));
+        let fits = |d| is_small(d, size);
+        match self.steady.repaint(changed, scene, size, fits) {
+            d @ Damage::Rect(rect) if fits(d) => Some(rect),
+            _ => None,
+        }
+    }
+
+    /// The frame drawn last is shown.
+    fn presented(&mut self) {
+        self.shown
+            .push_front(self.since.take().unwrap_or(Damage::All));
+        self.shown.truncate(Self::KEPT);
+    }
+}
+
+fn is_small(damage: Damage, size: (u32, u32)) -> bool {
+    match damage {
+        Damage::Rect([l, t, r, b]) => {
+            let area = u64::from(r - l) * u64::from(b - t);
+            area * REPAINT_AT_MOST <= u64::from(size.0) * u64::from(size.1)
+        }
+        _ => false,
+    }
 }
 
 impl Scanout {
@@ -220,6 +337,7 @@ impl Scanout {
             reconfigured: Arc::default(),
             flip: Arc::default(),
             waiting,
+            repaint: Repaint::asked(),
         };
         scanout.build()?;
         Ok(scanout)
@@ -275,6 +393,8 @@ impl Scanout {
         self.device.width = extent.width;
         self.device.height = extent.height;
         self.target = Some(target);
+        // Nothing is known of what the new buffers hold.
+        self.repaint.shown.clear();
         Ok(())
     }
 
@@ -315,6 +435,24 @@ impl Scanout {
         };
         let format = target.format();
         let behind = gpu.unfinished();
+        let size = (*width, *height);
+        // The buffer before the frame is recorded, only where that may save
+        // drawing most of it: the wait for one is otherwise after, the
+        // recording done meanwhile.
+        let mut waited_ahead = Duration::ZERO;
+        let only = if self.repaint.small(size) {
+            let vk = match &mut *ctx {
+                Context::Vulkan(vk) => vk,
+                #[allow(unreachable_patterns)]
+                _ => return Err(RasterError::Unsupported("scanout without Vulkan".into())),
+            };
+            let waited = Instant::now();
+            patiently(behind, || target.acquire(vk).map(drop))?;
+            waited_ahead = waited.elapsed();
+            self.repaint.of(scene, target.buffer_age(), size)
+        } else {
+            None
+        };
         let (recording, slots) = record(
             ctx,
             images,
@@ -324,10 +462,12 @@ impl Scanout {
             format,
             scene,
             finished,
+            only,
             &mut |_| Ok(patiently(behind, || target.wait_for_rendering())?),
         )?;
         Device::note_clip(clipped, &recording, crate::canvas_samples(ctx));
-        stages.record.add(begun);
+        // Without that wait, which is in the wait for a buffer below.
+        stages.record.add(begun + waited_ahead);
         let vk = match ctx {
             Context::Vulkan(vk) => vk,
             #[allow(unreachable_patterns)]
@@ -350,7 +490,9 @@ impl Scanout {
         // the driver takes no fence, emblema waits before it commits.
         let begun = Instant::now();
         patiently(behind, || target.acquire(vk).map(drop))?;
-        stages.wait.add(begun);
+        stages
+            .wait
+            .add(begun.checked_sub(waited_ahead).unwrap_or(begun));
         let begun = Instant::now();
         target.submit_recording(vk, &recording, &textures)?;
         drop(textures);
@@ -359,6 +501,84 @@ impl Scanout {
         images.submitted(target.last_serial().get());
         images.free_finished(ctx, finished);
         stages.draw.add(begun);
+        if let Some(only) = only {
+            self.repaint.frames += 1;
+            if self.repaint.check {
+                self.hold_to_a_whole_frame(scene, only)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Says where the frame just drawn, `only` of it anew, is not as `scene`
+    /// drawn whole. It may be [`levels_allowed`] off.
+    fn hold_to_a_whole_frame(&mut self, scene: &Scene, only: [u32; 4]) -> Result<(), RasterError> {
+        let Device {
+            ctx,
+            images,
+            glyphs,
+            gpu,
+            width,
+            height,
+            ..
+        } = &mut self.device;
+        let Some(target) = self.target.as_mut() else {
+            return Ok(());
+        };
+        let format = target.format();
+        let got = match &mut *ctx {
+            Context::Vulkan(vk) => {
+                let image = target.acquire(vk)?;
+                vk.read_texture(image)?
+            }
+            #[allow(unreachable_patterns)]
+            _ => return Ok(()),
+        };
+        let size = (*width, *height);
+        let mut whole = ctx.create_surface(Extent2D::new(size.0, size.1), format)?;
+        let drawn = record(
+            ctx,
+            images,
+            glyphs,
+            gpu,
+            size,
+            format,
+            scene,
+            0,
+            None,
+            &mut |_| Ok(target.wait_for_rendering()?),
+        )
+        .and_then(|(recording, slots)| {
+            Ok(ctx.draw_with_images(&mut whole, &recording, &slots.table)?)
+        })
+        .and_then(|()| Ok(ctx.read(&mut whole)?));
+        ctx.destroy_surface(whole);
+        let want = drawn?;
+        let bytes = format.bytes_per_pixel() as usize;
+        let allowed = levels_allowed(format);
+        let (mut far, mut most, mut first) = (0, 0, 0);
+        for (i, (a, b)) in got
+            .chunks_exact(bytes)
+            .zip(want.chunks_exact(bytes))
+            .enumerate()
+        {
+            let off = levels_off(format, a, b);
+            most = most.max(off);
+            if off > allowed {
+                if far == 0 {
+                    first = i as u32;
+                }
+                far += 1;
+            }
+        }
+        if far > 0 {
+            self.repaint.wrong += 1;
+            eprintln!(
+                "fl-raster: repaint: {far} pixels are not as in the whole frame, by {most} levels of 255 at the most, {only:?} drawn, the first at {},{}",
+                first % size.0,
+                first / size.0,
+            );
+        }
         Ok(())
     }
 
@@ -388,6 +608,7 @@ impl Scanout {
         } else {
             patiently(gpu.unfinished(), || target.present(vk))?;
         }
+        self.repaint.presented();
         stages.show.add(begun);
         Ok(())
     }
@@ -462,6 +683,19 @@ impl Target for Scanout {
     /// frame does that.
     fn still_shows(&self) -> bool {
         self.target.is_some() && !self.reconfigured.load(Ordering::Acquire)
+    }
+
+    fn repaints(&self) -> bool {
+        self.repaint.on
+    }
+
+    fn changed(&mut self, damage: Damage) {
+        let before = self.repaint.since.unwrap_or(Damage::Nothing);
+        self.repaint.since = Some(before.and(damage));
+    }
+
+    fn repainted(&self) -> (u64, u64) {
+        (self.repaint.frames, self.repaint.wrong)
     }
 
     fn fence_waits(&self) -> u64 {

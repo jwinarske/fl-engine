@@ -764,6 +764,7 @@ dependencies = [
  "emblema",
  "emblema-hal",
  "emblema-present-drm",
+ "fl-assets",
  "fl-platform-appkit",
  "fl-platform-win32",
  "fl-text",

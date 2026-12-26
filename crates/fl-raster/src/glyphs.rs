@@ -792,7 +792,7 @@ impl Glyphs {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
     use emblema::Transform2D;
@@ -803,7 +803,7 @@ mod tests {
     use std::sync::Arc;
 
     /// The glyph run of `text` in Roboto at `size`.
-    fn run(text: &str, size: f32) -> Arc<GlyphRun> {
+    pub(crate) fn run(text: &str, size: f32) -> Arc<GlyphRun> {
         let root = std::env::var("FLUTTER_ROOT")
             .expect("FLUTTER_ROOT must name the pinned Flutter release");
         let data = std::fs::read(format!(
