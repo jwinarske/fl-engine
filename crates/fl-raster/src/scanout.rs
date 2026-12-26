@@ -210,6 +210,25 @@ const REPAINT_AT_MOST: u64 = 4;
 /// frames are slow is late with each.
 const WHOLE_EVERY: Duration = Duration::from_secs(5);
 
+/// So many comparisons in a row that found too much changed to draw only
+/// that, and the next frames are not compared but drawn whole: first one,
+/// then twice as many each time to [`SKIP_AT_MOST`], until one finds
+/// little. Reading two scenes of 11,000 draws took 11 ms of a PC's frame of
+/// 65, for nothing where all of it moves.
+const FRUITLESS: u32 = 4;
+
+/// The most frames in a row not compared: what an application still drawing
+/// may go on being drawn whole for once little of it moves, and as many more
+/// as a ring has buffers.
+const SKIP_AT_MOST: u32 = 8;
+
+/// So long after the last frame was shown, and the one that comes is
+/// compared whatever went before: whatever moved has come to rest, and what
+/// is left may be a cursor blinking, whose next eight frames are seconds.
+/// An application that is only slow has its next frame sooner after the
+/// last, having built it meanwhile.
+const RESTED: Duration = Duration::from_millis(250);
+
 /// How far, of 255, a pixel of a frame drawn in part may be from the same
 /// drawn whole. The part is drawn in a layer, so its edges are smoothed
 /// there and not in place: up to 2. And where a 10-bit display's whole frame
@@ -258,6 +277,12 @@ struct Repaint {
     /// When a frame was last shown that changed everything, after which
     /// each buffer is drawn whole.
     whole_at: Option<Instant>,
+    /// When a frame was last shown.
+    shown_at: Option<Instant>,
+    /// Comparisons in a row that found too much changed ([`FRUITLESS`]),
+    /// and the frames yet to go without one.
+    fruitless: u32,
+    skip: u32,
     steady: damage::Steady,
     frames: u64,
     /// Of those, the ones not as a whole frame, where that was looked at.
@@ -303,6 +328,36 @@ impl Repaint {
         }
     }
 
+    /// Whether the frame about to be drawn is worth comparing with the one
+    /// before it. Asked once a frame.
+    fn compares(&mut self, now: Instant) -> bool {
+        if self
+            .shown_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= RESTED)
+        {
+            self.fruitless = 0;
+            self.skip = 0;
+        }
+        let compares = self.skip == 0;
+        self.skip = self.skip.saturating_sub(1);
+        compares
+    }
+
+    /// It was compared, and changes `damage` of a target of `size`.
+    fn compared(&mut self, damage: Damage, size: (u32, u32), now: Instant) {
+        if damage == Damage::Nothing || is_small(damage, size) {
+            self.fruitless = 0;
+        } else {
+            self.fruitless = self.fruitless.saturating_add(1);
+            if let Some(times) = self.fruitless.checked_sub(FRUITLESS) {
+                self.skip = 1_u32
+                    .checked_shl(times)
+                    .map_or(SKIP_AT_MOST, |n| n.min(SKIP_AT_MOST));
+            }
+        }
+        self.changed(damage, now);
+    }
+
     /// The frame about to be drawn changes `damage`, or everything, where
     /// it is time for that ([`WHOLE_EVERY`]).
     fn changed(&mut self, damage: Damage, now: Instant) {
@@ -319,6 +374,7 @@ impl Repaint {
         if changed == Damage::All {
             self.whole_at = Some(now);
         }
+        self.shown_at = Some(now);
         self.shown.push_front(changed);
         self.shown.truncate(Self::KEPT);
     }
@@ -716,6 +772,15 @@ impl Target for Scanout {
         self.repaint.changed(damage, Instant::now());
     }
 
+    fn compares(&mut self) -> bool {
+        self.repaint.compares(Instant::now())
+    }
+
+    fn compared(&mut self, damage: Damage) {
+        let size = (self.device.width, self.device.height);
+        self.repaint.compared(damage, size, Instant::now());
+    }
+
     fn repainted(&self) -> (u64, u64) {
         (self.repaint.frames, self.repaint.wrong)
     }
@@ -853,6 +918,92 @@ mod tests {
         let turn = (WHOLE_EVERY.as_micros() / 16_667 + 1) as u32;
         let of = |first: u32| [first, first + 1, first + 2];
         assert_eq!(whole, [of(0), of(turn), of(2 * turn)].concat());
+    }
+
+    /// An application all of which moves is compared ever more seldom, and
+    /// one that comes to rest is drawn in part again soon after.
+    #[test]
+    fn a_scene_that_all_moves_is_seldom_compared() {
+        let size = (1280, 1440);
+        let mut repaint = Repaint::default();
+        let mut frame = |damage| {
+            let compares = repaint.compares(Instant::now());
+            if compares {
+                repaint.compared(damage, size, Instant::now());
+            }
+            compares
+        };
+        let large = Damage::Rect([0, 0, 1280, 1000]);
+        let compared: Vec<u32> = (0..50).filter(|_| frame(large)).collect();
+        assert_eq!(compared, [0, 1, 2, 3, 5, 8, 13, 22, 31, 40, 49]);
+        // Once one finds little, each is.
+        let small = Damage::Rect([64, 64, 128, 128]);
+        let first = (0..50).position(|_| frame(small));
+        assert_eq!(first, Some(super::SKIP_AT_MOST as usize));
+        assert!((0..50).all(|_| frame(small)));
+        // A frame now and then that changes much puts none off.
+        assert!((0..50).all(|n| frame(if n % 4 == 0 { small } else { large })));
+        assert!((0..50).all(|_| frame(Damage::Nothing)));
+    }
+
+    /// What is not compared counts as all changed: a buffer that missed such
+    /// a frame is drawn whole, however little those after it change.
+    #[test]
+    fn a_buffer_that_missed_a_frame_not_compared_is_drawn_whole() {
+        let size = (1280, 1440);
+        let scene = fl_ui::Scene { ops: Vec::new() };
+        let small = Damage::Rect([64, 64, 128, 128]);
+        let mut repaint = Repaint {
+            on: true,
+            ..Repaint::default()
+        };
+        let now = Instant::now();
+        let mut in_part = Vec::new();
+        for frame in 0..12 {
+            if frame == 5 {
+                repaint.changed(Damage::All, now);
+            } else {
+                repaint.compared(small, size, now);
+            }
+            in_part.push(repaint.of(&scene, 3, size).is_some());
+            repaint.presented(now);
+        }
+        // The first is whole as nothing was shown before it, and so are the
+        // two after for having missed it.
+        let whole = |from: usize| from..from + 3;
+        for (frame, in_part) in in_part.into_iter().enumerate() {
+            let expected = !whole(0).contains(&frame) && !whole(5).contains(&frame);
+            assert_eq!(in_part, expected, "frame {frame}");
+        }
+    }
+
+    /// An application come to rest is compared at once, where frames alone
+    /// would have a cursor's blinks drawn whole for seconds; one that is
+    /// only slow is not.
+    #[test]
+    fn a_frame_after_a_rest_is_compared() {
+        let size = (1280, 1440);
+        let mut repaint = Repaint::default();
+        let mut now = Instant::now();
+        let mut compared = |frames: u32, apart: Duration, damage| -> u32 {
+            (0..frames)
+                .filter(|_| {
+                    now += apart;
+                    let compares = repaint.compares(now);
+                    if compares {
+                        repaint.compared(damage, size, now);
+                    } else {
+                        repaint.changed(Damage::All, now);
+                    }
+                    repaint.presented(now);
+                    compares
+                })
+                .count() as u32
+        };
+        let slow = Duration::from_millis(200);
+        assert_eq!(compared(50, slow, Damage::All), 11);
+        let small = Damage::Rect([64, 64, 128, 128]);
+        assert_eq!(compared(4, Duration::from_millis(500), small), 4);
     }
 
     /// A device begun ahead and never asked for is waited for where it is
