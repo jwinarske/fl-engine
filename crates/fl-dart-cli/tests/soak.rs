@@ -146,7 +146,9 @@ fn report(args: &[&std::ffi::OsStr]) -> Report {
         .split_whitespace()
         .filter_map(|kv| kv.split_once('='))
         // The lists, read from the line.
-        .filter(|(k, _)| !k.ends_with("_tenths_kb") && !k.ends_with("_tenths"))
+        .filter(|(k, _)| {
+            !k.ends_with("_tenths_kb") && !k.ends_with("_tenths") && !k.ends_with("_readings_kb")
+        })
         .map(|(k, v)| (k.to_owned(), v.parse().unwrap()))
         .collect();
     Report { line, values }
@@ -283,22 +285,42 @@ fn app_growth(r: &Report) -> u64 {
     growth_of(r, "rss_tenths_kb")
 }
 
-/// How far the tenths under `key` rose over a run, in kB: their trend from
-/// the second to the tenth over six tenths, the median of the slopes between
-/// every two of them (Theil-Sen). A swing that comes and goes from one tenth
-/// to the next moves it little, where it moves a median of three by all of
-/// it, and no one tenth read high or low moves it much, at either end or
-/// between, as one moves a least-squares fit; a leak moves every tenth after
-/// it, and the slopes with them. Every tenth is read: none is 0.
+/// How far the readings under `key` rose over a run, in kB: their trend
+/// over six tenths, after the first tenth's end, the median of the slopes
+/// between every two of them (Theil-Sen). A swing that comes and goes from
+/// one reading to the next moves it little, where it moves a median of
+/// three by all of it, and no one reading high or low moves it much, at
+/// either end or between, as one moves a least-squares fit; a leak moves
+/// every reading after it, and the slopes with them. The readings are a
+/// multiple of ten, tenths or `app-cycle`'s 40, one at the end of each
+/// tenth. Each tenth's is read; one between them that is 0 was taken with
+/// the device not settled in time and is left out, and most are read.
 #[cfg(all(feature = "aot", windows))]
 fn trend_of(r: &Report, key: &str) -> u64 {
-    let tenths = r.list(key);
-    assert_eq!(tenths.len(), 10, "{key}: {r:?}");
-    assert!(tenths.iter().all(|&kb| kb > 0), "{key} not read: {r:?}");
-    let kb = &tenths[1..];
+    let readings = r.list(key);
+    let n = readings.len();
+    assert!(n >= 10 && n.is_multiple_of(10), "{key}: {r:?}");
+    let per_tenth = n / 10;
+    assert!(
+        readings
+            .iter()
+            .skip(per_tenth - 1)
+            .step_by(per_tenth)
+            .all(|&kb| kb > 0),
+        "{key} not read: {r:?}"
+    );
+    // Those up to the first tenth's end are its warm-up, as RSS's is.
+    let kb: Vec<(usize, u64)> = readings
+        .iter()
+        .copied()
+        .enumerate()
+        .skip(per_tenth)
+        .filter(|&(_, kb)| kb > 0)
+        .collect();
+    assert!(2 * kb.len() > n - per_tenth, "{key}: most not read: {r:?}");
     let mut slopes: Vec<f64> = (0..kb.len())
         .flat_map(|i| (i + 1..kb.len()).map(move |j| (i, j)))
-        .map(|(i, j)| (kb[j] as f64 - kb[i] as f64) / (j - i) as f64)
+        .map(|(i, j)| (kb[j].1 as f64 - kb[i].1 as f64) / (kb[j].0 - kb[i].0) as f64)
         .collect();
     slopes.sort_unstable_by(f64::total_cmp);
     let mid = slopes.len() / 2;
@@ -307,7 +329,7 @@ fn trend_of(r: &Report, key: &str) -> u64 {
     } else {
         slopes[mid]
     };
-    (median * 6.0).max(0.0).round() as u64
+    (median * (6 * n / 10) as f64).max(0.0).round() as u64
 }
 
 /// [`app_growth`] of the tenths under `key`.
@@ -817,15 +839,20 @@ fn app_cycles_stay_flat() {
             let by_trend = false;
             #[cfg(windows)]
             if by_trend {
-                let working = trend_of(&r, "rss_tenths_kb");
-                let private = trend_of(&r, "rss_private_tenths_kb");
-                println!(
-                    "{name}: working set grew {growth} kB; trends: working set {working} kB, private commit {private} kB; private tenths {}",
-                    r.list("rss_private_tenths_kb")
+                let working = trend_of(&r, "rss_readings_kb");
+                let private = trend_of(&r, "rss_private_readings_kb");
+                let list = |key: &str| {
+                    r.list(key)
                         .iter()
                         .map(u64::to_string)
                         .collect::<Vec<_>>()
                         .join(",")
+                };
+                println!(
+                    "{name}: working set grew {growth} kB; trends: working set {working} kB, private commit {private} kB; over tenths: {} kB, {} kB; private readings {}",
+                    trend_of(&r, "rss_tenths_kb"),
+                    trend_of(&r, "rss_private_tenths_kb"),
+                    list("rss_private_readings_kb")
                 );
                 assert!(
                     working <= DRAWN_TREND_LIMIT_KB && private <= DRAWN_TREND_LIMIT_KB,
@@ -839,7 +866,7 @@ fn app_cycles_stay_flat() {
                 );
             }
         }
-        // Every reading with the device settled, and no block more held at
+        // Every tenth's reading with the device settled, and no block more held at
         // the end than at the start, whatever the driver backs one with.
         assert_reserved_flat(name, &r, opts.iter().any(|o| o == "--png"));
         assert_descriptors_level(name, &r);
