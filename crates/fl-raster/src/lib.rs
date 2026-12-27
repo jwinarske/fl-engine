@@ -619,7 +619,7 @@ enum Ahead {
 /// most of the same where it is another, as it is in a window, and the
 /// gradients there, which are dithered by where they are on the frame
 /// wherever the layer starts. Last, as a frame has layers less often, and
-/// a slow step ends it all.
+/// a second slow step ends it all.
 ///
 /// Each at the sample count of a frame and, for layers, at one.
 fn ahead_steps(format: PixelFormat, samples: u32) -> impl Iterator<Item = (PixelFormat, Ahead)> {
@@ -688,8 +688,11 @@ fn ahead_steps(format: PixelFormat, samples: u32) -> impl Iterator<Item = (Pixel
 /// Run again, the driver has them, and a step takes no time.
 const AHEAD_IDLE: Duration = Duration::from_millis(50);
 
-/// A step that took longer than this is the last: a frame asked for meanwhile
-/// waits for it, on a driver this slow for what the app may never draw with.
+/// A step that takes longer than this is a slow one, and the second is the
+/// last: a frame asked for meanwhile waits for it, on a driver this slow for
+/// what the app may never draw with. One alone says little of the driver: on
+/// a Raspberry Pi 5 with nothing in its cache the slowest step takes 250 ms,
+/// the 17th of 58, and the others 16 ms on average.
 const AHEAD_SLOW: Duration = Duration::from_millis(250);
 
 /// How far the raster thread has come with what it builds ahead.
@@ -698,8 +701,11 @@ struct BuildAhead {
     /// What the target draws into, which a pipeline is built for. A window
     /// that opens minimized learns it later, and then all is built for it.
     format: Option<PixelFormat>,
-    /// The next of [`ahead_steps`], unless all are built or one was slow.
+    /// The next of [`ahead_steps`], unless all are built, two were slow or
+    /// one could not be built.
     next: Option<usize>,
+    /// Whether one was slow ([`AHEAD_SLOW`]).
+    slow: bool,
     /// Whether nothing has come since the last step.
     going: bool,
 }
@@ -711,6 +717,7 @@ impl BuildAhead {
             *self = Self {
                 format: Some(format),
                 next: Some(0),
+                slow: false,
                 going: false,
             };
         }
@@ -722,10 +729,13 @@ impl BuildAhead {
         self.next.map(|at| (at, idle))
     }
 
-    /// Step `at` took this long, or could not be built.
+    /// Step `at` took this long, or could not be built. After a slow one it
+    /// waits to be idle again, as after work.
     fn built(&mut self, at: usize, took: Option<Duration>) {
-        self.going = true;
-        self.next = took.filter(|took| *took <= AHEAD_SLOW).map(|_| at + 1);
+        let slow = took.is_some_and(|took| took > AHEAD_SLOW);
+        self.going = !slow;
+        self.next = took.filter(|_| !(slow && self.slow)).map(|_| at + 1);
+        self.slow |= slow;
     }
 
     /// There is work, after which it waits again.
@@ -9907,12 +9917,13 @@ mod tests {
     }
 
     /// What is built ahead waits for the thread to be idle, goes on until
-    /// there is work, and ends with the last step, a slow one or one that
-    /// could not be built; another format begins it again.
+    /// there is work, and ends with the last step, a second slow one or one
+    /// that could not be built; another format begins it again.
     #[test]
     fn pipelines_are_built_ahead_while_idle() {
         let (bgra, rgba) = (PixelFormat::Bgra8Unorm, PixelFormat::Rgba8Unorm);
         let quick = Some(Duration::from_millis(5));
+        let slow = Some(AHEAD_SLOW + Duration::from_millis(1));
         let mut ahead = BuildAhead::default();
         assert_eq!(ahead.due(bgra), Some((0, AHEAD_IDLE)));
         ahead.built(0, quick);
@@ -9921,12 +9932,23 @@ mod tests {
         assert_eq!(ahead.due(bgra), Some((1, AHEAD_IDLE)));
         ahead.built(1, quick);
         assert_eq!(ahead.due(rgba), Some((0, AHEAD_IDLE)));
-        ahead.built(0, Some(AHEAD_SLOW + Duration::from_millis(1)));
+        // One slow step is passed, once idle again, and the next ends it,
+        // though quick ones came between.
+        ahead.built(0, Some(AHEAD_SLOW));
+        assert_eq!(ahead.due(rgba), Some((1, Duration::ZERO)));
+        ahead.built(1, slow);
+        assert_eq!(ahead.due(rgba), Some((2, AHEAD_IDLE)));
+        ahead.built(2, quick);
+        assert_eq!(ahead.due(rgba), Some((3, Duration::ZERO)));
+        ahead.built(3, slow);
         assert_eq!(ahead.due(rgba), None);
         ahead.interrupted();
         assert_eq!(ahead.due(rgba), None);
+        // Another format has a slow step of its own to pass.
         assert_eq!(ahead.due(bgra), Some((0, AHEAD_IDLE)));
-        ahead.built(0, None);
+        ahead.built(0, slow);
+        assert_eq!(ahead.due(bgra), Some((1, AHEAD_IDLE)));
+        ahead.built(1, None);
         assert_eq!(ahead.due(bgra), None);
     }
 
