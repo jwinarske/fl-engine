@@ -596,6 +596,43 @@ impl Proc {
 }
 
 impl Proc {
+    /// The client area as it is now, a full-screen window put back over its
+    /// monitor first.
+    ///
+    /// # Safety
+    /// On the window's thread, `hwnd` being the window.
+    unsafe fn size_now(&self, hwnd: isize) -> Option<(u32, u32)> {
+        let mut client = Rect::default();
+        // SAFETY: as this function's; the rect is valid to write.
+        unsafe {
+            self.keep_covering(hwnd);
+            (GetClientRect(hwnd, &mut client) != 0)
+                .then_some((client.right as u32, client.bottom as u32))
+        }
+    }
+
+    /// Says the window is restored, and its size, if it is and has not said
+    /// so. The system restores a window from another thread, the taskbar's
+    /// or a test's, before it sends this one the `WM_SIZE` that says so, and
+    /// may give it the mouse in between: without this a holder is told of
+    /// the mouse over a window it was told is minimized.
+    ///
+    /// # Safety
+    /// On the window's thread, `hwnd` being the window.
+    unsafe fn told_if_restored(&self, hwnd: isize) {
+        if !self.shared.minimized.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: as this function's.
+        unsafe {
+            if IsIconic(hwnd) == 0 {
+                if let Some((width, height)) = self.size_now(hwnd) {
+                    self.sized(false, width, height);
+                }
+            }
+        }
+    }
+
     fn send(&self, event: Event) {
         if self.live.load(Ordering::Acquire) {
             let _ = self.events.send(event);
@@ -1128,6 +1165,27 @@ unsafe extern "system" fn window_proc(
     } {
         return answer;
     }
+    if matches!(
+        msg,
+        WM_MOUSEMOVE
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_RBUTTONDOWN
+            | WM_RBUTTONUP
+            | WM_MBUTTONDOWN
+            | WM_MBUTTONUP
+            | WM_XBUTTONDOWN
+            | WM_XBUTTONUP
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | crate::pointer::WM_POINTERENTER
+            | crate::pointer::WM_POINTERDOWN
+            | crate::pointer::WM_POINTERUPDATE
+            | crate::pointer::WM_POINTERUP
+    ) {
+        // SAFETY: on the window's thread.
+        unsafe { proc.told_if_restored(hwnd) };
+    }
     match msg {
         WM_SIZE => {
             // The low and high words of `lparam`.
@@ -1139,13 +1197,9 @@ unsafe extern "system" fn window_proc(
             // was read before this, and before a WM_MOVE that may have put
             // it back already.
             if proc.fullscreen && !minimized {
-                let mut client = Rect::default();
-                // SAFETY: the window is this thread's, the rect valid to write.
-                unsafe {
-                    proc.keep_covering(hwnd);
-                    if GetClientRect(hwnd, &mut client) != 0 {
-                        (width, height) = (client.right as u32, client.bottom as u32);
-                    }
+                // SAFETY: the window is this thread's.
+                if let Some(now) = unsafe { proc.size_now(hwnd) } {
+                    (width, height) = now;
                 }
             }
             proc.sized(minimized, width, height);
@@ -1201,6 +1255,13 @@ unsafe extern "system" fn window_proc(
             if crate::pointer::made_of_pointer() =>
         {
             0
+        }
+        // One from before it was minimized: there is nothing for the mouse to
+        // be over, or to press. A button that comes up is told all the same.
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+            if proc.shared.minimized.load(Ordering::Acquire) =>
+        {
+            isize::from(msg == WM_XBUTTONDOWN)
         }
         WM_MOUSEMOVE => {
             let (x, y) = position(lparam);

@@ -203,6 +203,8 @@ fn a_minimized_window_says_so_and_is_restored_to_the_size_asked_for() {
     }
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SW_SHOWMINNOACTIVE: i32 = 7;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
     let window = open(640, 400);
     assert!(!window.minimized());
     // SAFETY: the window is live.
@@ -211,6 +213,9 @@ fn a_minimized_window_says_so_and_is_restored_to_the_size_asked_for() {
     assert!(window.minimized());
     // What it was, not nothing.
     assert_eq!(window.size(), (640, 400));
+    // The mouse is over nothing of it, and presses nothing.
+    send(&window, WM_MOUSEMOVE, 0, (20 << 16) | 30);
+    send(&window, WM_LBUTTONDOWN, 0, (20 << 16) | 30);
     window.resize(800, 500);
     // The resize is the window's thread's to do, and tells nothing while
     // the window is minimized: a close asked for behind it is told once it
@@ -230,6 +235,32 @@ fn a_minimized_window_says_so_and_is_restored_to_the_size_asked_for() {
     );
     assert!(!window.minimized());
     assert_eq!(window.size(), (800, 500));
+}
+
+/// Restored by another thread, the taskbar's or a test's, a window may be
+/// given the mouse before the `WM_SIZE` that says it is restored: it says so
+/// first all the same. Here it is told it is minimized and is not, which is
+/// how it stands in between.
+#[test]
+fn a_restored_window_says_so_before_it_tells_of_the_mouse() {
+    const WM_SIZE: u32 = 0x0005;
+    const SIZE_MINIMIZED: usize = 1;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    for (message, first) in [
+        (WM_MOUSEMOVE, Event::MouseMoved { x: 30, y: 20 }),
+        (WM_LBUTTONDOWN, Event::MouseMoved { x: 30, y: 20 }),
+    ] {
+        let window = open(640, 400);
+        send(&window, WM_SIZE, SIZE_MINIMIZED, 0);
+        assert_eq!(next(&window), Event::Minimized);
+        send(&window, message, 0, (20 << 16) | 30);
+        assert_eq!(next(&window), Event::Restored);
+        assert!(!window.minimized());
+        assert_eq!(next(&window), first);
+        // The size it has is the one it had, which it does not say again.
+        assert_eq!(window.size(), (640, 400));
+    }
 }
 
 /// A size of nothing, or of more than any window is, is taken as the
@@ -412,6 +443,12 @@ extern "system" {
     fn OpenClipboard(owner: isize) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
+}
+
+/// A message sent to the window, answered before this returns.
+fn send(window: &Window, msg: u32, wparam: usize, lparam: isize) {
+    // SAFETY: a live window, and a message that carries no pointer.
+    unsafe { SendMessageW(window.hwnd(), msg, wparam, lparam) };
 }
 
 /// A mouse message for the window, as the system would send it: `x` and
