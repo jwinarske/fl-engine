@@ -170,22 +170,27 @@ mod tests {
         let held = Arc::new(Held::default());
         held.on.store(true, Ordering::Release);
         let shower = Arc::clone(&held);
-        // Long enough for a busy machine's thread to be run.
+        let (turn, turned) = std::sync::mpsc::channel();
         let mut turns = 0;
         let shown = held.resize_within(
             (800, 600),
+            // Long enough for a busy machine's thread to be run.
             Duration::from_secs(10),
             move || {
                 std::thread::spawn(move || {
-                    // Longer than a turn, which the system's timer may make
-                    // as long as its tick, some 16 ms.
-                    std::thread::sleep(Duration::from_millis(60));
+                    // Not before a turn, however late the waiting thread is
+                    // run. If none comes the frame is shown all the same,
+                    // and the count below is what fails.
+                    let _ = turned.recv_timeout(Duration::from_secs(5));
                     // Another size's frame does not count.
                     assert!(!shower.shown((640, 480)));
                     assert!(shower.shown((800, 600)));
                 });
             },
-            || turns += 1,
+            || {
+                turns += 1;
+                let _ = turn.send(());
+            },
         );
         assert!(shown);
         // What was sent the window's thread was answered while it waited.
