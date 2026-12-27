@@ -861,6 +861,10 @@ type Settle<'a> = dyn FnMut(&Context) -> Result<(), RasterError> + 'a;
 /// the target numbers them ([`GpuImages::submitted`]), and `u64::MAX` for a
 /// target that waits for each frame.
 ///
+/// `format` is the frame's, from which the format of each snapshot the scene
+/// draws is chosen ([`snapshot_format`]).
+/// `float` says that this recording goes into a float snapshot instead.
+///
 /// `settle` is called before an image a frame before may be drawn from is
 /// destroyed: the glyph atlas when this frame outgrows it, and the images
 /// held for frames to finish once there are too many. A target
@@ -874,13 +878,14 @@ fn record<'a>(
     gpu: &mut gpu::Resources,
     size: (u32, u32),
     format: PixelFormat,
+    float: bool,
     scene: &Scene,
     finished: u64,
     only: Option<[u32; 4]>,
     settle: &mut Settle<'_>,
 ) -> Result<(emblema::Recording, Slots<'a>), RasterError> {
     let (canvas, slots) = canvas_of(
-        ctx, images, glyphs, gpu, size, format, scene, finished, only, settle,
+        ctx, images, glyphs, gpu, size, format, float, scene, finished, only, settle,
     )?;
     Ok((canvas.finish(), slots))
 }
@@ -896,6 +901,7 @@ fn canvas_of<'a>(
     gpu: &mut gpu::Resources,
     (width, height): (u32, u32),
     format: PixelFormat,
+    float: bool,
     scene: &Scene,
     finished: u64,
     only: Option<[u32; 4]>,
@@ -968,10 +974,13 @@ fn canvas_of<'a>(
     // board's Vulkan driver here (v3dv, panvk, PowerVR), emblema blends them
     // in the shader against a copy of what is under each such draw. Without
     // it the first `colorBurn` or `luminosity` is refused and nothing after it
-    // is drawn.
-    let in_shader = !ctx.capabilities().advanced_blend;
+    // is drawn. So too in a float snapshot whatever the device has: its
+    // colors can be outside zero to one, which the shader holds them to and
+    // the blend unit does not, and some devices cannot blend such a target.
+    let in_shader = float || !ctx.capabilities().advanced_blend;
     let mut canvas = Canvas::new(Extent2D::new(width, height))
         .with_advanced_blends_in_shader(in_shader)
+        .with_advanced_blend_factors(!float)
         .with_samples(canvas_samples(ctx))
         .with_tessellation_cache(images.fills());
     match only {
@@ -1190,7 +1199,10 @@ impl Offscreen {
     /// empty about 630 ms each a format, which the first such draw paid,
     /// taking `prepare` from 2.9 s to 8.6 s once and leaving it at 150 ms
     /// once the pipelines are kept (timed before gradients had a shader of
-    /// their own, which is one more of each). Otherwise the first frame builds them: on a Pi 5 with Mesa's shader
+    /// their own, which is one more of each). A fill in screen, or in
+    /// multiply over what is known to be opaque, is left to the blend unit
+    /// there, and the first such draw builds its pipeline. Otherwise the
+    /// first frame builds them: on a Pi 5 with Mesa's shader
     /// cache empty 57 ms a sample count since emblema#247, which compiles
     /// the core variant of its shader, 1.8 s before (m3-status.md,
     /// first-use compiles). For `fl-dart prepare`, which
@@ -1398,6 +1410,7 @@ impl Offscreen {
             gpu,
             (*width, *height),
             PixelFormat::Rgba8Unorm,
+            false,
             scene,
             // Each frame is read back, and so finished, before the next.
             u64::MAX,
@@ -1611,10 +1624,11 @@ fn draw_snapshot(
     } else {
         scene
     };
+    let float = data.format != TexelFormat::Rgba8;
     let mut surface = ctx.create_surface(Extent2D::new(size.0, size.1), format)?;
     let drawn = (|| {
         let (recording, slots) = record(
-            ctx, images, glyphs, gpu, size, target, scene, finished, None, settle,
+            ctx, images, glyphs, gpu, size, target, float, scene, finished, None, settle,
         )?;
         // On their own first: a snapshot that cannot be drawn is drawn as
         // nothing and the run goes on, which must not lose them.
@@ -5993,6 +6007,56 @@ mod tests {
             assert_eq!(pixel(&pixels, 16, 4, 8)[3], 0, "drawn as nothing");
         }
         assert_eq!(pixel(&pixels, 16, 12, 8)[3], 0);
+    }
+
+    /// A float snapshot keeps colors past one, and screen and multiply over
+    /// them hold both sides to one first, as the modes are defined. Left to
+    /// the blend unit, screen of two over two is zero, and multiply of a half
+    /// over two is one. A device that cannot blend such a target passes
+    /// either way.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_float_snapshot_blends_colors_past_one_as_one() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        if !target.device.ctx.capabilities().rgba32_float.render {
+            eprintln!("skipping: no Rgba32Float target");
+            return;
+        }
+        let rect = |left: f32, right: f32, red: f32, blend_mode| Draw::Rect {
+            ltrb: [left, 0.0, right, 16.0],
+            paint: Paint {
+                color: [red, 0.0, 0.0, 1.0],
+                anti_alias: false,
+                blend_mode,
+                ..Paint::default()
+            },
+        };
+        let (over, screen, multiply) = (3, 14, 24);
+        let snapshot = Arc::new(ImageData::snapshot(
+            16,
+            16,
+            TexelFormat::Rgba32Float,
+            Snapshot::Scene(scene_of(picture(vec![
+                // One rectangle over all of it, by which emblema knows the
+                // target is opaque, without which multiply is not left to
+                // the blend unit.
+                rect(0.0, 16.0, 2.0, over),
+                rect(0.0, 8.0, 2.0, screen),
+                rect(8.0, 16.0, 0.5, multiply),
+            ]))),
+        ));
+        let frame = Scene {
+            ops: vec![LayerOp::AddPicture {
+                dx: 0.0,
+                dy: 0.0,
+                picture: picture(vec![draw_image(&snapshot, [0.0, 0.0, 16.0, 16.0])]),
+            }],
+        };
+        let pixels = target.render(&frame).unwrap();
+        assert_eq!(pixel(&pixels, 16, 4, 8), [255, 0, 0, 255], "screen");
+        let [red, green, blue, alpha] = pixel(&pixels, 16, 12, 8);
+        assert!((127..=128).contains(&red), "multiply: {red}");
+        assert_eq!([green, blue, alpha], [0, 0, 255], "multiply");
     }
 
     /// Flutter GPU's passes draw what they record: a pipeline is made of
