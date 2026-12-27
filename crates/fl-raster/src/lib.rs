@@ -978,8 +978,13 @@ fn canvas_of<'a>(
     // colors can be outside zero to one, which the shader holds them to and
     // the blend unit does not, and some devices cannot blend such a target.
     let in_shader = float || !ctx.capabilities().advanced_blend;
+    // PanVK on a Mali-G52 draws `srcATop`, `dstATop`, `xor` and `multiply`
+    // wrong in a multisampled pass: false there, and the shader blends them,
+    // but for a fragment program in `dstATop`.
+    let mixed = ctx.capabilities().mixed_blend_factors;
     let mut canvas = Canvas::new(Extent2D::new(width, height))
         .with_advanced_blends_in_shader(in_shader)
+        .with_mixed_blend_factors(mixed)
         .with_advanced_blend_factors(!float)
         .with_samples(canvas_samples(ctx))
         .with_tessellation_cache(images.fills());
@@ -1201,7 +1206,8 @@ impl Offscreen {
     /// once the pipelines are kept (timed before gradients had a shader of
     /// their own, which is one more of each). A fill in screen, or in
     /// multiply over what is known to be opaque, is left to the blend unit
-    /// there, and the first such draw builds its pipeline. Otherwise the
+    /// there (not multiply with PanVK on a Mali-G52), and the first such draw
+    /// builds its pipeline. Otherwise the
     /// first frame builds them: on a Pi 5 with Mesa's shader
     /// cache empty 57 ms a sample count since emblema#247, which compiles
     /// the core variant of its shader, 1.8 s before (m3-status.md,
@@ -6057,6 +6063,67 @@ mod tests {
         let [red, green, blue, alpha] = pixel(&pixels, 16, 12, 8);
         assert!((127..=128).contains(&red), "multiply: {red}");
         assert_eq!([green, blue, alpha], [0, 0, 255], "multiply");
+    }
+
+    /// Smoothing a shape's edges leaves its middle as it is, whatever its
+    /// blend mode. PanVK on a Mali-G52 drew wrong pixels there in four of
+    /// these modes.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_smoothed_shape_blends_as_a_hard_one_away_from_its_edges() {
+        const SIDE: u32 = 400;
+        let shapes = |blend_mode, anti_alias| {
+            let mut draws = vec![Draw::Rect {
+                ltrb: [0.0, 0.0, SIDE as f32, SIDE as f32],
+                paint: Paint {
+                    color: [0.85, 0.8, 0.7, 1.0],
+                    // Smoothed, it alone would have the hard frame drawn at
+                    // four samples, and as wrong as the other.
+                    anti_alias: false,
+                    ..Paint::default()
+                },
+            }];
+            draws.extend((0..64).map(|i| {
+                let (x, y) = ((i % 8) as f32 * 48.0 + 8.0, (i / 8) as f32 * 48.0 + 8.0);
+                let mut path = fl_ui::Path::default();
+                path.move_to([x, y]);
+                path.line_to([x + 40.0, y + 6.0]);
+                path.line_to([x + 34.0, y + 40.0]);
+                path.line_to([x + 4.0, y + 33.0]);
+                path.close();
+                Draw::Path {
+                    path: Arc::new(path),
+                    paint: Paint {
+                        color: [0.1 + 0.1 * (i % 8) as f32, 0.4, 0.9, 0.7],
+                        blend_mode,
+                        anti_alias,
+                        ..Paint::default()
+                    },
+                }
+            }));
+            scene_of(picture(draws))
+        };
+        let mut target = Offscreen::new(SIDE, SIDE).unwrap();
+        for mode in [3, 9, 10, 11, 14, 15, 24] {
+            let hard = target.render(&shapes(mode, false)).unwrap();
+            let smooth = target.render(&shapes(mode, true)).unwrap();
+            let (mut looked, mut wrong) = (0, 0);
+            for y in 1..SIDE - 1 {
+                for x in 1..SIDE - 1 {
+                    let here = pixel(&hard, SIDE, x, y);
+                    let edge = (y - 1..=y + 1)
+                        .any(|v| (x - 1..=x + 1).any(|u| pixel(&hard, SIDE, u, v) != here));
+                    if edge {
+                        continue;
+                    }
+                    looked += 1;
+                    let there = pixel(&smooth, SIDE, x, y);
+                    wrong += u32::from((0..4).any(|c| here[c].abs_diff(there[c]) > 2));
+                }
+            }
+            assert!(looked > SIDE * SIDE / 2, "{looked} pixels away from edges");
+            assert_eq!(wrong, 0, "blend mode {mode}");
+        }
     }
 
     /// Flutter GPU's passes draw what they record: a pipeline is made of
