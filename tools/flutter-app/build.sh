@@ -218,6 +218,9 @@ sdk_key() {
       [[ -f "$f" && "$f" != flutter_version_check.stamp ]] && { printf '%s ' "$f"; cat "$f"; echo; }
     done; true)
     files_state "$given_root/bin/cache/artifacts"
+    # Its Dart, which runs the build hooks: one fetched again for another
+    # architecture under the same engine's stamps is another copy's.
+    cksum "$given_root/bin/cache/dart-sdk/bin/dart$exe" 2>/dev/null || true
   } | cksum | tr ' ' -
 }
 # Whether the build $1 has ended: a pid that names no process. One that is
@@ -745,6 +748,19 @@ if [[ -n "$windows" && "$platform" == windows-* ]]; then
       echo "build.sh: warning: $given_root's Dart is $tool_arch and the target $platform: the build hooks of" \
         "${hooked[*]} run under it, and one that compiles C gets $tool_arch's compiler, whose objects" \
         "${platform#windows-}'s linker refuses (LNK1112). An SDK whose Dart is ${platform#windows-} builds them." >&2
+      # The Flutter tool fetches its Dart for PROCESSOR_ARCHITECTURE, which
+      # a shell emulating x64 on an Arm64 machine says is AMD64: the
+      # machine's own, which emulation does not change, said with the fix.
+      # Read whole before it is matched: grep -q, done at the first match,
+      # could fail reg on a broken pipe, and pipefail the test.
+      host_machine="$(reg query 'HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment' \
+        //v PROCESSOR_ARCHITECTURE 2>/dev/null || true)"
+      if [[ "${platform#windows-}" == arm64 && "$tool_arch" == x64 && "$host_machine" == *ARM64* ]]; then
+        echo "build.sh: this machine is Arm64; its Dart was fetched for x64, as by a shell emulating x64." \
+          "To fetch Arm64's: remove $given_root/bin/cache/dart-sdk," \
+          "$given_root/bin/cache/engine-dart-sdk.stamp and $given_root/bin/cache/flutter_tools.stamp," \
+          "then run 'FLUTTER_HOST_ARCH=arm64 $given_root/bin/flutter precache --windows'." >&2
+      fi
     fi
   fi
 fi
