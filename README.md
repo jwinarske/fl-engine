@@ -108,9 +108,9 @@ A release build, as the board kit's, is built for size (link-time optimized, `op
 
     cargo build --release -p fl-dart-cli
 
-The JPEG, GIF and WebP decoders are the features `jpeg`, `gif` and `webp`, on by default; PNG is always read. A build names the ones its images need, and an image in a format left out is refused by name, an exception in the app. With none, 0.3 MB less (JPEG 111 kB, GIF 37 kB, WebP 149 kB):
+The JPEG, GIF and WebP decoders are the features `jpeg`, `gif` and `webp`, on by default; PNG is always read. A build names the ones its images need, and an image in a format left out is refused by name, an exception in the app. With none, 0.5 MB less (JPEG 309 kB with its SIMD code, GIF 37 kB, WebP 149 kB). `jpeg` alone is the decoder without SIMD, and `jpeg-simd` the one with it:
 
-    cargo build --release -p fl-dart-cli --no-default-features --features aot,jpeg
+    cargo build --release -p fl-dart-cli --no-default-features --features aot,jpeg-simd
 
 Images are decoded off the UI thread by half the CPUs, from one thread to four; `--decode-threads N` sets it, from 1 to 8, and an embedder calls `fl_ui::set_decode_threads` before the first image. Each decode in flight holds its image whole, so the count bounds the memory a page's images take while they load: one is the least. An image of more than 8 megapixels is decoded with no other in flight, so the threads together take no more than one such image may. An animation's frames are decoded by one thread whatever the count.
 
@@ -118,9 +118,9 @@ When memory runs short a run lets go of what it can make again. On Linux it list
 
 `--old-gen-mib N` limits the Dart heap's old generation to N MiB. Past it an allocation is an `OutOfMemoryError`, which an app may catch and answer by letting go of something; with no limit the heap grows until the system has no more, and on a board that is the kernel choosing a process to kill. The error comes for the allocation that would pass the limit, a large one most usefully: a heap filled to the limit in small pieces leaves the VM no room of its own, and it ends the run (`Out of memory`) instead.
 
-The JPEG decoder is built without its SIMD code, which keeps it a crate with unsafe code forbidden. The feature `jpeg-simd` turns it on, for a build that would have the speed: a photo of 1800 by 2064 decodes in 6 to 16 ms where it takes 23 to 32 on an x86_64 desktop, and in 25 to 45 where it takes 71 to 94 on a Raspberry Pi 5. The pixels are the same. It is AVX2 on x86, used where the CPU has it, and NEON on arm64; other CPUs gain nothing:
+`jpeg-simd`, on by default, is the JPEG decoder's SIMD code: a photo of 1800 by 2064 decodes in 6 to 16 ms with it and 23 to 32 without on an x86_64 desktop, and in 25 to 45 and 71 to 94 on a Raspberry Pi 5. The pixels are the same. It is AVX2 on x86, used where the CPU has it, and NEON on arm64; other CPUs gain nothing. It is unsafe code, in a decoder that may be given images from a network: a build that leaves it out has that crate with unsafe code forbidden:
 
-    cargo build --release -p fl-dart-cli --features jpeg-simd
+    cargo build --release -p fl-dart-cli --no-default-features --features aot,jpeg,gif,webp,dictionary
 
 `dictionary`, on by default, is ICU's dictionaries for Thai, Lao, Khmer and Burmese, 1.1 MB: without it a run of one of those scripts is one word and wraps only at a space, and every other script is as it was. With the decoders and it left out, 8.97 MB.
 

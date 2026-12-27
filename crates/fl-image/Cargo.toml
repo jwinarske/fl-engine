@@ -11,13 +11,13 @@ publish.workspace = true
 # of the three, PNG alone is read, and an image in a format left out is
 # refused by name. PNG is not a feature: the framework's own assets are PNG.
 [features]
-default = ["jpeg", "gif", "webp"]
+default = ["jpeg", "jpeg-simd", "gif", "webp"]
 jpeg = ["dep:zune-jpeg"]
 # The JPEG decoder's AVX2 on x86, used where the CPU it runs on has it,
 # and NEON on arm64, which every such CPU has. It has no other SIMD: an
-# x86 without AVX2, 32-bit Arm and RISC-V gain nothing. Not on by default:
-# without it the decoder is built with unsafe code forbidden, and with it
-# it is not. The pixels are the same either way.
+# x86 without AVX2, 32-bit Arm and RISC-V gain nothing. On by default. A
+# build without it has the decoder with unsafe code forbidden, and it takes
+# two to four times as long. The pixels are the same either way.
 jpeg-simd = ["jpeg", "zune-jpeg/x86", "zune-jpeg/neon"]
 gif = ["dep:gif"]
 webp = ["dep:image-webp"]

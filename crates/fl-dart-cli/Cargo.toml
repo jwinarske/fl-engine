@@ -16,8 +16,8 @@ path = "src/main.rs"
 [features]
 # AOT is the primary mode (brief §3); `jit` replaces it on a dev host with
 # `--no-default-features --features jit`.
-default = ["aot", "jpeg", "gif", "webp", "dictionary"]
-jit = ["fl-dart-vm/jit", "fl-shell/jit", "fl-raster/jit", "jpeg", "gif", "webp", "dictionary"]
+default = ["aot", "jpeg", "jpeg-simd", "gif", "webp", "dictionary"]
+jit = ["fl-dart-vm/jit", "fl-shell/jit", "fl-raster/jit", "jpeg", "jpeg-simd", "gif", "webp", "dictionary"]
 aot = ["fl-dart-vm/aot", "fl-shell/aot", "fl-raster/aot"]
 # The image formats decoded besides PNG, each a decoder linked: a product
 # with no images in one builds without it (`--no-default-features --features
@@ -30,9 +30,9 @@ aot = ["fl-dart-vm/aot", "fl-shell/aot", "fl-raster/aot"]
 # libraries are fetched with `cargo xtask fetch-prebuilt --mode aot-nossl`.
 no-secure-sockets = ["fl-dart-vm/no-secure-sockets"]
 jpeg = ["fl-ui/jpeg"]
-# The JPEG decoder's SIMD (fl-image's `jpeg-simd`): a photo
-# in a half to a quarter of the time on x86_64 and on a Raspberry Pi 5, the
-# same pixels. Asked for, because the decoder is then no longer built with unsafe code forbidden.
+# The JPEG decoder's SIMD (fl-image's `jpeg-simd`): a photo in a half to a
+# quarter of the time on x86_64 and on a Raspberry Pi 5, the same pixels.
+# Left out, the decoder is built with unsafe code forbidden.
 jpeg-simd = ["jpeg", "fl-ui/jpeg-simd"]
 gif = ["fl-ui/gif"]
 webp = ["fl-ui/webp"]

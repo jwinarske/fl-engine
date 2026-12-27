@@ -285,6 +285,38 @@ fn a_jpeg_decoded_small_is_as_libjpeg_turbo_decodes_it_so() {
     }
 }
 
+/// Photos of sides that are no multiple of a block or of a vector, with their
+/// chroma halved each way there is, one of them progressive: whole and small,
+/// each is as libjpeg-turbo decodes it, with the decoder's SIMD code and
+/// without. The ends of rows are where that code has the least room, and the
+/// fuzz test starts from these too.
+#[test]
+fn jpegs_of_odd_sides_are_as_libjpeg_turbo_decodes_them() {
+    let limits = Limits::default();
+    let odd_422 = include_bytes!("../testdata/odd-422.jpg").as_slice();
+    let odd_440 = include_bytes!("../testdata/odd-440.jpg").as_slice();
+    let odd_420 = include_bytes!("../testdata/odd-420.jpg").as_slice();
+    let progressive = include_bytes!("../testdata/odd-progressive.jpg").as_slice();
+    for (photo, size, sum) in [
+        (odd_422, (33, 31), 11_919_604_600_918_341_969),
+        (odd_422, (17, 16), 10_056_150_874_563_402_037),
+        (odd_422, (5, 4), 17_824_348_545_940_102_270),
+        (odd_440, (35, 37), 6_239_185_087_256_719_546),
+        (odd_440, (18, 19), 4_397_652_086_597_165_433),
+        (odd_440, (5, 5), 17_359_663_893_644_155_464),
+        (odd_420, (67, 35), 11_354_671_165_924_037_919),
+        (odd_420, (34, 18), 4_080_931_736_497_595_614),
+        (odd_420, (9, 5), 13_851_784_061_663_032_447),
+        (progressive, (45, 50), 7_079_408_302_405_953_255),
+        (progressive, (23, 25), 16_613_099_158_437_006_757),
+        (progressive, (6, 7), 15_184_732_175_371_347_194),
+    ] {
+        let f = decode(photo, Some(size), &limits).unwrap();
+        assert_eq!((f.width, f.height), size);
+        assert_eq!(sum_of(&f.pixels), sum, "{size:?}");
+    }
+}
+
 /// What the decoder does not decode small is decoded whole and shrunk, and
 /// what it does not decode at all is refused as it is whole, not given blank.
 #[test]
@@ -883,8 +915,8 @@ fn the_worker_gives_an_animations_frames_in_turn() {
 }
 
 /// A photo decodes to the same pixels with the decoder's SIMD code and
-/// without it (`jpeg-simd`): this sum is of a build without, on x86_64
-/// and on arm64, and holds for one with, which CI builds on both. The
+/// without it (`jpeg-simd`): this sum holds for a build of each, on x86_64
+/// and on arm64, which CI makes. The
 /// photo's chroma is at half size each way, so the upsampling and the
 /// color conversion are among what it takes. A decoder that is moved to
 /// another version may give other pixels: the sum is then read again. These
