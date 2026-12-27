@@ -44,7 +44,7 @@ pub(crate) enum Damage {
 
 impl Damage {
     /// Both.
-    #[cfg_attr(not(feature = "scanout"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "scanout", feature = "window")), allow(dead_code))]
     pub(crate) fn and(self, other: Damage) -> Damage {
         match (self, other) {
             (Damage::All, _) | (_, Damage::All) => Damage::All,
@@ -846,7 +846,7 @@ fn grown([l, t, r, b]: [u32; 4], mut held: Vec<Area>, size: (u32, u32)) -> Damag
 /// multisample and stencil buffers of the two sizes last drawn: a size new
 /// in each frame would have each make its own, and the whole frame after
 /// them its own again, which are the largest.
-#[cfg(any(feature = "scanout", test))]
+#[cfg(any(feature = "scanout", feature = "window", test))]
 #[derive(Default)]
 pub(crate) struct Steady {
     kept: Option<(u32, u32)>,
@@ -854,7 +854,7 @@ pub(crate) struct Steady {
     small: u32,
 }
 
-#[cfg(any(feature = "scanout", test))]
+#[cfg(any(feature = "scanout", feature = "window", test))]
 impl Steady {
     /// What a side is a multiple of. One of [`DITHER`]'s too.
     const STEP: u32 = 64;
@@ -933,7 +933,7 @@ impl Steady {
 
 /// A rectangle of `sides` that holds `rect`, within a target of `size`, and
 /// begins where [`DITHER`] has it; `None` where there is none.
-#[cfg(any(feature = "scanout", test))]
+#[cfg(any(feature = "scanout", feature = "window", test))]
 fn placed(rect: [u32; 4], sides: (u32, u32), size: (u32, u32)) -> Option<[u32; 4]> {
     let along = |from: u32, to: u32, side: u32, most: u32| {
         let at = from.min(most.checked_sub(side)?) / DITHER * DITHER;

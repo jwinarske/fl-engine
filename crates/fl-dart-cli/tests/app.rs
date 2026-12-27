@@ -3677,6 +3677,41 @@ fn an_app_is_shown_in_a_wayland_window() {
     assert!(err.contains("the Wayland compositor is gone"), "{err}");
 }
 
+/// With `FL_RASTER_REPAINT=1` a window's frame has only what changed drawn,
+/// over what its image holds (#335), and is as the frame drawn whole; a
+/// window is drawn whole unless it is asked for.
+#[cfg(all(feature = "window", target_os = "linux"))]
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn a_window_s_frames_have_only_what_changed_drawn_if_asked() {
+    let app = build_app("small_change");
+    let Some(desktop) = Weston::start("repaint", &["--shell=desktop-shell.so"]) else {
+        return;
+    };
+    let repainted = |asked: Option<&str>| -> (u32, u32) {
+        let mut run = desktop.run(&app, &["--frames", "60", "--times"]);
+        run.env("FL_RASTER_CHECK_DAMAGE", "1")
+            .env_remove("FL_RASTER_REPAINT");
+        if let Some(asked) = asked {
+            run.env("FL_RASTER_REPAINT", asked);
+        }
+        let o = run.output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success(), "{o:?}");
+        let count = |name: &str| {
+            let (_, rest) = out.split_once(name).unwrap_or_else(|| panic!("{out}"));
+            let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
+            digits.unwrap().parse().unwrap()
+        };
+        (count(" repainted="), count(" repainted_wrong="))
+    };
+    assert_eq!(repainted(None), (0, 0));
+    // Not the first of each image, nor each once in five seconds.
+    let (in_part, wrong) = repainted(Some("1"));
+    assert!(in_part >= 30, "{in_part} of 60");
+    assert_eq!(wrong, 0);
+}
+
 /// A GPU device that is lost ends the run (#133): the ticker, which
 /// animates until stopped, is told after its fifth frame that the device
 /// is lost (`FL_RASTER_LOSE_DEVICE`), and exits by itself, failed and saying

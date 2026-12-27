@@ -34,6 +34,8 @@ use fl_ui::Scene;
 
 pub use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
+use crate::damage::Damage;
+use crate::repaint::Repaint;
 use crate::{canvas_of, patiently, Device, Offscreen, RasterError, Target};
 
 /// What the platform says of its window's client area: its size in
@@ -146,6 +148,9 @@ pub(crate) struct Window {
     /// The window's size when the last frame was presented; `None` where the
     /// last one was not.
     showing: Option<(u32, u32)>,
+    /// For a frame to draw only what has changed of the one its image holds,
+    /// with `FL_RASTER_REPAINT=1`: the swapchain then keeps their contents.
+    repaint: Repaint,
 }
 
 /// Frames in a row a window may fail to show, its swapchain made again
@@ -213,6 +218,7 @@ impl Window {
             unshown_all: 0,
             presented: 0,
             showing: None,
+            repaint: Repaint::asked(false),
         };
         let vk = vulkan(&mut window.offscreen.device.ctx)?;
         let surface = match handles.on {
@@ -230,7 +236,13 @@ impl Window {
         // None while the window has no area, opened minimized: the first
         // frame after it has one makes it. Any other failure is the run's.
         if let Some((w, h)) = (window.client)() {
-            window.target = match swapchain(vk, surface, Extent2D::new(w, h), window.mode) {
+            window.target = match swapchain(
+                vk,
+                surface,
+                Extent2D::new(w, h),
+                window.mode,
+                window.repaint.on,
+            ) {
                 Ok(target) => {
                     window.format = target.format();
                     Some(target)
@@ -258,8 +270,9 @@ impl Window {
             let finished = old.wait_for_serial(vk, old.last_serial()).is_ok();
             // Waits for its frames, and the queue, itself.
             old.destroy(vk);
-            // The next numbers its frames from 1.
+            // The next numbers its frames from 1, and holds none of these.
             images.new_ring(ctx, finished);
+            self.repaint.shown.clear();
         }
     }
 
@@ -373,7 +386,7 @@ impl Window {
             let surface = self
                 .surface
                 .ok_or(Error::Unsupported("a destroyed target"))?;
-            self.target = Some(swapchain(vk, surface, client, self.mode)?);
+            self.target = Some(swapchain(vk, surface, client, self.mode, self.repaint.on)?);
         }
         let target = self
             .target
@@ -438,6 +451,12 @@ impl Window {
             .ok_or_else(|| RasterError::Unsupported("a destroyed target".into()))?;
         let begun = Instant::now();
         let behind = gpu.unfinished();
+        let size = (*width, *height);
+        let only = if self.repaint.small(size) {
+            self.repaint.of(scene, target.buffer_age(), size)
+        } else {
+            None
+        };
         let (mut canvas, slots) = canvas_of(
             ctx,
             images,
@@ -448,11 +467,11 @@ impl Window {
             false,
             scene,
             finished,
-            None,
+            only,
             &mut |ctx| Ok(settled(target, ctx, behind)?),
         )?;
         if !self.opaque {
-            over_black(&mut canvas, (*width, *height))?;
+            over_black(&mut canvas, only, size)?;
         }
         let recording = canvas.finish();
         Device::note_clip(clipped, &recording, crate::canvas_samples(ctx));
@@ -476,6 +495,28 @@ impl Window {
         images.submitted(target.last_serial().get());
         images.free_finished(ctx, finished);
         stages.draw.add(begun);
+        if let Some(only) = only {
+            self.repaint.frames += 1;
+            if self.repaint.check {
+                let got = vulkan(ctx)?.read_texture(target.acquired_image()?)?;
+                let target = &*target;
+                let opaque = self.opaque;
+                self.repaint.hold(
+                    &mut self.offscreen.device,
+                    self.format,
+                    &got,
+                    scene,
+                    only,
+                    &mut |ctx| Ok(settled(target, ctx, behind)?),
+                    |canvas| {
+                        if !opaque {
+                            over_black(canvas, None, size)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -492,6 +533,7 @@ impl Window {
         // A swapchain out of date takes a frame and shows none.
         if target.presented_frames() > before {
             self.presented += 1;
+            self.repaint.presented(Instant::now());
         }
         stages.show.add(begun);
         Ok(())
@@ -538,7 +580,7 @@ impl Window {
         )?;
         if let Some(texture) = surface {
             if !self.opaque {
-                over_black(&mut canvas, (*width, *height))?;
+                over_black(&mut canvas, None, (*width, *height))?;
             }
             let recording = canvas.finish();
             Device::note_clip(clipped, &recording, crate::canvas_samples(ctx));
@@ -554,9 +596,14 @@ impl Window {
 
 /// Puts what `canvas` has drawn over black: a surface that does not take its
 /// images as opaque shows what is behind the window through what the scene
-/// leaves clear.
-fn over_black(canvas: &mut Canvas, (width, height): (u32, u32)) -> Result<(), Error> {
-    let whole = Rect::new(0.0, 0.0, width as f32, height as f32);
+/// leaves clear. With `only`, there alone: the rest is so already.
+fn over_black(
+    canvas: &mut Canvas,
+    only: Option<[u32; 4]>,
+    (width, height): (u32, u32),
+) -> Result<(), Error> {
+    let [l, t, r, b] = only.unwrap_or([0, 0, width, height]).map(|v| v as f32);
+    let whole = Rect::new(l, t, r, b);
     let black = Paint::fill(Color::rgba8(0, 0, 0, 255)).with_blend(BlendMode::DstOver);
     canvas.draw_rect(whole, &black)?;
     Ok(())
@@ -650,14 +697,23 @@ fn present_mode(on: &On) -> PresentMode {
     }
 }
 
-/// A swapchain on `surface` of `extent`.
+/// A swapchain on `surface` of `extent`, whose images keep their pictures
+/// if it `keeps`, for a frame to draw only what has changed of one.
 fn swapchain(
     vk: &mut emblema::vulkan::VulkanContext,
     surface: ash::vk::SurfaceKHR,
     extent: Extent2D,
     mode: PresentMode,
+    keeps: bool,
 ) -> Result<SwapchainTarget, Error> {
-    SwapchainTarget::new(vk, surface, extent, mode)
+    let mut target = SwapchainTarget::new(vk, surface, extent, mode)?;
+    if keeps {
+        if let Err(e) = target.set_keep_contents(vk, true) {
+            target.destroy(vk);
+            return Err(e);
+        }
+    }
+    Ok(target)
 }
 
 /// This thread told each display's own scale, where the system can: the
@@ -709,6 +765,7 @@ impl Window {
             unshown_all: 0,
             presented: 0,
             showing: None,
+            repaint: Repaint::default(),
         }
     }
 
@@ -776,6 +833,28 @@ impl Target for Window {
 
     fn presented(&self) -> Option<u64> {
         Some(self.presented)
+    }
+
+    fn repaints(&self) -> bool {
+        self.repaint.on
+    }
+
+    fn changed(&mut self, damage: Damage) {
+        self.repaint.changed(damage, Instant::now());
+    }
+
+    fn compares(&mut self) -> bool {
+        self.repaint.compares(Instant::now())
+    }
+
+    fn compared(&mut self, damage: Damage) {
+        let Device { width, height, .. } = self.offscreen.device;
+        self.repaint
+            .compared(damage, (width, height), Instant::now());
+    }
+
+    fn repainted(&self) -> (u64, u64) {
+        (self.repaint.frames, self.repaint.wrong)
     }
 }
 

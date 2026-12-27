@@ -1,0 +1,8 @@
+name: small_change
+description: fl-engine test program. A small box moving over a page that stays.
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter

@@ -41,6 +41,8 @@ mod gpu;
 mod gradients;
 mod images;
 pub mod memory;
+#[cfg(any(feature = "scanout", feature = "window"))]
+mod repaint;
 #[cfg(feature = "scanout")]
 pub mod scanout;
 #[cfg(feature = "window")]
@@ -2219,7 +2221,7 @@ pub struct Rastered {
     /// screen (#335). 0 offscreen.
     pub unchanged: u64,
     /// Frames of which only what had changed was drawn, over a picture a
-    /// buffer of the display still held (#335).
+    /// buffer of the display, or an image of the window, still held (#335).
     pub repainted: u64,
     /// Of those, the ones that were not as the whole frame drawn: found
     /// only with `FL_RASTER_CHECK_DAMAGE=1`.
