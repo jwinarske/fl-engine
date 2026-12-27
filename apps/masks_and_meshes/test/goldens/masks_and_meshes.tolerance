@@ -8,6 +8,7 @@
 # drawPoints, each mode. What differs is a level or two wherever a gradient
 # is dithered, a few pixels at one mask's corner, and the edges of points
 # and lines. Measured 2026-12-20, lavapipe: 9.402% differ, 0.016% by more
-# than 32.
+# than 32. Since emblema bf0467c dithers a gradient in a layer by where it is
+# on the frame, 10.316%, measured 2026-12-27.
 differ 12.0
 differ_over_32 0.05
