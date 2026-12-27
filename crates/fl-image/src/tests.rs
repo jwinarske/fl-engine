@@ -174,6 +174,254 @@ fn jpegs_decode_and_turn_as_exif_says() {
     );
 }
 
+/// Each output pixel is the average of what it covers, whole pixels and
+/// parts, at any ratio.
+#[test]
+fn shrinking_averages_the_area_each_pixel_covers() {
+    // 3 to 2: the middle one is half in each.
+    let px = [0, 0, 0, 255, 90, 90, 90, 255, 240, 240, 240, 255];
+    let out = resize(&px, 3, 1, 2, 1).unwrap();
+    assert_eq!(out, [30, 30, 30, 255, 190, 190, 190, 255]);
+
+    let (sw, sh) = (37_usize, 23_usize);
+    let src: Vec<u8> = (0..sw * sh * 4).map(|i| (i * 7919 % 251) as u8).collect();
+    for (dw, dh) in [(37, 23), (36, 22), (20, 23), (13, 7), (5, 1), (1, 1)] {
+        let out = resize(&src, sw as u32, sh as u32, dw as u32, dh as u32).unwrap();
+        let (fx, fy) = (sw as f64 / dw as f64, sh as f64 / dh as f64);
+        // How much of source pixel `i` output pixel `o` covers.
+        let covers = |i: usize, o: usize, f: f64| {
+            ((i + 1) as f64).min((o + 1) as f64 * f) - (i as f64).max(o as f64 * f)
+        };
+        for (i, got) in out.iter().enumerate() {
+            let (x, y, c) = (i / 4 % dw, i / 4 / dw, i % 4);
+            let mut sum = 0.0;
+            for sy in 0..sh {
+                for sx in 0..sw {
+                    let area = covers(sx, x, fx).max(0.0) * covers(sy, y, fy).max(0.0);
+                    sum += area * f64::from(src[(sy * sw + sx) * 4 + c]);
+                }
+            }
+            let off = (f64::from(*got) - sum / (fx * fy)).abs();
+            assert!(off < 1.0, "{dw}x{dh} at {x},{y},{c}: off by {off}");
+        }
+    }
+}
+
+/// One color stays that color however many pixels become one, more of them
+/// than a weight has steps among them.
+#[test]
+fn shrinking_one_color_gives_it() {
+    let px = [201, 30, 0, 255];
+    for (from, to) in [(7, 3), (1000, 999), (40_000, 1), (40_000, 7), (65_535, 2)] {
+        let src = px.repeat(from as usize);
+        let want = px.repeat(to as usize);
+        assert_eq!(resize(&src, from, 1, to, 1).unwrap(), want, "{from}");
+        assert_eq!(resize(&src, 1, from, 1, to).unwrap(), want, "{from}");
+    }
+}
+
+#[test]
+fn a_jpeg_is_decoded_small_only_where_that_is_the_size_or_twice_it() {
+    use zune_jpeg::zune_core::options::JpegScale::{Eighth, Half, Quarter};
+    for (target, want) in [
+        ((1800, 2064), None),
+        ((901, 1032), None),
+        ((900, 1032), Some(Half)),
+        ((899, 1032), None),
+        ((451, 100), None),
+        ((450, 516), Some(Quarter)),
+        ((449, 515), Some(Half)),
+        ((225, 258), Some(Eighth)),
+        ((224, 257), Some(Quarter)),
+        ((112, 129), Some(Eighth)),
+        ((113, 100), Some(Quarter)),
+        ((1, 1), Some(Eighth)),
+        // Wider and not as high.
+        ((2000, 10), None),
+    ] {
+        assert_eq!(
+            jpeg_scale((1800, 2064), target, Orientation(1)),
+            want,
+            "{target:?}"
+        );
+    }
+    // One shown on its side: the target is of it as shown.
+    for turn in 1..=8 {
+        let on_its_side = turn >= 5;
+        let scale = |target| jpeg_scale((1800, 2064), target, Orientation(turn));
+        assert_eq!(scale((900, 1032)).is_some(), !on_its_side, "{turn}");
+        assert_eq!(scale((1032, 900)).is_some(), on_its_side, "{turn}");
+    }
+    // A side the scale does not divide is rounded up, as the decoder does.
+    assert_eq!(jpeg_scale((9, 9), (2, 2), Orientation(1)), Some(Eighth));
+    assert_eq!(jpeg_scale((9, 9), (1, 1), Orientation(1)), Some(Eighth));
+}
+
+/// The bytes of `pixels` as one number, FNV-1a.
+#[cfg(feature = "jpeg")]
+fn sum_of(pixels: &[u8]) -> u64 {
+    pixels.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// At a half, a quarter and an eighth a photo is what libjpeg-turbo decodes
+/// it to at that size (`djpeg -scale 1/2` and so on), which the whole of it
+/// shrunk is not: so these are decoded small.
+#[test]
+fn a_jpeg_decoded_small_is_as_libjpeg_turbo_decodes_it_so() {
+    let photo = include_bytes!("../testdata/photo.jpg");
+    let limits = Limits::default();
+    let whole = decode(photo, None, &limits).unwrap();
+    for (side, sum) in [
+        (32, 17_300_002_828_106_597_546),
+        (16, 9_890_774_050_782_091_512),
+        (8, 13_263_372_199_429_217_173),
+    ] {
+        let small = decode(photo, Some((side, side)), &limits).unwrap();
+        assert_eq!(sum_of(&small.pixels), sum, "{side}");
+        let shrunk = resize(&whole.pixels, 64, 64, side, side).unwrap();
+        assert_ne!(small.pixels, shrunk, "{side}");
+    }
+}
+
+/// Photos of sides that are no multiple of a block or of a vector, with their
+/// chroma halved each way there is, one of them progressive: whole and small,
+/// each is as libjpeg-turbo decodes it, with the decoder's SIMD code and
+/// without. The ends of rows are where that code has the least room, and the
+/// fuzz test starts from these too.
+#[test]
+fn jpegs_of_odd_sides_are_as_libjpeg_turbo_decodes_them() {
+    let limits = Limits::default();
+    let odd_422 = include_bytes!("../testdata/odd-422.jpg").as_slice();
+    let odd_440 = include_bytes!("../testdata/odd-440.jpg").as_slice();
+    let odd_420 = include_bytes!("../testdata/odd-420.jpg").as_slice();
+    let progressive = include_bytes!("../testdata/odd-progressive.jpg").as_slice();
+    for (photo, size, sum) in [
+        (odd_422, (33, 31), 11_919_604_600_918_341_969),
+        (odd_422, (17, 16), 10_056_150_874_563_402_037),
+        (odd_422, (5, 4), 17_824_348_545_940_102_270),
+        (odd_440, (35, 37), 6_239_185_087_256_719_546),
+        (odd_440, (18, 19), 4_397_652_086_597_165_433),
+        (odd_440, (5, 5), 17_359_663_893_644_155_464),
+        (odd_420, (67, 35), 11_354_671_165_924_037_919),
+        (odd_420, (34, 18), 4_080_931_736_497_595_614),
+        (odd_420, (9, 5), 13_851_784_061_663_032_447),
+        (progressive, (45, 50), 7_079_408_302_405_953_255),
+        (progressive, (23, 25), 16_613_099_158_437_006_757),
+        (progressive, (6, 7), 15_184_732_175_371_347_194),
+    ] {
+        let f = decode(photo, Some(size), &limits).unwrap();
+        assert_eq!((f.width, f.height), size);
+        assert_eq!(sum_of(&f.pixels), sum, "{size:?}");
+    }
+}
+
+/// What the decoder does not decode small is decoded whole and shrunk, and
+/// what it does not decode at all is refused as it is whole, not given blank.
+#[test]
+fn a_jpeg_not_decoded_small_is_taken_as_it_is_whole() {
+    let limits = Limits::default();
+    let lossless = include_bytes!("../testdata/lossless.jpg");
+    let whole = decode(lossless, None, &limits).unwrap();
+    let small = decode(lossless, Some((8, 8)), &limits).unwrap();
+    let shrunk = resize(&whole.pixels, 64, 64, 8, 8).unwrap();
+    assert_eq!(small.pixels, shrunk);
+
+    let rgb = include_bytes!("../testdata/rgb.jpg");
+    let whole = decode(rgb, None, &limits);
+    let small = decode(rgb, Some((8, 8)), &limits);
+    match (whole, small) {
+        (Err(whole), Err(small)) => assert_eq!(whole, small),
+        (whole, small) => panic!("{whole:?} {small:?}"),
+    }
+}
+
+/// A side past what [`shrink`] holds a line of is averaged without one, and
+/// takes no more memory than the image and what it becomes.
+#[test]
+fn a_very_long_image_is_shrunk_too() {
+    let long = 200_001;
+    let src: Vec<u8> = (0..long)
+        .flat_map(|x| [if x < long / 2 { 10 } else { 200 }, 7, 0, 255])
+        .collect();
+    for (w, h, dw, dh) in [
+        (long, 1, 4, 1),
+        (long, 1, long - 1, 1),
+        (1, long, 1, 4),
+        (long, 1, 1, 1),
+    ] {
+        let out = resize(&src, w as u32, h as u32, dw as u32, dh as u32).unwrap();
+        assert_eq!(out.len(), dw * dh * 4);
+        assert!(out.chunks_exact(4).all(|px| px[1..] == [7, 0, 255]));
+        if dw * dh == 1 {
+            assert_eq!(out[0], 105);
+        } else {
+            assert_eq!((out[0], out[out.len() - 4]), (10, 200));
+        }
+    }
+}
+
+/// Decoded small a photo is as the whole of it shrunk, near enough, at sizes
+/// on either side of the decoder's own.
+#[test]
+fn a_jpeg_decoded_small_is_the_whole_of_it_shrunk() {
+    let photo = include_bytes!("../testdata/photo.jpg");
+    let limits = Limits::default();
+    let whole = decode(photo, None, &limits).unwrap();
+    for (w, h) in [
+        (32, 32),
+        (16, 16),
+        (15, 9),
+        (10, 10),
+        (8, 8),
+        (4, 3),
+        (1, 1),
+    ] {
+        assert!(
+            jpeg_scale((64, 64), (w, h), Orientation(1)).is_some(),
+            "{w}x{h}"
+        );
+        let small = decode(photo, Some((w, h)), &limits).unwrap();
+        assert_eq!((small.width, small.height), (w, h));
+        let shrunk = resize(&whole.pixels, 64, 64, w, h).unwrap();
+        let apart = small.pixels.iter().zip(&shrunk);
+        let sum: u32 = apart.map(|(a, b)| u32::from(a.abs_diff(*b))).sum();
+        let mean = f64::from(sum) / small.pixels.len() as f64;
+        assert!(mean < 3.0, "{w}x{h}: {mean} apart");
+    }
+}
+
+/// A photo lying on its side stands up when it is decoded small too.
+#[test]
+fn a_turned_jpeg_decoded_small_stands_up() {
+    // 16 by 8 stored, a quarter turn to be shown: 8 by 16.
+    let turned = include_bytes!("../testdata/halves-orient6.jpg");
+    for (w, h) in [(4, 8), (2, 4), (1, 2), (3, 5)] {
+        let f = decode(turned, Some((w, h)), &Limits::default()).unwrap();
+        assert_eq!((f.width, f.height), (w, h));
+        let (top, bottom) = (pixel(&f, 0, 0), pixel(&f, 0, h - 1));
+        assert!(top[0] > 200 && top[2] < 60, "{w}x{h}: {top:?}");
+        assert!(bottom[2] > 200 && bottom[0] < 60, "{w}x{h}: {bottom:?}");
+    }
+}
+
+/// This file cut short is decoded small or refused, as it is whole. One
+/// damaged otherwise may be decoded small where it is refused whole.
+#[test]
+fn a_jpeg_cut_short_is_taken_small_where_it_is_whole() {
+    let photo = include_bytes!("../testdata/photo.jpg");
+    let limits = Limits::default();
+    for n in (0..photo.len()).step_by(7) {
+        let whole = decode(&photo[..n], None, &limits);
+        let small = decode(&photo[..n], Some((8, 8)), &limits);
+        assert_eq!(whole.is_ok(), small.is_ok(), "{n} bytes: {small:?}");
+        if let (Err(whole), Err(small)) = (whole, small) {
+            assert_eq!(whole, small, "{n} bytes");
+        }
+    }
+}
+
 #[test]
 fn every_orientation_moves_the_corner_where_exif_says() {
     // 2x1: the stored left pixel marked. Where it is shown, per tag.
@@ -667,11 +915,12 @@ fn the_worker_gives_an_animations_frames_in_turn() {
 }
 
 /// A photo decodes to the same pixels with the decoder's SIMD code and
-/// without it (`jpeg-simd`): this sum is of a build without, on x86_64
-/// and on arm64, and holds for one with, which CI builds on both. The
+/// without it (`jpeg-simd`): this sum holds for a build of each, on x86_64
+/// and on arm64, which CI makes. The
 /// photo's chroma is at half size each way, so the upsampling and the
 /// color conversion are among what it takes. A decoder that is moved to
-/// another version may give other pixels: the sum is then read again.
+/// another version may give other pixels: the sum is then read again. These
+/// are libjpeg-turbo's, which the stock engine decodes with, byte for byte.
 #[cfg(feature = "jpeg")]
 #[test]
 fn a_jpeg_decodes_to_the_same_pixels_with_and_without_simd() {
@@ -682,10 +931,8 @@ fn a_jpeg_decodes_to_the_same_pixels_with_and_without_simd() {
     )
     .unwrap();
     assert_eq!((f.width, f.height), (64, 64));
-    let sum = f.pixels.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-    });
-    assert_eq!(sum, 12_216_193_719_565_715_804);
+    let sum = sum_of(&f.pixels);
+    assert_eq!(sum, 17_543_379_179_381_043_939);
 }
 
 /// With several threads a job held up does not hold the ones behind it:

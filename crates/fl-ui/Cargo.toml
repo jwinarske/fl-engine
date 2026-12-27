@@ -11,7 +11,7 @@ license.workspace = true
 # The image formats decoded besides PNG (fl-image's features) and the
 # dictionaries Thai, Lao, Khmer and Burmese break by (fl-text's), on unless
 # a build asks for fewer.
-default = ["jpeg", "gif", "webp", "dictionary"]
+default = ["jpeg", "jpeg-simd", "gif", "webp", "dictionary"]
 jit = ["fl-dart-ffi/jit"]
 aot = ["fl-dart-ffi/aot"]
 jpeg = ["fl-image/jpeg"]

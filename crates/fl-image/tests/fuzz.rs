@@ -100,6 +100,10 @@ fn run_all(bytes: &[u8]) {
     let _ = header(bytes);
     let _ = decode(bytes, None, &limits);
     let _ = decode(bytes, Some((7, 5)), &limits);
+    // A JPEG at each of the parts of its size it is decoded at.
+    let _ = decode(bytes, Some((8, 8)), &limits);
+    let _ = decode(bytes, Some((16, 16)), &limits);
+    let _ = decode(bytes, Some((32, 32)), &limits);
     if let Ok(mut f) = Frames::new(Arc::from(bytes), limits) {
         for _ in 0..f.frame_count().min(8) + 1 {
             let _ = f.next_frame();
