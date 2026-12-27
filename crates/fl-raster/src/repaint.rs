@@ -48,9 +48,8 @@ const RESTED: Duration = Duration::from_millis(250);
 /// there and not in place: up to 2. And where a 10-bit display's whole frame
 /// keeps ten bits, a layer keeps eight, rounded again by each thing blended:
 /// up to 4 there, as measured on a Raspberry Pi 5. A gradient in a layer of
-/// the application's that is turned or scaled as it is drawn may be further
-/// off than this and nothing be amiss: it is dithered by where the layer
-/// starts, which a part of the frame moves.
+/// the application's that a matrix filter moves may be further off than this
+/// and nothing be amiss: its pattern moves with it.
 fn levels_allowed(format: PixelFormat) -> u32 {
     match format {
         PixelFormat::Rgb10A2Unorm => 4,

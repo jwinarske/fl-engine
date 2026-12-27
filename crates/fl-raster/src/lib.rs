@@ -536,7 +536,8 @@ impl Device {
     fn build_ahead(&mut self, format: PixelFormat, at: usize) -> Option<Duration> {
         let begun = Instant::now();
         let samples = canvas_samples(&self.ctx);
-        let built = match ahead_steps(samples).nth(at)? {
+        let (format, step) = ahead_steps(format, samples).nth(at)?;
+        let built = match step {
             Ahead::One(shader, samples, clipped) => self
                 .ctx
                 .prepare_variant_at(format, samples, clipped, shader),
@@ -603,44 +604,76 @@ enum Ahead {
     Masks,
 }
 
-/// What is built ahead, in order: rounded rectangles and shadows, layers and
-/// images read plainly, those under a color filter, images read from their
-/// mip chains, those under a color filter, gradients, gradients in a layer of
-/// the application's that starts anywhere, then what the first frame has most
-/// likely built, solid colors and text. Each at the sample count of
-/// a frame and, for its layers, at one.
+/// What is built ahead for a target of `format`, in order, each with the
+/// format it is built for.
 ///
-/// [`Ahead::Masks`] is last: emblema's `prepare_pipelines` builds solid
-/// colors and gradients too, which are there by then.
-fn ahead_steps(samples: u32) -> impl Iterator<Item = Ahead> {
+/// First what a frame draws with: rounded rectangles and shadows, layers and
+/// images read plainly, those under a color filter, images read from their
+/// mip chains, those under a color filter, gradients, then what the first
+/// frame has most likely built, solid colors and text, and the four that
+/// draw a clip's mask. emblema's `prepare_pipelines`, which builds those,
+/// builds solid colors and gradients too, which are there by then.
+///
+/// Then what the application's layers are drawn with, which are of a format
+/// of their own whatever the frame's is ([`PixelFormat::intermediate`]):
+/// most of the same where it is another, as it is in a window, and the
+/// gradients there, which are dithered by where they are on the frame
+/// wherever the layer starts. Last, as a frame has layers less often, and
+/// a slow step ends it all.
+///
+/// Each at the sample count of a frame and, for layers, at one.
+fn ahead_steps(format: PixelFormat, samples: u32) -> impl Iterator<Item = (PixelFormat, Ahead)> {
     let shader = |material, filters| ShaderVariant {
         material,
         filters,
         ..ShaderVariant::CORE
     };
-    [
+    let in_a_layer = |material| ShaderVariant {
+        places_dither: true,
+        ..shader(material, false)
+    };
+    let each = move |shaders: Vec<ShaderVariant>| {
+        shaders.into_iter().flat_map(move |shader| {
+            [samples, 1]
+                .into_iter()
+                .take(if samples > 1 { 2 } else { 1 })
+                .flat_map(move |samples| {
+                    [false, true].map(|clipped| Ahead::One(shader, samples, clipped))
+                })
+        })
+    };
+    let frames = each(vec![
         shader(MaterialVariant::Shape, false),
         shader(MaterialVariant::PlainImage, false),
         shader(MaterialVariant::PlainImage, true),
         shader(MaterialVariant::Image, false),
         shader(MaterialVariant::Image, true),
         shader(MaterialVariant::Gradient, false),
-        ShaderVariant {
-            places_dither: true,
-            ..shader(MaterialVariant::Gradient, false)
-        },
         ShaderVariant::CORE,
-    ]
-    .into_iter()
-    .flat_map(move |shader| {
-        [samples, 1]
+    ])
+    .chain([Ahead::Masks]);
+    let layers = format.intermediate();
+    let as_frames = (layers != format).then(|| {
+        each(vec![
+            ShaderVariant::CORE,
+            shader(MaterialVariant::Shape, false),
+            shader(MaterialVariant::PlainImage, false),
+            shader(MaterialVariant::Image, false),
+            shader(MaterialVariant::Gradient, false),
+        ])
+        .chain([Ahead::Masks])
+    });
+    let gradients = each(vec![
+        in_a_layer(MaterialVariant::Gradient),
+        in_a_layer(MaterialVariant::Core),
+    ]);
+    frames.map(move |step| (format, step)).chain(
+        as_frames
             .into_iter()
-            .take(if samples > 1 { 2 } else { 1 })
-            .flat_map(move |samples| {
-                [false, true].map(|clipped| Ahead::One(shader, samples, clipped))
-            })
-    })
-    .chain([Ahead::Masks])
+            .flatten()
+            .chain(gradients)
+            .map(move |step| (layers, step)),
+    )
 }
 
 /// How long the raster thread has nothing to draw, after the first frame,
@@ -1252,16 +1285,6 @@ impl Offscreen {
                 };
                 ctx.prepare_variant(format, samples, variant)?;
             }
-            // A gradient in a layer, which is dithered by where it is on the
-            // frame wherever the layer starts.
-            for material in [MaterialVariant::Core, MaterialVariant::Gradient] {
-                let variant = ShaderVariant {
-                    material,
-                    places_dither: true,
-                    ..ShaderVariant::CORE
-                };
-                ctx.prepare_variant(format, samples, variant)?;
-            }
             if in_shader {
                 for material in [
                     MaterialVariant::Core,
@@ -1278,6 +1301,18 @@ impl Offscreen {
                     ctx.prepare_variant(format, samples, variant)?;
                 }
             }
+        }
+        // A gradient in a layer, which is dithered by where it is on the frame
+        // wherever the layer starts. Every one of these targets' layers is of
+        // the one format.
+        for material in [MaterialVariant::Core, MaterialVariant::Gradient] {
+            let variant = ShaderVariant {
+                material,
+                places_dither: true,
+                ..ShaderVariant::CORE
+            };
+            let format = PixelFormat::Rgba8Unorm.intermediate();
+            self.device.ctx.prepare_variant(format, samples, variant)?;
         }
         self.device.save_pipelines();
         Ok(())
@@ -9940,7 +9975,8 @@ mod tests {
 
     /// Frames of what first pages draw, with a clip and without: each builds
     /// pipelines of its own where none are built ahead, and none where they
-    /// are.
+    /// are. In a frame of the layers' own format, and of a window's, whose
+    /// layers are of another.
     #[test]
     #[ignore = "app lane: needs a Vulkan driver"]
     fn a_frame_after_its_pipelines_are_built_ahead_builds_none() {
@@ -9949,19 +9985,29 @@ mod tests {
             #[allow(unreachable_patterns)]
             _ => 0,
         };
-        let format = PixelFormat::Rgba8Unorm;
         let size = Extent2D::new(64, 64);
+        let stops = |n: u16| -> Vec<_> {
+            let at = |i| f32::from(i) / f32::from(n - 1);
+            let stop = |i| emblema::GradientStop::new(Color::srgb(at(i), 0.5, 0.2, 1.0), at(i));
+            (0..n).map(stop).collect()
+        };
         // How many pipelines a frame of each builds: a solid color, a
-        // rounded rectangle, a gradient, a layer, and one under a filter.
-        let drawn = |target: &mut Offscreen| {
+        // rounded rectangle, a gradient, a layer, one under a filter; and in
+        // a layer that starts off the dither's tile a gradient, one of more
+        // stops than its shader takes, and a rounded rectangle.
+        let drawn = |target: &mut Offscreen, format: PixelFormat| {
             let mut built = Vec::new();
-            for (clipped, what) in (0..10).map(|n| (n >= 5, n % 5)) {
+            for (clipped, what) in (0..16).map(|n| (n >= 8, n % 8)) {
                 let before = count(target);
                 let samples = canvas_samples(&target.device.ctx);
                 let mut canvas = Canvas::new(size).with_samples(samples);
                 canvas.clear(Color::TRANSPARENT);
                 let rect = Rect::new(4.0, 4.0, 60.0, 60.0);
                 let fill = EPaint::fill(Color::srgb(0.2, 0.4, 0.6, 0.5));
+                // Those in a layer are clipped there.
+                if what >= 5 {
+                    canvas.save_layer(Layer::opacity(0.5));
+                }
                 if clipped {
                     let mut triangle = PathBuilder::new();
                     triangle.move_to(Vec2::new(32.0, 2.0));
@@ -9973,12 +10019,22 @@ mod tests {
                 if what == 1 {
                     canvas.draw_rrect(rect, 9.0, &fill).unwrap();
                 } else if what == 2 {
-                    let stops = vec![
-                        emblema::GradientStop::new(Color::WHITE, 0.0),
-                        emblema::GradientStop::new(Color::BLACK, 1.0),
-                    ];
-                    let paint = EPaint::linear_gradient(Vec2::ZERO, Vec2::new(64.0, 0.0), stops);
+                    let paint = EPaint::linear_gradient(Vec2::ZERO, Vec2::new(64.0, 0.0), stops(2));
                     canvas.draw_rect(rect, &paint).unwrap();
+                } else if what >= 5 {
+                    let rect = Rect::new(5.0, 5.0, 60.0, 60.0);
+                    if what == 7 {
+                        canvas.draw_rrect(rect, 9.0, &fill).unwrap();
+                    } else {
+                        let stops = stops(if what == 5 { 2 } else { 9 });
+                        let end = Vec2::new(64.0, 0.0);
+                        let paint = EPaint::linear_gradient(Vec2::ZERO, end, stops);
+                        canvas.draw_rect(rect, &paint).unwrap();
+                    }
+                    // Beside it, so that a layer is drawn as one.
+                    let corner = Rect::new(5.0, 5.0, 30.0, 30.0);
+                    canvas.draw_rect(corner, &fill).unwrap();
+                    canvas.restore();
                 } else {
                     let layer = Layer::opacity(0.5);
                     match what {
@@ -10002,21 +10058,28 @@ mod tests {
             built
         };
 
-        let mut cold = Offscreen::new(64, 64).unwrap();
-        let built = drawn(&mut cold);
-        assert!(built.iter().all(|built| *built > 0), "{built:?}");
+        for format in [PixelFormat::Rgba8Unorm, PixelFormat::Bgra8Unorm] {
+            let mut cold = Offscreen::new(64, 64).unwrap();
+            let built = drawn(&mut cold, format);
+            for (at, built) in built.into_iter().enumerate() {
+                // At one sample the rounded rectangle on the frame has built
+                // what the one in a layer of its format needs.
+                let had = at % 8 == 7 && format == format.intermediate();
+                assert!(built > 0 || had, "{format:?} {at}");
+            }
 
-        let mut target = Offscreen::new(64, 64).unwrap();
-        let steps = ahead_steps(canvas_samples(&target.device.ctx)).count();
-        for at in 0..steps {
-            let had = count(&target);
-            assert!(target.device.build_ahead(format, at).is_some());
-            let built = count(&target) - had;
-            assert!((1..=4).contains(&built), "step {at} built {built}");
-            assert!(built == 1 || at + 1 == steps, "step {at} built {built}");
+            let mut target = Offscreen::new(64, 64).unwrap();
+            let steps: Vec<_> = ahead_steps(format, canvas_samples(&target.device.ctx)).collect();
+            for (at, (_, step)) in steps.iter().enumerate() {
+                let had = count(&target);
+                assert!(target.device.build_ahead(format, at).is_some());
+                let built = count(&target) - had;
+                let most = if matches!(step, Ahead::Masks) { 4 } else { 1 };
+                assert!((1..=most).contains(&built), "step {at} built {built}");
+            }
+            assert!(target.device.build_ahead(format, steps.len()).is_none());
+            assert_eq!(drawn(&mut target, format), [0; 16], "{format:?}");
         }
-        assert!(target.device.build_ahead(format, steps).is_none());
-        assert_eq!(drawn(&mut target), [0; 10]);
     }
 
     /// A snapshot is drawn and waited for, with the uploads before it: none

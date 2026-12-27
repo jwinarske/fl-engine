@@ -75,8 +75,10 @@ const NOTHING: Area = [
 /// pixel.
 const EDGE: f32 = 2.0;
 
-/// The side, in pixels, of the pattern emblema dithers a gradient with. Drawn
-/// from elsewhere in it, a gradient would meet what is left of it in a seam.
+/// The side, in pixels, of the pattern emblema dithers a gradient with. A part
+/// drawn alone need no longer start on it for a gradient to meet what is left
+/// of it: emblema dithers by where a pixel is on the frame. Starting there
+/// spares the part's gradients the shader that has to work that out.
 const DITHER: u32 = 8;
 
 fn is_empty(a: Area) -> bool {
