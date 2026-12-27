@@ -191,3 +191,8 @@ opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# The JPEG decoder for speed: a photo of 1800x2064 takes a quarter less time
+# so, for a few KB (#332).
+[profile.release.package.zune-jpeg]
+opt-level = 2

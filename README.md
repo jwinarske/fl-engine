@@ -118,7 +118,7 @@ When memory runs short a run lets go of what it can make again. On Linux it list
 
 `--old-gen-mib N` limits the Dart heap's old generation to N MiB. Past it an allocation is an `OutOfMemoryError`, which an app may catch and answer by letting go of something; with no limit the heap grows until the system has no more, and on a board that is the kernel choosing a process to kill. The error comes for the allocation that would pass the limit, a large one most usefully: a heap filled to the limit in small pieces leaves the VM no room of its own, and it ends the run (`Out of memory`) instead.
 
-The JPEG decoder is built without its SIMD code, which keeps it a crate with unsafe code forbidden. The feature `jpeg-simd` turns it on, for a build that would have the speed: a photo of 1800 by 2064 decodes in 13 to 21 ms where it took 18 to 27 on an x86_64 desktop, and in 40 to 55 where it took 44 to 59 on a Raspberry Pi 5. The pixels are the same. It is AVX2 on x86, used where the CPU has it, and NEON on arm64; other CPUs gain nothing:
+The JPEG decoder is built without its SIMD code, which keeps it a crate with unsafe code forbidden. The feature `jpeg-simd` turns it on, for a build that would have the speed: a photo of 1800 by 2064 decodes in 6 to 16 ms where it takes 23 to 32 on an x86_64 desktop, and in 25 to 45 where it takes 71 to 94 on a Raspberry Pi 5. The pixels are the same. It is AVX2 on x86, used where the CPU has it, and NEON on arm64; other CPUs gain nothing:
 
     cargo build --release -p fl-dart-cli --features jpeg-simd
 

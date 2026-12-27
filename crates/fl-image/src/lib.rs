@@ -292,7 +292,7 @@ pub fn decode(
     let mut frame = match h.format {
         Format::Png => decode_png(bytes, limits)?,
         #[cfg(feature = "jpeg")]
-        Format::Jpeg => decode_jpeg(bytes, limits)?,
+        Format::Jpeg => decode_jpeg(bytes, target, limits)?,
         #[cfg(feature = "gif")]
         Format::Gif => decode_gif(bytes, limits)?,
         #[cfg(feature = "webp")]
@@ -569,8 +569,46 @@ fn jpeg_decoder<'a>(
     )
 }
 
+/// The size a JPEG of `stored`'s is decoded at for `target`, which is of it
+/// turned as `turn` says: a half, a quarter or an eighth, the smallest that is
+/// `target` itself or twice it at the least; `None` for its own. Closer than
+/// that, the decoder's averaging and the one after it add up to a softer
+/// picture than one alone makes. The decoder has the other eighths too,
+/// which take it as long as the whole does.
 #[cfg(feature = "jpeg")]
-fn decode_jpeg(bytes: &[u8], limits: &Limits) -> Result<Frame, ImageError> {
+fn jpeg_scale(
+    stored: (u32, u32),
+    target: (u32, u32),
+    turn: Orientation,
+) -> Option<zune_jpeg::zune_core::options::JpegScale> {
+    use zune_jpeg::zune_core::options::JpegScale;
+    let target = if turn.swaps_axes() {
+        (target.1, target.0)
+    } else {
+        target
+    };
+    [
+        (JpegScale::Eighth, 8),
+        (JpegScale::Quarter, 4),
+        (JpegScale::Half, 2),
+    ]
+    .into_iter()
+    .find_map(|(scale, by)| {
+        let (w, h) = (stored.0.div_ceil(by), stored.1.div_ceil(by));
+        let twice = w / 2 >= target.0 && h / 2 >= target.1;
+        ((w, h) == target || twice).then_some(scale)
+    })
+}
+
+/// Decodes a JPEG, turned as its EXIF says: at its own size, or for a
+/// `target` much smaller at a part of it ([`jpeg_scale`]), which takes less
+/// time and memory and is what the stock engine does.
+#[cfg(feature = "jpeg")]
+fn decode_jpeg(
+    bytes: &[u8],
+    target: Option<(u32, u32)>,
+    limits: &Limits,
+) -> Result<Frame, ImageError> {
     let mut d = jpeg_decoder(bytes, limits);
     d.decode_headers().map_err(|e| decode_err("jpeg", e))?;
     let (w, h) = d
@@ -578,10 +616,31 @@ fn decode_jpeg(bytes: &[u8], limits: &Limits) -> Result<Frame, ImageError> {
         .ok_or_else(|| decode_err("jpeg", "no size"))?;
     let (w, h) = (to_u32(w)?, to_u32(h)?);
     limits.check(w, h)?;
+    let turn = orientation(d.exif().map(Vec::as_slice));
+    let scale = target
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .and_then(|target| jpeg_scale((w, h), target, turn));
+    if let Some(scale) = scale {
+        if let Some((w, h)) = d.scaled_dimensions(scale) {
+            let (w, h) = (to_u32(w)?, to_u32(h)?);
+            let mut pixels = buffer(rgba_len(w, h)?)?;
+            if d.decode_scaled_into(scale, &mut pixels).is_ok() {
+                return turned(pixels, w, h, turn);
+            }
+        }
+        // What cannot be decoded so may be, whole, and what cannot at all
+        // is refused by that, for what is wrong with it.
+        d = jpeg_decoder(bytes, limits);
+    }
     let mut pixels = buffer(rgba_len(w, h)?)?;
     d.decode_into(&mut pixels)
         .map_err(|e| decode_err("jpeg", e))?;
-    let turn = orientation(d.exif().map(Vec::as_slice));
+    turned(pixels, w, h, turn)
+}
+
+/// A JPEG's pixels as they are shown.
+#[cfg(feature = "jpeg")]
+fn turned(pixels: Vec<u8>, w: u32, h: u32, turn: Orientation) -> Result<Frame, ImageError> {
     let (pixels, w, h) = orient(pixels, w, h, turn)?;
     Ok(Frame {
         width: w,
@@ -677,8 +736,134 @@ pub fn premultiply(rgba: &mut [u8]) {
     }
 }
 
+/// What the output pixels along a side average.
+struct Footprints {
+    /// For each, the first pixel it covers and where its weights start; and
+    /// one more, where the last one's end.
+    starts: Vec<(usize, usize)>,
+    weights: Vec<u32>,
+}
+
+/// The footprints when `from` pixels become `to`, no more than they were. A
+/// pixel covered in part counts for that part. Each one's weights add up to
+/// `1 << WEIGHT`, however many they are.
+fn footprints(from: usize, to: usize) -> Result<Footprints, ImageError> {
+    let mut starts = Vec::new();
+    let mut weights = Vec::new();
+    starts
+        .try_reserve_exact(to + 1)
+        .map_err(|_| ImageError::OutOfMemory)?;
+    weights
+        .try_reserve_exact(from + 2 * to)
+        .map_err(|_| ImageError::OutOfMemory)?;
+    // Counted in parts of a source pixel, `to` of them each: an output pixel
+    // is `from` parts long.
+    let (from, to) = (from as u64, to as u64);
+    for i in 0..to {
+        let (begin, end) = (i * from, (i + 1) * from);
+        let first = begin / to;
+        starts.push((first as usize, weights.len()));
+        // The weight of all before a pixel's end, so that rounding one is
+        // made up for by the next.
+        let mut before = 0;
+        for x in first..end.div_ceil(to) {
+            let covered = ((x + 1) * to).min(end) - begin;
+            let upto = ((covered << WEIGHT) + from / 2) / from;
+            weights.push((upto - before) as u32);
+            before = upto;
+        }
+    }
+    starts.push((from as usize, weights.len()));
+    Ok(Footprints { starts, weights })
+}
+
+/// The bits of a weight: [`footprints`].
+const WEIGHT: u32 = 14;
+/// The bits past eight kept of a column's average until the row's is taken.
+const KEPT: u32 = 4;
+
+/// The longest side [`shrink`] is given, which keeps what it needs beside the
+/// two images to 3 MB: it holds a line of sums and each side's weights. No
+/// JPEG is longer. A file of a few KB can say it is 67 million pixels by one,
+/// and is within the limits.
+const LONGEST: usize = 1 << 16;
+
+/// [`shrink`] for a side longer than [`LONGEST`], with nothing held: each
+/// output pixel is the average of every pixel it covers any of.
+fn shrink_long(src: &[u8], (sw, sh): (usize, usize), (dw, dh): (usize, usize), out: &mut [u8]) {
+    let covers = |i: usize, from: usize, to: usize| {
+        let at = |i: usize| i as u64 * from as u64;
+        let end = at(i + 1).div_ceil(to as u64) as usize;
+        (at(i) / to as u64) as usize..end
+    };
+    for (y, row) in out.chunks_exact_mut(dw * 4).enumerate() {
+        for (x, o) in row.chunks_exact_mut(4).enumerate() {
+            let (across, down) = (covers(x, sw, dw), covers(y, sh, dh));
+            let n = (across.len() * down.len()) as u64;
+            let mut sums = [n / 2; 4];
+            for sy in down {
+                let line = &src[sy * sw * 4..][across.start * 4..across.end * 4];
+                for px in line.chunks_exact(4) {
+                    for (sum, v) in sums.iter_mut().zip(px) {
+                        *sum += u64::from(*v);
+                    }
+                }
+            }
+            for (o, sum) in o.iter_mut().zip(sums) {
+                *o = (sum / n) as u8;
+            }
+        }
+    }
+}
+
+/// [`resize`] to no more pixels either way: each output pixel is the average
+/// of the area it covers, columns first.
+fn shrink(
+    src: &[u8],
+    (sw, sh): (usize, usize),
+    (dw, dh): (usize, usize),
+    out: &mut [u8],
+) -> Result<(), ImageError> {
+    let columns = footprints(sw, dw)?;
+    let rows = footprints(sh, dh)?;
+    let mut line: Vec<u32> = Vec::new();
+    line.try_reserve_exact(sw * 4)
+        .map_err(|_| ImageError::OutOfMemory)?;
+    line.resize(sw * 4, 0);
+    for (row, span) in out.chunks_exact_mut(dw * 4).zip(rows.starts.windows(2)) {
+        let ((first, from), (_, to)) = (span[0], span[1]);
+        line.fill(0);
+        for (source, weight) in src[first * sw * 4..]
+            .chunks_exact(sw * 4)
+            .zip(&rows.weights[from..to])
+        {
+            for (sum, v) in line.iter_mut().zip(source) {
+                *sum += u32::from(*v) * weight;
+            }
+        }
+        let half = 1 << (WEIGHT - KEPT - 1);
+        for (o, span) in row.chunks_exact_mut(4).zip(columns.starts.windows(2)) {
+            let ((first, from), (_, to)) = (span[0], span[1]);
+            let mut sums = [0_u32; 4];
+            for (px, weight) in line[first * 4..]
+                .chunks_exact(4)
+                .zip(&columns.weights[from..to])
+            {
+                for (sum, v) in sums.iter_mut().zip(px) {
+                    *sum += ((v + half) >> (WEIGHT - KEPT)) * weight;
+                }
+            }
+            for (o, sum) in o.iter_mut().zip(sums) {
+                // At most 255: the weights add up to one.
+                *o = ((sum + (1 << (WEIGHT + KEPT - 1))) >> (WEIGHT + KEPT)) as u8;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `src` (premultiplied RGBA8, `sw` by `sh`) at `dw` by `dh`. Shrinking
-/// averages each output pixel's footprint; enlarging interpolates
+/// averages the area each output pixel covers; enlarging interpolates
 /// bilinearly between pixel centers. Skia's resize at decode is linear with
 /// mipmaps, which agree with these at the sizes images are drawn at; not
 /// bit-exact, and recorded as such.
@@ -688,7 +873,15 @@ pub fn resize(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Result<Vec<u8>,
         return Err(decode_err("resize", "short pixel data"));
     }
     let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
-    if sw == 0 || sh == 0 {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Ok(out);
+    }
+    if dw <= sw && dh <= sh {
+        if sw.max(sh) > LONGEST {
+            shrink_long(src, (sw, sh), (dw, dh), &mut out);
+        } else {
+            shrink(src, (sw, sh), (dw, dh), &mut out)?;
+        }
         return Ok(out);
     }
     let px = |x: usize, y: usize, c: usize| f32::from(src[(y * sw + x) * 4 + c]);
@@ -696,34 +889,15 @@ pub fn resize(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Result<Vec<u8>,
         for x in 0..dw {
             let o = (y * dw + x) * 4;
             let mut acc = [0f32; 4];
-            if dw <= sw && dh <= sh {
-                // The source pixels whose centers fall in this footprint.
-                let x0 = x * sw / dw;
-                let x1 = ((x + 1) * sw).div_ceil(dw).min(sw).max(x0 + 1);
-                let y0 = y * sh / dh;
-                let y1 = ((y + 1) * sh).div_ceil(dh).min(sh).max(y0 + 1);
-                let n = ((x1 - x0) * (y1 - y0)) as f32;
-                for sy in y0..y1 {
-                    for sx in x0..x1 {
-                        for (c, a) in acc.iter_mut().enumerate() {
-                            *a += px(sx, sy, c);
-                        }
-                    }
-                }
-                acc.iter_mut().for_each(|a| *a /= n);
-            } else {
-                let fx =
-                    ((x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
-                let fy =
-                    ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
-                let (x0, y0) = (fx as usize, fy as usize);
-                let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
-                let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-                for (c, a) in acc.iter_mut().enumerate() {
-                    let top = px(x0, y0, c) * (1.0 - tx) + px(x1, y0, c) * tx;
-                    let bottom = px(x0, y1, c) * (1.0 - tx) + px(x1, y1, c) * tx;
-                    *a = top * (1.0 - ty) + bottom * ty;
-                }
+            let fx = ((x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let fy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+            let (x0, y0) = (fx as usize, fy as usize);
+            let (x1, y1) = ((x0 + 1).min(sw - 1), (y0 + 1).min(sh - 1));
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            for (c, a) in acc.iter_mut().enumerate() {
+                let top = px(x0, y0, c) * (1.0 - tx) + px(x1, y0, c) * tx;
+                let bottom = px(x0, y1, c) * (1.0 - tx) + px(x1, y1, c) * tx;
+                *a = top * (1.0 - ty) + bottom * ty;
             }
             for (c, a) in acc.iter().enumerate() {
                 out[o + c] = a.round().clamp(0.0, 255.0) as u8;
