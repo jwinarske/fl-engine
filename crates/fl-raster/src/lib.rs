@@ -605,8 +605,9 @@ enum Ahead {
 
 /// What is built ahead, in order: rounded rectangles and shadows, layers and
 /// images read plainly, those under a color filter, images read from their
-/// mip chains, those under a color filter, gradients, then what the first frame
-/// has most likely built, solid colors and text. Each at the sample count of
+/// mip chains, those under a color filter, gradients, gradients in a layer of
+/// the application's that starts anywhere, then what the first frame has most
+/// likely built, solid colors and text. Each at the sample count of
 /// a frame and, for its layers, at one.
 ///
 /// [`Ahead::Masks`] is last: emblema's `prepare_pipelines` builds solid
@@ -624,6 +625,10 @@ fn ahead_steps(samples: u32) -> impl Iterator<Item = Ahead> {
         shader(MaterialVariant::Image, false),
         shader(MaterialVariant::Image, true),
         shader(MaterialVariant::Gradient, false),
+        ShaderVariant {
+            places_dither: true,
+            ..shader(MaterialVariant::Gradient, false)
+        },
         ShaderVariant::CORE,
     ]
     .into_iter()
@@ -1243,6 +1248,16 @@ impl Offscreen {
             ] {
                 let variant = ShaderVariant {
                     material,
+                    ..ShaderVariant::CORE
+                };
+                ctx.prepare_variant(format, samples, variant)?;
+            }
+            // A gradient in a layer, which is dithered by where it is on the
+            // frame wherever the layer starts.
+            for material in [MaterialVariant::Core, MaterialVariant::Gradient] {
+                let variant = ShaderVariant {
+                    material,
+                    places_dither: true,
                     ..ShaderVariant::CORE
                 };
                 ctx.prepare_variant(format, samples, variant)?;

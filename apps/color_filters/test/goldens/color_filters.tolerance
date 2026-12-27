@@ -10,5 +10,12 @@
 # and emblema its pixels (docs/wonderous.md). Measured 2026-11-20, lavapipe,
 # emblema with its color filter before coverage (jwinarske/emblema#275):
 # 16.045% differ, 0.110% by more than 32.
-differ 18.0
+#
+# Since emblema bf0467c a gradient in a layer is dithered by where it is on
+# the frame, so that a part of a frame drawn alone is as the whole one there.
+# The stock engine dithers it by where it is in the layer, which its filters
+# are drawn in here. Measured 2026-12-27, lavapipe: 23.707% differ, where it
+# was 13.32% just before, 19.1% of all by one level and 2.3% by two; the same
+# 0.110% by more than 32.
+differ 26.0
 differ_over_32 0.2
