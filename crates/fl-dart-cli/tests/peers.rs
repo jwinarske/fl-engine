@@ -41,6 +41,22 @@ unsafe fn top_level(name: &std::ffi::CStr) -> sys::Dart_Handle {
     }
 }
 
+/// The text of a Dart string.
+///
+/// # Safety
+/// As [`top_level`], and `s` is a live handle.
+unsafe fn text(s: sys::Dart_Handle) -> String {
+    let mut chars = std::ptr::null();
+    // SAFETY: per this function's contract; the string lives as long as the
+    // scope, and is copied here.
+    unsafe {
+        assert!(!sys::Dart_IsError(sys::Dart_StringToCString(s, &mut chars)));
+        std::ffi::CStr::from_ptr(chars)
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
 #[test]
 fn a_size_is_told_until_dispose_or_collection_and_never_after() {
     let prog = compile("peers", MODE.0);
@@ -60,6 +76,7 @@ fn a_size_is_told_until_dispose_or_collection_and_never_after() {
 
     let drops = Arc::new(AtomicUsize::new(0));
     assert_eq!(peer::live_weights(), 0);
+    let mut own = std::ptr::null_mut();
     isolate.enter().unwrap().with(|_| {
         // SAFETY: the isolate is entered with a scope open, and each
         // wrapper is a live handle in it with its field unset.
@@ -87,16 +104,51 @@ fn a_size_is_told_until_dispose_or_collection_and_never_after() {
             drop(peer::take::<Value>(field));
             assert_eq!(peer::live_weights(), 1);
             assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+            // Why a value without a lock asks which isolate is current. A
+            // list goes to another isolate; an object with a native field
+            // does not, nor a list of one; but one of a class marked deeply
+            // immutable does, as the same object, and all it holds with it.
+            assert_eq!(
+                text(top_level(c"sendable")),
+                "sent refused refused sent sent"
+            );
+            let object = top_level(c"own");
+            peer::attach_own(object, Value(Arc::clone(&drops))).unwrap();
+            own = peer::field(object).unwrap();
+            assert!(peer::with_own::<Value, _>(own, |_| ()).is_some());
         }
     });
+
+    // Its isolate reaches it, and no other does, nor a thread in none.
+    // SAFETY: the object is live, held by a variable of its isolate's.
+    let reached = || unsafe { peer::with_own::<Value, _>(own, |_| ()).is_some() };
+    assert!(!reached(), "in no isolate");
+    #[cfg(feature = "jit")]
+    let mut other = vm
+        .isolate_from_kernel(&dill, IsolateConfig::default())
+        .unwrap();
+    #[cfg(feature = "aot")]
+    let mut other = vm
+        .isolate_from_aot(&snapshot, IsolateConfig::default())
+        .unwrap();
+    other
+        .enter()
+        .unwrap()
+        .with(|_| assert!(!reached(), "in another isolate"));
+    other.shutdown();
+    isolate
+        .enter()
+        .unwrap()
+        .with(|_| assert!(reached(), "in its own again"));
     isolate.shutdown();
     assert_eq!(
         peer::live_weights(),
         0,
         "the one never disposed is unweighed by shutdown"
     );
-    assert_eq!(drops.load(Ordering::SeqCst), 3, "and its value dropped");
+    assert_eq!(drops.load(Ordering::SeqCst), 4, "and the values dropped");
     drop(vm);
     assert_eq!(peer::live_weights(), 0);
-    assert_eq!(drops.load(Ordering::SeqCst), 3, "none dropped twice");
+    assert_eq!(drops.load(Ordering::SeqCst), 4, "none dropped twice");
 }

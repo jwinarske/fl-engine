@@ -14,6 +14,13 @@
 //! the value out first; the finalizer then frees an empty peer. Natives that
 //! see a taken or mistyped peer get `None`, never a dangling or wrong value.
 //!
+//! Two isolates may have one object: the VM hands an object of a class an
+//! app marks deeply immutable to another isolate as it is, and does not see
+//! that it extends a class of dart:ui's, or holds an object of one. So a
+//! value is behind a lock, or, where a lock costs more than what is done
+//! under it, is one isolate's alone and tells who asks ([`attach_own`] and
+//! [`with_own`]).
+//!
 //! What a peer holds is told to the GC apart from the peer itself, on a
 //! handle of its own that [`take`] deletes: a disposed object stops
 //! weighing on the collector at once, as the memory it held is freed at
@@ -24,15 +31,17 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use crate::isolate_cell::IsolateCell;
 use crate::sys;
 
 /// What field 0 points at. `repr(C)` with the tag first, so the tag can be
 /// read through a pointer to a peer of any type before trusting the rest.
 #[repr(C)]
-struct Peer<T> {
+struct Peer<C> {
+    /// Of `C`, the value in what guards it: one an isolate has alone is not
+    /// taken for a locked one, nor the other way.
     tag: TypeId,
-    // A Mutex, not a Cell: the finalizer may run off the mutator thread.
-    value: Mutex<Option<T>>,
+    value: C,
     /// What tells the GC the value's size, until [`take`] or the object's
     /// collection: null for a value of no size, and after either.
     counted: AtomicPtr<Weight>,
@@ -84,9 +93,35 @@ pub unsafe fn attach<T: Send + 'static>(
     value: T,
     external_size: usize,
 ) -> Result<(), String> {
+    // SAFETY: per this function's contract.
+    unsafe { attach_cell(wrapper, Mutex::new(Some(value)), external_size) }
+}
+
+/// [`attach`] for a value that goes without a lock, to be reached by
+/// [`with_own`] alone, in the isolate that is current now.
+///
+/// # Safety
+/// As [`attach`].
+pub unsafe fn attach_own<T: Send + 'static>(
+    wrapper: sys::Dart_Handle,
+    value: T,
+) -> Result<(), String> {
+    // SAFETY: per this function's contract.
+    unsafe { attach_cell(wrapper, IsolateCell::new(value), 0) }
+}
+
+/// [`attach`], of a value in what guards it.
+///
+/// # Safety
+/// As [`attach`].
+unsafe fn attach_cell<C: Send + 'static>(
+    wrapper: sys::Dart_Handle,
+    value: C,
+    external_size: usize,
+) -> Result<(), String> {
     let raw = Box::into_raw(Box::new(Peer {
-        tag: TypeId::of::<T>(),
-        value: Mutex::new(Some(value)),
+        tag: TypeId::of::<C>(),
+        value,
         counted: AtomicPtr::new(std::ptr::null_mut()),
     }));
     // SAFETY: per this function's contract; raw is a live allocation.
@@ -97,7 +132,7 @@ pub unsafe fn attach<T: Send + 'static>(
             return Err(error_text(set));
         }
         let fin =
-            sys::Dart_NewFinalizableHandle(wrapper, raw as *mut c_void, 0, Some(finalize::<T>));
+            sys::Dart_NewFinalizableHandle(wrapper, raw as *mut c_void, 0, Some(finalize::<C>));
         if fin.is_null() {
             // No finalizer, so nothing would ever free it: undo the field.
             let _ = sys::Dart_SetNativeInstanceField(wrapper, 0, 0);
@@ -157,9 +192,21 @@ pub unsafe fn field(wrapper: sys::Dart_Handle) -> Option<*mut c_void> {
 /// `NativeFieldWrapperClass1` argument: zero, or a field set by [`attach`].
 pub unsafe fn with<T: 'static, R>(raw: *mut c_void, f: impl FnOnce(&mut T) -> R) -> Option<R> {
     // SAFETY: per this function's contract.
-    let peer = unsafe { peer::<T>(raw) }?;
+    let peer = unsafe { peer::<Mutex<Option<T>>>(raw) }?;
     let mut value = peer.value.lock().unwrap_or_else(|e| e.into_inner());
     value.as_mut().map(f)
+}
+
+/// [`with`] for a value [`attach_own`] attached. `None` as there, in any
+/// isolate but the one it was attached in, and from within an `f` that is
+/// running on the same object. A native then does as for an object that was
+/// disposed: it draws nothing, or answers with something empty.
+///
+/// # Safety
+/// As [`with`], and `f` neither exits the isolate nor shuts it down.
+pub unsafe fn with_own<T: 'static, R>(raw: *mut c_void, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+    // SAFETY: per this function's contract.
+    unsafe { peer::<IsolateCell<T>>(raw)?.value.with(f) }
 }
 
 /// Takes the value out, for a `dispose` native. Later [`with`] and [`take`]
@@ -172,7 +219,7 @@ pub unsafe fn with<T: 'static, R>(raw: *mut c_void, f: impl FnOnce(&mut T) -> R)
 /// `dispose` of dart:ui's is a leaf.
 pub unsafe fn take<T: 'static>(raw: *mut c_void) -> Option<T> {
     // SAFETY: per this function's contract.
-    let peer = unsafe { peer::<T>(raw) }?;
+    let peer = unsafe { peer::<Mutex<Option<T>>>(raw) }?;
     let mut value = peer.value.lock().unwrap_or_else(|e| e.into_inner());
     let counted = peer.counted.swap(std::ptr::null_mut(), Ordering::AcqRel);
     if !counted.is_null() {
@@ -189,17 +236,17 @@ pub unsafe fn take<T: 'static>(raw: *mut c_void) -> Option<T> {
 /// As [`with`]. The object is an argument of the current call, so it, and
 /// with it the peer its finalizer frees, outlives the returned reference's
 /// use inside that call.
-unsafe fn peer<'a, T: 'static>(raw: *mut c_void) -> Option<&'a Peer<T>> {
+unsafe fn peer<'a, C: 'static>(raw: *mut c_void) -> Option<&'a Peer<C>> {
     if raw.is_null() {
         return None;
     }
     // SAFETY: every peer starts with its tag (repr(C)), whatever its type.
     let tag = unsafe { *(raw as *const TypeId) };
-    if tag != TypeId::of::<T>() {
+    if tag != TypeId::of::<C>() {
         return None;
     }
-    // SAFETY: the tag says this is a Peer<T>, live for the call.
-    Some(unsafe { &*(raw as *const Peer<T>) })
+    // SAFETY: the tag says this is a Peer<C>, live for the call.
+    Some(unsafe { &*(raw as *const Peer<C>) })
 }
 
 /// The collection of an object whose value was never taken: its handle is
@@ -214,11 +261,11 @@ extern "C" fn uncount(_isolate_callback_data: *mut c_void, counted: *mut c_void)
     });
 }
 
-extern "C" fn finalize<T>(_isolate_callback_data: *mut c_void, peer: *mut c_void) {
+extern "C" fn finalize<C>(_isolate_callback_data: *mut c_void, peer: *mut c_void) {
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: peer is the Box<Peer<T>> attach leaked, finalized exactly
+        // SAFETY: peer is the Box<Peer<C>> attach leaked, finalized exactly
         // once by the VM.
-        drop(unsafe { Box::from_raw(peer as *mut Peer<T>) });
+        drop(unsafe { Box::from_raw(peer as *mut Peer<C>) });
     });
 }
 
@@ -244,7 +291,7 @@ mod tests {
     // here the pointer comes from a Box, as attach's does.
     fn raw<T: Send + 'static>(v: T) -> *mut c_void {
         Box::into_raw(Box::new(Peer {
-            tag: TypeId::of::<T>(),
+            tag: TypeId::of::<Mutex<Option<T>>>(),
             value: Mutex::new(Some(v)),
             counted: AtomicPtr::new(std::ptr::null_mut()),
         })) as *mut c_void
@@ -264,7 +311,33 @@ mod tests {
             );
             assert_eq!(with::<i64, _>(p, |v| *v), None, "another type");
             assert_eq!(with::<u32, _>(std::ptr::null_mut(), |v| *v), None);
-            finalize::<u32>(std::ptr::null_mut(), p);
+            finalize::<Mutex<Option<u32>>>(std::ptr::null_mut(), p);
+        }
+    }
+
+    #[test]
+    fn an_isolate_s_own_value_is_reached_as_one_only() {
+        let p = Box::into_raw(Box::new(Peer {
+            tag: TypeId::of::<IsolateCell<u32>>(),
+            value: IsolateCell::new(41u32),
+            counted: AtomicPtr::new(std::ptr::null_mut()),
+        })) as *mut c_void;
+        let locked = raw(7u32);
+        // SAFETY: both are live peers, freed below.
+        unsafe {
+            assert_eq!(
+                with_own::<u32, _>(p, |v| {
+                    *v += 1;
+                    *v
+                }),
+                Some(42)
+            );
+            assert_eq!(with::<u32, _>(p, |v| *v), None, "not as a locked one");
+            assert_eq!(take::<u32>(p), None);
+            assert_eq!(with_own::<u32, _>(locked, |v| *v), None);
+            assert_eq!(with_own::<u32, _>(std::ptr::null_mut(), |v| *v), None);
+            finalize::<IsolateCell<u32>>(std::ptr::null_mut(), p);
+            finalize::<Mutex<Option<u32>>>(std::ptr::null_mut(), locked);
         }
     }
 
@@ -286,7 +359,7 @@ mod tests {
             assert!(with::<Counted, _>(p, |_| ()).is_none());
             drop(taken);
             assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
-            finalize::<Counted>(std::ptr::null_mut(), p);
+            finalize::<Mutex<Option<Counted>>>(std::ptr::null_mut(), p);
         }
         assert_eq!(
             drops.load(std::sync::atomic::Ordering::SeqCst),
