@@ -3560,10 +3560,11 @@ impl Weston {
     /// `None` where there is no Weston, but in CI, where there is to be.
     fn start(name: &str, args: &[&str]) -> Option<Weston> {
         use std::os::unix::fs::PermissionsExt;
-        const WESTON: &str = "/usr/bin/weston";
-        if !std::path::Path::new(WESTON).exists() {
-            assert!(std::env::var_os("CI").is_none(), "no {WESTON}");
-            eprintln!("skipping: no {WESTON}");
+        // `FL_WESTON` is for one that is elsewhere.
+        let program = std::env::var("FL_WESTON").unwrap_or("/usr/bin/weston".into());
+        if !std::path::Path::new(&program).exists() {
+            assert!(std::env::var_os("CI").is_none(), "no {program}");
+            eprintln!("skipping: no {program}");
             return None;
         }
         // Short, as a socket's path is at most 108 bytes.
@@ -3572,7 +3573,7 @@ impl Weston {
         std::fs::create_dir(&runtime).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
         let log = std::fs::File::create(runtime.join("log")).unwrap();
-        let child = std::process::Command::new(WESTON)
+        let child = std::process::Command::new(&program)
             .args(["--backend=headless", "--renderer=pixman", "--no-config"])
             .args(["--socket=fl", "--width=640", "--height=480"])
             .args(args)
