@@ -612,7 +612,7 @@ enum Ahead {
 /// mip chains, those under a color filter, gradients, then what the first
 /// frame has most likely built, solid colors and text, and the four that
 /// draw a clip's mask. emblema's `prepare_pipelines`, which builds those,
-/// builds solid colors and gradients too, which are there by then.
+/// builds solid colors, text and gradients too, which are there by then.
 ///
 /// Then what the application's layers are drawn with, which are of a format
 /// of their own whatever the frame's is ([`PixelFormat::intermediate`]):
@@ -649,12 +649,14 @@ fn ahead_steps(format: PixelFormat, samples: u32) -> impl Iterator<Item = (Pixel
         shader(MaterialVariant::Image, false),
         shader(MaterialVariant::Image, true),
         shader(MaterialVariant::Gradient, false),
+        ShaderVariant::ONE_COLOR,
         ShaderVariant::CORE,
     ])
     .chain([Ahead::Masks]);
     let layers = format.intermediate();
     let as_frames = (layers != format).then(|| {
         each(vec![
+            ShaderVariant::ONE_COLOR,
             ShaderVariant::CORE,
             shader(MaterialVariant::Shape, false),
             shader(MaterialVariant::PlainImage, false),
@@ -691,8 +693,8 @@ const AHEAD_IDLE: Duration = Duration::from_millis(50);
 /// A step that takes longer than this is a slow one, and the second is the
 /// last: a frame asked for meanwhile waits for it, on a driver this slow for
 /// what the app may never draw with. One alone says little of the driver: on
-/// a Raspberry Pi 5 with nothing in its cache the slowest step takes 250 ms,
-/// the 17th of 58, and the others 16 ms on average.
+/// a Raspberry Pi 5 with nothing in its cache the slowest step, the 17th, takes
+/// 250 ms, and the others 16 ms on average.
 const AHEAD_SLOW: Duration = Duration::from_millis(250);
 
 /// How far the raster thread has come with what it builds ahead.
@@ -1253,15 +1255,17 @@ impl Offscreen {
     /// the shader, for the advanced modes: on a Pi 4 with Mesa's shader cache
     /// empty about 630 ms each a format, which the first such draw paid,
     /// taking `prepare` from 2.9 s to 8.6 s once and leaving it at 150 ms
-    /// once the pipelines are kept (timed before gradients had a shader of
-    /// their own, which is one more of each). A fill in screen, or in
+    /// once the pipelines are kept (timed before gradients and solid colors
+    /// had shaders of their own, which is two more of each). A fill in screen,
+    /// or in
     /// multiply over what is known to be opaque, is left to the blend unit
     /// there (not multiply with PanVK on a Mali-G52), and the first such draw
     /// builds its pipeline. Otherwise the
     /// first frame builds them: on a Pi 5 with Mesa's shader
-    /// cache empty 57 ms a sample count since emblema#247, which compiles
-    /// the core variant of its shader, 1.8 s before (m3-status.md,
-    /// first-use compiles). For `fl-dart prepare`, which
+    /// cache empty 57 ms a sample count since emblema#247, which compiled
+    /// the core variant of its shader alone, 1.8 s before (m3-status.md,
+    /// first-use compiles); a solid color now has a smaller one, and text the
+    /// core one. For `fl-dart prepare`, which
     /// fills the driver's cache ahead of any app; not called at the raster
     /// thread's start, where it only delayed the first frames. Drawing
     /// without it is correct.
@@ -1297,6 +1301,7 @@ impl Offscreen {
             }
             if in_shader {
                 for material in [
+                    MaterialVariant::OneColor,
                     MaterialVariant::Core,
                     MaterialVariant::Gradient,
                     MaterialVariant::Shape,
