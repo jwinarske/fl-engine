@@ -3688,7 +3688,7 @@ fn a_window_s_frames_have_only_what_changed_drawn_if_asked() {
     let Some(desktop) = Weston::start("repaint", &["--shell=desktop-shell.so"]) else {
         return;
     };
-    let repainted = |asked: Option<&str>| -> (u32, u32) {
+    let repainted = |asked: Option<&str>| -> (u32, u32, String) {
         let mut run = desktop.run(&app, &["--frames", "60", "--times"]);
         run.env("FL_RASTER_CHECK_DAMAGE", "1")
             .env_remove("FL_RASTER_REPAINT");
@@ -3703,13 +3703,16 @@ fn a_window_s_frames_have_only_what_changed_drawn_if_asked() {
             let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
             digits.unwrap().parse().unwrap()
         };
-        (count(" repainted="), count(" repainted_wrong="))
+        // Which pixels were not as in the whole frame, and how far off.
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        (count(" repainted="), count(" repainted_wrong="), said)
     };
-    assert_eq!(repainted(None), (0, 0));
+    let (in_part, wrong, said) = repainted(None);
+    assert_eq!((in_part, wrong), (0, 0), "{said}");
     // Not the first of each image, nor each once in five seconds.
-    let (in_part, wrong) = repainted(Some("1"));
-    assert!(in_part >= 30, "{in_part} of 60");
-    assert_eq!(wrong, 0);
+    let (in_part, wrong, said) = repainted(Some("1"));
+    assert!(in_part >= 30, "{in_part} of 60: {said}");
+    assert_eq!(wrong, 0, "{said}");
 }
 
 /// A GPU device that is lost ends the run (#133): the ticker, which
