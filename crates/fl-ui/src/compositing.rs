@@ -1,11 +1,13 @@
 //! `SceneBuilder`, `EngineLayer` and `Scene`.
 //!
-//! The builder records the framework's layer operations in order; `build`
-//! freezes them into an immutable [`Scene`], which `render` hands on.
+//! The builder records the framework's layer operations in order, each
+//! closed layer's in one place that the layer around it and the framework's
+//! `EngineLayer` share; `build` lays them out as an immutable [`Scene`],
+//! which `render` hands on.
 //! Flattening them into one canvas is the raster side's business.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
@@ -121,16 +123,123 @@ pub struct Scene {
 /// The `SceneBuilder` peer.
 #[derive(Default)]
 struct Builder {
-    ops: Vec<LayerOp>,
-    /// The layers pushed and not yet popped: where each one's operations
-    /// start, and the layer that keeps them.
+    /// What has been added so far: each closed layer is one node, and one
+    /// still open is its push and what came after it.
+    nodes: Vec<Node>,
+    /// The layers pushed and not yet popped: where each one's nodes start,
+    /// and the layer that is to keep them.
     open: Vec<(usize, Retained)>,
 }
 
-/// A layer's own operations, its push through its pop, kept for when the
-/// framework reuses the layer unchanged in a later frame (`addRetained`).
-/// Empty until the pop.
-type Retained = Arc<Mutex<Vec<LayerOp>>>;
+/// An operation, or a closed layer in the place of all of its own.
+enum Node {
+    Op(LayerOp),
+    Layer(Retained),
+}
+
+/// A layer's own operations, its push through its pop, shared by what it is
+/// in and the framework's layer, which may be added again unchanged in a
+/// later frame (`addRetained`). Empty until the pop, and never changed
+/// after it, so no layer comes to be inside itself.
+type Retained = Arc<OnceLock<Closed>>;
+
+/// What a closed layer holds.
+struct Closed {
+    nodes: Vec<Node>,
+    /// How many operations that is, those of the layers in it counted.
+    len: usize,
+}
+
+impl Closed {
+    fn new(nodes: Vec<Node>) -> Closed {
+        let len = nodes.iter().map(Node::len).fold(0, usize::saturating_add);
+        Closed { nodes, len }
+    }
+}
+
+impl Node {
+    fn len(&self) -> usize {
+        match self {
+            Node::Op(_) => 1,
+            Node::Layer(layer) => layer.get().map_or(0, |l| l.len),
+        }
+    }
+}
+
+/// Layers may be nested as deep as an application likes, and dropping one
+/// from inside another's drop would take stack for each.
+impl Drop for Closed {
+    fn drop(&mut self) {
+        let mut left = std::mem::take(&mut self.nodes);
+        while let Some(node) = left.pop() {
+            let Node::Layer(layer) = node else { continue };
+            // The last to hold it, and so to drop it.
+            if let Some(mut inner) = Arc::into_inner(layer).and_then(OnceLock::into_inner) {
+                left.append(&mut inner.nodes);
+            }
+        }
+    }
+}
+
+impl Builder {
+    /// Records `op`, a push, and gives the layer it opens.
+    fn push(&mut self, op: LayerOp) -> Retained {
+        let layer = Retained::default();
+        self.open.push((self.nodes.len(), Arc::clone(&layer)));
+        self.add(op);
+        layer
+    }
+
+    fn add(&mut self, op: LayerOp) {
+        self.nodes.push(Node::Op(op));
+    }
+
+    /// Closes the layer pushed last: its operations go to it, and it is put
+    /// in their place.
+    fn pop(&mut self) {
+        self.add(LayerOp::Pop);
+        if let Some((start, layer)) = self.open.pop() {
+            let closed = Closed::new(self.nodes.split_off(start));
+            // It was empty: only this fills it, and once.
+            let _ = layer.set(closed);
+            self.nodes.push(Node::Layer(layer));
+        }
+    }
+
+    /// Adds a closed layer again. One still open has nothing to add.
+    fn retain(&mut self, layer: Retained) {
+        if layer.get().is_some() {
+            self.nodes.push(Node::Layer(layer));
+        }
+    }
+
+    /// Every operation in order, the layers' where they are.
+    fn build(self) -> Vec<LayerOp> {
+        let len = self.nodes.iter().map(Node::len);
+        let mut ops = Vec::with_capacity(len.fold(0, usize::saturating_add));
+        // The layers being laid out, each with what is left of it.
+        let mut within: Vec<std::slice::Iter<'_, Node>> = Vec::new();
+        for node in &self.nodes {
+            let mut next = Some(node);
+            loop {
+                match next {
+                    Some(Node::Op(op)) => ops.push(op.clone()),
+                    Some(Node::Layer(layer)) => {
+                        within.extend(layer.get().map(|l| l.nodes.iter()));
+                    }
+                    None => {
+                        within.pop();
+                    }
+                }
+                let Some(layer) = within.last_mut() else {
+                    break;
+                };
+                next = layer.next();
+            }
+        }
+        ops
+    }
+}
 
 /// The `EngineLayer` peer.
 struct EngineLayer(Retained);
@@ -150,13 +259,9 @@ pub(crate) extern "C" fn builder_create(wrapper: sys::Dart_Handle) {
 /// # Safety
 /// `builder` is the receiver's native field; a Handle-parameter native.
 unsafe fn push_layer(builder: *mut c_void, out_layer: sys::Dart_Handle, op: LayerOp, what: &str) {
-    let layer = Retained::default();
     // SAFETY: per this function's contract.
     unsafe {
-        peer::with::<Builder, _>(builder, |b| {
-            b.open.push((b.ops.len(), Arc::clone(&layer)));
-            b.ops.push(op);
-        });
+        let layer = peer::with::<Builder, _>(builder, |b| b.push(op)).unwrap_or_default();
         if let Err(e) = peer::attach(out_layer, EngineLayer(layer), 0) {
             eprintln!("fl-ui: {what}: {e}");
         }
@@ -404,9 +509,7 @@ pub(crate) extern "C" fn add_picture(
         };
         // SAFETY: builder is the receiver's native field.
         unsafe {
-            peer::with::<Builder, _>(builder, |b| {
-                b.ops.push(LayerOp::AddPicture { dx, dy, picture })
-            })
+            peer::with::<Builder, _>(builder, |b| b.add(LayerOp::AddPicture { dx, dy, picture }))
         };
     });
 }
@@ -429,7 +532,7 @@ pub(crate) extern "C" fn add_texture(
         // SAFETY: builder is the receiver's native field.
         unsafe {
             peer::with::<Builder, _>(builder, |b| {
-                b.ops.push(LayerOp::AddTexture {
+                b.add(LayerOp::AddTexture {
                     dx,
                     dy,
                     width,
@@ -448,20 +551,13 @@ pub(crate) extern "C" fn add_texture(
 pub(crate) extern "C" fn pop(builder: *mut c_void) {
     guard((), || {
         // SAFETY: builder is the receiver's native field.
-        unsafe {
-            peer::with::<Builder, _>(builder, |b| {
-                b.ops.push(LayerOp::Pop);
-                if let Some((start, layer)) = b.open.pop() {
-                    *layer.lock().unwrap_or_else(|e| e.into_inner()) = b.ops[start..].to_vec();
-                }
-            })
-        };
+        unsafe { peer::with::<Builder, _>(builder, Builder::pop) };
     });
 }
 
 /// `Void Function(Pointer<Void>, Handle retainedLayer)`: a layer from an
-/// earlier frame, reused unchanged, its operations replayed here. Pictures
-/// are shared, not copied.
+/// earlier frame, reused unchanged. It is put here as it is, and `build`
+/// lays its operations out.
 pub(crate) extern "C" fn add_retained(builder: *mut c_void, layer: sys::Dart_Handle) {
     guard((), || {
         // SAFETY: a Handle-parameter native; layer is a live handle.
@@ -470,16 +566,13 @@ pub(crate) extern "C" fn add_retained(builder: *mut c_void, layer: sys::Dart_Han
             return;
         };
         // SAFETY: raw is that object's field 0, zero or set by peer::attach.
-        let Some(ops) = (unsafe {
-            peer::with::<EngineLayer, _>(raw, |l| {
-                l.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
-            })
-        }) else {
+        let Some(layer) = (unsafe { peer::with::<EngineLayer, _>(raw, |l| Arc::clone(&l.0)) })
+        else {
             eprintln!("fl-ui: SceneBuilder::addRetained: not a live EngineLayer");
             return;
         };
         // SAFETY: builder is the receiver's native field.
-        unsafe { peer::with::<Builder, _>(builder, |b| b.ops.extend(ops)) };
+        unsafe { peer::with::<Builder, _>(builder, |b| b.retain(layer)) };
     });
 }
 
@@ -487,8 +580,8 @@ pub(crate) extern "C" fn add_retained(builder: *mut c_void, layer: sys::Dart_Han
 pub(crate) extern "C" fn build(builder: *mut c_void, out_scene: sys::Dart_Handle) {
     guard((), || {
         // SAFETY: builder is the receiver's native field.
-        let ops = unsafe { peer::with::<Builder, _>(builder, |b| std::mem::take(&mut b.ops)) }
-            .unwrap_or_default();
+        let built = unsafe { peer::with::<Builder, _>(builder, std::mem::take) };
+        let ops = built.unwrap_or_default().build();
         // SAFETY: a Handle-parameter native.
         if let Err(e) = unsafe { peer::attach(out_scene, Arc::new(Scene { ops }), 0) } {
             eprintln!("fl-ui: SceneBuilder::build: {e}");
@@ -515,3 +608,144 @@ pub(crate) extern "C" fn layer_dispose(layer: *mut c_void) {
 const IDENTITY: [f64; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offset(dx: usize) -> LayerOp {
+        LayerOp::PushOffset {
+            dx: dx as f64,
+            dy: 0.0,
+        }
+    }
+
+    /// Scenes of layers in layers, some added again from scenes before and
+    /// some never closed, hold the operations they would if each layer had
+    /// a copy of its own.
+    #[test]
+    fn a_scene_is_as_if_each_layer_were_copied() {
+        // xorshift: the same scenes each time.
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let mut kept: Vec<(Retained, Vec<LayerOp>)> = Vec::new();
+        let (mut reused, mut deepest) = (0, 0);
+        for scene in 0..300 {
+            let mut builder = Builder::default();
+            let mut want: Vec<LayerOp> = Vec::new();
+            let mut open: Vec<(usize, Retained)> = Vec::new();
+            for step in 0..random(120) {
+                match random(7) {
+                    0..=2 => {
+                        let op = offset(scene * 1000 + step);
+                        open.push((want.len(), builder.push(op.clone())));
+                        want.push(op);
+                        deepest = deepest.max(open.len());
+                    }
+                    3 | 4 => {
+                        builder.pop();
+                        want.push(LayerOp::Pop);
+                        if let Some((start, layer)) = open.pop() {
+                            kept.push((layer, want[start..].to_vec()));
+                        }
+                    }
+                    // One of the last few closed, of this scene or another.
+                    5 if !kept.is_empty() => {
+                        let (layer, ops) = &kept[kept.len() - 1 - random(kept.len().min(9))];
+                        if want.len() + ops.len() < 5000 {
+                            builder.retain(Arc::clone(layer));
+                            want.extend_from_slice(ops);
+                            reused += 1;
+                        }
+                    }
+                    _ => {
+                        // Still open: it has nothing yet.
+                        if let Some((_, layer)) = open.last() {
+                            builder.retain(Arc::clone(layer));
+                        }
+                    }
+                }
+            }
+            let len: usize = builder.nodes.iter().map(Node::len).sum();
+            assert_eq!(len, want.len(), "scene {scene}");
+            assert_eq!(builder.build(), want, "scene {scene}");
+            // The framework lets go of some, in no order.
+            while kept.len() > 40 {
+                kept.swap_remove(random(kept.len()));
+            }
+        }
+        assert!(reused > 100 && deepest > 10, "{reused} reused, {deepest}");
+    }
+
+    /// However deep the layers, they are laid out and dropped on a small
+    /// stack.
+    #[test]
+    fn deep_layers_take_no_stack() {
+        const DEEP: usize = 200_000;
+        let run = || {
+            let mut builder = Builder::default();
+            let outer = builder.push(offset(0));
+            for i in 1..DEEP {
+                builder.push(offset(i));
+            }
+            for _ in 0..DEEP {
+                builder.pop();
+            }
+            let mut again = Builder::default();
+            again.retain(Arc::clone(&outer));
+            assert_eq!(builder.build().len(), 2 * DEEP);
+            drop(outer);
+            let ops = again.build();
+            assert_eq!(ops.len(), 2 * DEEP);
+            assert_eq!(ops[DEEP - 1..=DEEP], [offset(DEEP - 1), LayerOp::Pop]);
+        };
+        std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn(run)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A builder that has been built, a layer still open, starts anew, as
+    /// `build` leaves the framework's.
+    #[test]
+    fn a_built_builder_is_empty() {
+        let mut builder = Builder::default();
+        builder.push(offset(0));
+        builder.push(offset(1));
+        let ops = std::mem::take(&mut builder).build();
+        assert_eq!(ops, [offset(0), offset(1)]);
+        builder.pop();
+        let layer = builder.push(offset(2));
+        builder.pop();
+        assert_eq!(layer.get().map(|l| l.len), Some(2));
+        assert_eq!(builder.build(), [LayerOp::Pop, offset(2), LayerOp::Pop]);
+    }
+
+    /// A layer the framework has let go of is dropped with the scene it is
+    /// in, not kept by a layer beside it that is still in use.
+    #[test]
+    fn a_layer_kept_keeps_nothing_beside_it() {
+        let mut builder = Builder::default();
+        builder.push(offset(0));
+        let beside = builder.push(offset(1));
+        builder.pop();
+        let kept = builder.push(offset(2));
+        builder.pop();
+        builder.pop();
+        let beside = {
+            let weak = Arc::downgrade(&beside);
+            drop(beside);
+            weak
+        };
+        builder.build();
+        assert!(beside.upgrade().is_none());
+        assert_eq!(kept.get().map(|l| l.len), Some(2));
+    }
+}
