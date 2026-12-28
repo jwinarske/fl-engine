@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 /// A vertical blank of the display, and the time between two.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vblank {
-    /// One of them: the last the compositor composed at, or the next.
+    /// One of them: the last the compositor composed at, or one to come, up
+    /// to two periods ahead.
     pub at: Instant,
     /// The time between two.
     pub period: Duration,
@@ -101,7 +102,8 @@ mod tests {
     use super::*;
 
     /// On a desktop the compositor answers with a display's rate, and a
-    /// blank no later than the next. Ten asks a short while apart agree on
+    /// blank no later than the second to come: a virtual machine's has been
+    /// seen 1.13 periods ahead. Ten asks a short while apart agree on
     /// the rate, and their blanks are whole periods apart, or the same one
     /// while the compositor is idle.
     #[test]
@@ -112,7 +114,7 @@ mod tests {
         };
         assert!((20.0..=1000.0).contains(&first.hz), "{first:?}");
         let ahead = first.at.saturating_duration_since(Instant::now());
-        assert!(ahead <= first.period, "{first:?} is {ahead:?} ahead");
+        assert!(ahead <= first.period * 2, "{first:?} is {ahead:?} ahead");
         for _ in 0..10 {
             std::thread::sleep(Duration::from_millis(7));
             let next = vblank().expect("the compositor answered once");

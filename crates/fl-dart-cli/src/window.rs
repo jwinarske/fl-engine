@@ -588,7 +588,7 @@ pub(crate) fn open(
     }
     #[cfg(windows)]
     if !hz_given {
-        pace(Arc::clone(&attached))?;
+        pace(Arc::clone(&attached), Arc::clone(&shared))?;
     }
     *lock(&SHOWN) = Some(Shown {
         #[cfg(any(windows, target_os = "linux"))]
@@ -666,23 +666,53 @@ pub(crate) fn detach() {
 
 /// How often the display's blanks are asked for: their rate is exact, and
 /// a loop extrapolates from the last, so this is for a drift, a rate that
-/// changes, or a compositor gone idle and back.
-#[cfg(not(target_os = "linux"))]
+/// changes, or a compositor gone idle and back. On Windows a quarter of a
+/// second: a laptop's panel can change its rate as what it shows changes
+/// (dynamic refresh rate), and asking costs under a microsecond (#340).
+#[cfg(windows)]
+const PACE_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+#[cfg(target_os = "macos")]
 const PACE_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The attached run's frames begun at the display's blanks, as a KMS
 /// display's flips begin them ([`fl_shell::Wake::vsync`]): the
 /// compositor's, told every [`PACE_EVERY`], on a thread that ends with the
-/// process. A run is told first as it is attached ([`attach`]).
+/// process. A run is told first as it is attached ([`attach`]). The view
+/// is told the rate too once it has moved, as a panel's dynamic refresh
+/// rate moves it. Both are the primary display's, as the compositor gives
+/// them ([`vblank`]), as the rate the view opened with is.
 #[cfg(windows)]
-fn pace(attached: Attached) -> Result<(), String> {
+fn pace(attached: Attached, view: View) -> Result<(), String> {
     std::thread::Builder::new()
         .name("fl-window-vsync".into())
-        .spawn(move || loop {
-            std::thread::sleep(PACE_EVERY);
-            if let Some(vblank) = vblank() {
-                if let Some(run) = lock(&attached).as_ref() {
-                    run.wake.vsync(vblank.at, vblank.period);
+        .spawn(move || {
+            // A new rate seen at the last ask: told once the next agrees, so
+            // that a panel moving back and forth between two rates is not
+            // told each move.
+            let mut seen = None::<f64>;
+            loop {
+                std::thread::sleep(PACE_EVERY);
+                if let Some(vblank) = vblank() {
+                    // Under the lock a run is attached under, as a resize is.
+                    let attached = lock(&attached);
+                    let mut now = lock(&view);
+                    // A change of rate is a change of the display's metrics,
+                    // and the framework builds a frame for one, as for a
+                    // resize: none while the window is minimized, which is told
+                    // after it is back.
+                    let other = (now.refresh_rate - vblank.hz).abs() > 0.5;
+                    let held = seen.is_some_and(|hz| (hz - vblank.hz).abs() <= 0.5);
+                    seen = other.then_some(vblank.hz);
+                    let moved = other && held && !HIDDEN.load(Ordering::Acquire);
+                    if moved {
+                        now.refresh_rate = vblank.hz;
+                    }
+                    if let Some(run) = attached.as_ref() {
+                        run.wake.vsync(vblank.at, vblank.period);
+                        if moved {
+                            run.wake.set_view(*now);
+                        }
+                    }
                 }
             }
         })

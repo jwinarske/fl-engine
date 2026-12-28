@@ -507,6 +507,8 @@ jobs:
         run: |
           ci/apt-update.sh
           sudo apt-get install -y -qq mesa-vulkan-drivers weston adwaita-icon-theme libxkbcommon-dev xkb-data libx11-data libseat-dev libinput-dev libudev-dev
+          # lavapipe's code is made for the processor, and so may its pixels be.
+          lscpu | grep -E '^(Model name|CPU\(s\)):'; grep -c avx512f /proc/cpuinfo || true
       - name: Fetch the prebuilt VM
         env:
           GITHUB_TOKEN: ${{ github.token }}
