@@ -236,13 +236,8 @@ impl Window {
         // None while the window has no area, opened minimized: the first
         // frame after it has one makes it. Any other failure is the run's.
         if let Some((w, h)) = (window.client)() {
-            window.target = match swapchain(
-                vk,
-                surface,
-                Extent2D::new(w, h),
-                window.mode,
-                window.repaint.on,
-            ) {
+            let size = Extent2D::new(w, h);
+            window.target = match SwapchainTarget::new(vk, surface, size, window.mode) {
                 Ok(target) => {
                     window.format = target.format();
                     Some(target)
@@ -386,12 +381,20 @@ impl Window {
             let surface = self
                 .surface
                 .ok_or(Error::Unsupported("a destroyed target"))?;
-            self.target = Some(swapchain(vk, surface, client, self.mode, self.repaint.on)?);
+            self.target = Some(SwapchainTarget::new(vk, surface, client, self.mode)?);
         }
         let target = self
             .target
             .as_mut()
             .ok_or(Error::Unsupported("a destroyed target"))?;
+        let behind = device.gpu.unfinished();
+        // Nothing where it does already. A swapchain newly made is made again
+        // here, and as below that waits for the application's passes too:
+        // done here, and not where it is made, so that one given up on is
+        // still the window's, to be let go with it.
+        if self.repaint.on {
+            patiently(behind, || target.set_keep_contents(vk, true))?;
+        }
         // Not where the surface would give the same size again, as one whose
         // limit the window has outgrown (#313): made again, the swapchain
         // waits for every frame being drawn.
@@ -401,18 +404,27 @@ impl Window {
                 .and_then(|on| capabilities(vk, on))
                 .is_none_or(|says| extent_on(&says, client) != target.extent())
         {
-            target.reconfigure(vk, client)?;
+            // Which it does for five seconds at a time, the application's
+            // passes included: they share the queue.
+            patiently(behind, || target.reconfigure(vk, client))?;
         }
         let begun = Instant::now();
         // Waits for an image, which the presentation engine gives at the
         // display's rate, and for the frame before the last to be drawn:
         // what paces the thread. An image that does not come while a frame
         // is being drawn may be that frame's, and is waited for as it is;
-        // with none being drawn the window system is holding them all.
-        patiently(device.gpu.unfinished(), || {
+        // with none being drawn the window system is holding them all. A
+        // swapchain out of date is made again here, which waits for the
+        // application's passes too: and once more where there were any, as
+        // the last may have finished since the wait ran out.
+        let mut were = behind > 0;
+        patiently(behind, || {
             let acquired = target.acquire(vk).map(drop);
             match acquired {
-                Err(Error::Timeout { .. }) => Err(late(drawing(target, vk))),
+                Err(Error::Timeout { .. }) => {
+                    let are = drawing(target, vk) || device.gpu.keeps_the_device(vk);
+                    Err(late(std::mem::replace(&mut were, are) || are))
+                }
                 acquired => acquired,
             }
         })?;
@@ -697,25 +709,6 @@ fn present_mode(on: &On) -> PresentMode {
     }
 }
 
-/// A swapchain on `surface` of `extent`, whose images keep their pictures
-/// if it `keeps`, for a frame to draw only what has changed of one.
-fn swapchain(
-    vk: &mut emblema::vulkan::VulkanContext,
-    surface: ash::vk::SurfaceKHR,
-    extent: Extent2D,
-    mode: PresentMode,
-    keeps: bool,
-) -> Result<SwapchainTarget, Error> {
-    let mut target = SwapchainTarget::new(vk, surface, extent, mode)?;
-    if keeps {
-        if let Err(e) = target.set_keep_contents(vk, true) {
-            target.destroy(vk);
-            return Err(e);
-        }
-    }
-    Ok(target)
-}
-
 /// This thread told each display's own scale, where the system can: the
 /// raster thread's, which makes the swapchain. Windows 10 1607 on; looked
 /// up, not imported, so a system without it still starts the process.
@@ -878,9 +871,263 @@ impl Drop for Window {
 
 #[cfg(test)]
 mod tests {
-    use super::{extent_on, late};
-    use ash::vk::{Extent2D as Size, SurfaceCapabilitiesKHR};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::{extent_on, late, vulkan, SwapchainTarget, Window};
+    use crate::{waits_alone, Offscreen};
+    use ash::vk::{self, Extent2D as Size, SurfaceCapabilitiesKHR};
+    use emblema::present::PresentTarget as _;
     use emblema::{Error, Extent2D};
+    use fl_ui::gpu::{ColorTarget, Command, Pass, Step, TextureKind, TextureSpec, TextureStorage};
+    use fl_ui::Scene;
+
+    /// A pass of the application's that keeps the device for a time.
+    struct Busy {
+        raw: ash::Device,
+        queue: vk::Queue,
+        event: vk::Event,
+        pool: vk::CommandPool,
+        over: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Busy {
+        /// The device let go of, whatever became of the test, and then what
+        /// kept it.
+        fn drop(&mut self) {
+            if let Some(over) = self.over.take() {
+                let _ = over.join();
+            }
+            // SAFETY: the event is set, so the queue finishes, and nothing
+            // else has these. The test's thread is the queue's.
+            unsafe {
+                let _ = self.raw.queue_wait_idle(self.queue);
+                self.raw.destroy_event(self.event, None);
+                self.raw.destroy_command_pool(self.pool, None);
+            }
+        }
+    }
+
+    /// Keeps the device from what it is given after this, for `time`: a
+    /// pass of the application's that takes as long, submitted behind it.
+    /// To be dropped before the window.
+    fn busy_for(window: &mut Window, time: Duration) -> Busy {
+        let device = &mut window.offscreen.device;
+        let vk = vulkan(&mut device.ctx).unwrap();
+        let raw = vk.raw_device().clone();
+        // SAFETY: what is made here is used by this submission alone, on
+        // the thread the queue is used on, and is destroyed after it.
+        let (event, pool) = unsafe {
+            let event = raw
+                .create_event(&vk::EventCreateInfo::default(), None)
+                .unwrap();
+            let pool = raw
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(vk.queue_family_index()),
+                    None,
+                )
+                .unwrap();
+            let commands = raw
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(1),
+                )
+                .unwrap();
+            raw.begin_command_buffer(commands[0], &vk::CommandBufferBeginInfo::default())
+                .unwrap();
+            raw.cmd_wait_events(
+                commands[0],
+                &[event],
+                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                &[],
+                &[],
+                &[],
+            );
+            raw.end_command_buffer(commands[0]).unwrap();
+            raw.queue_submit(
+                vk.raw_queue(),
+                &[vk::SubmitInfo::default().command_buffers(&commands)],
+                vk::Fence::null(),
+            )
+            .unwrap();
+            (event, pool)
+        };
+        let queue = vk.raw_queue();
+        device.gpu.apply(
+            &mut device.ctx,
+            Command::Submit {
+                steps: vec![Step::Pass(Pass {
+                    colors: vec![ColorTarget {
+                        texture: 1,
+                        resolve: None,
+                        level: 0,
+                        slice: 0,
+                        load: 2,
+                        store: 1,
+                        clear: [0.0, 1.0, 0.0, 1.0],
+                    }],
+                    depth_stencil: None,
+                    draws: Vec::new(),
+                })],
+                sent: 0,
+                done: None,
+                presents: Vec::new(),
+            },
+        );
+        assert_eq!(device.gpu.unfinished(), 1);
+        let sets = raw.clone();
+        let over = std::thread::spawn(move || {
+            std::thread::sleep(time);
+            // SAFETY: the device and the event outlive this thread, which
+            // `Busy` joins.
+            let _ = unsafe { sets.set_event(event) };
+        });
+        Busy {
+            raw,
+            queue,
+            event,
+            pool,
+            over: Some(over),
+        }
+    }
+
+    /// The size a test says its window has.
+    type Says = Arc<Mutex<(u32, u32)>>;
+
+    /// A window on a surface with nothing behind it, and what it says of its
+    /// size; `None` where there is no such surface to draw to.
+    fn unseen() -> Option<(Window, Says)> {
+        let mut window = Window::minimized(Offscreen::new(64, 48).unwrap());
+        let vk = vulkan(&mut window.offscreen.device.ctx).unwrap();
+        let surface = match emblema::wsi::create_headless_surface(vk) {
+            Ok(surface) => surface,
+            Err(e) => {
+                eprintln!("skipping: {e}");
+                return None;
+            }
+        };
+        window.surface = Some(surface);
+        let size = Extent2D::new(64, 48);
+        window.target = match SwapchainTarget::new(vk, surface, size, window.mode) {
+            Ok(target) => Some(target),
+            Err(e) => {
+                eprintln!("skipping: {e}");
+                return None;
+            }
+        };
+        let client = Arc::new(Mutex::new((64, 48)));
+        let says = Arc::clone(&client);
+        window.client = Box::new(move || Some(*says.lock().unwrap()));
+        let device = &mut window.offscreen.device;
+        device.gpu.apply(
+            &mut device.ctx,
+            Command::CreateTexture {
+                id: 1,
+                spec: TextureSpec {
+                    storage: TextureStorage::DevicePrivate,
+                    // r8g8b8a8UNormInt
+                    format: 4,
+                    width: 4,
+                    height: 4,
+                    samples: 1,
+                    kind: TextureKind::Texture2D,
+                    render_target: true,
+                    shader_read: true,
+                    mip_levels: 1,
+                    zeroed: false,
+                },
+            },
+        );
+        Some((window, client))
+    }
+
+    /// A window resized while a pass of the application's keeps the device
+    /// for longer than emblema's five seconds is drawn at its new size once
+    /// that is done, and with none of its frames lost.
+    #[test]
+    #[ignore = "needs a Vulkan driver"]
+    fn a_resize_waits_out_a_pass_longer_than_one_wait() {
+        let _alone = waits_alone();
+        let Some((mut window, client)) = unseen() else {
+            return;
+        };
+        let scene = Scene { ops: Vec::new() };
+        window.frame(&scene).unwrap();
+        let presented = window.presented;
+        let busy = busy_for(&mut window, Duration::from_millis(5600));
+        *client.lock().unwrap() = (96, 80);
+        let begun = Instant::now();
+        let drawn = window.frame(&scene);
+        let took = begun.elapsed();
+        drop(busy);
+        drawn.unwrap();
+        assert!(took >= Duration::from_secs(5), "{took:?}");
+        assert_eq!(window.presented, presented + 1);
+        assert_eq!(window.unshown_all, 0);
+        let extent = window.target.as_ref().unwrap().extent();
+        assert_eq!(extent, Extent2D::new(96, 80));
+    }
+
+    /// The same for a swapchain newly made that is to keep its images'
+    /// pictures, which makes it again.
+    #[test]
+    #[ignore = "needs a Vulkan driver"]
+    fn a_swapchain_made_to_keep_its_pictures_waits_out_a_pass_longer_than_one_wait() {
+        let _alone = waits_alone();
+        let Some((mut window, _)) = unseen() else {
+            return;
+        };
+        let scene = Scene { ops: Vec::new() };
+        window.remake();
+        window.repaint.on = true;
+        let busy = busy_for(&mut window, Duration::from_millis(5600));
+        let begun = Instant::now();
+        let drawn = window.frame(&scene);
+        let took = begun.elapsed();
+        drop(busy);
+        drawn.unwrap();
+        assert!(took >= Duration::from_secs(5), "{took:?}");
+        assert_eq!((window.presented, window.unshown_all), (1, 0));
+    }
+
+    /// The same where the swapchain is made again as an image is asked for,
+    /// with none of the window's own frames being drawn: the wait is known
+    /// for the device's, and not taken for the window system's, for which
+    /// the swapchain would be let go.
+    #[test]
+    #[ignore = "needs a Vulkan driver"]
+    fn an_image_waits_out_a_pass_longer_than_one_wait() {
+        let _alone = waits_alone();
+        let Some((mut window, client)) = unseen() else {
+            return;
+        };
+        let scene = Scene { ops: Vec::new() };
+        window.frame(&scene).unwrap();
+        assert!(crate::Target::settle(&mut window));
+        let presented = window.presented;
+        let busy = busy_for(&mut window, Duration::from_millis(10_800));
+        let device = &mut window.offscreen.device;
+        let vk = vulkan(&mut device.ctx).unwrap();
+        assert!(device.gpu.keeps_the_device(vk));
+        // Given up on, so that asking for an image is what makes it.
+        let target = window.target.as_mut().unwrap();
+        let failed = target.reconfigure(vk, Extent2D::new(96, 80));
+        assert!(matches!(failed, Err(Error::Timeout { .. })), "{failed:?}");
+        assert_eq!(target.extent(), Extent2D::new(64, 48));
+        // The size it has, so the frame does not ask for another.
+        assert_eq!(*client.lock().unwrap(), (64, 48));
+        let drawn = window.frame(&scene);
+        drop(busy);
+        drawn.unwrap();
+        assert_eq!(window.presented, presented + 1);
+        assert_eq!(window.unshown_all, 0);
+        let device = &mut window.offscreen.device;
+        let vk = vulkan(&mut device.ctx).unwrap();
+        assert!(!device.gpu.keeps_the_device(vk));
+    }
 
     #[test]
     fn a_swapchain_is_the_surface_s_size_or_the_window_s_within_its_limit() {
