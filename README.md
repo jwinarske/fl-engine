@@ -228,6 +228,8 @@ With `--times`, a run ends by saying where its frames' time went: the UI thread'
 
     fl-dart run-app out/counter.so --kms --frames 600 --times
 
+A run off screen prints a line for each frame, with its size and how many layers, pictures and draws it has. On a display or in a window `--frame-lines` asks for them.
+
 A last line, `fills:`, is of the filled paths whose triangles are kept from frame to frame, so that one that does not change is not triangulated again in each: how many were answered from what is kept (`hits`), how many were not and were made (`misses`), how many were discarded for room (`evictions`), and what is kept at the end. Paths of a few points and strokes are not looked for, and are in none of them.
 
 A frame's antialiased edges are drawn at four samples, and at one on Mesa's

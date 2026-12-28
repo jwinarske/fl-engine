@@ -3515,7 +3515,7 @@ fn an_app_is_shown_in_a_window_until_it_ends() {
     ];
     let o = common::fl_dart_cmd()
         .args(window)
-        .args(["--frames", "30", "--times"])
+        .args(["--frames", "30", "--times", "--frame-lines"])
         .output()
         .unwrap();
     let out = String::from_utf8_lossy(&o.stdout);
@@ -3538,7 +3538,9 @@ fn an_app_is_shown_in_a_window_until_it_ends() {
     assert!(killed.success());
     let o = child.wait_with_output().unwrap();
     assert!(o.status.success(), "{o:?}");
-    assert!(String::from_utf8_lossy(&o.stdout).contains("\nwindow: 320x200@"));
+    assert!(String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .any(|l| l.starts_with("window: 320x200@")));
 
     let o = common::fl_dart(&[
         "run-app".as_ref(),
@@ -3630,7 +3632,7 @@ fn an_app_is_shown_in_a_wayland_window() {
     let shown = |weston: &Weston, args: &[&str], size: &str| {
         let o = weston
             .run(&app, args)
-            .args(["--frames", "30", "--times"])
+            .args(["--frames", "30", "--times", "--frame-lines"])
             .output()
             .unwrap();
         let out = String::from_utf8_lossy(&o.stdout);
@@ -3647,6 +3649,15 @@ fn an_app_is_shown_in_a_wayland_window() {
     };
     shown(&desktop, &[], "320x200");
     shown(&desktop, &["--fullscreen"], "640x480");
+    // Unless asked for, no frame is a line: nobody reads them there.
+    let o = desktop
+        .run(&app, &["--frames", "30", "--times"])
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{o:?}");
+    assert!(out.contains("raster: frames=30 "), "{out}");
+    assert!(!out.contains("frame 1:"), "{out}");
     let o = desktop.run(&app, &["--shell", "agl"]).output().unwrap();
     assert!(!o.status.success(), "{o:?}");
     let err = String::from_utf8_lossy(&o.stderr);
@@ -3659,7 +3670,7 @@ fn an_app_is_shown_in_a_wayland_window() {
     shown(&ivi, &["--ivi-surface", "7"], "320x200");
 
     let mut child = desktop
-        .run(&app, &[])
+        .run(&app, &["--frame-lines"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
