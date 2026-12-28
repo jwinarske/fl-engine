@@ -8,7 +8,7 @@ use emblema::{Canvas, Extent2D, PixelFormat};
 use fl_ui::Scene;
 
 use crate::damage::{self, Damage};
-use crate::{canvas_of, Device, RasterError, Settle};
+use crate::{canvas_of, canvas_samples, Device, RasterError, Settle};
 
 /// The most of a buffer drawn alone, one in this many: the frame's pass
 /// loads and stores all of it however little is drawn, and past some size
@@ -199,8 +199,8 @@ impl Repaint {
     }
 
     /// Says where the frame just drawn, `only` of it anew, is not as `scene`
-    /// drawn whole: `got` is its pixels, and `after` what its target draws
-    /// after the scene. It may be [`levels_allowed`] off.
+    /// drawn whole, but for what [`not_as`] lets pass: `got` is its pixels,
+    /// and `after` what its target draws after the scene.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hold(
         &mut self,
@@ -231,22 +231,17 @@ impl Repaint {
         .and_then(|()| Ok(ctx.read(&mut whole)?));
         ctx.destroy_surface(whole);
         let want = drawn?;
-        let bytes = format.bytes_per_pixel() as usize;
-        let allowed = levels_allowed(format);
-        let (mut far, mut most, mut first) = (0, 0, 0);
-        for (i, (a, b)) in got
-            .chunks_exact(bytes)
-            .zip(want.chunks_exact(bytes))
-            .enumerate()
-        {
-            let off = levels_off(format, a, b);
-            most = most.max(off);
-            if off > allowed {
-                if far == 0 {
-                    first = i as u32;
-                }
-                far += 1;
-            }
+        let samples = canvas_samples(ctx);
+        let NotAs {
+            far,
+            most,
+            first,
+            sample_off,
+        } = not_as(format, got, &want, size.0, samples);
+        if sample_off > 0 {
+            eprintln!(
+                "fl-raster: repaint: {sample_off} pixels at edges are a sample off the whole frame, {only:?} drawn"
+            );
         }
         if far > 0 {
             self.wrong += 1;
@@ -258,6 +253,89 @@ impl Repaint {
         }
         Ok(())
     }
+}
+
+/// A pixel's channels, in units of 1/255 of a level: a 10-bit one's steps
+/// are finer than a level.
+fn channels(format: PixelFormat, pixel: &[u8]) -> [u32; 4] {
+    if let (PixelFormat::Rgb10A2Unorm, Ok(p)) = (format, pixel.try_into()) {
+        let p = u32::from_le_bytes(p);
+        let of = |shift: u32, most: u32| (p >> shift & most) * 255 * 255 / most;
+        return [of(0, 1023), of(10, 1023), of(20, 1023), of(30, 3)];
+    }
+    std::array::from_fn(|i| pixel.get(i).map_or(0, |&v| u32::from(v) * 255))
+}
+
+/// What [`not_as`] finds.
+#[derive(Debug, Default, PartialEq)]
+struct NotAs {
+    /// The pixels that are not as they should be, how far off the furthest
+    /// is, and which is the first.
+    far: u32,
+    most: u32,
+    first: u32,
+    /// Those let pass as one sample off at an edge.
+    sample_off: u32,
+}
+
+/// How `got` differs from `want`, `width` pixels wide.
+///
+/// Each pixel may be off by [`levels_allowed`], and at an edge by one
+/// sample more. The part is drawn in a layer with its own origin, so the
+/// corners of its shapes are computed from other numbers than in the whole
+/// frame. Now and then one rounds the other way when the GPU snaps it to a
+/// fraction of a pixel, and a sample right at the edge changes sides. That
+/// moves a channel by one in `samples` of the contrast at the edge, usually
+/// no more than there is among the pixels around it, and leaves it between
+/// the lowest and the highest of them.
+fn not_as(format: PixelFormat, got: &[u8], want: &[u8], width: u32, samples: u32) -> NotAs {
+    let bytes = format.bytes_per_pixel() as usize;
+    let width = width as usize;
+    let allowed = levels_allowed(format);
+    let mut found = NotAs::default();
+    for (i, (a, b)) in got
+        .chunks_exact(bytes)
+        .zip(want.chunks_exact(bytes))
+        .enumerate()
+    {
+        let off = levels_off(format, a, b);
+        if off <= allowed {
+            continue;
+        }
+        let (x, y) = (i % width, i / width);
+        let (mut low, mut high) = ([u32::MAX; 4], [0; 4]);
+        for v in y.saturating_sub(1)..=y + 1 {
+            for u in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                let Some(near) = want.get((v * width + u) * bytes..) else {
+                    continue;
+                };
+                let Some(near) = near.get(..bytes) else {
+                    continue;
+                };
+                for (c, value) in channels(format, near).into_iter().enumerate() {
+                    low[c] = low[c].min(value);
+                    high[c] = high[c].max(value);
+                }
+            }
+        }
+        let (a, b) = (channels(format, a), channels(format, b));
+        let slack = allowed * 255;
+        let sample_off = (0..4).all(|c| {
+            a[c].abs_diff(b[c]) <= (high[c] - low[c]).div_ceil(samples.max(1)) + slack
+                && a[c] + slack >= low[c]
+                && a[c] <= high[c] + slack
+        });
+        if sample_off {
+            found.sample_off += 1;
+            continue;
+        }
+        if found.far == 0 {
+            found.first = i as u32;
+        }
+        found.far += 1;
+        found.most = found.most.max(off);
+    }
+    found
 }
 
 fn is_small(damage: Damage, size: (u32, u32)) -> bool {
@@ -283,8 +361,9 @@ fn wanted(said: &str, unasked: bool) -> bool {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{wanted, Repaint, WHOLE_EVERY};
+    use super::{not_as, wanted, Repaint, WHOLE_EVERY};
     use crate::damage::Damage;
+    use crate::PixelFormat;
 
     #[test]
     fn a_display_is_drawn_in_part_unless_told_and_a_window_if_told() {
@@ -296,6 +375,76 @@ mod tests {
         ] {
             assert_eq!(wanted(said, true), display, "{said:?}");
             assert_eq!(wanted(said, false), window, "{said:?}");
+        }
+    }
+
+    /// A pixel at an edge may be one sample off, and nothing else: not two,
+    /// nor any with nothing near it, nor what an earlier frame left there.
+    #[test]
+    fn a_pixel_may_be_a_sample_off_at_an_edge_and_no_more() {
+        const FORMAT: PixelFormat = PixelFormat::Rgba8Unorm;
+        const SIDE: usize = 16;
+        let gray = |v: u8| [v, v, v, 255];
+        let put = |pixels: &mut [u8], x: usize, y: usize, color: [u8; 4]| {
+            pixels[(y * SIDE + x) * 4..][..4].copy_from_slice(&color);
+        };
+        // Light, with a dark box whose left edge is half covered.
+        let mut want = gray(240).repeat(SIDE * SIDE);
+        for y in 4..12 {
+            put(&mut want, 4, y, gray(140));
+            for x in 5..12 {
+                put(&mut want, x, y, gray(40));
+            }
+        }
+        let off = |samples: u32, changes: &[(usize, usize, [u8; 4])]| {
+            let mut got = want.clone();
+            for &(x, y, color) in changes {
+                put(&mut got, x, y, color);
+            }
+            let n = not_as(FORMAT, &got, &want, SIDE as u32, samples);
+            (n.far, n.most, n.first, n.sample_off)
+        };
+        assert_eq!(off(4, &[]), (0, 0, 0, 0));
+        // A sample of four is 50 of the 200 between light and dark, either
+        // way. Two levels off is not looked at.
+        let edge = [(4, 6, gray(190)), (4, 7, gray(90)), (4, 8, gray(142))];
+        assert_eq!(off(4, &edge), (0, 0, 0, 2));
+        assert_eq!(off(4, &[(4, 6, gray(240))]), (1, 100, 6 * 16 + 4, 0));
+        // Of one sample, all of it, but no darker than the box.
+        assert_eq!(off(1, &[(4, 6, gray(240))]).0, 0);
+        assert_eq!(off(1, &[(4, 6, gray(30))]).0, 1);
+        // Away from an edge, by as little as three.
+        assert_eq!(off(4, &[(14, 2, gray(237))]), (1, 3, 2 * 16 + 14, 0));
+        assert_eq!(off(4, &[(8, 8, gray(90))]).0, 1);
+        // Beyond what is around it, if by less than a sample.
+        assert_eq!(off(4, &[(5, 6, gray(20))]).0, 1);
+        // The box where it was a frame ago, a pixel to the left.
+        let left: Vec<_> = (4..12).map(|y| (3, y, gray(140))).collect();
+        assert_eq!(off(4, &left).0, 8);
+        // At the picture's corners, where there is less around.
+        let corners = [(0, 0, gray(0)), (15, 15, gray(0))];
+        assert_eq!(off(4, &corners), (2, 240, 0, 0));
+
+        // An edge in one channel lets no other be off.
+        let mut red = gray(0).repeat(SIDE * SIDE);
+        for y in 0..SIDE {
+            for x in 8..SIDE {
+                put(&mut red, x, y, [200, 0, 0, 255]);
+            }
+        }
+        for (color, far) in [([150, 0, 0, 255], 0), ([200, 50, 0, 255], 1)] {
+            let mut got = red.clone();
+            put(&mut got, 8, 3, color);
+            assert_eq!(not_as(FORMAT, &got, &red, SIDE as u32, 4).far, far);
+        }
+
+        // Ten bits a channel: a sample of the 1,023 is 256.
+        let ten = |red: u32| (red | 3 << 30).to_le_bytes();
+        let want: Vec<u8> = [0, 0, 1023, 1023].into_iter().flat_map(ten).collect();
+        for (red, far) in [(767, 0), (700, 1)] {
+            let got: Vec<u8> = [0, 0, red, 1023].into_iter().flat_map(ten).collect();
+            let n = not_as(PixelFormat::Rgb10A2Unorm, &got, &want, 4, 4);
+            assert_eq!(n.far, far, "{red}");
         }
     }
 
