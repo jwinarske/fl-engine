@@ -147,8 +147,9 @@ naga = { version = "23", default-features = false }
 # 0.10.0 for what follows: the commonest linear and radial gradients have a
 # shader of their own (emblema #488), which shades them in about half the GPU
 # time on a Raspberry Pi 5. And an i.MX 8M Plus's driver, which loses what is
-# drawn into a display's buffer, is refused one (emblema #492). Letting go of images does not wait for uploads (emblema #496),
-# and a GPU's own driver comes before Vulkan on Direct3D 12 (emblema #497).
+# drawn into a display's buffer, is refused one (emblema #492). Letting go of
+# images does not wait for uploads (emblema #496), and a GPU's own driver comes
+# before Vulkan on Direct3D 12 (emblema #497).
 # Descriptor sets are kept between frames (emblema #498), and one pipeline can
 # be built at a time (emblema #500). What is done differently for a driver that
 # draws wrong can be turned on and off with EMBLEMA_WORKAROUNDS (emblema #503).
