@@ -2080,6 +2080,23 @@ impl Resources {
         self.unfinished.len()
     }
 
+    /// Whether the device has something of the application's still to finish,
+    /// asked of it now, without waiting: a submission, one given up on, or a
+    /// write to a texture.
+    #[cfg(feature = "window")]
+    pub(crate) fn keeps_the_device(&self, vulkan: &mut VulkanContext) -> bool {
+        let runs = |u: &Unfinished| {
+            #[cfg(test)]
+            if self.frozen || u.since.elapsed() < self.takes {
+                return true;
+            }
+            u.submission
+                .as_ref()
+                .is_some_and(|s| matches!(vulkan.gpu_wait(s, Duration::ZERO), Ok(false)))
+        };
+        self.unfinished.iter().any(runs) || matches!(vulkan.gpu_settle(Duration::ZERO), Ok(false))
+    }
+
     /// How many textures there are.
     pub(crate) fn textures(&self) -> usize {
         self.textures.len()

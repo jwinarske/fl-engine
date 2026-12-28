@@ -5321,6 +5321,14 @@ pub fn write_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()
     w.finish().map_err(|e| png(&e))
 }
 
+/// Held while a test sets what ends every wait of the process, or waits:
+/// the tests run side by side.
+#[cfg(test)]
+fn waits_alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7601,13 +7609,6 @@ mod tests {
             quality: 0,
         });
         Queued::new(Arc::new(scene))
-    }
-
-    /// Held while a test sets what ends every wait of the process, or
-    /// waits: the tests run side by side.
-    fn waits_alone() -> std::sync::MutexGuard<'static, ()> {
-        static ALONE: Mutex<()> = Mutex::new(());
-        ALONE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Each scene the thread takes is waiting no longer, and what asked to
