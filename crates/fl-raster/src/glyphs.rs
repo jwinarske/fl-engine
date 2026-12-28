@@ -1000,9 +1000,16 @@ pub(crate) mod tests {
             origin: [x, 3.25],
             paint: Paint::default(),
         };
-        let nested = Arc::new(Picture {
-            draws: vec![Draw::Translate(0.3, 0.6), Draw::Save, glyphs(4.0)],
-        });
+        let nested = Arc::new(Picture::new(vec![
+            Draw::Translate(0.3, 0.6),
+            Draw::Save,
+            glyphs(4.0),
+        ]));
+        // One with no glyphs, which is not walked, that moves the canvas.
+        let moves = Arc::new(Picture::new(vec![
+            Draw::Scale(2.0, 3.0),
+            Draw::Translate(0.4, 0.0),
+        ]));
         #[rustfmt::skip]
         let sheared = [
             1.1, 0.2, 0.0, 0.0,
@@ -1010,38 +1017,38 @@ pub(crate) mod tests {
             0.0, 0.0, 1.0, 0.0,
             7.5, -2.25, 0.0, 1.0,
         ];
-        let picture = Arc::new(Picture {
-            draws: vec![
-                glyphs(1.0),
-                Draw::Save,
-                Draw::Translate(10.3, 20.7),
-                Draw::Scale(1.5, 0.75),
-                glyphs(2.0),
-                Draw::SaveLayer {
-                    bounds: Some([0.0, 0.0, 50.0, 50.0]),
-                    paint: Paint::default(),
-                },
-                Draw::Rotate(0.4),
-                Draw::Skew(0.2, 0.1),
-                glyphs(3.0),
-                Draw::Picture(nested),
-                Draw::Restore,
-                glyphs(5.0),
-                Draw::Restore,
-                Draw::Transform(sheared),
-                glyphs(6.0),
-                // No save of the picture's is left: the scene's own is taken.
-                Draw::Restore,
-                glyphs(7.0),
-                Draw::Rect {
-                    ltrb: [0.0, 0.0, 5.0, 5.0],
-                    paint: Paint::default(),
-                },
-                // Left open, for the end of the picture to close.
-                Draw::Save,
-                Draw::Translate(100.0, 0.0),
-            ],
-        });
+        let picture = Arc::new(Picture::new(vec![
+            glyphs(1.0),
+            Draw::Save,
+            Draw::Translate(10.3, 20.7),
+            Draw::Scale(1.5, 0.75),
+            glyphs(2.0),
+            Draw::SaveLayer {
+                bounds: Some([0.0, 0.0, 50.0, 50.0]),
+                paint: Paint::default(),
+            },
+            Draw::Rotate(0.4),
+            Draw::Skew(0.2, 0.1),
+            glyphs(3.0),
+            Draw::Picture(nested),
+            Draw::Picture(moves),
+            glyphs(4.5),
+            Draw::Restore,
+            glyphs(5.0),
+            Draw::Restore,
+            Draw::Transform(sheared),
+            glyphs(6.0),
+            // No save of the picture's is left: the scene's own is taken.
+            Draw::Restore,
+            glyphs(7.0),
+            Draw::Rect {
+                ltrb: [0.0, 0.0, 5.0, 5.0],
+                paint: Paint::default(),
+            },
+            // Left open, for the end of the picture to close.
+            Draw::Save,
+            Draw::Translate(100.0, 0.0),
+        ]));
         let add = |dx: f64, dy: f64| LayerOp::AddPicture {
             dx,
             dy,
@@ -1049,16 +1056,14 @@ pub(crate) mod tests {
         };
         // Three restores with nothing saved: the picture's own save, and
         // then what the layer it is in has on the stack.
-        let unbalanced = Arc::new(Picture {
-            draws: vec![
-                Draw::Restore,
-                glyphs(8.0),
-                Draw::Restore,
-                glyphs(9.0),
-                Draw::Restore,
-                glyphs(10.0),
-            ],
-        });
+        let unbalanced = Arc::new(Picture::new(vec![
+            Draw::Restore,
+            glyphs(8.0),
+            Draw::Restore,
+            glyphs(9.0),
+            Draw::Restore,
+            glyphs(10.0),
+        ]));
         let add_unbalanced = || LayerOp::AddPicture {
             dx: 0.75,
             dy: 0.5,
@@ -1170,9 +1175,9 @@ pub(crate) mod tests {
         let GlyphPass::Seen(drawn) = slots.glyphs else {
             unreachable!()
         };
-        // Seven runs a picture, one of them in a picture within it, and the
+        // Eight runs a picture, one of them in a picture within it, and the
         // picture ten times; three runs of the unbalanced one, four times.
-        assert_eq!(drawn.len(), 82);
+        assert_eq!(drawn.len(), 92);
         assert_eq!(format!("{walked:?}"), format!("{drawn:?}"));
         // And not all under one transform: the layers and the picture's own
         // moved them.
@@ -1184,13 +1189,11 @@ pub(crate) mod tests {
     /// the raster thread draws it; with the glyph cache it ended with.
     fn frame(run: Arc<GlyphRun>) -> (Vec<u8>, crate::Offscreen) {
         use fl_ui::{Draw, LayerOp, Paint, Picture, Scene};
-        let picture = Picture {
-            draws: vec![Draw::Glyphs {
-                run,
-                origin: [0.0, 0.0],
-                paint: Paint::default(),
-            }],
-        };
+        let picture = Picture::new(vec![Draw::Glyphs {
+            run,
+            origin: [0.0, 0.0],
+            paint: Paint::default(),
+        }]);
         let scene = Scene {
             ops: vec![LayerOp::AddPicture {
                 dx: 0.0,
@@ -1216,13 +1219,11 @@ pub(crate) mod tests {
             ops: vec![LayerOp::AddPicture {
                 dx: 20.0,
                 dy: 60.0,
-                picture: Arc::new(Picture {
-                    draws: vec![Draw::Glyphs {
-                        run,
-                        origin: [0.0, 0.0],
-                        paint: Paint::default(),
-                    }],
-                }),
+                picture: Arc::new(Picture::new(vec![Draw::Glyphs {
+                    run,
+                    origin: [0.0, 0.0],
+                    paint: Paint::default(),
+                }])),
             }],
         };
         let mut target = crate::Offscreen::new(300, 300).unwrap();
@@ -1273,13 +1274,11 @@ pub(crate) mod tests {
             ops: vec![LayerOp::AddPicture {
                 dx: 20.0,
                 dy: 60.0,
-                picture: Arc::new(Picture {
-                    draws: vec![Draw::Glyphs {
-                        run,
-                        origin: [0.0, 0.0],
-                        paint: Paint::default(),
-                    }],
-                }),
+                picture: Arc::new(Picture::new(vec![Draw::Glyphs {
+                    run,
+                    origin: [0.0, 0.0],
+                    paint: Paint::default(),
+                }])),
             }],
         };
         let mut target = crate::Offscreen::new(300, 300).unwrap();
@@ -1405,7 +1404,7 @@ pub(crate) mod tests {
                 ops: vec![LayerOp::AddPicture {
                     dx: 0.0,
                     dy: 0.0,
-                    picture: Arc::new(Picture { draws }),
+                    picture: Arc::new(Picture::new(draws)),
                 }],
             };
             let mut target = crate::Offscreen::new(300, 300).unwrap();

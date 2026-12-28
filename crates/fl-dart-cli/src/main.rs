@@ -2182,7 +2182,7 @@ fn summary(scene: &fl_ui::Scene) -> String {
         match op {
             LayerOp::AddPicture { picture, .. } => {
                 pictures += 1;
-                draws += picture.draws.len();
+                draws += picture.draws().len();
             }
             // A leaf, as a picture is, and no picture.
             LayerOp::Pop | LayerOp::AddTexture { .. } => {}
@@ -2210,7 +2210,7 @@ fn outline(scene: &fl_ui::Scene) -> String {
         for d in list {
             let _ = writeln!(out, "{:w$}{}", "", kind(d), w = depth * 2);
             if let Draw::Picture(p) = d {
-                draws(out, depth + 1, &p.draws);
+                draws(out, depth + 1, p.draws());
             }
         }
     }
@@ -2223,7 +2223,7 @@ fn outline(scene: &fl_ui::Scene) -> String {
         let _ = writeln!(out, "{:w$}{}", "", kind(op), w = depth * 2);
         match op {
             LayerOp::Pop | LayerOp::AddTexture { .. } => {}
-            LayerOp::AddPicture { picture, .. } => draws(&mut out, depth + 1, &picture.draws),
+            LayerOp::AddPicture { picture, .. } => draws(&mut out, depth + 1, picture.draws()),
             _ => depth += 1,
         }
     }

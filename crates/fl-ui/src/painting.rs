@@ -312,7 +312,114 @@ impl Paint {
 /// A finished recording. Immutable, shared by every layer that adds it.
 #[derive(Debug, Default)]
 pub struct Picture {
-    pub draws: Vec<Draw>,
+    draws: Vec<Draw>,
+    contents: Contents,
+    /// The bytes of the lists its draws own.
+    lists: usize,
+}
+
+/// What kinds of draw a picture has, those of the pictures inside it
+/// included: what a frame looks for before it draws. A picture of thousands
+/// of plain paths has none of them, and is not walked to find that out.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Contents {
+    /// An image, drawn or sampled by a shader.
+    pub images: bool,
+    /// A fragment program may run: a fragment shader, or an image filter.
+    pub programs: bool,
+    /// A paragraph's glyphs, or a restore of a save that is not the
+    /// picture's own, which moves the glyphs drawn after it. A recorder's
+    /// pictures have no such restore.
+    pub glyphs: bool,
+    /// Something is, or may be, drawn through a layer: a save layer, a
+    /// shadow, a mask blur, an image filter, or a fragment shader under a
+    /// color filter.
+    pub layers: bool,
+}
+
+impl Contents {
+    fn add(&mut self, draw: &Draw) {
+        match draw {
+            Draw::Image { .. } | Draw::ImageNine { .. } | Draw::Atlas { .. } => self.images = true,
+            Draw::Glyphs { .. } => self.glyphs = true,
+            Draw::SaveLayer { .. } | Draw::Shadow { .. } => self.layers = true,
+            Draw::Picture(p) => {
+                let inner = p.contents;
+                self.images |= inner.images;
+                self.programs |= inner.programs;
+                self.glyphs |= inner.glyphs;
+                self.layers |= inner.layers;
+            }
+            _ => {}
+        }
+        let Some(paint) = draw.paint() else {
+            return;
+        };
+        match &paint.shader {
+            Some(Shader::Image(_)) => self.images = true,
+            Some(Shader::Fragment(_)) => {
+                self.images = true;
+                self.programs = true;
+                self.layers |= paint.color_filter.is_some();
+            }
+            Some(Shader::Gradient(_)) | None => {}
+        }
+        self.programs |= paint.image_filter.is_some();
+        self.layers |= paint.image_filter.is_some() || paint.mask_blur.is_some();
+    }
+}
+
+impl Draw {
+    /// The paint a draw carries, if it carries one.
+    pub fn paint(&self) -> Option<&Paint> {
+        match self {
+            Draw::SaveLayer { paint, .. }
+            | Draw::Line { paint, .. }
+            | Draw::Points { paint, .. }
+            | Draw::Rect { paint, .. }
+            | Draw::RRect { paint, .. }
+            | Draw::DRRect { paint, .. }
+            | Draw::Oval { paint, .. }
+            | Draw::Circle { paint, .. }
+            | Draw::Path { paint, .. }
+            | Draw::Glyphs { paint, .. }
+            | Draw::Image { paint, .. }
+            | Draw::ImageNine { paint, .. }
+            | Draw::Atlas { paint, .. }
+            | Draw::Vertices { paint, .. }
+            | Draw::Paint(paint) => Some(paint),
+            Draw::Save
+            | Draw::Restore
+            | Draw::Translate(..)
+            | Draw::Scale(..)
+            | Draw::Rotate(_)
+            | Draw::Skew(..)
+            | Draw::Transform(_)
+            | Draw::ClipRect { .. }
+            | Draw::ClipRRect { .. }
+            | Draw::ClipPath { .. }
+            | Draw::Color { .. }
+            | Draw::Picture(_)
+            | Draw::Shadow { .. } => None,
+        }
+    }
+
+    /// The bytes of the lists the draw owns.
+    fn lists(&self) -> usize {
+        fn held<T>(list: &Vec<T>) -> usize {
+            list.capacity() * std::mem::size_of::<T>()
+        }
+        match self {
+            Draw::Points { points, .. } => held(points),
+            Draw::Atlas {
+                transforms,
+                rects,
+                colors,
+                ..
+            } => held(transforms) + held(rects) + colors.as_ref().map_or(0, held),
+            _ => 0,
+        }
+    }
 }
 
 impl PartialEq for Picture {
@@ -324,6 +431,36 @@ impl PartialEq for Picture {
 }
 
 impl Picture {
+    /// The picture of `draws`, walked once for its [`Contents`] and size.
+    pub fn new(draws: Vec<Draw>) -> Picture {
+        let mut contents = Contents::default();
+        let mut lists = 0;
+        let mut saves = 0usize;
+        for draw in &draws {
+            contents.add(draw);
+            match draw {
+                Draw::Save | Draw::SaveLayer { .. } => saves += 1,
+                Draw::Restore if saves == 0 => contents.glyphs = true,
+                Draw::Restore => saves -= 1,
+                _ => {}
+            }
+            lists += draw.lists();
+        }
+        Picture {
+            draws,
+            contents,
+            lists,
+        }
+    }
+
+    pub fn draws(&self) -> &[Draw] {
+        &self.draws
+    }
+
+    pub fn contents(&self) -> Contents {
+        self.contents
+    }
+
     /// About what the recording holds, in bytes, for the garbage collector
     /// to weigh a `Picture` by, where the engine's
     /// `Picture::GetAllocationSize` gives its display list's bytes: the
@@ -337,24 +474,9 @@ impl Picture {
     /// keeps a paint's attributes apart from the draws: the same picture
     /// says several times more. It is what is held.
     pub fn allocation_size(&self) -> usize {
-        fn held<T>(list: &Vec<T>) -> usize {
-            list.capacity() * std::mem::size_of::<T>()
-        }
-        let owned: usize = self
-            .draws
-            .iter()
-            .map(|draw| match draw {
-                Draw::Points { points, .. } => held(points),
-                Draw::Atlas {
-                    transforms,
-                    rects,
-                    colors,
-                    ..
-                } => held(transforms) + held(rects) + colors.as_ref().map_or(0, held),
-                _ => 0,
-            })
-            .sum();
-        std::mem::size_of::<Picture>() + self.draws.capacity() * std::mem::size_of::<Draw>() + owned
+        std::mem::size_of::<Picture>()
+            + self.draws.capacity() * std::mem::size_of::<Draw>()
+            + self.lists
     }
 }
 
@@ -468,7 +590,7 @@ pub(crate) extern "C" fn recorder_end(recorder: *mut c_void, out_picture: sys::D
             })
         }
         .unwrap_or_default();
-        let picture = Arc::new(Picture { draws });
+        let picture = Arc::new(Picture::new(draws));
         let size = picture.allocation_size();
         // SAFETY: as recorder_create.
         if let Err(e) = unsafe { peer::attach(out_picture, picture, size) } {
@@ -1243,6 +1365,125 @@ mod tests {
         d[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes())
     }
 
+    /// What a frame looks for in a picture is what it says it has: nothing,
+    /// for plain shapes, and each kind by the draws and paints that have it,
+    /// in it or in a picture inside it.
+    #[test]
+    fn a_picture_says_what_is_in_it() {
+        let image = Arc::new(ImageData::new(1, 1, vec![0; 4]));
+        let path = Arc::new(Path::default());
+        let drawn_with = |paint: Paint| Draw::Path {
+            path: Arc::clone(&path),
+            paint,
+        };
+        let of = |draws: Vec<Draw>| Picture::new(draws).contents();
+        let none = Contents::default();
+        let images = Contents {
+            images: true,
+            ..none
+        };
+        let programs = Contents {
+            programs: true,
+            ..none
+        };
+        let glyphs = Contents {
+            glyphs: true,
+            ..none
+        };
+        let layers = Contents {
+            layers: true,
+            ..none
+        };
+        assert_eq!(of(vec![]), none);
+        assert_eq!(
+            of(vec![
+                Draw::Save,
+                Draw::Translate(1.0, 2.0),
+                Draw::ClipPath {
+                    path: Arc::clone(&path),
+                    anti_alias: true,
+                },
+                drawn_with(Paint::default()),
+                Draw::Color {
+                    color: [1.0; 4],
+                    blend_mode: 0,
+                },
+                Draw::Restore,
+            ]),
+            none
+        );
+        let drawn = Draw::Image {
+            image: Arc::clone(&image),
+            src: [0.0; 4],
+            dst: [0.0; 4],
+            paint: Paint::default(),
+            quality: 0,
+        };
+        assert_eq!(of(vec![drawn]), images);
+        let sampled = Paint {
+            shader: Some(Shader::Image(Arc::new(ImageShader {
+                image,
+                tile: [0, 0],
+                quality: None,
+                matrix: [0.0; 16],
+            }))),
+            ..Paint::default()
+        };
+        assert_eq!(of(vec![drawn_with(sampled.clone())]), images);
+        let blur = Arc::new(ImageFilter::Blur {
+            sigma_x: 1.0,
+            sigma_y: 1.0,
+            tile: None,
+            bounds: None,
+        });
+        let filtered = Paint {
+            image_filter: Some(blur),
+            ..Paint::default()
+        };
+        let both = Contents {
+            layers: true,
+            ..programs
+        };
+        assert_eq!(of(vec![drawn_with(filtered)]), both);
+        let blurred = Paint {
+            mask_blur: Some((0, 2.0)),
+            ..Paint::default()
+        };
+        assert_eq!(of(vec![drawn_with(blurred)]), layers);
+        let layer = |paint| {
+            vec![
+                Draw::SaveLayer {
+                    bounds: None,
+                    paint,
+                },
+                Draw::Restore,
+            ]
+        };
+        assert_eq!(of(layer(Paint::default())), layers);
+        let shadow = Draw::Shadow {
+            path: Arc::clone(&path),
+            color: [0.0; 4],
+            elevation: 1.0,
+            transparent_occluder: false,
+            dpr: 1.0,
+        };
+        assert_eq!(of(vec![shadow]), layers);
+        // A restore of a save that is another's moves what comes after.
+        assert_eq!(of(vec![Draw::Save, Draw::Restore, Draw::Restore]), glyphs);
+        // Two pictures deep, with what is beside it.
+        let deep = Arc::new(Picture::new(vec![drawn_with(sampled)]));
+        let deeper = Arc::new(Picture::new(vec![Draw::Picture(deep)]));
+        let mut draws = layer(Paint::default());
+        draws.push(Draw::Picture(deeper));
+        assert_eq!(
+            of(draws),
+            Contents {
+                images: true,
+                ..layers
+            }
+        );
+    }
+
     /// What a picture says it holds grows with its draws and with the
     /// lists they own, and not with what a draw shares.
     #[test]
@@ -1259,7 +1500,7 @@ mod tests {
         let draws: Vec<Draw> = (0..8).map(|_| rect()).collect();
         let draws_alone = of(&draws);
         assert!(draws_alone >= std::mem::size_of::<Picture>() + 8 * std::mem::size_of::<Draw>());
-        assert_eq!(Picture { draws }.allocation_size(), draws_alone);
+        assert_eq!(Picture::new(draws).allocation_size(), draws_alone);
         // The lists a draw owns, by what they hold room for.
         let points = vec![[0.0f32; 2]; 1000];
         let (transforms, rects, colors) =
@@ -1284,12 +1525,10 @@ mod tests {
                 quality: 0,
             },
         ];
-        let lists = Picture { draws };
+        let lists = Picture::new(draws);
         assert_eq!(lists.allocation_size(), of(&lists.draws) + owned);
         // A picture inside another is its own object's to say.
-        let outer = Picture {
-            draws: vec![Draw::Picture(Arc::new(lists))],
-        };
+        let outer = Picture::new(vec![Draw::Picture(Arc::new(lists))]);
         assert_eq!(outer.allocation_size(), of(&outer.draws));
     }
 
