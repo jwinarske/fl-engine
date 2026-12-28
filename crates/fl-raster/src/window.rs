@@ -910,14 +910,16 @@ mod tests {
 
     /// Keeps the device from what it is given after this, for `time`: a
     /// pass of the application's that takes as long, submitted behind it.
-    /// To be dropped before the window.
-    fn busy_for(window: &mut Window, time: Duration) -> Busy {
+    /// To be dropped before the window. `None`, with nothing left of it, on a
+    /// driver that carries out what it is given in the call that gives it,
+    /// as lavapipe may: nothing is ever waited for there.
+    fn busy_for(window: &mut Window, time: Duration) -> Option<Busy> {
         let device = &mut window.offscreen.device;
         let vk = vulkan(&mut device.ctx).unwrap();
         let raw = vk.raw_device().clone();
         // SAFETY: what is made here is used by this submission alone, on
         // the thread the queue is used on, and is destroyed after it.
-        let (event, pool) = unsafe {
+        let (event, pool, commands) = unsafe {
             let event = raw
                 .create_event(&vk::EventCreateInfo::default(), None)
                 .unwrap();
@@ -947,15 +949,38 @@ mod tests {
                 &[],
             );
             raw.end_command_buffer(commands[0]).unwrap();
-            raw.queue_submit(
-                vk.raw_queue(),
+            (event, pool, commands)
+        };
+        let queue = vk.raw_queue();
+        // Before the submission, which may not return until it is set.
+        let sets = raw.clone();
+        let over = std::thread::spawn(move || {
+            std::thread::sleep(time);
+            // SAFETY: the device and the event outlive this thread, which
+            // `Busy` joins.
+            let _ = unsafe { sets.set_event(event) };
+        });
+        let busy = Busy {
+            raw,
+            queue,
+            event,
+            pool,
+            over: Some(over),
+        };
+        let begun = Instant::now();
+        // SAFETY: recorded above, and used by this alone.
+        unsafe {
+            busy.raw.queue_submit(
+                queue,
                 &[vk::SubmitInfo::default().command_buffers(&commands)],
                 vk::Fence::null(),
             )
-            .unwrap();
-            (event, pool)
-        };
-        let queue = vk.raw_queue();
+        }
+        .unwrap();
+        if begun.elapsed() >= time / 2 {
+            eprintln!("skipping: the driver carries out a submission as it is given");
+            return None;
+        }
         device.gpu.apply(
             &mut device.ctx,
             Command::Submit {
@@ -978,20 +1003,7 @@ mod tests {
             },
         );
         assert_eq!(device.gpu.unfinished(), 1);
-        let sets = raw.clone();
-        let over = std::thread::spawn(move || {
-            std::thread::sleep(time);
-            // SAFETY: the device and the event outlive this thread, which
-            // `Busy` joins.
-            let _ = unsafe { sets.set_event(event) };
-        });
-        Busy {
-            raw,
-            queue,
-            event,
-            pool,
-            over: Some(over),
-        }
+        Some(busy)
     }
 
     /// The size a test says its window has.
@@ -1057,7 +1069,9 @@ mod tests {
         let scene = Scene { ops: Vec::new() };
         window.frame(&scene).unwrap();
         let presented = window.presented;
-        let busy = busy_for(&mut window, Duration::from_millis(5600));
+        let Some(busy) = busy_for(&mut window, Duration::from_millis(5600)) else {
+            return;
+        };
         *client.lock().unwrap() = (96, 80);
         let begun = Instant::now();
         let drawn = window.frame(&scene);
@@ -1083,7 +1097,9 @@ mod tests {
         let scene = Scene { ops: Vec::new() };
         window.remake();
         window.repaint.on = true;
-        let busy = busy_for(&mut window, Duration::from_millis(5600));
+        let Some(busy) = busy_for(&mut window, Duration::from_millis(5600)) else {
+            return;
+        };
         let begun = Instant::now();
         let drawn = window.frame(&scene);
         let took = begun.elapsed();
@@ -1108,7 +1124,9 @@ mod tests {
         window.frame(&scene).unwrap();
         assert!(crate::Target::settle(&mut window));
         let presented = window.presented;
-        let busy = busy_for(&mut window, Duration::from_millis(10_800));
+        let Some(busy) = busy_for(&mut window, Duration::from_millis(10_800)) else {
+            return;
+        };
         let device = &mut window.offscreen.device;
         let vk = vulkan(&mut device.ctx).unwrap();
         assert!(device.gpu.keeps_the_device(vk));
