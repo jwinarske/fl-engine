@@ -4618,8 +4618,25 @@ fn clip_to(canvas: &mut Canvas, path: &fl_ui::Path) -> Result<(), RasterError> {
     Ok(())
 }
 
+/// The verbs and points emblema makes of `segs`, so that a path is built in
+/// room set aside ahead: a conic becomes four quads for a quarter circle, as
+/// those of ovals, arcs and rounded corners are, and may be more or fewer.
+fn path_room(segs: &[Seg]) -> (usize, usize) {
+    segs.iter().fold((0, 0), |(verbs, points), s| {
+        let (v, p) = match s {
+            Seg::Move(..) | Seg::Line(..) => (1, 1),
+            Seg::Quad(..) => (1, 2),
+            Seg::Conic(..) => (4, 8),
+            Seg::Cubic(..) => (1, 3),
+            Seg::Close => (1, 0),
+        };
+        (verbs + v, points + p)
+    })
+}
+
 fn path_of(p: &fl_ui::Path) -> emblema::Path {
-    let mut b = PathBuilder::new().with_fill_rule(match p.fill {
+    let (verbs, points) = path_room(&p.segs);
+    let mut b = PathBuilder::with_capacity(verbs, points).with_fill_rule(match p.fill {
         FillType::NonZero => FillRule::NonZero,
         FillType::EvenOdd => FillRule::EvenOdd,
     });
@@ -5448,6 +5465,30 @@ mod tests {
             .as_rounded_rect()
             .is_some());
         assert!(shadow_path_of(&tri).as_rounded_rect().is_none());
+    }
+
+    #[test]
+    fn the_room_for_a_path_is_what_it_takes() {
+        let mut each = fl_ui::Path::default();
+        each.move_to([1.0, 2.0]);
+        each.line_to([30.0, 2.0]);
+        each.quad_to([40.0, 2.0], [40.0, 12.0]);
+        each.cubic_to([40.0, 20.0], [30.0, 30.0], [20.0, 30.0]);
+        each.close();
+        let mut round = fl_ui::Path::default();
+        round.add_oval([10.0, 10.0, 90.0, 60.0]);
+        round.add_rrect(&RRect {
+            ltrb: [0.0, 0.0, 200.0, 80.0],
+            radii: [[12.0, 6.0]; 4],
+        });
+        for p in [&each, &round, &fl_ui::Path::default()] {
+            let built = path_of(p);
+            assert_eq!(
+                path_room(&p.segs),
+                (built.verbs().len(), built.points().len()),
+                "{p:?}"
+            );
+        }
     }
 
     #[test]
