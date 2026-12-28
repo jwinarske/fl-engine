@@ -562,6 +562,16 @@ const PIPELINES_SETTLE: Duration = Duration::from_secs(1);
 /// are sent on their own, which frees the copies they are sent from.
 const UPLOADS_IDLE: Duration = Duration::from_millis(100);
 
+/// How long uploads may take between two frames where the next one waits,
+/// what they took before it came included. The rest wait for that frame
+/// ([`UploadTurns`]).
+const UPLOADS_A_FRAME: Duration = Duration::from_millis(2);
+
+/// What images may hold in host memory waiting for frames to go first. Past
+/// it they are uploaded at once, which holds up the frames and so what
+/// decodes more of them.
+const MAX_PUT_OFF_BYTES: u64 = 64 << 20;
+
 /// How long the picture on the screen stands for scenes the same as it
 /// before one is drawn all the same. Some things come only with a frame: a
 /// display that was not back when its session was is tried again, a window
@@ -2641,11 +2651,17 @@ impl RasterThread {
             .take()
     }
 
-    /// What uploads a decoded image ahead of the frame that draws it: for
-    /// [`fl_ui::set_image_sink`]. Never waits.
+    /// What uploads a decoded image, ahead of the frame that draws it unless
+    /// a frame is waiting (`UploadTurns`): for [`fl_ui::set_image_sink`].
+    /// Never waits.
     pub fn uploader(&self) -> impl Fn(Arc<ImageData>) + Send + 'static {
         let tx = self.tx.clone();
         move |image| {
+            // Nothing to upload, and what it was made from is not to be held
+            // for longer than its frame.
+            if image.is_snapshot() || image.texture().is_some() {
+                return;
+            }
             if let Some(tx) = &tx {
                 let _ = tx.send(Work::Upload(image));
             }
@@ -2909,6 +2925,88 @@ fn passing_commands(
     passing
 }
 
+/// Which uploads go ahead of a frame that waits. A frame puts what it shows
+/// on the device itself where it is not there yet, so none has to: a few go
+/// ahead of each, so that an application that always has a frame waiting
+/// still has its images uploaded before they are shown (#340).
+#[derive(Default)]
+struct UploadTurns {
+    /// What uploads have taken since the last frame was begun.
+    spent: Duration,
+    /// Whether uploads wait for the next frame to make room.
+    waiting: bool,
+    /// Whether a frame was let by for that since the last upload.
+    let_by: bool,
+}
+
+impl UploadTurns {
+    /// Whether an upload lets a waiting frame go first: once the uploads
+    /// since the last frame have had [`UPLOADS_A_FRAME`], or where it would
+    /// wait for the device (`room` false), which the frame's taking what is
+    /// recorded saves. One frame is let by for that, and no more: a frame
+    /// nobody sees takes nothing.
+    fn yields(&mut self, room: bool) -> bool {
+        self.waiting |= !room && !self.let_by;
+        self.waiting || self.spent >= UPLOADS_A_FRAME
+    }
+
+    fn uploaded(&mut self, took: Duration) {
+        self.spent += took;
+        self.waiting = false;
+        self.let_by = false;
+    }
+
+    fn frame_begun(&mut self) {
+        self.spent = Duration::ZERO;
+        self.let_by |= std::mem::take(&mut self.waiting);
+    }
+}
+
+/// What `image` holds in host memory until it is uploaded, if it has not
+/// been.
+fn upload_bytes(image: &ImageData) -> u64 {
+    let texels = u64::from(image.width) * u64::from(image.height);
+    texels.saturating_mul(image.format.bytes() as u64)
+}
+
+/// Puts `image`, and the uploads at the front of `backlog` that would let
+/// the frame go first as it does, in at `at` ([`behind_next_scene`]), in the
+/// order they were in.
+fn put_off(image: Arc<ImageData>, backlog: &mut VecDeque<Work>, at: usize) {
+    let with_it = backlog
+        .iter()
+        .take_while(|w| matches!(w, Work::Upload(_)))
+        .count();
+    backlog.push_front(Work::Upload(image));
+    backlog.make_contiguous()[..=at].rotate_left(with_it + 1);
+}
+
+/// The place in `backlog` of an upload that lets the next frame go first:
+/// behind it and the uploads put off before. None where no frame waits, or
+/// one waits only behind what is to find every upload sent before it done;
+/// or where more waits already than may ([`MAX_PUT_OFF_BYTES`]).
+fn behind_next_scene(backlog: &VecDeque<Work>) -> Option<usize> {
+    let scene = backlog
+        .iter()
+        .take_while(|w| {
+            !matches!(
+                w,
+                Work::Readback(_) | Work::Settled(_) | Work::IfLost(_) | Work::Finish
+            )
+        })
+        .position(|w| matches!(w, Work::Scene(_)))?;
+    let put_off = backlog
+        .iter()
+        .skip(scene + 1)
+        .take_while(|w| matches!(w, Work::Upload(_)))
+        .count();
+    let held = backlog.iter().fold(0u64, |held, w| match w {
+        Work::Upload(image) => held.saturating_add(upload_bytes(image)),
+        _ => held,
+    });
+    (held < MAX_PUT_OFF_BYTES).then_some(scene + 1 + put_off)
+}
+
 /// Draws `scene` and shows it, with the wait for the frame before to reach
 /// the screen between the two (#202): the frame is recorded and handed to
 /// the GPU while the flip before is still pending, as it always was, and
@@ -3170,6 +3268,7 @@ fn raster_main<T: Target>(
     // Work taken off the channel ahead of its turn, to find the commands
     // that pass it ([`passing_commands`]), and taken in its turn from here.
     let mut backlog: VecDeque<Work> = VecDeque::new();
+    let mut upload_turns = UploadTurns::default();
     // The last scene drawn, while the drawing of something it shows is
     // held, for a Flutter GPU pipeline to be built most often.
     let mut waiting: Option<Queued> = None;
@@ -3340,7 +3439,11 @@ fn raster_main<T: Target>(
                 if let Some(at) = backlog.iter().position(|w| matches!(w, Work::Scene(_))) {
                     let same =
                         |w: &Work| std::mem::discriminant(w) == std::mem::discriminant(&work);
-                    if !backlog.get(at + 1).is_some_and(same) {
+                    let mut after = backlog
+                        .iter()
+                        .skip(at + 1)
+                        .skip_while(|w| matches!(w, Work::Upload(_)));
+                    if !after.next().is_some_and(same) {
                         backlog.insert(at + 1, work);
                     }
                     continue;
@@ -3367,6 +3470,7 @@ fn raster_main<T: Target>(
             }
             Work::Scene(queued) => {
                 in_flight.took();
+                upload_turns.frame_begun();
                 let taken = Instant::now();
                 target.device().stages.queue.add(queued.at);
                 if r.error.is_none()
@@ -3459,10 +3563,22 @@ fn raster_main<T: Target>(
             Work::Upload(image) => {
                 // A failed upload is retried, and named, by the frame that
                 // draws the image.
-                if r.error.is_none() {
-                    // Nothing waits: what it replaces is held for the frames
-                    // that may draw it (#203).
+                if r.error.is_none() && !target.device().images.has(&image) {
+                    while let Ok(next) = rx.try_recv() {
+                        queue(&mut backlog, next);
+                    }
+                    if let Some(at) = behind_next_scene(&backlog) {
+                        let room = target.device().images.has_room(upload_bytes(&image));
+                        if upload_turns.yields(room) {
+                            put_off(image, &mut backlog, at);
+                            continue;
+                        }
+                    }
+                    let begun = Instant::now();
+                    // What it replaces is held for the frames that may draw
+                    // it (#203).
                     let _ = target.device().upload(&image);
+                    upload_turns.uploaded(begun.elapsed());
                 }
                 continue;
             }
@@ -9867,6 +9983,135 @@ mod tests {
         images.retire(ctx, 0);
         assert_eq!(images.bytes(), 0);
         assert!(!images.take_lost());
+    }
+
+    /// Uploads let a waiting frame go first once they have had their time,
+    /// or where one would wait for the device, and that once.
+    #[test]
+    fn uploads_take_turns_with_frames() {
+        let mut turns = UploadTurns::default();
+        assert!(!turns.yields(true));
+        turns.uploaded(UPLOADS_A_FRAME / 2);
+        assert!(!turns.yields(true));
+        turns.uploaded(UPLOADS_A_FRAME / 2);
+        assert!(turns.yields(true));
+        turns.frame_begun();
+        assert!(!turns.yields(true));
+
+        // No room: a frame is let by, by those behind it too, and then it
+        // goes though none was made.
+        assert!(turns.yields(false));
+        assert!(turns.yields(false));
+        assert!(turns.yields(true));
+        turns.frame_begun();
+        assert!(!turns.yields(false));
+        turns.uploaded(Duration::ZERO);
+        assert!(turns.yields(false));
+    }
+
+    /// An upload that lets a frame go first keeps its place among uploads,
+    /// and does not pass what is to find it done.
+    #[test]
+    fn an_upload_put_off_goes_behind_the_next_scene() {
+        let scene = || Work::Scene(Queued::new(scene_of(picture(Vec::new()))));
+        let upload = || Work::Upload(Arc::new(ImageData::new(1, 1, vec![0; 4])));
+        let at = |work: Vec<Work>| behind_next_scene(&VecDeque::from(work));
+        assert_eq!(at(vec![]), None);
+        assert_eq!(at(vec![upload(), Work::Trim]), None);
+        assert_eq!(at(vec![upload(), scene(), scene()]), Some(2));
+        assert_eq!(at(vec![scene(), upload(), upload(), scene()]), Some(3));
+        assert_eq!(at(vec![Work::Finish, scene()]), None);
+        let (answer, _answered) = mpsc::channel();
+        assert_eq!(at(vec![Work::Settled(answer), scene()]), None);
+
+        // Those behind it go with it, and all stay in order.
+        let sized = |w| Work::Upload(Arc::new(ImageData::new(w, 1, vec![0; 4 * w as usize])));
+        let mut work = VecDeque::from(vec![sized(2), sized(3), Work::Trim, scene(), sized(1)]);
+        work.push_back(scene());
+        let at = behind_next_scene(&work).unwrap();
+        put_off(Arc::new(ImageData::new(9, 1, vec![0; 36])), &mut work, at);
+        let order: Vec<u32> = work
+            .iter()
+            .map(|w| match w {
+                Work::Upload(image) => image.width,
+                Work::Scene(_) => 100,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(order, [0, 100, 1, 9, 2, 3, 100]);
+    }
+
+    /// Images put off do not pile up: past what may wait, they are uploaded
+    /// ahead of the frame.
+    #[test]
+    fn uploads_put_off_are_bounded() {
+        // As large as they say, and holding nothing: only the size is read.
+        let upload = || Work::Upload(Arc::new(ImageData::new(4096, 2048, Vec::new())));
+        let scene = Work::Scene(Queued::new(scene_of(picture(Vec::new()))));
+        let mut work = VecDeque::from(vec![scene, upload()]);
+        assert_eq!(behind_next_scene(&work), Some(2));
+        work.push_back(upload());
+        assert_eq!(behind_next_scene(&work), None);
+    }
+
+    /// Images decoded together do not hold up the frames sent after them:
+    /// of four, each as much as may be recorded at once, the first frame
+    /// waits for one, the second for one more, and all are on the device by
+    /// the end (#340).
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn frames_go_ahead_of_uploads_that_would_wait() {
+        struct Counting {
+            target: Offscreen,
+            there: Arc<Mutex<Vec<usize>>>,
+        }
+        impl Target for Counting {
+            fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
+                let there = self.target.images().len();
+                self.there.lock().unwrap().push(there);
+                self.target.render(scene).map(Some)
+            }
+            fn device(&mut self) -> &mut Device {
+                &mut self.target.device
+            }
+            fn format(&self) -> PixelFormat {
+                self.target.format()
+            }
+            fn settle(&mut self) -> bool {
+                let there = self.target.images().len();
+                self.there.lock().unwrap().push(there);
+                true
+            }
+        }
+        let _alone = waits_alone();
+        let there = Arc::new(Mutex::new(Vec::new()));
+        let images: Vec<_> = (0..4)
+            .map(|_| Arc::new(ImageData::new(2048, 1024, vec![7; 2048 * 1024 * 4])))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        for image in &images {
+            tx.send(Work::Upload(Arc::clone(image))).unwrap();
+        }
+        for _ in 0..2 {
+            let scene = scene_of(picture(Vec::new()));
+            tx.send(Work::Scene(Queued::new(scene))).unwrap();
+        }
+        tx.send(Work::Trim).unwrap();
+        tx.send(Work::Finish).unwrap();
+        let (ready, _made) = mpsc::channel();
+        let make = {
+            let there = Arc::clone(&there);
+            move || {
+                Ok(Counting {
+                    target: Offscreen::new(4, 4)?,
+                    there,
+                })
+            }
+        };
+        let r = raster_main(make, None, &rx, &ready, &InFlight::default());
+        assert_eq!(r.error, None);
+        // At each frame, and where the thread trims.
+        assert_eq!(there.lock().unwrap()[..3], [1, 2, 4]);
     }
 
     /// The upload buffers emblema keeps are given back once the thread has

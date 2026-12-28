@@ -212,8 +212,8 @@ type ImageSink = Box<dyn Fn(Arc<ImageData>) + Send>;
 static SINK: Mutex<Option<ImageSink>> = Mutex::new(None);
 
 /// Sets what is told of each image as it is decoded, on the UI thread: the
-/// raster thread's uploader, so an image is on the device before a frame
-/// draws it (brief M3 §15).
+/// raster thread's uploader, so an image is on the device, most often,
+/// before a frame draws it (brief M3 §15).
 pub fn set_image_sink(sink: impl Fn(Arc<ImageData>) + Send + 'static) {
     *SINK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(sink));
 }

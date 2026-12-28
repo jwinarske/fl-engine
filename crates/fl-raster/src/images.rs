@@ -534,10 +534,24 @@ impl GpuImages {
 
     /// Finishes what is recorded where `bytes` more would be too much.
     fn make_room(&mut self, ctx: &mut Context, bytes: u64) -> Result<(), RasterError> {
-        if self.recorded > 0 && self.recorded + bytes > MAX_RECORDED_BYTES {
+        if !self.has_room(bytes) {
             self.finish(ctx)?;
         }
         Ok(())
+    }
+
+    /// Whether an entry for `data` is here already, so that uploading it
+    /// does nothing.
+    pub(crate) fn has(&self, data: &Arc<ImageData>) -> bool {
+        self.map
+            .get(&key(data))
+            .is_some_and(|e| e.data.strong_count() > 0)
+    }
+
+    /// Whether `bytes` more can be recorded without first waiting for what
+    /// is recorded, and so for every frame ahead of it ([`Self::finish`]).
+    pub(crate) fn has_room(&self, bytes: u64) -> bool {
+        self.recorded == 0 || self.recorded.saturating_add(bytes) <= MAX_RECORDED_BYTES
     }
 
     /// Sends the uploads no frame has taken yet, and waits for them.
