@@ -31,9 +31,7 @@ fn circle(center: [f32; 2], radius: f32, color: [f32; 4]) -> Draw {
 /// A ground of smoothed shapes that stays, and a small one that moves.
 fn scene(ground: &Arc<Picture>, frame: usize) -> Arc<Scene> {
     let at = [40.0 + (frame * 17 % 240) as f32, 100.0];
-    let moving = Picture {
-        draws: vec![circle(at, 9.0, [0.2, 0.7, 0.9, 0.7])],
-    };
+    let moving = Picture::new(vec![circle(at, 9.0, [0.2, 0.7, 0.9, 0.7])]);
     let add = |picture| LayerOp::AddPicture {
         dx: 0.0,
         dy: 0.0,
@@ -85,7 +83,7 @@ fn a_window_s_frame_of_what_changed_is_the_whole_frame() {
         let at = [(i * 37 % 800) as f32, (i * 53 % 500) as f32];
         draws.push(circle(at, 14.5, [0.1, i as f32 / 60.0, 0.5, 0.5]));
     }
-    let ground = Arc::new(Picture { draws });
+    let ground = Arc::new(Picture::new(draws));
     let mut frame = 0;
     let mut draw = |frames: usize| {
         for _ in 0..frames {

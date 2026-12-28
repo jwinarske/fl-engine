@@ -150,7 +150,7 @@ fn picture(draws: Vec<Draw>) -> LayerOp {
     LayerOp::AddPicture {
         dx: 0.0,
         dy: 0.0,
-        picture: Arc::new(Picture { draws }),
+        picture: Arc::new(Picture::new(draws)),
     }
 }
 
@@ -227,7 +227,7 @@ fn a_frame_of_what_changed_is_the_whole_frame() {
         let at = [(i * 37 % 320) as f32, (i * 53 % 240) as f32];
         draws.push(circle(at, 14.5, [0.1, i as f32 / 60.0, 0.5, 0.5]));
     }
-    let ground = Arc::new(Picture { draws });
+    let ground = Arc::new(Picture::new(draws));
     let mut last = 0;
     for frame in 0..60 {
         // Every seventh is the one before again, which is not drawn.

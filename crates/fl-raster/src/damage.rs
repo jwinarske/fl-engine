@@ -474,21 +474,14 @@ fn floods_its_layer(paint: &Paint) -> bool {
 /// floods, in `picture`. Most have neither, and where they paint is then not
 /// worked out.
 fn may_hold(picture: &Picture) -> bool {
-    picture.draws.iter().any(|d| match d {
-        Draw::SaveLayer { .. } | Draw::Shadow { .. } => true,
-        Draw::Picture(inner) => may_hold(inner),
-        d => paint_of(d).is_some_and(|p| {
-            p.mask_blur.is_some() || p.image_filter.is_some() || floods_its_layer(p)
-        }),
-    })
-}
-
-/// The paint `d` is drawn with, if it has one.
-fn paint_of(d: &Draw) -> Option<&Paint> {
-    match d {
-        Draw::Glyphs { paint, .. } | Draw::Vertices { paint, .. } => Some(paint),
-        d => crate::paint_in(d),
-    }
+    picture.contents().layers
+        && picture.draws().iter().any(|d| match d {
+            Draw::SaveLayer { .. } | Draw::Shadow { .. } => true,
+            Draw::Picture(inner) => may_hold(inner),
+            d => d.paint().is_some_and(|p| {
+                p.mask_blur.is_some() || p.image_filter.is_some() || floods_its_layer(p)
+            }),
+        })
 }
 
 /// The furthest a blur of `sigma` reaches, with room to spare: emblema's
@@ -548,7 +541,7 @@ impl Covered {
     /// Adds what `picture`, painted at `place`, may cover.
     fn picture(&mut self, picture: &Picture, mut place: Place) {
         let mut saved = Vec::new();
-        for d in &picture.draws {
+        for d in picture.draws() {
             // How far past the shape in pixels, whatever way it is turned.
             let mut past = 0.0;
             // The box of what is drawn, how far past it the paint goes.
@@ -708,8 +701,8 @@ impl Covered {
             };
             // A layer of its own, that clears what it does not cover: how much
             // that is goes by where the layer ends.
-            self.floods |= paint_of(d).is_some_and(floods_its_layer);
-            match paint_of(d) {
+            self.floods |= d.paint().is_some_and(floods_its_layer);
+            match d.paint() {
                 Some(p) if p.image_filter.is_some() => {
                     self.held.push(read_by(p.image_filter.as_deref(), &place));
                 }
@@ -1051,7 +1044,7 @@ mod tests {
         LayerOp::AddPicture {
             dx: 0.0,
             dy: 0.0,
-            picture: Arc::new(Picture { draws }),
+            picture: Arc::new(Picture::new(draws)),
         }
     }
 
@@ -1104,9 +1097,7 @@ mod tests {
 
     #[test]
     fn a_layer_that_changes_changes_what_is_under_it() {
-        let kept = Arc::new(Picture {
-            draws: vec![rect([50.0, 20.0, 60.0, 30.0])],
-        });
+        let kept = Arc::new(Picture::new(vec![rect([50.0, 20.0, 60.0, 30.0])]));
         let picture = || LayerOp::AddPicture {
             dx: 0.0,
             dy: 0.0,
@@ -1240,9 +1231,7 @@ mod tests {
             op: ClipOp::Intersect,
             anti_alias: false,
         };
-        let kept = Arc::new(Picture {
-            draws: vec![clipped, own],
-        });
+        let kept = Arc::new(Picture::new(vec![clipped, own]));
         let scene = |x: f32| {
             vec![
                 LayerOp::AddPicture {
@@ -1330,6 +1319,24 @@ mod tests {
             uniforms: vec![SIZE.0 as f32, SIZE.1 as f32, 0.3, 0.0],
             images: Vec::new(),
         }))
+    }
+
+    #[test]
+    fn a_picture_with_a_fragment_shader_says_so() {
+        let of = |filter: Option<Arc<ColorFilter>>| {
+            Picture::new(vec![with([0.0, 0.0, 9.0, 9.0], |p| {
+                p.shader = Some(time_shader());
+                p.color_filter = filter;
+            })])
+            .contents()
+        };
+        let shaded = of(None);
+        assert!(shaded.images && shaded.programs && !shaded.layers && !shaded.glyphs);
+        let filter = ColorFilter::Mode {
+            color: [1.0; 4],
+            blend: 5,
+        };
+        assert!(of(Some(Arc::new(filter))).layers);
     }
 
     /// Emblema filters what such a shader draws in a layer, which one wholly

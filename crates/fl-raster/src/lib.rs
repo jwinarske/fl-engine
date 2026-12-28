@@ -1800,7 +1800,10 @@ fn images_of_shader(shader: &Shader, out: &mut Vec<Arc<ImageData>>) {
 /// Every image `picture` draws, its nested pictures' and its shaders'
 /// included, into `out`.
 fn images_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
-    for d in &picture.draws {
+    if !picture.contents().images {
+        return;
+    }
+    for d in picture.draws() {
         match d {
             Draw::Image { image, .. }
             | Draw::ImageNine { image, .. }
@@ -1809,11 +1812,7 @@ fn images_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
             _ => {}
         }
         // A shader's images, from every paint one can be on.
-        let paint = match d {
-            Draw::Glyphs { paint, .. } | Draw::Vertices { paint, .. } => Some(paint),
-            d => paint_in(d),
-        };
-        match paint.and_then(|p| p.shader.as_ref()) {
+        match d.paint().and_then(|p| p.shader.as_ref()) {
             Some(Shader::Image(shader)) => out.push(Arc::clone(&shader.image)),
             Some(Shader::Fragment(f)) => out.extend(f.images.iter().flatten().cloned()),
             _ => {}
@@ -1826,7 +1825,10 @@ fn images_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
 /// shader's quality reads the chain for. The draws [`images_in`] finds
 /// images on, and the shaders [`paint_of`] draws.
 fn chains_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
-    for d in &picture.draws {
+    if !picture.contents().images {
+        return;
+    }
+    for d in picture.draws() {
         match d {
             Draw::Image { image, quality, .. }
             | Draw::ImageNine { image, quality, .. }
@@ -1838,11 +1840,7 @@ fn chains_in(picture: &Picture, out: &mut Vec<Arc<ImageData>>) {
             Draw::Picture(p) => chains_in(p, out),
             _ => {}
         }
-        let paint = match d {
-            Draw::Glyphs { paint, .. } | Draw::Vertices { paint, .. } => Some(paint),
-            d => paint_in(d),
-        };
-        if let Some((paint, shader)) = paint.and_then(|p| Some((p, p.shader.as_ref()?))) {
+        if let Some((paint, shader)) = d.paint().and_then(|p| Some((p, p.shader.as_ref()?))) {
             chain_of_shader(shader, paint.filter_quality, out);
         }
     }
@@ -1874,16 +1872,14 @@ type ProgramUse = (Arc<fl_ui::FragmentProgram>, Use);
 /// Every fragment program `picture`'s paints draw with, as a shader or an
 /// image filter, its nested pictures' included, into `out`.
 fn programs_in(picture: &Picture, out: &mut Vec<ProgramUse>) {
-    for d in &picture.draws {
-        let paint = match d {
-            Draw::Picture(p) => {
-                programs_in(p, out);
-                continue;
-            }
-            Draw::Glyphs { paint, .. } | Draw::Vertices { paint, .. } => Some(paint),
-            d => paint_in(d),
-        };
-        let Some(paint) = paint else {
+    if !picture.contents().programs {
+        return;
+    }
+    for d in picture.draws() {
+        if let Draw::Picture(p) = d {
+            programs_in(p, out);
+        }
+        let Some(paint) = d.paint() else {
             continue;
         };
         if let Some(Shader::Fragment(f)) = &paint.shader {
@@ -1915,26 +1911,6 @@ fn add_program(out: &mut Vec<ProgramUse>, program: &Arc<fl_ui::FragmentProgram>,
         .any(|(p, u)| Arc::ptr_eq(p, program) && *u == use_)
     {
         out.push((Arc::clone(program), use_));
-    }
-}
-
-/// The paint a draw carries, if it carries one.
-fn paint_in(d: &Draw) -> Option<&Paint> {
-    match d {
-        Draw::SaveLayer { paint, .. }
-        | Draw::Line { paint, .. }
-        | Draw::Points { paint, .. }
-        | Draw::Rect { paint, .. }
-        | Draw::RRect { paint, .. }
-        | Draw::DRRect { paint, .. }
-        | Draw::Oval { paint, .. }
-        | Draw::Circle { paint, .. }
-        | Draw::Path { paint, .. }
-        | Draw::Image { paint, .. }
-        | Draw::ImageNine { paint, .. }
-        | Draw::Atlas { paint, .. } => Some(paint),
-        Draw::Paint(paint) => Some(paint),
-        _ => None,
     }
 }
 
@@ -4100,8 +4076,11 @@ fn glyph_runs_in(
     picture: &Picture,
     found: &mut impl FnMut(emblema::Transform2D, &fl_text::paint::GlyphRun, [f32; 2]),
 ) {
+    if !picture.contents().glyphs {
+        return;
+    }
     let depth = canvas.save_depth();
-    for draw in &picture.draws {
+    for draw in picture.draws() {
         match draw {
             Draw::Save | Draw::SaveLayer { .. } => {
                 canvas.save();
@@ -4124,7 +4103,13 @@ fn glyph_runs_in(
             Draw::Transform(m) => {
                 canvas.concat_4x4(&m.map(|v| v as f32));
             }
-            Draw::Picture(p) => glyph_runs_in(canvas, p, found),
+            // In a save of its own, as the replay draws it.
+            Draw::Picture(p) => {
+                let depth = canvas.save_depth();
+                canvas.save();
+                glyph_runs_in(canvas, p, found);
+                restore_to(canvas, depth);
+            }
             Draw::Glyphs { run, origin, .. } => found(canvas.transform(), run, *origin),
             _ => {}
         }
@@ -4153,7 +4138,7 @@ fn draw_picture(
 ) -> Result<(), RasterError> {
     let depth = canvas.save_depth();
     let drawn = picture
-        .draws
+        .draws()
         .iter()
         .try_for_each(|d| draw_one(canvas, d, slots));
     restore_to(canvas, depth);
@@ -4303,7 +4288,15 @@ fn draw_one(canvas: &mut Canvas, draw: &Draw, slots: &mut Slots) -> Result<(), R
                 canvas.draw_path(&path, &paint_of(paint, slots, canvas.transform())?)?;
             }
         }
-        Draw::Picture(p) => draw_picture(canvas, p, slots)?,
+        // In a save of its own: what it leaves of its transform and clip is
+        // not for what is drawn after it (dl_dispatcher.cc drawDisplayList).
+        Draw::Picture(p) => {
+            let depth = canvas.save_depth();
+            canvas.save();
+            let drawn = draw_picture(canvas, p, slots);
+            restore_to(canvas, depth);
+            drawn?
+        }
         Draw::Glyphs { run, origin, paint } => draw_glyphs(canvas, run, *origin, paint, slots)?,
         Draw::Shadow {
             path,
@@ -5204,7 +5197,7 @@ mod tests {
     use std::sync::Arc;
 
     fn picture(draws: Vec<Draw>) -> Arc<Picture> {
-        Arc::new(Picture { draws })
+        Arc::new(Picture::new(draws))
     }
 
     #[test]
@@ -5787,6 +5780,28 @@ mod tests {
         assert_eq!(again, pixels);
     }
 
+    /// What a picture in a picture does to the transform and the clip, with
+    /// no save of its own, ends with it.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_nested_picture_leaves_the_transform_and_clip_as_they_were() {
+        let moves = picture(vec![
+            Draw::Translate(16.0, 0.0),
+            Draw::Scale(0.25, 0.25),
+            Draw::ClipRect {
+                ltrb: [0.0, 0.0, 8.0, 8.0],
+                op: fl_ui::ClipOp::Intersect,
+                anti_alias: false,
+            },
+        ]);
+        let mut draws = vec![Draw::Picture(moves)];
+        draws.extend_from_slice(half_red().draws());
+        let mut target = Offscreen::new(32, 16).unwrap();
+        let pixels = target.render(&scene_of(picture(draws))).unwrap();
+        assert_eq!(pixel(&pixels, 32, 4, 8), [255, 0, 0, 255], "as if alone");
+        assert_eq!(pixel(&pixels, 32, 17, 1)[3], 0, "not where it moved to");
+    }
+
     /// A snapshot that cannot be drawn draws nothing, and the frame and the
     /// draws around it go on, as upstream's deferred image that failed.
     #[test]
@@ -5800,7 +5815,7 @@ mod tests {
         ));
         let mut target = Offscreen::new(32, 16).unwrap();
         let mut draws = vec![draw_image(&failed, [0.0, 0.0, 16.0, 16.0])];
-        draws.extend(half_red().draws.iter().map(|d| match d {
+        draws.extend(half_red().draws().iter().map(|d| match d {
             Draw::Rect { paint, .. } => Draw::Rect {
                 ltrb: [16.0, 0.0, 24.0, 16.0],
                 paint: paint.clone(),
@@ -9560,15 +9575,13 @@ mod tests {
             ops: vec![LayerOp::AddPicture {
                 dx: 0.0,
                 dy: 0.0,
-                picture: Arc::new(Picture {
-                    draws: vec![Draw::Image {
-                        image: Arc::clone(&image),
-                        src: [0.0, 0.0, 8.0, 8.0],
-                        dst: [0.0, 0.0, 2.0, 2.0],
-                        paint: Paint::default(),
-                        quality,
-                    }],
-                }),
+                picture: Arc::new(Picture::new(vec![Draw::Image {
+                    image: Arc::clone(&image),
+                    src: [0.0, 0.0, 8.0, 8.0],
+                    dst: [0.0, 0.0, 2.0, 2.0],
+                    paint: Paint::default(),
+                    quality,
+                }])),
             }],
         };
 

@@ -165,7 +165,7 @@ fn scene(shade: f32) -> Arc<Scene> {
         ops: vec![LayerOp::AddPicture {
             dx: 0.0,
             dy: 0.0,
-            picture: Arc::new(Picture { draws: vec![rect] }),
+            picture: Arc::new(Picture::new(vec![rect])),
         }],
     })
 }

@@ -27,7 +27,7 @@ fn scene(shade: f32) -> Arc<Scene> {
         ops: vec![LayerOp::AddPicture {
             dx: 0.0,
             dy: 0.0,
-            picture: Arc::new(Picture { draws: vec![rect] }),
+            picture: Arc::new(Picture::new(vec![rect])),
         }],
     })
 }
@@ -205,7 +205,7 @@ fn images_let_go_while_frames_are_drawn_from_them_are_waited_for() {
             ops: vec![LayerOp::AddPicture {
                 dx: 0.0,
                 dy: 0.0,
-                picture: Arc::new(Picture { draws: vec![image] }),
+                picture: Arc::new(Picture::new(vec![image])),
             }],
         })));
         if i == 9 {

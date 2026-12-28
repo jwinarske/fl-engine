@@ -66,7 +66,7 @@ pub use image::{
 };
 pub use image_filter::ImageFilter;
 pub use mouse_cursor::set_mouse_cursor;
-pub use painting::{Cap, ClipOp, Draw, Join, Paint, Picture, PointMode, Shader, Style};
+pub use painting::{Cap, ClipOp, Contents, Draw, Join, Paint, Picture, PointMode, Shader, Style};
 pub use path::{Affine, FillType, Path, Point, RRect, Seg};
 pub use platform::{
     awaiting_replies, deliver_replies, discard_replies, has_pending_replies, latency_mode,
