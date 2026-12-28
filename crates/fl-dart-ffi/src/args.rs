@@ -38,40 +38,48 @@ pub unsafe fn null() -> sys::Dart_Handle {
 /// # Safety
 /// The isolate is current with an API scope open, and `h` is a live handle.
 pub unsafe fn bytes(h: sys::Dart_Handle) -> Option<Vec<u8>> {
-    let mut ty = sys::Dart_TypedData_Type::Dart_TypedData_kByteData;
-    let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-    let mut len: isize = 0;
-    // SAFETY: per this function's contract. Between acquire and release no
-    // other API call is made; the bytes are copied before release.
+    // SAFETY: per this function's contract.
     unsafe {
-        if sys::Dart_IsNull(h)
-            || sys::Dart_IsError(sys::Dart_TypedDataAcquireData(
-                h, &mut ty, &mut data, &mut len,
-            ))
-        {
+        // Many callers' arguments are null as often as not, for which this
+        // is cheaper than the error the VM makes when asked for the data.
+        if sys::Dart_IsNull(h) {
             return None;
         }
-        // `len` counts elements; every element type is a whole number of
-        // bytes, and ByteData's element is one.
-        let size = match ty {
-            sys::Dart_TypedData_Type::Dart_TypedData_kByteData
-            | sys::Dart_TypedData_Type::Dart_TypedData_kInt8
-            | sys::Dart_TypedData_Type::Dart_TypedData_kUint8
-            | sys::Dart_TypedData_Type::Dart_TypedData_kUint8Clamped => 1,
-            sys::Dart_TypedData_Type::Dart_TypedData_kInt16
-            | sys::Dart_TypedData_Type::Dart_TypedData_kUint16 => 2,
-            sys::Dart_TypedData_Type::Dart_TypedData_kInt32
-            | sys::Dart_TypedData_Type::Dart_TypedData_kUint32
-            | sys::Dart_TypedData_Type::Dart_TypedData_kFloat32 => 4,
-            sys::Dart_TypedData_Type::Dart_TypedData_kInt64
-            | sys::Dart_TypedData_Type::Dart_TypedData_kUint64
-            | sys::Dart_TypedData_Type::Dart_TypedData_kFloat64 => 8,
-            _ => 0,
-        };
-        let out = (size > 0 && !data.is_null() && len >= 0)
-            .then(|| std::slice::from_raw_parts(data as *const u8, len as usize * size).to_vec());
-        let _ = sys::Dart_TypedDataReleaseData(h);
-        out
+        with_bytes(h, <[u8]>::to_vec)
+    }
+}
+
+/// What `read` makes of the bytes of a typed-data object, or `None` for
+/// null or anything else. Copies nothing, where [`bytes`] does: for data
+/// that is never null and read many times a frame, a paint's. For null the
+/// VM makes an `ArgumentError`, in Dart code, which is dropped.
+///
+/// # Safety
+/// As [`bytes`]. `read` calls nothing of the VM's, which has lent the bytes.
+pub unsafe fn with_bytes<R>(h: sys::Dart_Handle, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    // SAFETY: per this function's contract; the VM says the data has as many
+    // elements of its type.
+    unsafe {
+        lend(h, |ty, data, len| {
+            // Every element type is a whole number of bytes, and ByteData's
+            // element is one.
+            let size = match ty {
+                sys::Dart_TypedData_Type::Dart_TypedData_kByteData
+                | sys::Dart_TypedData_Type::Dart_TypedData_kInt8
+                | sys::Dart_TypedData_Type::Dart_TypedData_kUint8
+                | sys::Dart_TypedData_Type::Dart_TypedData_kUint8Clamped => 1,
+                sys::Dart_TypedData_Type::Dart_TypedData_kInt16
+                | sys::Dart_TypedData_Type::Dart_TypedData_kUint16 => 2,
+                sys::Dart_TypedData_Type::Dart_TypedData_kInt32
+                | sys::Dart_TypedData_Type::Dart_TypedData_kUint32
+                | sys::Dart_TypedData_Type::Dart_TypedData_kFloat32 => 4,
+                sys::Dart_TypedData_Type::Dart_TypedData_kInt64
+                | sys::Dart_TypedData_Type::Dart_TypedData_kUint64
+                | sys::Dart_TypedData_Type::Dart_TypedData_kFloat64 => 8,
+                _ => return None,
+            };
+            Some(read(std::slice::from_raw_parts(data, len * size)))
+        })
     }
 }
 
@@ -129,14 +137,15 @@ pub unsafe fn u16s(h: sys::Dart_Handle) -> Option<Vec<u16>> {
 
 /// The elements of a `Float64List` of exactly `L`, or `None` for null, any
 /// other type or any other length. Allocates nothing, where [`f64s`] does:
-/// for a list of a known length read many times a frame, a matrix.
+/// for a list of a known length read many times a frame and seldom null, a
+/// matrix.
 ///
 /// # Safety
 /// As [`bytes`].
 pub unsafe fn f64_array<const L: usize>(h: sys::Dart_Handle) -> Option<[f64; L]> {
     // SAFETY: per this function's contract.
     unsafe {
-        typed(h, sys::Dart_TypedData_Type::Dart_TypedData_kFloat64, |b| {
+        lend_typed(h, sys::Dart_TypedData_Type::Dart_TypedData_kFloat64, |b| {
             <[[u8; 8]; L]>::try_from(b)
                 .ok()
                 .map(|b| b.map(f64::from_ne_bytes))
@@ -157,29 +166,64 @@ unsafe fn typed<const N: usize, R>(
     want: sys::Dart_TypedData_Type,
     read: impl FnOnce(&[[u8; N]]) -> R,
 ) -> Option<R> {
-    let mut ty = want;
+    // SAFETY: per this function's contract; data of this type has elements of
+    // `N` bytes.
+    unsafe {
+        if sys::Dart_IsNull(h) {
+            return None;
+        }
+        lend_typed(h, want, read)
+    }
+}
+
+/// As [`typed`], for an argument that is seldom null, which costs what it
+/// does in [`with_bytes`].
+///
+/// # Safety
+/// As [`bytes`].
+unsafe fn lend_typed<const N: usize, R>(
+    h: sys::Dart_Handle,
+    want: sys::Dart_TypedData_Type,
+    read: impl FnOnce(&[[u8; N]]) -> R,
+) -> Option<R> {
+    // SAFETY: per this function's contract; data of this type has elements of
+    // `N` bytes.
+    unsafe {
+        lend(h, |ty, data, len| {
+            (ty == want).then(|| read(std::slice::from_raw_parts(data, len * N).as_chunks().0))
+        })
+    }
+}
+
+/// Runs `read` on the type, address and length in elements of typed data the
+/// VM lends, and gives the data back. `None` for null or anything that is
+/// not typed data. Each call into the VM costs, and this makes two for data
+/// that is there: whether the first failed is asked only where it gave no
+/// address.
+///
+/// # Safety
+/// As [`bytes`]. `read` calls nothing of the VM's and keeps no reference to
+/// the data.
+unsafe fn lend<R>(
+    h: sys::Dart_Handle,
+    read: impl FnOnce(sys::Dart_TypedData_Type, *const u8, usize) -> Option<R>,
+) -> Option<R> {
+    let mut ty = sys::Dart_TypedData_Type::Dart_TypedData_kInvalid;
     let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut len: isize = 0;
     // SAFETY: per this function's contract. Between acquire and release no
-    // other API call is made; the elements are copied before release.
+    // other API call is made but where nothing was read. The VM writes the
+    // address only where it lends the data.
     unsafe {
-        if sys::Dart_IsNull(h)
-            || sys::Dart_IsError(sys::Dart_TypedDataAcquireData(
-                h, &mut ty, &mut data, &mut len,
-            ))
-        {
+        let acquired = sys::Dart_TypedDataAcquireData(h, &mut ty, &mut data, &mut len);
+        if data.is_null() && sys::Dart_IsError(acquired) {
             return None;
         }
-        let lent = Lent(h);
-        let out = (ty == want && !data.is_null() && len >= 0).then(|| {
-            read(
-                std::slice::from_raw_parts(data as *const u8, len as usize * N)
-                    .as_chunks()
-                    .0,
-            )
-        });
-        drop(lent);
-        out
+        let _lent = Lent(h);
+        let len = usize::try_from(len).ok()?;
+        (!data.is_null())
+            .then(|| read(ty, data as *const u8, len))
+            .flatten()
     }
 }
 
