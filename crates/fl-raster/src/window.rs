@@ -910,9 +910,10 @@ mod tests {
 
     /// Keeps the device from what it is given after this, for `time`: a
     /// pass of the application's that takes as long, submitted behind it.
-    /// To be dropped before the window. `None`, with nothing left of it, on a
-    /// driver that carries out what it is given in the call that gives it,
-    /// as lavapipe may: nothing is ever waited for there.
+    /// To be dropped before the window. `None`, with nothing left running, on
+    /// a driver that makes no image, sampler or pipeline while a submission
+    /// runs, as lavapipe before Mesa 26.3 holds a lock for both: whatever is
+    /// tried there comes after the pass, and there is no wait to test.
     fn busy_for(window: &mut Window, time: Duration) -> Option<Busy> {
         let device = &mut window.offscreen.device;
         let vk = vulkan(&mut device.ctx).unwrap();
@@ -952,7 +953,7 @@ mod tests {
             (event, pool, commands)
         };
         let queue = vk.raw_queue();
-        // Before the submission, which may not return until it is set.
+        // Before the submission: no call after it may return until it is set.
         let sets = raw.clone();
         let over = std::thread::spawn(move || {
             std::thread::sleep(time);
@@ -977,10 +978,6 @@ mod tests {
             )
         }
         .unwrap();
-        if begun.elapsed() >= time / 2 {
-            eprintln!("skipping: the driver carries out a submission as it is given");
-            return None;
-        }
         device.gpu.apply(
             &mut device.ctx,
             Command::Submit {
@@ -1002,6 +999,18 @@ mod tests {
                 presents: Vec::new(),
             },
         );
+        // SAFETY: made and destroyed here, and used by nothing.
+        unsafe {
+            let sampler = busy
+                .raw
+                .create_sampler(&vk::SamplerCreateInfo::default(), None)
+                .unwrap();
+            busy.raw.destroy_sampler(sampler, None);
+        }
+        if begun.elapsed() >= time / 2 {
+            eprintln!("skipping: the driver makes nothing while a submission runs");
+            return None;
+        }
         assert_eq!(device.gpu.unfinished(), 1);
         Some(busy)
     }
