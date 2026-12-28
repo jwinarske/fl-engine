@@ -20,7 +20,9 @@ use std::ffi::c_void;
 pub use fl_dart_vm::sys;
 
 pub mod args;
+mod isolate_cell;
 pub mod peer;
+pub use isolate_cell::IsolateCell;
 
 /// One `@Native` symbol and the function that implements it.
 #[derive(Debug, Clone, Copy)]

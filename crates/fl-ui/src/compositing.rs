@@ -267,7 +267,7 @@ pub(crate) extern "C" fn push_clip_path(
     guard((), || {
         // SAFETY: p is the path argument's native field.
         let Some(path) = (unsafe { path::snapshot(p) }) else {
-            eprintln!("fl-ui: SceneBuilder::pushClipPath: not a live Path");
+            crate::path::not_live("SceneBuilder", "pushClipPath");
             return;
         };
         let op = LayerOp::PushClipPath {

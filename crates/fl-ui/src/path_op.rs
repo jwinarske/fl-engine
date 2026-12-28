@@ -228,7 +228,7 @@ pub(crate) extern "C" fn op(
         // either may be the other, or the receiver.
         let (Some(a), Some(b)) = (unsafe { path::snapshot(a) }, unsafe { path::snapshot(b) })
         else {
-            eprintln!("fl-ui: Path::op: not a live Path");
+            path::not_live("Path", "op");
             return false;
         };
         let Some(result) = combine(&a, &b, op) else {

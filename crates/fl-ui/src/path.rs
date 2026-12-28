@@ -7,9 +7,10 @@
 //! knowledge of where a segment came from. Arcs become conics, which trace a
 //! circle or ellipse exactly.
 
+use std::collections::BTreeSet;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, TAU};
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fl_dart_ffi::{args, guard, peer, sys};
 
@@ -621,17 +622,30 @@ impl NativePath {
 /// `raw` is a `_NativePath` argument's native field.
 pub(crate) unsafe fn snapshot(raw: *mut c_void) -> Option<Arc<Path>> {
     // SAFETY: per this function's contract.
-    unsafe { peer::with::<NativePath, _>(raw, NativePath::share) }
+    unsafe { peer::with_own::<NativePath, _>(raw, NativePath::share) }
+}
+
+/// Says that the path given to `class::native` is none of this isolate's,
+/// once for each: an app may call it for every segment it has.
+pub(crate) fn not_live(class: &'static str, native: &'static str) {
+    static SAID: Mutex<BTreeSet<(&str, &str)>> = Mutex::new(BTreeSet::new());
+    let first = SAID
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((class, native));
+    if first {
+        eprintln!("fl-ui: {class}::{native}: not a live Path of this isolate");
+    }
 }
 
 /// Runs `f` on the path behind `raw`, as each path native does.
 ///
 /// # Safety
 /// As [`snapshot`].
-unsafe fn edit(raw: *mut c_void, what: &str, f: impl FnOnce(&mut Path)) {
+unsafe fn edit(raw: *mut c_void, what: &'static str, f: impl FnOnce(&mut Path)) {
     // SAFETY: per this function's contract.
-    if unsafe { peer::with::<NativePath, _>(raw, |p| f(p.edit())) }.is_none() {
-        eprintln!("fl-ui: Path::{what}: not a live Path");
+    if unsafe { peer::with_own::<NativePath, _>(raw, |p| f(p.edit())) }.is_none() {
+        not_live("Path", what);
     }
 }
 
@@ -640,12 +654,12 @@ unsafe fn edit(raw: *mut c_void, what: &str, f: impl FnOnce(&mut Path)) {
 ///
 /// # Safety
 /// `raw` is the receiver's native field.
-pub(crate) unsafe fn replace(raw: *mut c_void, what: &str, path: Path) -> bool {
+pub(crate) unsafe fn replace(raw: *mut c_void, what: &'static str, path: Path) -> bool {
     // SAFETY: per this function's contract.
     let done =
-        unsafe { peer::with::<NativePath, _>(raw, |p| *p = NativePath::Own(path)) }.is_some();
+        unsafe { peer::with_own::<NativePath, _>(raw, |p| *p = NativePath::Own(path)) }.is_some();
     if !done {
-        eprintln!("fl-ui: Path::{what}: not a live Path");
+        not_live("Path", what);
     }
     done
 }
@@ -656,7 +670,7 @@ pub(crate) unsafe fn replace(raw: *mut c_void, what: &str, path: Path) -> bool {
 /// A Handle-parameter native: isolate current, scope open.
 unsafe fn attach(out: sys::Dart_Handle, path: NativePath, what: &str) {
     // SAFETY: per this function's contract.
-    if let Err(e) = unsafe { peer::attach(out, path, 0) } {
+    if let Err(e) = unsafe { peer::attach_own(out, path) } {
         eprintln!("fl-ui: Path::{what}: {e}");
     }
 }
@@ -687,8 +701,8 @@ pub(crate) extern "C" fn shift(raw: *mut c_void, out: sys::Dart_Handle, dx: f64,
         let m = Affine::translate(dx as f32, dy as f32);
         // SAFETY: as clone.
         unsafe {
-            let p =
-                peer::with::<NativePath, _>(raw, |p| p.get().transformed(&m)).unwrap_or_default();
+            let p = peer::with_own::<NativePath, _>(raw, |p| p.get().transformed(&m))
+                .unwrap_or_default();
             attach(out, NativePath::Own(p), "shift");
         }
     });
@@ -704,8 +718,8 @@ pub(crate) extern "C" fn transform(raw: *mut c_void, out: sys::Dart_Handle, m: s
                 attach(out, NativePath::Own(Path::default()), "transform");
                 return;
             };
-            let p =
-                peer::with::<NativePath, _>(raw, |p| p.get().transformed(&m)).unwrap_or_default();
+            let p = peer::with_own::<NativePath, _>(raw, |p| p.get().transformed(&m))
+                .unwrap_or_default();
             attach(out, NativePath::Own(p), "transform");
         }
     });
@@ -715,7 +729,7 @@ pub(crate) extern "C" fn transform(raw: *mut c_void, out: sys::Dart_Handle, m: s
 pub(crate) extern "C" fn get_fill_type(raw: *mut c_void) -> i32 {
     guard(0, || {
         // SAFETY: raw is the receiver's native field.
-        unsafe { peer::with::<NativePath, _>(raw, |p| p.get().fill as i32) }.unwrap_or(0)
+        unsafe { peer::with_own::<NativePath, _>(raw, |p| p.get().fill as i32) }.unwrap_or(0)
     })
 }
 
@@ -806,8 +820,8 @@ path_native!(close, "close", (), p => p.close());
 pub(crate) extern "C" fn reset(raw: *mut c_void) {
     guard((), || {
         // SAFETY: raw is the receiver's native field.
-        if unsafe { peer::with::<NativePath, _>(raw, NativePath::reset) }.is_none() {
-            eprintln!("fl-ui: Path::reset: not a live Path");
+        if unsafe { peer::with_own::<NativePath, _>(raw, NativePath::reset) }.is_none() {
+            not_live("Path", "reset");
         }
     });
 }
@@ -844,7 +858,7 @@ pub(crate) extern "C" fn add_path(raw: *mut c_void, other: *mut c_void, dx: f64,
         // SAFETY: other is the path argument's native field. Copied out
         // first: it may be the receiver itself.
         let Some(other) = (unsafe { snapshot(other) }) else {
-            eprintln!("fl-ui: Path::addPath: not a live Path");
+            not_live("Path", "addPath");
             return;
         };
         let m = Affine::translate(dx as f32, dy as f32);
@@ -875,7 +889,7 @@ pub(crate) extern "C" fn add_path_with_matrix(
         let m = Affine([a, b, c, d, tx + dx as f32, ty + dy as f32]);
         // SAFETY: as add_path.
         let Some(other) = (unsafe { snapshot(other) }) else {
-            eprintln!("fl-ui: Path::addPathWithMatrix: not a live Path");
+            not_live("Path", "addPathWithMatrix");
             return;
         };
         // SAFETY: raw is the receiver's native field.
@@ -887,7 +901,8 @@ pub(crate) extern "C" fn add_path_with_matrix(
 pub(crate) extern "C" fn contains(raw: *mut c_void, x: f64, y: f64) -> bool {
     guard(false, || {
         // SAFETY: raw is the receiver's native field.
-        unsafe { peer::with::<NativePath, _>(raw, |p| p.get().contains(pt(x, y))) }.unwrap_or(false)
+        unsafe { peer::with_own::<NativePath, _>(raw, |p| p.get().contains(pt(x, y))) }
+            .unwrap_or(false)
     })
 }
 
@@ -898,8 +913,8 @@ pub(crate) extern "C" fn get_bounds(raw: *mut c_void) -> sys::Dart_Handle {
     let null = unsafe { args::null() };
     guard(null, || {
         // SAFETY: raw is the receiver's native field.
-        let b =
-            unsafe { peer::with::<NativePath, _>(raw, |p| p.get().bounds()) }.unwrap_or([0.0; 4]);
+        let b = unsafe { peer::with_own::<NativePath, _>(raw, |p| p.get().bounds()) }
+            .unwrap_or([0.0; 4]);
         // SAFETY: a Handle-result native.
         unsafe { args::new_f32s(&b) }
     })

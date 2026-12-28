@@ -6,9 +6,9 @@
 //! is the raster side's business.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use fl_dart_ffi::{args, guard, peer, sys};
+use fl_dart_ffi::{args, guard, peer, sys, IsolateCell};
 
 use crate::color_filter::{self, ColorFilter};
 use crate::gradient::{gradient_of_field, Gradient};
@@ -503,7 +503,7 @@ impl Recording {
     }
 }
 
-type Shared = Arc<Mutex<Recording>>;
+type Shared = Arc<IsolateCell<Recording>>;
 
 /// The `PictureRecorder` peer.
 struct Recorder {
@@ -522,11 +522,7 @@ struct CanvasPeer {
 /// `canvas` is a `Canvas` receiver's native field.
 unsafe fn on<R>(canvas: *mut c_void, f: impl FnOnce(&mut Recording) -> R) -> Option<R> {
     // SAFETY: per this function's contract.
-    unsafe {
-        peer::with::<CanvasPeer, _>(canvas, |c| {
-            f(&mut c.rec.lock().unwrap_or_else(|e| e.into_inner()))
-        })
-    }
+    unsafe { peer::with_own::<CanvasPeer, _>(canvas, |c| c.rec.with(f)).flatten() }
 }
 
 /// Records `d` on `canvas`.
@@ -542,10 +538,10 @@ pub(crate) unsafe fn push(canvas: *mut c_void, d: Draw) {
 pub(crate) extern "C" fn recorder_create(wrapper: sys::Dart_Handle) {
     guard((), || {
         let r = Recorder {
-            rec: Arc::default(),
+            rec: Arc::new(IsolateCell::new(Recording::default())),
         };
         // SAFETY: a Handle-parameter native: isolate current, scope open.
-        if let Err(e) = unsafe { peer::attach(wrapper, r, 0) } {
+        if let Err(e) = unsafe { peer::attach_own(wrapper, r) } {
             eprintln!("fl-ui: PictureRecorder::Create: {e}");
         }
     });
@@ -563,13 +559,14 @@ pub(crate) extern "C" fn canvas_create(
 ) {
     guard((), || {
         // SAFETY: recorder is the PictureRecorder argument's native field.
-        let Some(rec) = (unsafe { peer::with::<Recorder, _>(recorder, |r| Arc::clone(&r.rec)) })
+        let Some(rec) =
+            (unsafe { peer::with_own::<Recorder, _>(recorder, |r| Arc::clone(&r.rec)) })
         else {
             eprintln!("fl-ui: Canvas::Create: not a live PictureRecorder");
             return;
         };
         // SAFETY: as recorder_create.
-        if let Err(e) = unsafe { peer::attach(wrapper, CanvasPeer { rec }, 0) } {
+        if let Err(e) = unsafe { peer::attach_own(wrapper, CanvasPeer { rec }) } {
             eprintln!("fl-ui: Canvas::Create: {e}");
         }
     });
@@ -581,14 +578,16 @@ pub(crate) extern "C" fn recorder_end(recorder: *mut c_void, out_picture: sys::D
     guard((), || {
         // SAFETY: recorder is the receiver's native field.
         let draws = unsafe {
-            peer::with::<Recorder, _>(recorder, |r| {
-                let mut rec = r.rec.lock().unwrap_or_else(|e| e.into_inner());
-                while rec.saves > 0 {
-                    rec.restore();
-                }
-                std::mem::take(&mut rec.draws)
+            peer::with_own::<Recorder, _>(recorder, |r| {
+                r.rec.with(|rec| {
+                    while rec.saves > 0 {
+                        rec.restore();
+                    }
+                    std::mem::take(&mut rec.draws)
+                })
             })
         }
+        .flatten()
         .unwrap_or_default();
         let picture = Arc::new(Picture::new(draws));
         let size = picture.allocation_size();
@@ -844,7 +843,7 @@ pub(crate) extern "C" fn clip_path(canvas: *mut c_void, p: *mut c_void, anti_ali
     guard((), || {
         // SAFETY: p is the path argument's native field.
         let Some(path) = (unsafe { path::snapshot(p) }) else {
-            eprintln!("fl-ui: Canvas::clipPath: not a live Path");
+            crate::path::not_live("Canvas", "clipPath");
             return;
         };
         // SAFETY: canvas is the receiver's native field.
@@ -1116,7 +1115,7 @@ pub(crate) extern "C" fn draw_path(
     guard((), || {
         // SAFETY: p is the path argument's native field.
         let Some(path) = (unsafe { path::snapshot(p) }) else {
-            eprintln!("fl-ui: Canvas::drawPath: not a live Path");
+            crate::path::not_live("Canvas", "drawPath");
             return;
         };
         // SAFETY: as draw_paint.
@@ -1139,7 +1138,7 @@ pub(crate) extern "C" fn draw_shadow(
     guard((), || {
         // SAFETY: p is the path argument's native field.
         let Some(path) = (unsafe { path::snapshot(p) }) else {
-            eprintln!("fl-ui: Canvas::drawShadow: not a live Path");
+            crate::path::not_live("Canvas", "drawShadow");
             return;
         };
         let ch = |shift: u32| f32::from(((color >> shift) & 0xFF) as u8) / 255.0;
