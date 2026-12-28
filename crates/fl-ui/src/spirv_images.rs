@@ -14,12 +14,12 @@
 //!   asks, which emblema's one sampler cannot be told. The block gains a
 //!   `vec4`, one float per image, that the draw fills with the quality. At
 //!   `FilterQuality.none` the coordinate is snapped to a texel's center,
-//!   where a linear filter has all its weight on one texel, as emblema's own
-//!   image shader does nearest sampling. At `low` it is read from the base
-//!   level, and at `medium` and `high` from the mip chain, as Impeller's
-//!   samplers do (`skia_conversions::ToSamplerDescriptor`): an implicit-LOD
-//!   sample becomes one with explicit gradients, scaled to zero below
-//!   `medium`.
+//!   where a linear filter has all its weight on one texel. Imagination's
+//!   BXE-4-32 mixes in up to a level of the neighbor there, which emblema's
+//!   own images avoid with a nearest sampler. At `low` it is read from the base level,
+//!   and at `medium` and `high` from the mip chain, as Impeller's samplers do
+//!   (`skia_conversions::ToSamplerDescriptor`): an implicit-LOD sample
+//!   becomes one with explicit gradients, scaled to zero below `medium`.
 //!
 //! What impellerc writes is narrow: everything inlined into one function,
 //! each image loaded where it is sampled. A program outside that shape is
