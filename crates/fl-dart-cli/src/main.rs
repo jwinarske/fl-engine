@@ -3,7 +3,7 @@
 //! ```text
 //! fl-dart run hello.dill [args...]       # JIT, dev hosts (--features jit)
 //! fl-dart run-aot hello.aot [args...]    # precompiled runtime, every target
-//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--old-gen-mib N] [--low-memory N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
+//! fl-dart run-app libapp.so [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--frame-lines] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--old-gen-mib N] [--low-memory N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]
 //!                                       # a Flutter app, through dart:ui (M2);
 //!                                       # JIT takes the app's kernel instead
 //! fl-dart app-cycle libapp.so <n> [run-app options]
@@ -336,7 +336,7 @@ fn usage() -> u8 {
         "libapp.so"
     };
     eprintln!(
-        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--old-gen-mib N] [--low-memory N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
+        "       fl-dart run-app <{app}> [WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--frame-lines] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--old-gen-mib N] [--low-memory N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]\n       fl-dart app-cycle <{app}> <n> [run-app options]\n       fl-dart prepare [--assets DIR [--gpu-pipelines FILE]]"
     );
     64
 }
@@ -449,8 +449,8 @@ fn run_aot(path: &str, args: &[&str]) -> Result<(), Failure> {
 
 /// A Flutter app's `libapp.so`, with dart:ui's natives, run on fl-shell's
 /// frame loop until it has nothing left to do, or until it has rendered
-/// `--frames`. Each frame is reported on stdout; an app that renders none
-/// is an error. With `--png`, every frame is drawn by emblema offscreen on
+/// `--frames`. Each frame is a line on stdout, on a display or in a window
+/// only if asked for; an app that renders none is an error. With `--png`, every frame is drawn by emblema offscreen on
 /// the raster thread and the last one written there. With frames begun at
 /// vsync, a `vsync:` line reports their spacing.
 fn run_app(path: &str, mut app: AppArgs) -> Result<(), Failure> {
@@ -1071,7 +1071,8 @@ struct AppRun {
 }
 
 /// One run of an app in `vm`: prepare, `main`, the frame loop, shutdown.
-/// With `echo`, frames (and `--ops`) go to stdout and `print` to stdout;
+/// With `echo`, frames ([`AppArgs::says_frames`], and `--ops`) go to stdout
+/// and `print` to stdout;
 /// without, both are dropped. An app that renders nothing is an error.
 fn app_once(
     vm: &Vm,
@@ -1135,12 +1136,7 @@ fn app_once(
     let rendered = Arc::new(Mutex::new(0u64));
     let builds = Arc::new(Mutex::new(fl_shell::Recent::default()));
     let sink_raster = raster.map(Arc::clone);
-    // One the system opened runs for as long as its user likes, with no one
-    // reading what each of its frames was.
-    #[cfg(target_os = "macos")]
-    let say_frames = echo && app_bundle::opened().is_none();
-    #[cfg(not(target_os = "macos"))]
-    let say_frames = echo;
+    let say_frames = echo && app.says_frames();
     let (sink_count, sink_builds, ops) = (Arc::clone(&rendered), Arc::clone(&builds), app.ops);
     let wake = fl_shell::Wake::default();
     let sink_wake = wake.clone();
@@ -2238,6 +2234,9 @@ struct AppArgs {
     frames_dir: Option<std::path::PathBuf>,
     assets: Option<std::path::PathBuf>,
     ops: bool,
+    /// `--frame-lines`: a line for each frame on a display or in a window
+    /// too.
+    frame_lines: bool,
     natives: bool,
     styles: bool,
     fonts: Vec<(String, std::path::PathBuf)>,
@@ -2308,7 +2307,16 @@ struct AppArgs {
     low_memory: Option<u64>,
 }
 
-/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--old-gen-mib N] [--low-memory N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
+impl AppArgs {
+    /// Whether each frame is a line on stdout. On a display or in a window
+    /// an app runs for as long as its user likes, with no one reading them,
+    /// and the UI thread would wait for a slow console at each.
+    fn says_frames(&self) -> bool {
+        self.ops || self.frame_lines || !(self.kms || self.window)
+    }
+}
+
+/// `[WxH[@dpr]] [--assets DIR] [--png out.png] [--frames-dir DIR] [--ops] [--frame-lines] [--natives] [--styles] [--font FAMILY=PATH]... [--message CHANNEL[=TEXT]]... [--input SCRIPT] [--keymap LAYOUT[:VARIANT]] [--compose LOCALE] [--frames N] [--hz H] [--times] [--record-gpu-pipelines FILE] [--open-urls] [--io-concurrency N] [--decode-threads N] [--old-gen-mib N] [--low-memory N] [--kms [--lease [--lease-device NODE] | --lease-manager NAME] [--connector NAME] [--mode WxH[@HZ]] [--capture out.png]] [--window [--shell auto|xdg|agl|ivi|simple] [--shell-role ROLE] [--activation-area X,Y,WxH] [--ivi-surface ID] [--fullscreen] [--output NAME] [--app-id ID]]`,
 /// in any order; no size is the default view. Sizes are physical pixels.
 /// `--assets` names the app's asset bundle; without it, `<app>.assets` beside
 /// the program is used if it is there, as `tools/flutter-app/build.sh` puts
@@ -2331,7 +2339,9 @@ struct AppArgs {
 /// `--low-memory` says memory is short once N frames have been drawn, as
 /// the kernel's report of it would: to see what an app does when told.
 /// `--frames-dir` writes every frame there, `frame-NNNN.png`, as `--png`
-/// writes the last. `--ops` prints each frame's [`outline`]; `--natives`, at the end, every
+/// writes the last. Each frame drawn off screen is a line on stdout, `frame N: ...`; on a display
+/// or in a window, where frames go on for as long as the app does, only with `--frame-lines` or
+/// `--ops`, which prints each frame's [`outline`] after its line; `--natives`, at the end, every
 /// dart:ui native the app called; `--styles`, each paragraph and text
 /// style as fl-text decoded it; `--font` registers a font file under a
 /// family before the app starts, as a test harness loads one; `--message` sends the framework a
@@ -2378,6 +2388,7 @@ fn app_args(args: &[&str]) -> Option<AppArgs> {
             "--frames-dir" => app.frames_dir = Some(std::path::PathBuf::from(it.next()?)),
             "--assets" => app.assets = Some(std::path::PathBuf::from(it.next()?)),
             "--ops" => app.ops = true,
+            "--frame-lines" => app.frame_lines = true,
             "--natives" => app.natives = true,
             "--styles" => app.styles = true,
             "--font" => {
@@ -2822,4 +2833,23 @@ fn usage_now() -> (u64, usize) {
         .map(|d| d.count())
         .unwrap_or(0);
     (rss, fds)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_is_a_line_off_screen_or_where_asked_for() {
+        let says = |args: &[&str]| app_args(args).unwrap().says_frames();
+        assert!(says(&[]));
+        assert!(says(&["--png", "out.png"]));
+        for shown in ["--kms", "--window"] {
+            assert!(!says(&[shown]), "{shown}");
+            assert!(!says(&[shown, "--frames", "30", "--times"]), "{shown}");
+            assert!(says(&[shown, "--frame-lines"]), "{shown}");
+            assert!(says(&[shown, "--ops"]), "{shown}");
+        }
+    }
 }
