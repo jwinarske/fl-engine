@@ -274,8 +274,9 @@ impl Device {
         self.images.upload(&mut self.ctx, image)
     }
 
-    /// Gives back the upload buffers emblema keeps between submissions,
-    /// and says how many bytes they were. The pass's multisample and
+    /// Gives back the upload buffers emblema keeps between submissions and
+    /// the one it keeps for the next picture read back, and says how many
+    /// bytes they were. The pass's multisample and
     /// stencil buffers stay, which are made ahead on purpose. What the
     /// device has finished is let go of first: a buffer is kept only once
     /// its submission is, and nothing else asks while nothing is drawn.
@@ -292,7 +293,7 @@ impl Device {
         #[allow(unreachable_patterns)]
         match &mut self.ctx {
             Context::Vulkan(vk) => {
-                let kept = vk.kept_upload_bytes();
+                let kept = vk.kept_upload_bytes() + vk.kept_readback_bytes();
                 vk.release_upload_buffers();
                 kept
             }
@@ -302,8 +303,8 @@ impl Device {
 
     /// Memory is short: what can be made again is let go of. The glyph
     /// cache keeps what the last frame drew ([`Glyphs::trim`]), the fills
-    /// kept across frames are forgotten, and the upload buffers emblema
-    /// keeps for the next upload are given back, their bytes returned. The
+    /// kept across frames are forgotten, and the buffers emblema keeps for
+    /// the next upload and readback are given back, their bytes returned. The
     /// images an application holds stay, being its own to let go of, as do
     /// the pipelines, which cost a stall to make again. Between frames.
     ///
@@ -2339,7 +2340,8 @@ pub struct Rastered {
     pub memory_remembered: bool,
     /// The bytes of upload buffers given back while there was nothing to
     /// do, or when memory was short, which emblema had kept for the next
-    /// upload (`Device::release_upload_buffers`).
+    /// upload, and of the one it had kept for the next picture read back
+    /// (`Device::release_upload_buffers`).
     pub upload_buffers_released: u64,
     /// The times memory was short and what can be made again was let go
     /// of ([`RasterThread::trimmer`]).
@@ -10162,6 +10164,24 @@ mod tests {
         assert_eq!(run(Duration::ZERO), 0);
         let released = run(UPLOAD_BUFFERS_IDLE + UPLOADS_IDLE + Duration::from_secs(1));
         assert!(released >= 16 << 20, "{released} bytes given back");
+    }
+
+    /// The buffer emblema keeps for the next picture read back is given back
+    /// with the upload buffers, and counted with them.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn the_kept_readback_buffer_is_given_back_with_the_upload_buffers() {
+        let _alone = waits_alone();
+        let mut target = Offscreen::new(4, 4).unwrap();
+        let format = target.format();
+        let device = &mut target.device;
+        let image = Arc::new(ImageData::new(512, 256, vec![7; 512 * 256 * 4]));
+        device.upload(&image).unwrap();
+        assert!(device.release_upload_buffers() > 0, "the upload's");
+        let (pixels, _) = device.read_back(&image, format, true).unwrap();
+        assert!(pixels.iter().all(|&b| b == 7));
+        assert_eq!(device.release_upload_buffers(), 512 * 256 * 4);
+        assert_eq!(device.release_upload_buffers(), 0);
     }
 
     /// Before the kept upload buffers are given back the target is asked
