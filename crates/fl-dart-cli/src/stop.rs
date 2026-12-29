@@ -11,8 +11,7 @@
 //! all a signal handler may safely do; on Windows, where the handler runs on
 //! a thread of its own, by unparking the watcher. The watcher used to look
 //! every 100 ms, and an interrupt took about that long to be heard (#340).
-//! It is
-//! installed for one delivery (`SA_RESETHAND`, and on Windows by
+//! It is installed for one delivery (`SA_RESETHAND`, and on Windows by
 //! unregistering itself), so a second interrupt, for a run that does not end
 //! when asked, ends the process as before.
 
