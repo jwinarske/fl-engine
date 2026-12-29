@@ -164,12 +164,13 @@ naga = { version = "23", default-features = false }
 # through is kept for the next read (emblema #634). A texture can be read back
 # without waiting for it (emblema #635), and a loss that finds is the context's
 # (emblema #638). Formats of one texel size share a multisample buffer (emblema
-# #639), and a target can keep its whole frames' buffers (emblema #640).
+# #639), and a target can keep its whole frames' buffers (emblema #640). A
+# swapchain can be made keeping its images' contents (emblema #641).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "00db1efdb8ce53a277505c858f5d137ffcd52f89", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "00db1efdb8ce53a277505c858f5d137ffcd52f89" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "00db1efdb8ce53a277505c858f5d137ffcd52f89" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "cc60afe0f84141cfc71bb5e8b1bc90a439de2553", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "cc60afe0f84141cfc71bb5e8b1bc90a439de2553" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "cc60afe0f84141cfc71bb5e8b1bc90a439de2553" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }

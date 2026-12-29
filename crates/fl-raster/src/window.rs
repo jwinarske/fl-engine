@@ -28,7 +28,9 @@ use emblema::Error;
 
 use emblema::present::PresentTarget;
 use emblema::vulkan::{VulkanContext, VulkanTexture};
-use emblema::wsi::{create_window_surface, destroy_surface, PresentMode, SwapchainTarget};
+use emblema::wsi::{
+    create_window_surface, destroy_surface, PresentMode, SwapchainOptions, SwapchainTarget,
+};
 use emblema::{BlendMode, Canvas, Color, Context, Extent2D, Image, Paint, PixelFormat, Rect};
 use fl_ui::Scene;
 
@@ -173,8 +175,10 @@ fn vulkan(ctx: &mut Context) -> Result<&mut emblema::vulkan::VulkanContext, Rast
 }
 
 /// A swapchain of `size` on `surface`. With `parts`, for frames of which only
-/// what changed may be drawn: those go without the buffers of a whole one,
-/// which made again hold it up, 18 to 24 ms on a Raspberry Pi 5.
+/// what changed may be drawn: its images keep what was drawn in them, asked
+/// for as it is made, since asked for after it is made again, 28 ms on a
+/// Raspberry Pi 5. And those frames go without the buffers of a whole one,
+/// which made again hold it up, 18 to 24 ms there.
 fn swapchain(
     vk: &mut VulkanContext,
     surface: ash::vk::SurfaceKHR,
@@ -182,7 +186,8 @@ fn swapchain(
     mode: PresentMode,
     parts: bool,
 ) -> Result<SwapchainTarget, Error> {
-    let mut target = SwapchainTarget::new(vk, surface, size, mode)?;
+    let options = SwapchainOptions::new().keep_contents(parts);
+    let mut target = SwapchainTarget::with_options(vk, surface, size, mode, options)?;
     target.set_keep_pass_buffers(vk, parts);
     Ok(target)
 }
@@ -411,13 +416,6 @@ impl Window {
             .as_mut()
             .ok_or(Error::Unsupported("a destroyed target"))?;
         let behind = device.gpu.unfinished();
-        // Nothing where it does already. A swapchain newly made is made again
-        // here, and as below that waits for the application's passes too:
-        // done here, and not where it is made, so that one given up on is
-        // still the window's, to be let go with it.
-        if self.repaint.on {
-            patiently(behind, || target.set_keep_contents(vk, true))?;
-        }
         // Not where the surface would give the same size again, as one whose
         // limit the window has outgrown (#313): made again, the swapchain
         // waits for every frame being drawn.
@@ -1117,28 +1115,47 @@ mod tests {
         assert_eq!(extent, Extent2D::new(96, 80));
     }
 
-    /// The same for a swapchain newly made that is to keep its images'
-    /// pictures, which makes it again.
+    /// A swapchain for frames drawn in part keeps its images' pictures, or
+    /// none would be; and it is made once: made again to keep them, it would
+    /// wait for a pass of the application's under way, as the last here does.
     #[test]
     #[ignore = "needs a Vulkan driver"]
-    fn a_swapchain_made_to_keep_its_pictures_waits_out_a_pass_longer_than_one_wait() {
+    fn a_swapchain_that_keeps_its_pictures_is_made_once() {
+        use crate::Target;
         let _alone = waits_alone();
         let Some((mut window, _)) = unseen() else {
             return;
         };
-        let scene = Scene { ops: Vec::new() };
         window.remake();
         window.repaint.on = true;
-        let Some(busy) = busy_for(&mut window, Duration::from_millis(5600)) else {
+        let scene = Scene { ops: Vec::new() };
+        for _ in 0..12 {
+            window.changed(super::Damage::Rect([0, 0, 12, 12]));
+            window.frame(&scene).unwrap();
+        }
+        assert!(window.repaint.frames > 0);
+        window.remake();
+        // No longer than it takes to tell: a GPU's own driver may reset one
+        // kept busy for some seconds.
+        let Some(busy) = busy_for(&mut window, Duration::from_millis(1500)) else {
             return;
         };
+        let (surface, mode) = (window.surface.unwrap(), window.mode);
+        let vk = vulkan(&mut window.offscreen.device.ctx).unwrap();
         let begun = Instant::now();
-        let drawn = window.frame(&scene);
-        let took = begun.elapsed();
+        let made = super::swapchain(vk, surface, Extent2D::new(64, 48), mode, true);
+        let once = begun.elapsed();
+        let mut made = made.unwrap();
+        let kept = made.set_keep_contents(vk, true);
+        let asked = begun.elapsed();
+        let again = made.set_keep_contents(vk, false);
+        let twice = begun.elapsed();
+        window.target = Some(made);
         drop(busy);
-        drawn.unwrap();
-        assert!(took >= Duration::from_secs(5), "{took:?}");
-        assert_eq!((window.presented, window.unshown_all), (1, 0));
+        kept.unwrap();
+        again.unwrap();
+        assert!(asked < Duration::from_millis(750), "{once:?}, {asked:?}");
+        assert!(twice > Duration::from_millis(1000), "{twice:?}");
     }
 
     /// The buffer a frame is drawn through stays while others go without it,
