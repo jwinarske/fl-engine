@@ -771,6 +771,7 @@ dependencies = [
  "fl-ui",
  "png",
  "raw-window-handle",
+ "rustix",
  "skrifa 0.49.0",
  "swash",
  "trybuild",

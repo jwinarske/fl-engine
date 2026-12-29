@@ -575,8 +575,10 @@ impl Display {
         Arc::clone(&self.pacing)
     }
 
-    /// Calls `f` at each flip, from the thread that drives the display:
-    /// the vsync a frame loop keeps time by.
+    /// Calls `f` at each flip, from the thread that reads its event: the
+    /// one that drives the display, or the one that waits for a flip to
+    /// give it the next commit. The vsync a frame loop keeps time by. It is
+    /// not to wait for either.
     pub fn on_flip(&mut self, f: impl Fn(Flip) + Send + 'static) {
         self.on_flip = Some(Box::new(f));
     }

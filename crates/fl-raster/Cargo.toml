@@ -15,7 +15,7 @@ aot = ["fl-ui/aot"]
 # With emblema's `gbm`: a ring whose buffers the display's own card allocates,
 # for a display controller that takes no buffer of the GPU's (a VisionFive
 # 2's). libgbm is opened when that ring is asked for, not linked.
-scanout = ["emblema/drm", "dep:emblema-hal", "dep:emblema-present-drm"]
+scanout = ["emblema/drm", "dep:emblema-hal", "dep:emblema-present-drm", "dep:rustix"]
 # A window as the target (#191): emblema's Vulkan swapchain, on a window
 # the platform names by its raw-window-handle handles. ash, emblema's own
 # version of it, for the one type of a Vulkan surface that emblema hands
@@ -33,6 +33,8 @@ emblema-hal = { workspace = true, optional = true }
 # The facade's `drm` is this crate; named for its `gbm` feature alone, which
 # the facade does not pass on.
 emblema-present-drm = { workspace = true, optional = true, features = ["gbm"] }
+# The wait for the display's next event, on a thread of its own.
+rustix = { workspace = true, optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 ash = { version = "0.38", optional = true }
 png = "0.18"
