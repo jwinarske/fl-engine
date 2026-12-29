@@ -3837,12 +3837,14 @@ fn raster_main<T: Target>(
             }
         }
     }
-    // A loss met by the last thing done is the run's failure all the same.
-    if !lost && target.device().is_lost() {
-        device_lost(&mut target, &mut r, if_lost.take());
-    }
     // What is still referenced once the UI side is done: a leak shows here.
     let settled = target.settle();
+    // A loss met by the last thing done is the run's failure all the same,
+    // and the wait for the last frame may be the first to be told of it.
+    if !lost && target.device().is_lost() {
+        lost = true;
+        device_lost(&mut target, &mut r, if_lost.take());
+    }
     // The scenes kept to draw again are the last to name an image, and an
     // image `Texture.asImage` made is the last to name its texture. Let go
     // of here, a texture says so through the way in this thread reads
@@ -3914,6 +3916,11 @@ fn raster_main<T: Target>(
     if settled && d.images.finish(&mut d.ctx).is_ok() {
         d.images.free_buried(&mut d.ctx);
     }
+    // Nor is it a success where one of these was the first to be told.
+    if !lost && d.is_lost() {
+        device_lost(&mut target, &mut r, if_lost.take());
+    }
+    let d = target.device();
     (r.width, r.height) = (d.width, d.height);
     r.gpu_images = d.images.len();
     r.gpu_bytes = d.images.bytes();
@@ -10345,6 +10352,87 @@ mod tests {
         let released = r.upload_buffers_released;
         assert!(released >= 16 << 20, "{released} bytes given back");
         assert_eq!(run(true).error.as_deref(), Some("the GPU device is lost"));
+    }
+
+    /// A device lost under the last frame fails the run, whether the wait for
+    /// that frame is the first to be told or something done after it, and
+    /// what is to be called then is called once.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_loss_found_as_the_run_ends_fails_it() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Told {
+            Never,
+            Settling,
+            After,
+        }
+        struct Lost {
+            target: Offscreen,
+            told: Told,
+            settled: bool,
+            /// How often what is to be called was.
+            calls: Arc<AtomicUsize>,
+        }
+        impl Target for Lost {
+            fn draw(&mut self, scene: &Scene) -> Result<Option<Vec<u8>>, RasterError> {
+                self.target.render(scene).map(Some)
+            }
+            fn device(&mut self) -> &mut Device {
+                &mut self.target.device
+            }
+            fn format(&self) -> PixelFormat {
+                self.target.format()
+            }
+            // Only the end of a run waits, here: nothing is let go of.
+            fn settle(&mut self) -> bool {
+                self.settled = true;
+                if self.told == Told::Settling {
+                    self.target.device.ctx.mark_lost();
+                }
+                self.told != Told::Settling
+            }
+            // Asked again after that wait, before Flutter GPU's.
+            fn is_watched(&self) -> bool {
+                if self.settled {
+                    let told = usize::from(self.told == Told::Settling);
+                    assert_eq!(self.calls.load(Ordering::Acquire), told, "not told at once");
+                }
+                if self.settled && self.told == Told::After {
+                    self.target.device.ctx.mark_lost();
+                }
+                false
+            }
+        }
+        let _alone = waits_alone();
+        let run = |told: Told| {
+            let (tx, rx) = mpsc::channel();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let its = Arc::clone(&calls);
+            let called = move || {
+                its.fetch_add(1, Ordering::AcqRel);
+            };
+            tx.send(Work::IfLost(Box::new(called))).unwrap();
+            let scene = scene_of(picture(Vec::new()));
+            tx.send(Work::Scene(Queued::new(scene))).unwrap();
+            tx.send(Work::Finish).unwrap();
+            let (ready, _made) = mpsc::channel();
+            let its = Arc::clone(&calls);
+            let make = move || {
+                Ok(Lost {
+                    target: Offscreen::new(4, 4)?,
+                    told,
+                    settled: false,
+                    calls: its,
+                })
+            };
+            let r = raster_main(make, None, &rx, &ready, &InFlight::default());
+            assert_eq!(r.frames, 1, "the frame itself was drawn");
+            (r.error, calls.load(Ordering::Acquire))
+        };
+        assert_eq!(run(Told::Never), (None, 0));
+        let lost = Some("the GPU device is lost".to_owned());
+        assert_eq!(run(Told::Settling), (lost.clone(), 1));
+        assert_eq!(run(Told::After), (lost, 1));
     }
 
     /// Before the kept upload buffers are given back the target is asked
