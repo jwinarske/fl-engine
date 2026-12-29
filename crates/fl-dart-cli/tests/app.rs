@@ -3735,9 +3735,30 @@ fn a_window_s_frames_have_only_what_changed_drawn_if_asked() {
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
 fn a_lost_device_ends_the_run() {
-    let app = build_app("ticker");
+    lost_after_five_frames("ticker");
+}
+
+/// The run a lost device ends waits for the pictures read back before it
+/// that are still being made into PNGs: each export is answered (#340).
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
+fn a_lost_device_leaves_no_export_unanswered() {
+    let out = lost_after_five_frames("export_lost");
+    for n in 1..=5 {
+        assert!(out.contains(&format!("asked {n}\n")), "{out}");
+        assert!(
+            out.contains(&format!("answered {n}: a picture\n")),
+            "export {n}: {out}"
+        );
+    }
+}
+
+/// Runs `app` until its device is said to be lost after its fifth frame,
+/// which is to end the run, failed and saying why. What it printed.
+fn lost_after_five_frames(app: &str) -> String {
+    let png = common::out_dir().join(format!("apps/{app}-lost.png"));
+    let app = build_app(app);
     // With `--png`, so that there is a device to lose.
-    let png = common::out_dir().join("apps/ticker-lost.png");
     let mut child = common::fl_dart_cmd()
         .env("FL_RASTER_LOSE_DEVICE", "5")
         .args([
@@ -3771,6 +3792,7 @@ fn a_lost_device_ends_the_run() {
         err.contains("fl-dart: the GPU device is lost"),
         "the run's failure: {err}"
     );
+    String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
 /// `Image.toByteData` in each `ImageByteFormat` (the toImage plan's step

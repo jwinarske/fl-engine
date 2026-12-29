@@ -1217,8 +1217,11 @@ fn app_once(
     // where the display would stay as it was.
     if let Some(r) = raster {
         let leave = wake.clone();
-        // After the callbacks the loss answered have been called.
-        r.if_device_lost(move || leave.request_exit_after_replies());
+        // After the callbacks the loss answered have been called, and those
+        // of pictures read before it that are still being converted.
+        r.if_device_lost(move || {
+            fl_ui::after_readbacks(move || leave.request_exit_after_replies())
+        });
     }
     // Memory running short, as the kernel says it: the VM, the framework
     // and the raster thread each let go of what they can make again. Held

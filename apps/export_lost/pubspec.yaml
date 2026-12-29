@@ -1,0 +1,8 @@
+name: export_lost
+description: fl-engine test program. An animation that exports a picture as a PNG at each of its first frames and says what is asked for and answered, for a run whose device is lost.
+publish_to: none
+environment:
+  sdk: ^3.13.0
+dependencies:
+  flutter:
+    sdk: flutter

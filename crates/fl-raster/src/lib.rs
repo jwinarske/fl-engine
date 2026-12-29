@@ -2803,6 +2803,19 @@ fn lose_device_at() -> Option<u64> {
     frame
 }
 
+/// Answers the readbacks kept back and those in `backlog` with the device's
+/// loss, in the order they were asked for, and leaves the rest of it.
+fn refuse_readbacks(kept_back: &mut Vec<fl_ui::Readback>, backlog: &mut VecDeque<Work>) {
+    let refuse = |readback: fl_ui::Readback| readback.answer(Err("the GPU device is lost".into()));
+    kept_back.drain(..).for_each(refuse);
+    for work in std::mem::take(backlog) {
+        match work {
+            Work::Readback(readback) => refuse(readback),
+            work => backlog.push_back(work),
+        }
+    }
+}
+
 /// The device is lost: said, Flutter GPU is told, which tells every
 /// callback waiting false and takes nothing more; what waits on the device
 /// is let go of; the loss is the run's failure unless something failed
@@ -3293,6 +3306,12 @@ fn raster_main<T: Target>(
         // among them, and before anything is waited for.
         if !lost && target.device().ctx.is_lost() {
             lost = true;
+            // Those asked for and not carried out are answered first, as
+            // the run ends with what is answered by then.
+            while let Ok(next) = rx.try_recv() {
+                queue(&mut backlog, next);
+            }
+            refuse_readbacks(&mut kept_back, &mut backlog);
             device_lost(&mut target, &mut r, if_lost.take());
         }
         // Their pixels are gone, so what drew them would draw anything.

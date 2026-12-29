@@ -5,16 +5,19 @@
 //! decoded pixels released here when they went up, and a snapshot's only
 //! ever there. So a readback is a [`Readback`] the raster thread answers
 //! ([`set_readback_sink`]): it puts the image on the device if it is not
-//! yet, reads it, and converts what it read ([`Readback::answer`]). The
-//! reply goes through the queue a decode's does, under the isolate it was
-//! asked in, and keeps the loop running until it comes.
+//! yet, and reads it. What it read is converted on a thread of its own
+//! ([`Readback::answer`]), as the engine's is on its IO thread: a PNG of a
+//! screen's size takes longer than several frames. The reply goes through
+//! the queue a decode's does, under the isolate it was asked in, and keeps
+//! the loop running until it comes.
 //!
 //! With no raster thread there is no device: a decoded image whose pixels
-//! are still here is converted where it is asked for, and anything else is
-//! answered with why.
+//! are still here is converted all the same, and anything else is answered
+//! with why.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use fl_dart_ffi::{args, guard, sys};
 
@@ -71,21 +74,52 @@ pub enum Texels {
 pub struct Readback {
     pub image: Arc<ImageData>,
     pub format: ByteFormat,
-    reply: Option<(u64, Persistent, OffThread)>,
+    reply: Reply,
 }
 
 impl Readback {
-    /// Answers with `texels`, `width` by `height` laid out as `layout`,
-    /// converted to the format asked for; or with why they could not be
-    /// read. From any thread.
-    pub fn answer(mut self, read: Result<(Vec<u8>, Texels), String>) {
-        let (w, h) = (self.image.width, self.image.height);
-        let result = read.and_then(|(texels, layout)| convert(&texels, layout, w, h, self.format));
-        self.reply_with(result);
+    /// Answers with `texels`, the image's laid out as `layout`, converted to
+    /// the format asked for; or with why they could not be read. From any
+    /// thread, which lets go of the image here and does not wait for the
+    /// conversion, unless many bytes are in line to be converted already.
+    /// Answers come in the order this is called in.
+    pub fn answer(self, read: Result<(Vec<u8>, Texels), String>) {
+        let Readback {
+            image,
+            format,
+            reply,
+        } = self;
+        let (w, h) = (image.width, image.height);
+        // Not kept for the conversion: the last hold on a texture of Flutter
+        // GPU's lets go of it on the device.
+        drop(image);
+        let bytes = read.as_ref().map_or(0, |(texels, _)| texels.len());
+        later(
+            bytes,
+            Box::new(move || {
+                reply
+                    .send(read.and_then(|(texels, layout)| converted(texels, layout, w, h, format)))
+            }),
+        );
+    }
+}
+
+/// Calls `then` once every readback answered before this has its reply
+/// queued for the app: for whoever ends the run after them.
+pub fn after_readbacks(then: impl FnOnce() + Send + 'static) {
+    later(0, Box::new(then));
+}
+
+/// Who waits for a readback. Dropped unsent, it says why there is none.
+struct Reply(Option<(u64, Persistent, OffThread)>);
+
+impl Reply {
+    fn send(mut self, result: Result<Vec<u8>, String>) {
+        self.give(result);
     }
 
-    fn reply_with(&mut self, result: Result<Vec<u8>, String>) {
-        if let Some((generation, callback, off_thread)) = self.reply.take() {
+    fn give(&mut self, result: Result<Vec<u8>, String>) {
+        if let Some((generation, callback, off_thread)) = self.0.take() {
             queue_persistent_in(generation, callback, ReplyArg::BytesOrError(result));
             drop(off_thread);
             wake_for_replies();
@@ -93,11 +127,72 @@ impl Readback {
     }
 }
 
-impl Drop for Readback {
+impl Drop for Reply {
     fn drop(&mut self) {
-        self.reply_with(Err(
-            "the image was not read back: the raster thread ended".into()
+        self.give(Err(
+            "the image was not read back: what reads it ended".into()
         ));
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The most bytes of texels in line for the thread that converts them, two
+/// screens of 3840x2160. Whoever has more waits for room; a picture larger
+/// than this goes in when the line is empty, and what holds none at once.
+const IN_LINE_BYTES: usize = 2 * 3840 * 2160 * 4;
+
+/// The bytes in line, and what is told as they leave it.
+static IN_LINE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// `bytes` of the line, given back when dropped, a conversion that panicked
+/// among them.
+struct Place(usize);
+
+impl Place {
+    fn wait_for(bytes: usize) -> Place {
+        let mut held = IN_LINE.0.lock().unwrap_or_else(|e| e.into_inner());
+        while bytes > 0 && *held > 0 && held.saturating_add(bytes) > IN_LINE_BYTES {
+            held = IN_LINE.1.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held = held.saturating_add(bytes);
+        Place(bytes)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        *IN_LINE.0.lock().unwrap_or_else(|e| e.into_inner()) -= self.0;
+        IN_LINE.1.notify_all();
+    }
+}
+
+/// Does `job`, which holds `bytes`, on the thread that converts what is read
+/// back, after those before it; here if there is no such thread.
+fn later(bytes: usize, job: Job) {
+    static THREAD: OnceLock<Option<Sender<(Place, Job)>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (jobs, line) = channel::<(Place, Job)>();
+        std::thread::Builder::new()
+            .name("fl-readback".into())
+            .spawn(move || {
+                for (_place, job) in line {
+                    // A panic is one picture's, whose reply says it was not
+                    // read as it is dropped; those after it are converted.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            })
+            .map_err(|e| eprintln!("fl-ui: the readback thread: {e}"))
+            .ok()
+            .map(|_| jobs)
+    });
+    let place = Place::wait_for(bytes);
+    let refused = match thread {
+        Some(jobs) => jobs.send((place, job)).err().map(|e| e.0),
+        None => Some((place, job)),
+    };
+    if let Some((_place, job)) = refused {
+        job();
     }
 }
 
@@ -116,6 +211,37 @@ pub fn clear_readback_sink() {
     *SINK.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// Whether `texels` are `width` by `height` laid out as `layout`.
+fn sized(texels: &[u8], layout: Texels, width: u32, height: u32) -> Result<(), String> {
+    let per = match layout {
+        Texels::Rgba8 | Texels::Bgra8 | Texels::R32Float => 4,
+        Texels::Rgba32Float => 16,
+    };
+    let needed = width as usize * height as usize * per;
+    if texels.len() == needed {
+        return Ok(());
+    }
+    Err(format!(
+        "the image read back is {} bytes where {width}x{height} is {needed}",
+        texels.len(),
+    ))
+}
+
+/// [`convert`], for texels no one else needs: those asked for as they are
+/// are not copied.
+fn converted(
+    texels: Vec<u8>,
+    layout: Texels,
+    width: u32,
+    height: u32,
+    format: ByteFormat,
+) -> Result<Vec<u8>, String> {
+    if format == ByteFormat::RawUnmodified && layout != Texels::R32Float {
+        return sized(&texels, layout, width, height).map(|()| texels);
+    }
+    convert(&texels, layout, width, height, format)
+}
+
 /// `texels`, `width` by `height` laid out as `layout`, as `format`.
 pub fn convert(
     texels: &[u8],
@@ -124,81 +250,88 @@ pub fn convert(
     height: u32,
     format: ByteFormat,
 ) -> Result<Vec<u8>, String> {
-    let n = width as usize * height as usize;
-    let per = match layout {
-        Texels::Rgba8 | Texels::Bgra8 | Texels::R32Float => 4,
-        Texels::Rgba32Float => 16,
-    };
-    if texels.len() != n * per {
-        return Err(format!(
-            "the image read back is {} bytes where {width}x{height} is {}",
-            texels.len(),
-            n * per
-        ));
-    }
+    sized(texels, layout, width, height)?;
     // Impeller's encoder has no color type for one float channel, and says
     // so for every format; an app reads the same here.
     if layout == Texels::R32Float {
         return Err("Failed to get color type from pixel format.".into());
     }
-    if format == ByteFormat::RawUnmodified {
-        return Ok(texels.to_vec());
-    }
-    // Every texel as premultiplied RGBA floats, 0 to 1 for the 8-bit ones.
-    let float = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    let premultiplied: Vec<[f32; 4]> = match layout {
-        Texels::Rgba8 => texels
-            .chunks_exact(4)
-            .map(|t| [t[0], t[1], t[2], t[3]].map(|c| f32::from(c) / 255.0))
-            .collect(),
-        Texels::Bgra8 => texels
-            .chunks_exact(4)
-            .map(|t| [t[2], t[1], t[0], t[3]].map(|c| f32::from(c) / 255.0))
-            .collect(),
-        Texels::Rgba32Float => texels
-            .chunks_exact(16)
-            .map(|t| {
-                [
-                    float(&t[0..4]),
-                    float(&t[4..8]),
-                    float(&t[8..12]),
-                    float(&t[12..16]),
-                ]
-            })
-            .collect(),
-        Texels::R32Float => texels
-            .chunks_exact(4)
-            .map(|t| [float(t), 0.0, 0.0, 1.0])
-            .collect(),
-    };
-    let straight = |[r, g, b, a]: [f32; 4]| {
-        if a > 0.0 {
-            [r / a, g / a, b / a, a]
-        } else {
-            [0.0; 4]
-        }
-    };
-    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     Ok(match format {
-        ByteFormat::RawRgba => premultiplied.iter().flat_map(|t| t.map(byte)).collect(),
-        ByteFormat::RawStraightRgba => premultiplied
-            .iter()
-            .flat_map(|t| straight(*t).map(byte))
-            .collect(),
-        ByteFormat::RawExtendedRgba128 => premultiplied
-            .iter()
-            .flat_map(|t| straight(*t))
-            .flat_map(f32::to_le_bytes)
-            .collect(),
-        ByteFormat::Png => {
-            let rgba: Vec<u8> = premultiplied
-                .iter()
-                .flat_map(|t| straight(*t).map(byte))
-                .collect();
-            png_of(&rgba, width, height)?
+        ByteFormat::RawUnmodified => texels.to_vec(),
+        ByteFormat::RawRgba => match layout {
+            Texels::Rgba8 => texels.to_vec(),
+            Texels::Bgra8 => each(texels, |[b, g, r, a]: [u8; 4]| [r, g, b, a]),
+            _ => each(texels, |t| floats(t).map(byte)),
+        },
+        ByteFormat::RawStraightRgba => straight_bytes(texels, layout),
+        ByteFormat::RawExtendedRgba128 => {
+            let mut out = Vec::with_capacity(width as usize * height as usize * 16);
+            let mut push = |t: [f32; 4]| {
+                for channel in straight(t) {
+                    out.extend_from_slice(&channel.to_le_bytes());
+                }
+            };
+            match layout {
+                Texels::Rgba32Float => texels
+                    .chunks_exact(16)
+                    .for_each(|t| push(floats(t.try_into().unwrap_or([0; 16])))),
+                _ => texels.chunks_exact(4).for_each(|t| {
+                    let swap = layout == Texels::Bgra8;
+                    let (r, b) = if swap { (t[2], t[0]) } else { (t[0], t[2]) };
+                    push([r, t[1], b, t[3]].map(|c| f32::from(c) / 255.0));
+                }),
+            }
+            out
         }
-        ByteFormat::RawUnmodified => unreachable!("returned above"),
+        ByteFormat::Png => png_of(&straight_bytes(texels, layout), width, height)?,
     })
+}
+
+/// Each `N` bytes of `texels` as the four `to` makes of them.
+fn each<const N: usize>(texels: &[u8], to: impl Fn([u8; N]) -> [u8; 4]) -> Vec<u8> {
+    let mut out = vec![0; texels.len() / N * 4];
+    for (texel, out) in texels.chunks_exact(N).zip(out.chunks_exact_mut(4)) {
+        if let Ok(texel) = texel.try_into() {
+            out.copy_from_slice(&to(texel));
+        }
+    }
+    out
+}
+
+/// Four 32-bit floats.
+fn floats(t: [u8; 16]) -> [f32; 4] {
+    std::array::from_fn(|i| {
+        f32::from_le_bytes([t[i * 4], t[i * 4 + 1], t[i * 4 + 2], t[i * 4 + 3]])
+    })
+}
+
+/// 0 to 1 as 0 to 255.
+fn byte(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// A premultiplied color without its alpha in it.
+fn straight([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    if a > 0.0 {
+        [r / a, g / a, b / a, a]
+    } else {
+        [0.0; 4]
+    }
+}
+
+/// `texels`, not of one channel, as straight 8-bit RGBA.
+fn straight_bytes(texels: &[u8], layout: Texels) -> Vec<u8> {
+    let of = |[r, g, b, a]: [u8; 4]| match a {
+        // Most of most pictures: nothing to divide by.
+        255 => [r, g, b, a],
+        0 => [0; 4],
+        _ => straight([r, g, b, a].map(|c| f32::from(c) / 255.0)).map(byte),
+    };
+    match layout {
+        Texels::Rgba32Float => each(texels, |t| straight(floats(t)).map(byte)),
+        Texels::Bgra8 => each(texels, |[b, g, r, a]| of([r, g, b, a])),
+        _ => each(texels, of),
+    }
 }
 
 /// `rgba`, straight 8-bit RGBA, as a PNG.
@@ -248,7 +381,11 @@ pub(crate) extern "C" fn image_to_byte_data(
             let readback = Readback {
                 image,
                 format,
-                reply: Some((generation(), Persistent::new(callback), OffThread::begin())),
+                reply: Reply(Some((
+                    generation(),
+                    Persistent::new(callback),
+                    OffThread::begin(),
+                ))),
             };
             let sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
             match sink.as_ref() {
@@ -310,7 +447,90 @@ mod tests {
             assert!((f[0] - 1.0).abs() < 0.01 && f[1] == 0.0 && (f[3] - 0.5).abs() < 0.01);
             let unmodified = convert(texels, layout, 1, 1, ByteFormat::RawUnmodified).unwrap();
             assert_eq!(unmodified, texels, "{layout:?}");
+            // Given the texels to keep, the same.
+            for format in [ByteFormat::RawUnmodified, ByteFormat::RawStraightRgba] {
+                assert_eq!(
+                    converted(texels.to_vec(), layout, 1, 1, format),
+                    convert(texels, layout, 1, 1, format),
+                    "{layout:?} as {format:?}"
+                );
+            }
         }
+    }
+
+    /// Every 8-bit channel under every alpha converts as it does through
+    /// floats, which is what is meant.
+    #[test]
+    fn bytes_convert_as_they_do_through_floats() {
+        let texels: Vec<u8> = (0..=255u8)
+            .flat_map(|a| (0..=255u8).flat_map(move |c| [c, c / 2, 255 - c, a]))
+            .collect();
+        let meant = |divide: bool| -> Vec<u8> {
+            let through = |t: &[u8]| {
+                let t = [t[0], t[1], t[2], t[3]].map(|c| f32::from(c) / 255.0);
+                let t = match (divide, t[3] > 0.0) {
+                    (false, _) => t,
+                    (true, true) => [t[0] / t[3], t[1] / t[3], t[2] / t[3], t[3]],
+                    (true, false) => [0.0; 4],
+                };
+                t.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+            };
+            texels.chunks_exact(4).flat_map(through).collect()
+        };
+        let swapped: Vec<u8> = texels
+            .chunks_exact(4)
+            .flat_map(|t| [t[2], t[1], t[0], t[3]])
+            .collect();
+        for (texels, layout) in [(&texels, Texels::Rgba8), (&swapped, Texels::Bgra8)] {
+            for (format, divide) in [
+                (ByteFormat::RawRgba, false),
+                (ByteFormat::RawStraightRgba, true),
+            ] {
+                let got = convert(texels, layout, 256, 256, format).unwrap();
+                assert!(got == meant(divide), "{layout:?} as {format:?}");
+            }
+        }
+    }
+
+    /// What is converted later is, in order, by one thread that is not the
+    /// caller's; one that panics does not end it, and more bytes than may be
+    /// in line wait for room.
+    #[test]
+    fn conversions_are_done_in_order_on_another_thread() {
+        let (done, answers) = channel();
+        let (go, gate) = channel::<()>();
+        later(
+            IN_LINE_BYTES + 1,
+            Box::new(move || {
+                let _ = gate.recv();
+                panic!("a conversion that fails");
+            }),
+        );
+        let send = &|i: usize, bytes: usize| {
+            let done = done.clone();
+            later(
+                bytes,
+                Box::new(move || done.send((i, std::thread::current().id())).unwrap()),
+            );
+        };
+        // Of no bytes, so in line at once, however full it is.
+        send(0, 0);
+        assert!(answers.try_recv().is_err());
+        std::thread::scope(|scope| {
+            let (about_to, begins) = channel();
+            let waits = scope.spawn(move || {
+                about_to.send(()).unwrap();
+                (1..20).for_each(|i| send(i, IN_LINE_BYTES + 1));
+            });
+            begins.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!waits.is_finished(), "went in with no room");
+            go.send(()).unwrap();
+        });
+        let answers: Vec<_> = answers.iter().take(20).collect();
+        assert!(answers.iter().enumerate().all(|(i, a)| a.0 == i));
+        assert!(answers.iter().all(|a| a.1 == answers[0].1));
+        assert_ne!(answers[0].1, std::thread::current().id());
     }
 
     /// A single-channel float image is refused as Impeller's encoder
@@ -325,6 +545,8 @@ mod tests {
         ] {
             let e = convert(&texels, Texels::R32Float, 1, 1, format).unwrap_err();
             assert_eq!(e, "Failed to get color type from pixel format.");
+            let kept = converted(texels.to_vec(), Texels::R32Float, 1, 1, format).unwrap_err();
+            assert_eq!(kept, e);
         }
     }
 
@@ -345,5 +567,7 @@ mod tests {
     fn texels_of_the_wrong_length_are_refused() {
         let e = convert(&[0; 8], Texels::Rgba8, 1, 1, ByteFormat::RawRgba).unwrap_err();
         assert!(e.contains("8 bytes"), "{e}");
+        let kept = converted(vec![0; 8], Texels::Rgba8, 1, 1, ByteFormat::RawUnmodified);
+        assert_eq!(kept.unwrap_err(), e);
     }
 }
