@@ -280,8 +280,13 @@ impl Device {
     /// stencil buffers stay, which are made ahead on purpose. What the
     /// device has finished is let go of first: a buffer is kept only once
     /// its submission is, and nothing else asks while nothing is drawn.
-    /// Not while Flutter GPU is waited on: that would wait for it too.
+    /// Not while Flutter GPU is waited on: that would wait for it too. Nor
+    /// for a picture still being read back ([`GpuImages::reading`]): nothing
+    /// is given back until it is taken.
     fn release_upload_buffers(&mut self) -> u64 {
+        if self.images.reading() {
+            return 0;
+        }
         #[allow(unreachable_patterns)]
         match &mut self.ctx {
             Context::Vulkan(_) => {}
@@ -310,9 +315,9 @@ impl Device {
     ///
     /// `settled` says no frame is still being drawn: without it no image
     /// one may sample is destroyed ([`Glyphs::trim`]). The upload buffers
-    /// stay while Flutter GPU is waited on or an upload is recorded, as
-    /// giving them back would wait for those; the thread gives them back
-    /// when it is next idle.
+    /// stay while Flutter GPU is waited on, an upload is recorded or a
+    /// picture is read back, as giving them back would wait for those; the
+    /// thread gives them back when it is next idle.
     fn trim(&mut self, settled: bool) -> u64 {
         self.glyphs.trim(&mut self.ctx, settled);
         self.images.trim_fills();
@@ -328,17 +333,18 @@ impl Device {
         let _ = self.images.finish(&mut self.ctx);
     }
 
-    /// `image`'s texels, read back from the device: drawn first if it is a
-    /// snapshot not drawn yet, uploaded if it is a decoded image not yet
-    /// up. The caller waits for the target's frames first, so nothing here
+    /// Begins to read `image`'s texels back from the device: drawn first if
+    /// it is a snapshot not drawn yet, uploaded if it is a decoded image not
+    /// yet up. The copy is not waited for here, except a Flutter GPU
+    /// texture's ([`images::Reading::finish`]). The caller waits for the target's frames first, so nothing here
     /// waits for one, and says whether that wait finished (`settled`): if it
     /// did not, nothing held for those frames is freed here.
-    fn read_back(
+    fn begin_reading(
         &mut self,
         image: &Arc<ImageData>,
         format: PixelFormat,
         settled: bool,
-    ) -> Result<(Vec<u8>, fl_ui::Texels), RasterError> {
+    ) -> Result<images::Reading, RasterError> {
         let Device {
             ctx,
             images,
@@ -351,6 +357,7 @@ impl Device {
         if let Some(texture) = image.texture() {
             return gpu
                 .read(ctx, texture.id(), texture.format())
+                .map(|(texels, layout)| images::Reading::here(texels, layout))
                 .map_err(RasterError::Unsupported);
         }
         let finished = if settled { images.settled_through() } else { 0 };
@@ -374,6 +381,26 @@ impl Device {
         )?;
         images.upload(ctx, image)?;
         images.read(ctx, image)
+    }
+
+    /// [`Self::begin_reading`], waited for.
+    #[cfg(test)]
+    fn read_back(
+        &mut self,
+        image: &Arc<ImageData>,
+        format: PixelFormat,
+        settled: bool,
+    ) -> Result<(Vec<u8>, fl_ui::Texels), RasterError> {
+        self.begin_reading(image, format, settled)?.finish()
+    }
+
+    /// Whether the device is lost, a loss that another thread met in a read
+    /// ([`images::Reading::finish`]) among them: the context's too from here.
+    fn is_lost(&mut self) -> bool {
+        if self.images.read_lost() && !self.ctx.is_lost() {
+            self.ctx.mark_lost();
+        }
+        self.ctx.is_lost()
     }
 
     /// Destroys the images of external textures unregistered since the last
@@ -2846,7 +2873,8 @@ fn device_lost<T: Target>(
     }
 }
 
-/// Reads an image back and answers whoever asked (`Image.toByteData`).
+/// Has an image read back, for whoever asked (`Image.toByteData`): they are
+/// answered on the thread that converts it, which waits for the device.
 fn read_back<T: Target>(target: &mut T, readback: fl_ui::Readback) {
     // Settled first: what it draws or uploads can free a dead image a
     // frame is still drawing from, and nothing it reads may still be being
@@ -2855,9 +2883,13 @@ fn read_back<T: Target>(target: &mut T, readback: fl_ui::Readback) {
     let format = target.format();
     let read = target
         .device()
-        .read_back(&readback.image, format, settled)
-        .map_err(|e| e.to_string());
-    readback.answer(read);
+        .begin_reading(&readback.image, format, settled);
+    match read {
+        Ok(reading) => readback.answer_with(reading.bytes, move || {
+            reading.finish().map_err(|e| e.to_string())
+        }),
+        Err(e) => readback.answer(Err(e.to_string())),
+    }
 }
 
 /// Carries out one of Flutter GPU's commands, or holds it behind what the
@@ -3312,7 +3344,7 @@ fn raster_main<T: Target>(
         // A device lost, as a GPU reset loses it, is found here whoever met
         // it, a frame or something of Flutter GPU's, the poll just above
         // among them, and before anything is waited for.
-        if !lost && target.device().ctx.is_lost() {
+        if !lost && target.device().is_lost() {
             lost = true;
             // Those asked for and not carried out are answered first, as
             // the run ends with what is answered by then.
@@ -3362,7 +3394,10 @@ fn raster_main<T: Target>(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        } else if target.device().images.recorded() {
+        } else if target.device().images.recorded() && !target.device().images.reading() {
+            // Not while a picture is read back: this would wait for that. It
+            // took what was recorded before it along, and what is recorded
+            // since goes with the next frame, or here once it is taken.
             match rx.recv_timeout(UPLOADS_IDLE) {
                 Ok(work) => work,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -3419,10 +3454,14 @@ fn raster_main<T: Target>(
                     // What the last frames hold first, so that it is
                     // among what is given back.
                     let unfinished = target.retire_finished();
+                    // Asked again for as long as a picture is read back: it
+                    // has a buffer of its own until it is taken, behind those
+                    // converted before it, and may find the device lost.
+                    let reading = target.device().images.reading();
                     r.upload_buffers_released += target.device().release_upload_buffers();
-                    upload_buffers_tries += 1;
+                    upload_buffers_tries += u32::from(!reading);
                     upload_buffers_due =
-                        unfinished > 0 && upload_buffers_tries < UPLOAD_BUFFERS_TRIES;
+                        reading || unfinished > 0 && upload_buffers_tries < UPLOAD_BUFFERS_TRIES;
                     // The next try is a spell from this one. Nothing else
                     // reads the time here: every branch before this one
                     // was not due, and becomes due only with work, which
@@ -3779,7 +3818,7 @@ fn raster_main<T: Target>(
         }
     }
     // A loss met by the last thing done is the run's failure all the same.
-    if !lost && target.device().ctx.is_lost() {
+    if !lost && target.device().is_lost() {
         device_lost(&mut target, &mut r, if_lost.take());
     }
     // What is still referenced once the UI side is done: a leak shows here.
@@ -10001,7 +10040,7 @@ mod tests {
         assert!(kept <= 32 << 20, "{kept} bytes kept for the next upload");
         assert!(host(ctx) - before - kept < 16 << 20, "let go of once sent");
         for (i, image) in all.iter().enumerate() {
-            let (texels, _) = images.read(ctx, image).unwrap();
+            let (texels, _) = images.read(ctx, image).unwrap().finish().unwrap();
             assert!(texels.iter().all(|t| usize::from(*t) == i), "image {i}");
         }
 
@@ -10183,11 +10222,107 @@ mod tests {
         let device = &mut target.device;
         let image = Arc::new(ImageData::new(512, 256, vec![7; 512 * 256 * 4]));
         device.upload(&image).unwrap();
+        // Not while a picture is read back, which it would wait for.
+        let read = device.images.read_under_way();
+        assert_eq!(device.release_upload_buffers(), 0);
+        drop(read);
         assert!(device.release_upload_buffers() > 0, "the upload's");
         let (pixels, _) = device.read_back(&image, format, true).unwrap();
         assert!(pixels.iter().all(|&b| b == 7));
         assert_eq!(device.release_upload_buffers(), 512 * 256 * 4);
         assert_eq!(device.release_upload_buffers(), 0);
+    }
+
+    /// Reads begun and not taken: more than emblema has under way at once,
+    /// each of another picture that is let go of at once, all come back as
+    /// what they were of, on another thread. Their buffers are given back
+    /// once each is taken, and not before.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn pictures_read_at_once_come_back_as_they_were() {
+        let mut target = Offscreen::new(4, 4).unwrap();
+        let format = target.format();
+        let device = &mut target.device;
+        let readings: Vec<_> = (0..12u8)
+            .map(|i| {
+                let image = Arc::new(ImageData::new(64, 32, vec![i; 64 * 32 * 4]));
+                let reading = device.begin_reading(&image, format, true).unwrap();
+                assert_eq!(reading.bytes, 64 * 32 * 4);
+                drop(image);
+                device.images.retire(&mut device.ctx, 0);
+                reading
+            })
+            .collect();
+        assert_eq!(device.images.len(), 0, "each was let go of");
+        assert_eq!(device.release_upload_buffers(), 0);
+        assert!(device.images.reading(), "none was taken");
+        let taken = std::thread::spawn(move || {
+            readings
+                .into_iter()
+                .map(|r| r.finish().unwrap().0)
+                .collect::<Vec<_>>()
+        });
+        for (i, texels) in taken.join().unwrap().iter().enumerate() {
+            assert_eq!(texels.len(), 64 * 32 * 4);
+            assert!(texels.iter().all(|&b| usize::from(b) == i), "picture {i}");
+        }
+        assert!(!device.images.reading());
+        device.release_upload_buffers();
+        match &device.ctx {
+            Context::Vulkan(vk) => {
+                assert_eq!(vk.pending_reads(), 0);
+                assert_eq!(vk.kept_readback_bytes(), 0);
+            }
+            #[allow(unreachable_patterns)]
+            _ => unreachable!("an offscreen target is Vulkan's"),
+        }
+    }
+
+    /// An idle thread goes on asking after a picture still being read back,
+    /// and gives the buffers back once it is taken, later than it would have
+    /// given up on a frame. And a device lost under
+    /// the read is found though nothing more is drawn: the run is told.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn an_idle_thread_hears_how_a_read_ended() {
+        let _alone = waits_alone();
+        let run = |lose: bool| {
+            let (tx, rx) = mpsc::channel();
+            let (ready, made) = mpsc::channel();
+            let (begun, reads) = mpsc::channel();
+            let raster = std::thread::spawn(move || {
+                let make = move || {
+                    let target = Offscreen::new(4, 4)?;
+                    begun.send(target.device.images.read_under_way()).unwrap();
+                    Ok(target)
+                };
+                raster_main(make, None, &rx, &ready, &InFlight::default())
+            });
+            assert!(made.recv().unwrap().is_ok());
+            let read = reads.recv().unwrap();
+            let (told, lost) = mpsc::channel();
+            tx.send(Work::IfLost(Box::new(move || told.send(()).unwrap())))
+                .unwrap();
+            let image = Arc::new(ImageData::new(2048, 2048, vec![7; 2048 * 2048 * 4]));
+            tx.send(Work::Upload(image)).unwrap();
+            std::thread::sleep(UPLOAD_BUFFERS_IDLE * (UPLOAD_BUFFERS_TRIES + 1));
+            if lose {
+                read.lost();
+            }
+            drop(read);
+            if lose {
+                lost.recv_timeout(Duration::from_secs(30)).unwrap();
+            } else {
+                std::thread::sleep(UPLOAD_BUFFERS_IDLE * 4);
+            }
+            tx.send(Work::Finish).unwrap();
+            raster.join().unwrap()
+        };
+        let r = run(false);
+        assert_eq!(r.error, None);
+        let released = r.upload_buffers_released;
+        assert!(released >= 16 << 20, "{released} bytes given back");
+        assert_eq!(run(true).error.as_deref(), Some("the GPU device is lost"));
     }
 
     /// Before the kept upload buffers are given back the target is asked
@@ -10481,7 +10616,7 @@ mod tests {
         let Device { ctx, images, .. } = &mut target.device;
         images.retire(ctx, 0);
         assert_eq!(images.len(), 1, "the image alone");
-        let (texels, _) = images.read(ctx, &image).unwrap();
+        let (texels, _) = images.read(ctx, &image).unwrap().finish().unwrap();
         assert!(texels.iter().all(|t| *t == 200));
     }
 

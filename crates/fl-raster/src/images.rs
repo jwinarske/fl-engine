@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use emblema::{Context, Extent2D, Image, PixelFormat, RuntimeProgram};
@@ -94,6 +95,7 @@ pub struct GpuImages {
     recorded: u64,
     /// Whether sending uploads failed, until asked.
     lost: bool,
+    reads: Arc<Reads>,
     /// Whether an image is uploaded with no mip chain, and has one from the
     /// first frame that reads it ([`GpuImages::chains_on_demand`]).
     on_demand: bool,
@@ -202,6 +204,82 @@ pub(crate) fn finish(ctx: &mut Context) -> Result<(), RasterError> {
     Ok(())
 }
 
+/// An image's texels, read back or on their way ([`GpuImages::read`]).
+pub(crate) struct Reading {
+    texels: Coming,
+    layout: fl_ui::Texels,
+    /// How many bytes they are.
+    pub(crate) bytes: usize,
+}
+
+enum Coming {
+    Here(Vec<u8>),
+    /// Dropped before its place among those under way.
+    Device(emblema::PendingRead, UnderWay),
+}
+
+/// The reads begun and not taken, by whichever thread takes them.
+#[derive(Default)]
+struct Reads {
+    under_way: AtomicUsize,
+    /// Whether one found the device lost: what it is read through does not
+    /// tell the context, which is the raster thread's.
+    lost: AtomicBool,
+}
+
+/// One of [`Reads`], until it is dropped.
+pub(crate) struct UnderWay(Arc<Reads>);
+
+impl UnderWay {
+    fn begin(reads: &Arc<Reads>) -> UnderWay {
+        reads.under_way.fetch_add(1, Ordering::AcqRel);
+        UnderWay(Arc::clone(reads))
+    }
+
+    /// The device was lost under this read.
+    pub(crate) fn lost(&self) {
+        self.0.lost.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.0.under_way.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Reading {
+    /// Texels read already.
+    pub(crate) fn here(texels: Vec<u8>, layout: fl_ui::Texels) -> Reading {
+        Reading {
+            bytes: texels.len(),
+            texels: Coming::Here(texels),
+            layout,
+        }
+    }
+
+    /// The texels and how they are laid out, waited for: from any thread, so
+    /// that the raster thread's frames are not held up.
+    pub(crate) fn finish(self) -> Result<(Vec<u8>, fl_ui::Texels), RasterError> {
+        let texels = match self.texels {
+            Coming::Here(texels) => texels,
+            Coming::Device(read, under_way) => {
+                // For as long as the device takes, which with an application's
+                // own work ahead can be tens of seconds: `finish` alone gives
+                // up after ten. A device that is lost ends it.
+                let taken = read
+                    .wait(std::time::Duration::MAX)
+                    .and_then(|_| read.finish());
+                if matches!(taken, Err(emblema::Error::DeviceLost)) {
+                    under_way.lost();
+                }
+                taken?
+            }
+        };
+        Ok((texels, self.layout))
+    }
+}
+
 enum Texture {
     Written {
         image: Image,
@@ -265,6 +343,7 @@ impl Default for GpuImages {
             bytes: 0,
             recorded: 0,
             lost: false,
+            reads: Arc::default(),
             on_demand: false,
             gone: [0; 2],
             fills: emblema::TessellationCache::new(),
@@ -579,6 +658,23 @@ impl GpuImages {
         }
     }
 
+    /// Whether a picture's texels are on their way from the device, or here
+    /// and not taken yet.
+    pub(crate) fn reading(&self) -> bool {
+        self.reads.under_way.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether a read found the device lost.
+    pub(crate) fn read_lost(&self) -> bool {
+        self.reads.lost.load(Ordering::Acquire)
+    }
+
+    /// Counts as a read under way until it is dropped.
+    #[cfg(test)]
+    pub(crate) fn read_under_way(&self) -> UnderWay {
+        UnderWay::begin(&self.reads)
+    }
+
     /// Whether uploads were lost, and it has not been said.
     pub(crate) fn lost(&self) -> bool {
         self.lost
@@ -719,15 +815,15 @@ impl GpuImages {
         Ok(())
     }
 
-    /// `data`'s texels read back from the device, and how they are laid
-    /// out: for `Image.toByteData`. Its first level, at the size it was
+    /// Begins to read `data`'s texels back from the device: for
+    /// `Image.toByteData`. Its first level, at the size it was
     /// drawn or uploaded at, which is `data`'s unless a snapshot was larger
     /// than the device's largest texture.
     pub(crate) fn read(
         &mut self,
         ctx: &mut Context,
         data: &Arc<ImageData>,
-    ) -> Result<(Vec<u8>, fl_ui::Texels), RasterError> {
+    ) -> Result<Reading, RasterError> {
         let e = self
             .map
             .get_mut(&key(data))
@@ -762,7 +858,22 @@ impl GpuImages {
                 )))
             }
         };
-        Ok((ctx.read_image(&mut e.image)?, layout))
+        let bytes =
+            extent.width as usize * extent.height as usize * e.format.bytes_per_pixel() as usize;
+        let texels = match ctx.read_image_deferred(&mut e.image) {
+            Ok(coming) => Coming::Device(coming, UnderWay::begin(&self.reads)),
+            // As many as the device may have under way are, their bytes in
+            // line to be taken: this one is waited for here.
+            Err(emblema::Error::LimitExceeded { .. }) => {
+                Coming::Here(ctx.read_image(&mut e.image)?)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Reading {
+            texels,
+            layout,
+            bytes,
+        })
     }
 
     /// Keeps a snapshot that could not be drawn as one transparent texel,
