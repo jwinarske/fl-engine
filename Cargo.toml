@@ -168,11 +168,14 @@ naga = { version = "23", default-features = false }
 # swapchain can be made keeping its images' contents (emblema #641). A wait that
 # fails for want of memory frees nothing the GPU may still use (emblema #642). A
 # loss a frame's fence is told of, the context answers for (emblema #644).
+# The buffer a picture is read back through is kept for ten seconds (emblema
+# #645), also where an idle app has the upload buffers freed (emblema #647), and
+# too little memory for a swapchain has kept buffers freed first (emblema #646).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "4af53b397e63c02bbe2ab297a0f38b39b86acba7", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "4af53b397e63c02bbe2ab297a0f38b39b86acba7" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "4af53b397e63c02bbe2ab297a0f38b39b86acba7" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "35e6bb7b547c0aa68a635faf22cde2ff065b3387", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "35e6bb7b547c0aa68a635faf22cde2ff065b3387" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "35e6bb7b547c0aa68a635faf22cde2ff065b3387" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
