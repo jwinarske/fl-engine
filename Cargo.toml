@@ -159,9 +159,14 @@ naga = { version = "23", default-features = false }
 # nothing for them.
 # A swapchain made again answers after five seconds of waiting for a pass,
 # rather than waiting without end (emblema #628), and `Window` waits it out.
-emblema = { version = "0.10.0", default-features = false }
-emblema-hal = "0.10.0"
-emblema-present-drm = "0.10.0"
+# Until 0.10.1 is released, a commit of its main: a second frame can wait in
+# line for a display (emblema #631), and the buffer a texture is read back
+# through is kept for the next read (emblema #634).
+# Back to a version before anything here is published: a
+# crate with a git dependency is not.
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "951950545fd7e91ac57691d22b091479735d6952", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "951950545fd7e91ac57691d22b091479735d6952" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "951950545fd7e91ac57691d22b091479735d6952" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
