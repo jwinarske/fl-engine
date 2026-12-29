@@ -149,7 +149,8 @@ pub(crate) struct Window {
     /// last one was not.
     showing: Option<(u32, u32)>,
     /// For a frame to draw only what has changed of the one its image holds,
-    /// with `FL_RASTER_REPAINT=1`: the swapchain then keeps their contents.
+    /// where that is on ([`Repaint::on`]): the swapchain then keeps their
+    /// contents.
     repaint: Repaint,
 }
 
@@ -169,6 +170,21 @@ fn vulkan(ctx: &mut Context) -> Result<&mut emblema::vulkan::VulkanContext, Rast
         #[allow(unreachable_patterns)]
         _ => Err(RasterError::Unsupported("a window without Vulkan".into())),
     }
+}
+
+/// A swapchain of `size` on `surface`. With `parts`, for frames of which only
+/// what changed may be drawn: those go without the buffers of a whole one,
+/// which made again hold it up, 18 to 24 ms on a Raspberry Pi 5.
+fn swapchain(
+    vk: &mut VulkanContext,
+    surface: ash::vk::SurfaceKHR,
+    size: Extent2D,
+    mode: PresentMode,
+    parts: bool,
+) -> Result<SwapchainTarget, Error> {
+    let mut target = SwapchainTarget::new(vk, surface, size, mode)?;
+    target.set_keep_pass_buffers(vk, parts);
+    Ok(target)
 }
 
 impl Window {
@@ -193,6 +209,11 @@ impl Window {
         // aware of each display's scale is told a size divided by it.
         #[cfg(windows)]
         aware_of_each_display_s_scale();
+        // Where it has been held to whole frames on more than one device.
+        let repaint = matches!(
+            handles.on,
+            On::Window(RawDisplayHandle::Wayland(_), RawWindowHandle::Wayland(_))
+        );
         let mut device = Device::new(width, height, memory)?;
         device.width = width;
         device.height = height;
@@ -218,7 +239,7 @@ impl Window {
             unshown_all: 0,
             presented: 0,
             showing: None,
-            repaint: Repaint::asked(false),
+            repaint: Repaint::asked(repaint),
         };
         let vk = vulkan(&mut window.offscreen.device.ctx)?;
         let surface = match handles.on {
@@ -237,7 +258,8 @@ impl Window {
         // frame after it has one makes it. Any other failure is the run's.
         if let Some((w, h)) = (window.client)() {
             let size = Extent2D::new(w, h);
-            window.target = match SwapchainTarget::new(vk, surface, size, window.mode) {
+            let parts = window.repaint.on;
+            window.target = match swapchain(vk, surface, size, window.mode, parts) {
                 Ok(target) => {
                     window.format = target.format();
                     Some(target)
@@ -381,7 +403,8 @@ impl Window {
             let surface = self
                 .surface
                 .ok_or(Error::Unsupported("a destroyed target"))?;
-            self.target = Some(SwapchainTarget::new(vk, surface, client, self.mode)?);
+            let parts = self.repaint.on;
+            self.target = Some(swapchain(vk, surface, client, self.mode, parts)?);
         }
         let target = self
             .target
@@ -1116,6 +1139,61 @@ mod tests {
         drawn.unwrap();
         assert!(took >= Duration::from_secs(5), "{took:?}");
         assert_eq!((window.presented, window.unshown_all), (1, 0));
+    }
+
+    /// The buffer a frame is drawn through stays while others go without it,
+    /// where they may be drawn in part, for longer than emblema keeps what
+    /// nothing uses.
+    #[test]
+    #[ignore = "needs a Vulkan driver"]
+    fn a_whole_frame_s_buffer_outlasts_the_frames_without_it() {
+        for parts in [true, false] {
+            let Some((mut window, _)) = unseen() else {
+                return;
+            };
+            window.remake();
+            window.repaint.on = parts;
+            // A path's edges are smoothed by more samples, in such a buffer.
+            let mut path = fl_ui::Path::default();
+            path.move_to([1.0, 1.0]);
+            path.line_to([11.0, 3.0]);
+            path.line_to([4.0, 11.0]);
+            path.close();
+            let triangle = fl_ui::Draw::Path {
+                path: Arc::new(path),
+                paint: fl_ui::Paint {
+                    anti_alias: true,
+                    ..fl_ui::Paint::default()
+                },
+            };
+            let picture = Arc::new(fl_ui::Picture::new(vec![triangle]));
+            let scene = Scene {
+                ops: vec![fl_ui::LayerOp::AddPicture {
+                    dx: 0.0,
+                    dy: 0.0,
+                    picture,
+                }],
+            };
+            window.frame(&scene).unwrap();
+            let kept = |window: &mut Window| {
+                let vk = vulkan(&mut window.offscreen.device.ctx).unwrap();
+                vk.pass_buffers_kept()
+            };
+            if crate::canvas_samples(&window.offscreen.device.ctx) == 1 {
+                eprintln!("skipping: nothing is multisampled on this device");
+                return;
+            }
+            assert_eq!(kept(&mut window), 1);
+            // Of nothing, which go without it, as one drawn in part does.
+            for _ in 0..80 {
+                window.frame(&Scene { ops: Vec::new() }).unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            assert_eq!(kept(&mut window), usize::from(parts));
+            // Not where memory is short.
+            window.offscreen.device.trim(true);
+            assert_eq!(kept(&mut window), 0);
+        }
     }
 
     /// The same where the swapchain is made again as an image is asked for,

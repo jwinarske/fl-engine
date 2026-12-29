@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use emblema::{Context, Extent2D, Image, PixelFormat, RuntimeProgram};
@@ -222,9 +222,10 @@ enum Coming {
 #[derive(Default)]
 struct Reads {
     under_way: AtomicUsize,
-    /// Whether one found the device lost: what it is read through does not
-    /// tell the context, which is the raster thread's.
-    lost: AtomicBool,
+    /// Whether a test has one find the device lost, which no driver does on
+    /// demand.
+    #[cfg(test)]
+    lost: std::sync::atomic::AtomicBool,
 }
 
 /// One of [`Reads`], until it is dropped.
@@ -236,7 +237,8 @@ impl UnderWay {
         UnderWay(Arc::clone(reads))
     }
 
-    /// The device was lost under this read.
+    /// As if the device were lost under this read.
+    #[cfg(test)]
     pub(crate) fn lost(&self) {
         self.0.lost.store(true, Ordering::Release);
     }
@@ -263,17 +265,14 @@ impl Reading {
     pub(crate) fn finish(self) -> Result<(Vec<u8>, fl_ui::Texels), RasterError> {
         let texels = match self.texels {
             Coming::Here(texels) => texels,
-            Coming::Device(read, under_way) => {
+            // Counted as under way until it is done with.
+            Coming::Device(read, _under_way) => {
                 // For as long as the device takes, which with an application's
                 // own work ahead can be tens of seconds: `finish` alone gives
-                // up after ten. A device that is lost ends it.
-                let taken = read
-                    .wait(std::time::Duration::MAX)
-                    .and_then(|_| read.finish());
-                if matches!(taken, Err(emblema::Error::DeviceLost)) {
-                    under_way.lost();
-                }
-                taken?
+                // up after ten. A device that is lost ends it, and the
+                // context knows from here (emblema #638).
+                read.wait(std::time::Duration::MAX)?;
+                read.finish()?
             }
         };
         Ok((texels, self.layout))
@@ -664,7 +663,8 @@ impl GpuImages {
         self.reads.under_way.load(Ordering::Acquire) > 0
     }
 
-    /// Whether a read found the device lost.
+    /// Whether a test had a read find the device lost.
+    #[cfg(test)]
     pub(crate) fn read_lost(&self) -> bool {
         self.reads.lost.load(Ordering::Acquire)
     }

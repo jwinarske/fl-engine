@@ -80,8 +80,8 @@ fn levels_off(format: PixelFormat, a: &[u8], b: &[u8]) -> u32 {
 /// frames ago its picture was shown; what those since changed is kept here.
 #[derive(Default)]
 pub(crate) struct Repaint {
-    /// On a display unless `FL_RASTER_REPAINT=0`, in a window with
-    /// `FL_RASTER_REPAINT=1`.
+    /// On a display and in a Wayland window unless `FL_RASTER_REPAINT=0`,
+    /// in another window with `FL_RASTER_REPAINT=1`.
     pub(crate) on: bool,
     /// `FL_RASTER_CHECK_DAMAGE=1`: each such frame held to a whole one.
     pub(crate) check: bool,
@@ -366,15 +366,15 @@ mod tests {
     use crate::PixelFormat;
 
     #[test]
-    fn a_display_is_drawn_in_part_unless_told_and_a_window_if_told() {
-        for (said, display, window) in [
+    fn frames_are_drawn_in_part_as_told_or_by_default() {
+        for (said, by_default, otherwise) in [
             ("", true, false),
             ("0", false, false),
             (" 1 ", true, true),
             ("yes", true, false),
         ] {
-            assert_eq!(wanted(said, true), display, "{said:?}");
-            assert_eq!(wanted(said, false), window, "{said:?}");
+            assert_eq!(wanted(said, true), by_default, "{said:?}");
+            assert_eq!(wanted(said, false), otherwise, "{said:?}");
         }
     }
 

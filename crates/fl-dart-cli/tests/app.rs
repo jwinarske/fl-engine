@@ -3689,13 +3689,13 @@ fn an_app_is_shown_in_a_wayland_window() {
     assert!(err.contains("the Wayland compositor is gone"), "{err}");
 }
 
-/// With `FL_RASTER_REPAINT=1` a window's frame has only what changed drawn,
-/// over what its image holds (#335), and is as the frame drawn whole; a
-/// window is drawn whole unless it is asked for.
+/// A Wayland window's frame has only what changed drawn, over what its image
+/// holds (#335), and is as the frame drawn whole; with `FL_RASTER_REPAINT=0`
+/// each is drawn whole.
 #[cfg(all(feature = "window", target_os = "linux"))]
 #[test]
 #[ignore = "app lane: needs FLUTTER_ROOT and a Vulkan driver"]
-fn a_window_s_frames_have_only_what_changed_drawn_if_asked() {
+fn a_window_s_frames_have_only_what_changed_drawn() {
     let app = build_app("small_change");
     let Some(desktop) = Weston::start("repaint", &["--shell=desktop-shell.so"]) else {
         return;
@@ -3719,10 +3719,10 @@ fn a_window_s_frames_have_only_what_changed_drawn_if_asked() {
         let said = String::from_utf8_lossy(&o.stderr).into_owned();
         (count(" repainted="), count(" repainted_wrong="), said)
     };
-    let (in_part, wrong, said) = repainted(None);
+    let (in_part, wrong, said) = repainted(Some("0"));
     assert_eq!((in_part, wrong), (0, 0), "{said}");
     // Not the first of each image, nor each once in five seconds.
-    let (in_part, wrong, said) = repainted(Some("1"));
+    let (in_part, wrong, said) = repainted(None);
     assert!(in_part >= 30, "{in_part} of 60: {said}");
     assert_eq!(wrong, 0, "{said}");
 }
