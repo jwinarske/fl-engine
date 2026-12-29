@@ -6,27 +6,166 @@
 //! On Windows there are no such signals; Ctrl+C and Ctrl+Break, the console
 //! interrupts a run is stopped by, stand in for them.
 //!
-//! The handler sets a flag and nothing more, which is all a signal handler
-//! may safely do; a thread watching it asks the loop to exit. It is
-//! installed for one delivery (`SA_RESETHAND`, and on Windows by
+//! The handler sets a flag and wakes a thread watching it, which asks the
+//! loop to exit: on Unix by a byte written to a pipe the watcher waits on,
+//! all a signal handler may safely do; on Windows, where the handler runs on
+//! a thread of its own, by unparking the watcher. The watcher used to look
+//! every 100 ms, and an interrupt took about that long to be heard (#340).
+//! It is installed for one delivery (`SA_RESETHAND`, and on Windows by
 //! unregistering itself), so a second interrupt, for a run that does not end
 //! when asked, ends the process as before.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 static SIGNALED: AtomicBool = AtomicBool::new(false);
 
-/// Installs the SIGINT and SIGTERM handlers; each only stores to [`SIGNALED`].
+/// The pipe a watcher waits on and a handler writes to: made once, by the
+/// first watcher, before any handler can write, and kept for the process.
+#[cfg(unix)]
+mod bell {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Once;
+
+    static READ: AtomicI32 = AtomicI32::new(-1);
+    static WRITE: AtomicI32 = AtomicI32::new(-1);
+
+    /// Makes the pipe, if it has not been made: both ends close on exec,
+    /// and neither blocks, so a handler's write never waits and a watcher
+    /// can empty it.
+    pub(super) fn make() {
+        static MADE: Once = Once::new();
+        MADE.call_once(|| {
+            let mut fds = [0; 2];
+            // Close-on-exec as they are made where the system can, so that
+            // a process the app starts meanwhile never has them.
+            // SAFETY: `fds` has room for the two descriptors written.
+            #[cfg(target_os = "linux")]
+            let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+            // SAFETY: as above.
+            #[cfg(not(target_os = "linux"))]
+            let made = unsafe { libc::pipe(fds.as_mut_ptr()) };
+            if made != 0 {
+                eprintln!("fl-dart: no pipe for signals; they are looked for every 100 ms");
+                return;
+            }
+            #[cfg(not(target_os = "linux"))]
+            for fd in fds {
+                // SAFETY: descriptors just made; flags read and set.
+                unsafe {
+                    let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                    libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                    let fl_flags = libc::fcntl(fd, libc::F_GETFL);
+                    libc::fcntl(fd, libc::F_SETFL, fl_flags | libc::O_NONBLOCK);
+                }
+            }
+            READ.store(fds[0], Ordering::SeqCst);
+            WRITE.store(fds[1], Ordering::SeqCst);
+        });
+    }
+
+    /// Wakes the watcher. Async-signal-safe: an atomic load and one write,
+    /// which fails harmlessly when the pipe is full, a wake being there,
+    /// with `errno` as it was, for the code the signal interrupted.
+    pub(super) fn ring() {
+        let fd = WRITE.load(Ordering::SeqCst);
+        if fd >= 0 {
+            let errno = errno();
+            // SAFETY: a byte from a live buffer to a descriptor kept open;
+            // `errno`, where it is known, is this thread's, as it was.
+            unsafe {
+                libc::write(fd, [1u8].as_ptr().cast(), 1);
+                if let Some((at, was)) = errno {
+                    *at = was;
+                }
+            }
+        }
+    }
+
+    /// This thread's `errno`, where it is and what it holds, on the
+    /// systems whose C library is known here; elsewhere it is not kept.
+    fn errno() -> Option<(*mut libc::c_int, libc::c_int)> {
+        // SAFETY: the C library's own thread-local; always valid to read.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            let at = Some(libc::__errno_location());
+            #[cfg(target_os = "android")]
+            let at = Some(libc::__errno());
+            #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+            let at = Some(libc::__error());
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "android",
+                target_vendor = "apple",
+                target_os = "freebsd"
+            )))]
+            let at: Option<*mut libc::c_int> = None;
+            at.map(|at| (at, *at))
+        }
+    }
+
+    /// Waits until it is rung, and empties it; with no pipe, 100 ms.
+    pub(super) fn wait() {
+        let fd = READ.load(Ordering::SeqCst);
+        if fd < 0 {
+            // Unparked by its `Stop` being dropped.
+            std::thread::park_timeout(std::time::Duration::from_millis(100));
+            return;
+        }
+        let mut ready = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd; no timeout. An interrupted poll returns
+        // early, and the caller looks again.
+        unsafe { libc::poll(&mut ready, 1, -1) };
+        let mut drained = [0u8; 64];
+        // SAFETY: reads into a live buffer of its length, until empty.
+        while unsafe { libc::read(fd, drained.as_mut_ptr().cast(), drained.len()) } > 0 {}
+    }
+}
+
+/// The watcher the handler wakes: on Windows the handler is called on a
+/// thread of its own, which may take a lock and unpark one.
+#[cfg(windows)]
+mod bell {
+    use std::sync::Mutex;
+    use std::thread::Thread;
+
+    static WATCHER: Mutex<Option<Thread>> = Mutex::new(None);
+
+    /// Makes the calling thread the one woken.
+    pub(super) fn make() {
+        *WATCHER.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current());
+    }
+
+    /// Wakes the watcher, if there is one.
+    pub(super) fn ring() {
+        if let Some(watcher) = WATCHER.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            watcher.unpark();
+        }
+    }
+
+    /// Waits until it is rung, or unparked by its `Stop` being dropped.
+    pub(super) fn wait() {
+        std::thread::park();
+    }
+}
+
+/// Installs the SIGINT and SIGTERM handlers; each stores to [`SIGNALED`]
+/// and rings the bell.
 #[cfg(unix)]
 fn install() {
     extern "C" fn handle(_: libc::c_int) {
         SIGNALED.store(true, Ordering::SeqCst);
+        bell::ring();
     }
+    // Before the handler: it rings a pipe that is already there.
+    bell::make();
     for signal in [libc::SIGINT, libc::SIGTERM] {
         // SAFETY: a zeroed sigaction is a valid empty one; the handler only
-        // stores to an atomic, which is async-signal-safe.
+        // stores to an atomic and writes to a pipe, both async-signal-safe.
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = handle as extern "C" fn(libc::c_int) as libc::sighandler_t;
@@ -39,7 +178,8 @@ fn install() {
     }
 }
 
-/// Installs the console control handler; it only stores to [`SIGNALED`].
+/// Installs the console control handler; it stores to [`SIGNALED`] and
+/// wakes the watcher.
 #[cfg(windows)]
 fn install() {
     // `dwCtrlType` values from <consoleapi.h>. Ctrl+C and Ctrl+Break are the
@@ -64,6 +204,7 @@ fn install() {
     unsafe extern "system" fn handle(ctrl_type: u32) -> i32 {
         if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
             SIGNALED.store(true, Ordering::SeqCst);
+            bell::ring();
             // One delivery: unregister, so a second interrupt takes the
             // default, which ends the process, as `SA_RESETHAND` does.
             // SAFETY: a valid function pointer; the call only removes it.
@@ -76,8 +217,8 @@ fn install() {
         }
     }
 
-    // SAFETY: a valid function pointer that only stores to an atomic and
-    // unregisters itself; the flag adds it.
+    // SAFETY: a valid function pointer that stores to an atomic, unparks a
+    // thread and unregisters itself; the flag adds it.
     if unsafe { SetConsoleCtrlHandler(Some(handle), TRUE) } == 0 {
         eprintln!("fl-dart: cannot handle console control events");
     }
@@ -109,6 +250,9 @@ fn watch(wake: Option<fl_shell::Wake>) -> Stop {
         std::thread::Builder::new()
             .name("fl-stop".into())
             .spawn(move || {
+                // Before the flag is first looked at: a signal after that
+                // look rings this, and one before it is seen by it.
+                bell::make();
                 while !done.load(Ordering::Acquire) {
                     if SIGNALED.load(Ordering::SeqCst) {
                         // Said by the loop's watcher, if it was there.
@@ -122,7 +266,7 @@ fn watch(wake: Option<fl_shell::Wake>) -> Stop {
                         }
                         return;
                     }
-                    std::thread::park_timeout(Duration::from_millis(100));
+                    bell::wait();
                 }
             })
             .ok()
@@ -149,6 +293,8 @@ impl Drop for Stop {
     fn drop(&mut self) {
         self.done.store(true, Ordering::Release);
         if let Some(w) = self.watcher.take() {
+            #[cfg(unix)]
+            bell::ring();
             w.thread().unpark();
             let _ = w.join();
         }
