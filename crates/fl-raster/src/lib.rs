@@ -2428,10 +2428,16 @@ impl RasterThread {
         ahead: Option<DeviceAhead>,
         waiting: FrameWait,
     ) -> Result<RasterThread, RasterError> {
-        RasterThread::spawn_with(
-            move || scanout::Scanout::new(output, pipelines, memory, ahead, waiting),
+        let again = scanout::Again::default();
+        let its = Arc::clone(&again);
+        let raster = RasterThread::spawn_with(
+            move || scanout::Scanout::new(output, pipelines, memory, ahead, waiting, its),
             None,
-        )
+        )?;
+        if let Some(tx) = &raster.tx {
+            let _ = again.raster.set(tx.clone());
+        }
+        Ok(raster)
     }
 
     /// Starts the thread with a window as its target: each frame of a view

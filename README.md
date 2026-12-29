@@ -241,6 +241,16 @@ whose multisampled passes go wrong or a GPU too small for the frames at four:
 
     FL_CANVAS_SAMPLES=1 fl-dart run-app out/counter.so --kms
 
+`FL_RASTER_QUEUE=1` lets a frame wait in line for the display behind the one
+that is about to be shown, so the GPU goes on with the next instead of idling
+until the flip. An app that just misses the display's rate draws more frames:
+about 8% more on a Raspberry Pi 4. Each frame is shown a refresh later, or two
+where the GPU is already busy all the time, and then for nothing gained, so it
+is off unless asked for. It is for `--kms` only, and takes one more buffer of
+the display's size:
+
+    FL_RASTER_QUEUE=1 fl-dart run-app out/counter.so --kms
+
 An application's Flutter GPU buffers may hold a quarter of the GPU's largest
 heap of its own memory at once, and never less than 256 MiB; past that, the
 buffer is refused with a Dart error. On a board whose GPU shares the system's
