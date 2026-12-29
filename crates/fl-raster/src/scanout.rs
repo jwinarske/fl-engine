@@ -631,6 +631,12 @@ impl Scanout {
             // No thread for it: one at a time, as without.
             self.ahead = 1;
         }
+        if self.repaint.on {
+            // Drawn in part, the frames go without the buffers of a whole
+            // one, which made again hold it up: 18 to 24 ms on a Raspberry
+            // Pi 5.
+            target.set_keep_pass_buffers(vk, true);
+        }
         let extent = target.extent();
         self.device.width = extent.width;
         self.device.height = extent.height;

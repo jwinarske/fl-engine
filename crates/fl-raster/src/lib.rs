@@ -309,7 +309,9 @@ impl Device {
     /// Memory is short: what can be made again is let go of. The glyph
     /// cache keeps what the last frame drew ([`Glyphs::trim`]), the fills
     /// kept across frames are forgotten, and the buffers emblema keeps for
-    /// the next upload and readback are given back, their bytes returned. The
+    /// the next upload and readback are given back, their bytes returned, and
+    /// those a frame is multisampled and clipped in, which the next whole
+    /// frame makes again. The
     /// images an application holds stay, being its own to let go of, as do
     /// the pipelines, which cost a stall to make again. Between frames.
     ///
@@ -321,10 +323,28 @@ impl Device {
     fn trim(&mut self, settled: bool) -> u64 {
         self.glyphs.trim(&mut self.ctx, settled);
         self.images.trim_fills();
-        if self.gpu.pending() || self.images.recorded() {
-            return 0;
+        let given = if self.gpu.pending() || self.images.recorded() {
+            0
+        } else {
+            self.release_upload_buffers()
+        };
+        given + self.release_pass_buffers()
+    }
+
+    /// Gives back what emblema keeps to multisample and clip frames in, held
+    /// for a target or not. It waits for nothing: what a frame is still drawn
+    /// through goes when that is done. The upload and readback buffers
+    /// nothing uses go with them: their bytes.
+    fn release_pass_buffers(&mut self) -> u64 {
+        match &mut self.ctx {
+            Context::Vulkan(vk) => {
+                let before = vk.kept_upload_bytes() + vk.kept_readback_bytes();
+                vk.release_pass_buffers();
+                before.saturating_sub(vk.kept_upload_bytes() + vk.kept_readback_bytes())
+            }
+            #[allow(unreachable_patterns)]
+            _ => 0,
         }
-        self.release_upload_buffers()
     }
 
     /// Sends the uploads no frame has taken. What is lost is asked after by
@@ -395,8 +415,9 @@ impl Device {
     }
 
     /// Whether the device is lost, a loss that another thread met in a read
-    /// ([`images::Reading::finish`]) among them: the context's too from here.
+    /// ([`images::Reading::finish`]) among them.
     fn is_lost(&mut self) -> bool {
+        #[cfg(test)]
         if self.images.read_lost() && !self.ctx.is_lost() {
             self.ctx.mark_lost();
         }
@@ -522,10 +543,11 @@ impl Device {
     /// [`PASS_BUFFERS_NEED`], a display 4K or larger or that much in
     /// images; any other comes here because a frame of a run before
     /// clipped ([`Device::note_clip`]), and a run that then does not clip
-    /// holds the buffer unused. emblema keeps two such buffers that
-    /// nothing is using, the least lately used freed for a third, so
-    /// clipped layers of two other sizes drawn first take this one's
-    /// place, and the frame that clips makes it again. On a window the
+    /// holds the buffer unused. Where frames may be drawn in part the target
+    /// holds them ([`repaint::Repaint::on`]). Elsewhere emblema keeps two such
+    /// buffers that nothing is using, the least lately used freed for a
+    /// third, so clipped layers of two other sizes drawn first take this
+    /// one's place, and the frame that clips makes it again. On a window the
     /// pipelines built ahead come first ([`BuildAhead`]), so it is made
     /// later there than on a display. How long it took, or
     /// `None` where it failed, which is not an error: the frame that needs
@@ -10290,7 +10312,9 @@ mod tests {
     /// An idle thread goes on asking after a picture still being read back,
     /// and gives the buffers back once it is taken, later than it would have
     /// given up on a frame. And a device lost under
-    /// the read is found though nothing more is drawn: the run is told.
+    /// the read is found though nothing more is drawn: the run is told. The
+    /// loss is a flag of ours here: that the context hears of one from a read
+    /// is emblema's to test.
     #[test]
     #[ignore = "app lane: needs a Vulkan driver"]
     fn an_idle_thread_hears_how_a_read_ended() {
