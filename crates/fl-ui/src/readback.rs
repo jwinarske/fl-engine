@@ -5,8 +5,9 @@
 //! decoded pixels released here when they went up, and a snapshot's only
 //! ever there. So a readback is a [`Readback`] the raster thread answers
 //! ([`set_readback_sink`]): it puts the image on the device if it is not
-//! yet, and reads it. What it read is converted on a thread of its own
-//! ([`Readback::answer`]), as the engine's is on its IO thread: a PNG of a
+//! yet, and has the device begin to read it. Waiting for that, taking the
+//! bytes and converting them are done on a thread of its own
+//! ([`Readback::answer_with`]), as the engine's are on its IO thread: a PNG of a
 //! screen's size takes longer than several frames. The reply goes through
 //! the queue a decode's does, under the isolate it was asked in, and keeps
 //! the loop running until it comes.
@@ -84,6 +85,18 @@ impl Readback {
     /// conversion, unless many bytes are in line to be converted already.
     /// Answers come in the order this is called in.
     pub fn answer(self, read: Result<(Vec<u8>, Texels), String>) {
+        let bytes = read.as_ref().map_or(0, |(texels, _)| texels.len());
+        self.answer_with(bytes, move || read);
+    }
+
+    /// [`Self::answer`] with what `read` returns, called on the thread that
+    /// converts: for texels still on their way from the device, `bytes` of
+    /// them, which it waits for there.
+    pub fn answer_with(
+        self,
+        bytes: usize,
+        read: impl FnOnce() -> Result<(Vec<u8>, Texels), String> + Send + 'static,
+    ) {
         let Readback {
             image,
             format,
@@ -93,12 +106,12 @@ impl Readback {
         // Not kept for the conversion: the last hold on a texture of Flutter
         // GPU's lets go of it on the device.
         drop(image);
-        let bytes = read.as_ref().map_or(0, |(texels, _)| texels.len());
         later(
             bytes,
             Box::new(move || {
-                reply
-                    .send(read.and_then(|(texels, layout)| converted(texels, layout, w, h, format)))
+                reply.send(
+                    read().and_then(|(texels, layout)| converted(texels, layout, w, h, format)),
+                )
             }),
         );
     }
@@ -531,6 +544,28 @@ mod tests {
         assert!(answers.iter().enumerate().all(|(i, a)| a.0 == i));
         assert!(answers.iter().all(|a| a.1 == answers[0].1));
         assert_ne!(answers[0].1, std::thread::current().id());
+    }
+
+    /// What is still to be read is read on the thread that converts, and the
+    /// caller, who may be drawing, does not wait for it.
+    #[test]
+    fn what_is_still_to_be_read_is_read_on_another_thread() {
+        let (go, gate) = channel::<()>();
+        let (done, read_on) = channel();
+        let readback = Readback {
+            image: Arc::new(ImageData::new(1, 1, vec![0; 4])),
+            format: ByteFormat::RawRgba,
+            reply: Reply(None),
+        };
+        readback.answer_with(4, move || {
+            // An end to it, for a caller that does wait.
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
+            done.send(std::thread::current().id()).unwrap();
+            Ok((vec![0; 4], Texels::Rgba8))
+        });
+        assert!(read_on.try_recv().is_err(), "waited for");
+        go.send(()).unwrap();
+        assert_ne!(read_on.recv().unwrap(), std::thread::current().id());
     }
 
     /// A single-channel float image is refused as Impeller's encoder

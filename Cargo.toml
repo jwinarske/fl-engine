@@ -161,12 +161,13 @@ naga = { version = "23", default-features = false }
 # rather than waiting without end (emblema #628), and `Window` waits it out.
 # Until 0.10.1 is released, a commit of its main: a second frame can wait in
 # line for a display (emblema #631), and the buffer a texture is read back
-# through is kept for the next read (emblema #634).
+# through is kept for the next read (emblema #634). A texture can be read back
+# without waiting for it (emblema #635).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "951950545fd7e91ac57691d22b091479735d6952", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "951950545fd7e91ac57691d22b091479735d6952" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "951950545fd7e91ac57691d22b091479735d6952" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "54f229984ceeef5b740c51c55c7492287d6ca5e9", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "54f229984ceeef5b740c51c55c7492287d6ca5e9" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "54f229984ceeef5b740c51c55c7492287d6ca5e9" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
