@@ -972,20 +972,10 @@ impl Target for Scanout {
     fn settle(&mut self) -> bool {
         // A wait that fails is the next frame's to report: it submits to the
         // same ring. Whoever asked is told that the frames may be drawing
-        // still.
+        // still. A loss it meets is the context's, where it is looked for.
         match &self.target {
             Some(target) => {
-                match patiently(self.device.gpu.unfinished(), || target.wait_for_rendering()) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        // A loss met here is the context's too, where it is
-                        // looked for: this wait does not say so itself.
-                        if matches!(e, emblema::Error::DeviceLost) {
-                            self.device.ctx.mark_lost();
-                        }
-                        false
-                    }
-                }
+                patiently(self.device.gpu.unfinished(), || target.wait_for_rendering()).is_ok()
             }
             None => true,
         }

@@ -3640,11 +3640,7 @@ fn raster_main<T: Target>(
                 target.changed(damage::Damage::All);
                 if let (None, Some(scene)) = (&r.error, &last_scene) {
                     // A loss it meets is the context's, and found above.
-                    if let Err(RasterError::Emblema(emblema::Error::DeviceLost)) =
-                        draw_frame(&mut target, &r, rx, &mut backlog, scene)
-                    {
-                        target.device().ctx.mark_lost();
-                    }
+                    let _ = draw_frame(&mut target, &r, rx, &mut backlog, scene);
                 }
                 continue;
             }
@@ -3823,7 +3819,6 @@ fn raster_main<T: Target>(
             }
             Err(e) => {
                 in_flight.done();
-                let device_lost = matches!(e, RasterError::Emblema(emblema::Error::DeviceLost));
                 let error = format!("frame {}: {e}", r.frames + 1);
                 // Said now, not only when the run ends: no frame is drawn
                 // after this one, and on a display the last frame drawn
@@ -3839,12 +3834,6 @@ fn raster_main<T: Target>(
                     memory_reserved_now(ctx) / 1024
                 );
                 r.error = Some(error);
-                // A loss a target met in a wait of its own is the context's
-                // too from here. Said first: marking it waits for the
-                // device to be idle, which is the driver's to answer.
-                if device_lost {
-                    target.device().ctx.mark_lost();
-                }
             }
         }
     }
