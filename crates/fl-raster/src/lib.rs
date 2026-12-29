@@ -3806,7 +3806,16 @@ fn raster_main<T: Target>(
                 // Said now, not only when the run ends: no frame is drawn
                 // after this one, and on a display the last frame drawn
                 // stays up, so the run looks hung until its end says why.
-                eprintln!("fl-raster: {error}; no frame is drawn after it");
+                // With the memory the device had then, for a failure that
+                // something running out may explain (#418).
+                let ctx = &target.device().ctx;
+                let used = MemoryUsed::of(ctx);
+                eprintln!(
+                    "fl-raster: {error}; no frame is drawn after it (memory in use: device {} kB, host {} kB; reserved {} kB)",
+                    used.device / 1024,
+                    used.host / 1024,
+                    memory_reserved_now(ctx) / 1024
+                );
                 r.error = Some(error);
                 // A loss a target met in a wait of its own is the context's
                 // too from here. Said first: marking it waits for the
