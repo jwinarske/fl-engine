@@ -132,6 +132,7 @@ fn report(args: &[&std::ffi::OsStr]) -> Report {
     // wanders about 1 MB: 300 cycles measured +876 kB, 2,700 cycles ended
     // 696 kB below their tenth. Fixed at 128 kB, glibc's starting value,
     // 300 and 900 cycles grow 0 to 364 kB.
+    let begun = std::time::Instant::now();
     let o = common::fl_dart_cmd()
         .env("MALLOC_ARENA_MAX", "1")
         .env("MALLOC_MMAP_THRESHOLD_", "131072")
@@ -139,7 +140,7 @@ fn report(args: &[&std::ffi::OsStr]) -> Report {
         .args(args)
         .output()
         .unwrap();
-    assert!(o.status.success(), "{o:?}");
+    assert!(o.status.success(), "{o:?}{}", gpu_resets_since(begun));
     common::assert_natives_resolved(&o);
     let line = String::from_utf8_lossy(&o.stdout).trim().to_owned();
     let values = line
@@ -1201,5 +1202,49 @@ fn cycles_under_a_sanitizer() {
             o.status,
             String::from_utf8_lossy(&o.stderr)
         );
+    }
+}
+
+/// On Windows, what the system logged since `begun` of the GPU being reset,
+/// for a run that failed: a reset under it (a TDR) tells a lost device from
+/// anything else (#418). Two places say so: the System log's display driver
+/// events, and Windows Error Reporting's live kernel events, whose dump is
+/// named for the minute of the reset (`WATCHDOG-20261225-2036`); a report is
+/// sent again later, so one is taken only if its dump's minute is in the run.
+/// Windows makes few such dumps a week, so none found is not proof of none.
+/// Empty elsewhere.
+fn gpu_resets_since(begun: std::time::Instant) -> String {
+    if !cfg!(windows) {
+        return String::new();
+    }
+    // A minute before the run, for the dump's minute and the clocks.
+    let seconds = begun.elapsed().as_secs() + 60;
+    let script = format!(
+        r#"$since = (Get-Date).AddSeconds(-{seconds})
+$from = $since.ToString('yyyyMMdd-HHmm')
+Get-WinEvent -FilterHashtable @{{LogName='System'; StartTime=$since}} -ErrorAction SilentlyContinue |
+  Where-Object {{ $_.ProviderName -in 'Display','Microsoft-Windows-DxgKrnl' }} |
+  ForEach-Object {{ "$($_.TimeCreated.ToString('o')) $($_.ProviderName) $($_.Id): " + ($_.Message -split "`n")[0] }}
+Get-WinEvent -FilterHashtable @{{LogName='Application'; ProviderName='Windows Error Reporting'; StartTime=$since}} -ErrorAction SilentlyContinue |
+  Where-Object {{ $_.Message -match 'LiveKernelEvent' }} |
+  ForEach-Object {{
+    $m = $_.Message
+    $code = [regex]::Match($m, 'P1: (\S+)').Groups[1].Value
+    [regex]::Matches($m, 'WATCHDOG\d*-(\d{{8}}-\d{{4}})') | Where-Object {{ $_.Groups[1].Value -ge $from }} |
+      ForEach-Object {{ "LiveKernelEvent $code, dump $($_.Value)" }}
+  }} | Sort-Object -Unique"#
+    );
+    let Ok(o) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+    else {
+        return "\nGPU resets: the system's logs could not be read".into();
+    };
+    let events = String::from_utf8_lossy(&o.stdout);
+    let events = events.trim();
+    if events.is_empty() {
+        "\nGPU resets logged since the run began: none found".into()
+    } else {
+        format!("\nGPU resets logged since the run began:\n{events}")
     }
 }
