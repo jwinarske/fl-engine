@@ -5589,7 +5589,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
-    fn picture(draws: Vec<Draw>) -> Arc<Picture> {
+    pub(crate) fn picture(draws: Vec<Draw>) -> Arc<Picture> {
         Arc::new(Picture::new(draws))
     }
 
@@ -6128,7 +6128,7 @@ mod tests {
         assert_eq!(backlog.len(), 2);
     }
 
-    fn scene_of(picture: Arc<Picture>) -> Arc<Scene> {
+    pub(crate) fn scene_of(picture: Arc<Picture>) -> Arc<Scene> {
         Arc::new(Scene {
             ops: vec![LayerOp::AddPicture {
                 dx: 0.0,
@@ -10942,7 +10942,7 @@ mod tests {
 
     /// A 16x16 snapshot of `image` on the left and a snapshot of
     /// [`half_red`] on the right.
-    fn snapshot_with_both(image: &Arc<ImageData>) -> Arc<ImageData> {
+    pub(crate) fn snapshot_with_both(image: &Arc<ImageData>) -> Arc<ImageData> {
         let snapshot = |scene| {
             Arc::new(ImageData::snapshot(
                 16,
@@ -10958,7 +10958,7 @@ mod tests {
         ])))
     }
 
-    fn is_both(texels: &[u8]) {
+    pub(crate) fn is_both(texels: &[u8]) {
         assert_eq!(pixel(texels, 16, 4, 8), [200; 4], "the image");
         assert_eq!(pixel(texels, 16, 9, 8), [255, 0, 0, 255], "the snapshot");
         assert_eq!(pixel(texels, 16, 14, 8), [0; 4], "its clear half");
@@ -11107,38 +11107,6 @@ mod tests {
         let other = snapshot_with_both(&image);
         let device = &mut target.device;
         is_both(&device.read_back(&other, format, true).unwrap().0);
-    }
-
-    /// One with more glyphs than the atlas holds is not drawn again: the
-    /// rest would be uploaded again, and an upload lost ends the run, where
-    /// this is one picture that draws nothing.
-    #[test]
-    #[ignore = "app lane: needs a Vulkan driver and FLUTTER_ROOT"]
-    fn a_lost_snapshot_that_would_upload_again_is_not_drawn_again() {
-        let mut target = Offscreen::new(16, 16).unwrap();
-        let device = &mut target.device;
-        let format = PixelFormat::Rgba8Unorm;
-        let snapshot = Arc::new(ImageData::snapshot(
-            16,
-            16,
-            TexelFormat::Rgba8,
-            Snapshot::Scene(scene_of(picture(vec![Draw::Glyphs {
-                run: glyphs::tests::large_glyphs(1000),
-                origin: [0.0, 0.0],
-                paint: Paint::default(),
-            }]))),
-        ));
-        device.images.refuse_next_read(true);
-        assert!(device.read_back(&snapshot, format, true).is_err());
-        assert!(device.glyphs.overflow_pages() > 0, "or this tests nothing");
-        assert_eq!(device.images.redrawn(), 0);
-        assert!(!device.images.lost());
-        // The next is drawn, and drawn again.
-        let image = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
-        let other = snapshot_with_both(&image);
-        device.images.refuse_next_read(true);
-        is_both(&device.read_back(&other, format, true).unwrap().0);
-        assert_eq!(device.images.redrawn(), 1);
     }
 
     /// What an application or a producer can take back is waited for: a
