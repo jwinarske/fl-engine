@@ -96,6 +96,9 @@ pub struct GpuImages {
     /// Whether sending uploads failed, until asked.
     lost: bool,
     reads: Arc<Reads>,
+    /// How many times a mip chain was left to a later frame
+    /// ([`GpuImages::chains_put_off`]).
+    put_off: u64,
     /// Whether an image is uploaded with no mip chain, and has one from the
     /// first frame that reads it ([`GpuImages::chains_on_demand`]).
     on_demand: bool,
@@ -240,10 +243,15 @@ struct Reads {
     /// demand.
     #[cfg(test)]
     lost: std::sync::atomic::AtomicBool,
-    /// Whether a test has the next one refused, and with it (`Some(true)`)
-    /// what is drawn in its image lost.
+    /// The next ones a test has refused, in order, each with (`true`) or
+    /// without what is drawn in its image lost.
     #[cfg(test)]
-    refused: std::sync::Mutex<Option<bool>>,
+    refused: std::sync::Mutex<std::collections::VecDeque<bool>>,
+    /// Snapshots drawn again, and whether a test has the next one fail.
+    #[cfg(test)]
+    redrawn: AtomicUsize,
+    #[cfg(test)]
+    refuse_redraw: std::sync::atomic::AtomicBool,
 }
 
 /// One of [`Reads`], until it is dropped.
@@ -361,6 +369,7 @@ impl Default for GpuImages {
             recorded: 0,
             lost: false,
             reads: Arc::default(),
+            put_off: 0,
             on_demand: false,
             gone: [0; 2],
             fills: emblema::TessellationCache::new(),
@@ -494,6 +503,12 @@ impl GpuImages {
         self.on_demand = yes;
     }
 
+    /// How many times an image was drawn without the mip chain it was to
+    /// have, for too much being held: drawn again, it may be given one.
+    pub(crate) fn chains_put_off(&self) -> u64 {
+        self.put_off
+    }
+
     /// Notes that a frame draws `data`'s image.
     pub(crate) fn drawn(&mut self, data: &Arc<ImageData>) {
         if let Some(use_) = self.live(data).and_then(|e| e.chain.as_mut()) {
@@ -543,6 +558,7 @@ impl GpuImages {
         // to the rest: meanwhile one is sampled without, as emblema samples
         // an image that has no chain, which is its first level filtered.
         if held > 0 && held.saturating_add(e.bytes) > MAX_BURIED_BYTES {
+            self.put_off += 1;
             return Ok(());
         }
         let made = ctx
@@ -688,10 +704,32 @@ impl GpuImages {
     }
 
     /// Has the next read refused before it sends anything, or with `lost`
-    /// after, and other texels in its image.
+    /// after, and other texels in its image. Asked again, the one after too.
     #[cfg(test)]
     pub(crate) fn refuse_next_read(&self, lost: bool) {
-        *self.reads.refused.lock().unwrap() = Some(lost);
+        self.reads.refused.lock().unwrap().push_back(lost);
+    }
+
+    /// Has the next snapshot to be drawn again refused.
+    #[cfg(test)]
+    pub(crate) fn refuse_redraw(&self) {
+        self.reads.refuse_redraw.store(true, Ordering::Release);
+    }
+
+    /// How many snapshots were to be drawn again.
+    #[cfg(test)]
+    pub(crate) fn redrawn(&self) -> usize {
+        self.reads.redrawn.load(Ordering::Acquire)
+    }
+
+    /// Counts one, or refuses it.
+    #[cfg(test)]
+    pub(crate) fn redrawing(&self) -> Result<(), RasterError> {
+        self.reads.redrawn.fetch_add(1, Ordering::AcqRel);
+        if self.reads.refuse_redraw.swap(false, Ordering::AcqRel) {
+            return Err(RasterError::Unsupported("refused by a test".into()));
+        }
+        Ok(())
     }
 
     /// Counts as a read under way until it is dropped.
@@ -886,7 +924,7 @@ impl GpuImages {
         let bytes =
             extent.width as usize * extent.height as usize * e.format.bytes_per_pixel() as usize;
         #[cfg(test)]
-        if let Some(lost) = self.reads.refused.lock().unwrap().take() {
+        if let Some(lost) = self.reads.refused.lock().unwrap().pop_front() {
             if lost {
                 ctx.write_image(&mut e.image, &vec![9; bytes])?;
             }
@@ -930,21 +968,15 @@ impl GpuImages {
         Ok(())
     }
 
-    /// What was drawn for the snapshot `data` is lost: held as one that could
-    /// not be drawn from now on. Its image is out of the cache first, so that
-    /// none is ever taken for a picture, and goes once the next frame has
-    /// finished, in case the device has the drawing after all.
-    pub(crate) fn lose(
-        &mut self,
-        ctx: &mut Context,
-        data: &Arc<ImageData>,
-    ) -> Result<(), RasterError> {
+    /// What was drawn for the snapshot `data` is lost: its image is out of
+    /// the cache, so that none is ever taken for a picture, and goes at the
+    /// latest once the next frame has finished.
+    pub(crate) fn discard(&mut self, data: &Arc<ImageData>) {
         let (k, next) = (key(data), self.next());
         if let Some(e) = self.map.get_mut(&k) {
             e.written = next;
         }
         self.bury(k);
-        self.insert_failed(ctx, data)
     }
 
     /// The device image for `data`, and its size, if uploaded.

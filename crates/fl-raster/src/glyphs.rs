@@ -903,7 +903,7 @@ pub(crate) mod tests {
     }
 
     /// `n` distinct glyphs of Roboto at 250 device pixels, one run.
-    fn large_glyphs(n: u16) -> Arc<GlyphRun> {
+    pub(crate) fn large_glyphs(n: u16) -> Arc<GlyphRun> {
         let mut r = (*run("A", 250.0)).clone();
         r.glyphs = (1..=n).collect();
         r.positions = (0..n).map(|i| [f32::from(i) * 300.0, 0.0]).collect();
@@ -954,6 +954,40 @@ pub(crate) mod tests {
         let small = run("Hi", 14.0);
         g.prepare(scale(1.0), &small, [0.0, 0.0]);
         assert_eq!(g.overflow_pages(), 0);
+    }
+
+    /// A snapshot with more glyphs than the atlas holds, lost with its read,
+    /// is not drawn again: the rest would be uploaded again, and an upload
+    /// lost ends the run, where this is one picture that draws nothing.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver and FLUTTER_ROOT"]
+    fn a_lost_snapshot_that_would_upload_again_is_not_drawn_again() {
+        use crate::tests::{is_both, picture, scene_of, snapshot_with_both};
+        use fl_ui::{Draw, ImageData, Paint, Snapshot, TexelFormat};
+        let mut target = crate::Offscreen::new(16, 16).unwrap();
+        let device = &mut target.device;
+        let format = PixelFormat::Rgba8Unorm;
+        let snapshot = Arc::new(ImageData::snapshot(
+            16,
+            16,
+            TexelFormat::Rgba8,
+            Snapshot::Scene(scene_of(picture(vec![Draw::Glyphs {
+                run: large_glyphs(1000),
+                origin: [0.0, 0.0],
+                paint: Paint::default(),
+            }]))),
+        ));
+        device.images.refuse_next_read(true);
+        assert!(device.read_back(&snapshot, format, true).is_err());
+        assert!(device.glyphs.overflow_pages() > 0, "or this tests nothing");
+        assert_eq!(device.images.redrawn(), 0);
+        assert!(!device.images.lost());
+        // The next is drawn, and drawn again.
+        let image = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
+        let other = snapshot_with_both(&image);
+        device.images.refuse_next_read(true);
+        is_both(&device.read_back(&other, format, true).unwrap().0);
+        assert_eq!(device.images.redrawn(), 1);
     }
 
     /// Past the last overflow page, a run with a glyph no page could take
