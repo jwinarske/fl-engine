@@ -382,6 +382,9 @@ impl Device {
     /// nothing but this device's own images ([`only_images`]): it goes to the
     /// device with the read, which is waited for elsewhere. The snapshots it
     /// draws, and uploads, are waited for, and with uploads the reads before.
+    /// Where the device refuses the read and the drawing with it, it is drawn
+    /// once more, waited for here, and read once more; not where that would
+    /// upload anything, or the device is lost.
     fn begin_reading(
         &mut self,
         image: &Arc<ImageData>,
@@ -414,33 +417,69 @@ impl Device {
             }
         };
         let found = [Arc::clone(image)];
+        let put_off = images.chains_put_off();
         let unsent = draw_snapshots(
             ctx, images, glyphs, gpu, format, &found, finished, false, settle,
         )?;
         images.upload(ctx, image)?;
         let before = images::submissions(ctx);
-        let read = images.read(ctx, image);
-        match &read {
-            Err(why)
-                if unsent && !matches!(why, RasterError::Emblema(emblema::Error::DeviceLost)) =>
+        let why = match (images.read(ctx, image), &unsent) {
+            (Err(why), Some(_))
+                if !matches!(why, RasterError::Emblema(emblema::Error::DeviceLost)) =>
             {
-                // The drawing goes now, before a frame can take it along that
-                // nothing here waits for, or was lost with the read's own
-                // submission. emblema does not say which: a submission that
-                // the read made is one that took it.
-                let took = images::submissions(ctx) > before;
-                let sent = images::finish(ctx);
-                if took || sent.is_err() || images::submissions(ctx) == before {
-                    eprintln!(
-                        "fl-raster: a {}x{} snapshot may be lost with its read and draws as nothing: {why}",
-                        image.width, image.height
-                    );
-                    images.lose(ctx, image)?;
-                }
+                why
             }
-            _ => {}
+            (read, _) => return read,
+        };
+        // The drawing goes now, before a frame can take it along that
+        // nothing here waits for, or was lost with the read's own
+        // submission. emblema does not say which: a submission that the read
+        // made is one that took it.
+        let took = images::submissions(ctx) > before;
+        let sent = images::finish(ctx);
+        // Whichever wait found it.
+        if ctx.is_lost() {
+            return Err(emblema::Error::DeviceLost.into());
         }
-        read
+        let lost = took || sent.is_err() || images::submissions(ctx) == before;
+        let Some(scene) = unsent.filter(|_| lost) else {
+            return Err(why);
+        };
+        images.discard(image);
+        // Drawn again as it was: what it draws is as it was before the
+        // drawing that was lost, and no upload went with that (emblema #650).
+        // Waited for, so that no other read can lose it. Not where it would
+        // upload again, the glyphs past the atlas or a mip chain that was put
+        // off: an upload lost ends the run, and this device has just refused
+        // one submission.
+        let drawn = if glyphs.overflow_pages() > 0 || images.chains_put_off() > put_off {
+            Err(RasterError::Unsupported(
+                "it would have to upload again".into(),
+            ))
+        } else {
+            draw_again(
+                ctx, images, glyphs, gpu, format, image, &scene, finished, settle,
+            )
+        };
+        match drawn {
+            Ok((again, format, bytes)) => {
+                eprintln!(
+                    "fl-raster: a {}x{} snapshot was lost with its read and is drawn again: {why}",
+                    image.width, image.height
+                );
+                images.insert_drawn(image, again, format, bytes);
+            }
+            Err(e) => {
+                eprintln!(
+                    "fl-raster: a {}x{} snapshot was lost with its read and draws as nothing: \
+                     {why}; not drawn again: {e}",
+                    image.width, image.height
+                );
+                images.insert_failed(ctx, image)?;
+                return Err(why);
+            }
+        }
+        images.read(ctx, image)
     }
 
     /// [`Self::begin_reading`], waited for.
@@ -1682,7 +1721,7 @@ fn lend_textures(
 ///
 /// Each is waited for, but with `wait` false the last, which is the one found
 /// where that is one: it is left to go to the device with the read that has
-/// to follow. Whether one was.
+/// to follow. What that one draws, where one was.
 #[allow(clippy::too_many_arguments)]
 fn draw_snapshots(
     ctx: &mut Context,
@@ -1694,7 +1733,7 @@ fn draw_snapshots(
     finished: u64,
     wait: bool,
     settle: &mut Settle<'_>,
-) -> Result<bool, RasterError> {
+) -> Result<Option<Arc<Scene>>, RasterError> {
     let mut stack: Vec<(Arc<ImageData>, Option<Snapshot>)> = found
         .iter()
         .filter(|d| images.needs_drawing(d))
@@ -1725,9 +1764,9 @@ fn draw_snapshots(
     }
     let max = ctx.capabilities().max_texture_size;
     let last = order.len().saturating_sub(1);
-    let mut unsent = false;
+    let mut unsent = None;
     for (i, (data, what)) in order.into_iter().enumerate() {
-        let mut left = false;
+        let mut left = None;
         let drawn = match what {
             Snapshot::Scene(scene) => {
                 // One drawn smaller than it is is refused by the read.
@@ -1736,7 +1775,7 @@ fn draw_snapshots(
                 let drawn = draw_snapshot(
                     ctx, images, glyphs, gpu, format, &data, &scene, finished, wait, settle,
                 );
-                left = !wait;
+                left = (!wait).then_some(scene);
                 drawn
             }
             Snapshot::Failed(why) => Err(RasterError::Unsupported(why)),
@@ -1758,6 +1797,26 @@ fn draw_snapshots(
         }
     }
     Ok(unsent)
+}
+
+/// [`draw_snapshot`], waited for, of one drawn before and lost.
+#[allow(clippy::too_many_arguments)]
+fn draw_again(
+    ctx: &mut Context,
+    images: &mut GpuImages,
+    glyphs: &mut Glyphs,
+    gpu: &mut gpu::Resources,
+    target: PixelFormat,
+    data: &Arc<ImageData>,
+    scene: &Arc<Scene>,
+    finished: u64,
+    settle: &mut Settle<'_>,
+) -> Result<(emblema::Image, PixelFormat, u64), RasterError> {
+    #[cfg(test)]
+    images.redrawing()?;
+    draw_snapshot(
+        ctx, images, glyphs, gpu, target, data, scene, finished, true, settle,
+    )
 }
 
 /// Whether `scene` draws only images of the renderer's own, which emblema
@@ -10974,23 +11033,46 @@ mod tests {
         is_both(&target.render(&frame).unwrap());
     }
 
-    /// Where the drawing is lost with the read, the snapshot is one that
-    /// could not be drawn: every read says so, a frame draws nothing for it
-    /// and goes on, and what was in it is never shown.
+    /// Where the drawing is lost with the read, the snapshot is drawn again
+    /// and read again, once: the read is its picture, a frame's and the next
+    /// read's are too, and what was in the first image is never shown.
     #[test]
     #[ignore = "app lane: needs a Vulkan driver"]
-    fn a_snapshot_lost_with_its_read_draws_nothing() {
+    fn a_snapshot_lost_with_its_read_is_drawn_again() {
         let mut target = Offscreen::new(16, 16).unwrap();
         let image = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
-        let snapshot = snapshot_with_both(&image);
         let device = &mut target.device;
-        device.images.refuse_next_read(true);
         let format = PixelFormat::Rgba8Unorm;
-        for _ in 0..2 {
-            assert!(device.read_back(&snapshot, format, true).is_err());
-        }
+        // What each holds: the image, and the snapshot one draws.
+        let one = snapshot_with_both(&image);
+        is_both(&device.read_back(&one, format, true).unwrap().0);
+        device.images.sweep(&mut device.ctx);
+        let held = device.images.bytes();
+        drop(one);
+        device.images.sweep(&mut device.ctx);
+
+        let snapshot = snapshot_with_both(&image);
+        device.images.refuse_next_read(true);
+        is_both(&device.read_back(&snapshot, format, true).unwrap().0);
+        assert_eq!(device.images.redrawn(), 1);
+        device.images.sweep(&mut device.ctx);
+        assert_eq!(device.images.bytes(), held, "the first image is gone");
+        is_both(&device.read_back(&snapshot, format, true).unwrap().0);
+        assert_eq!(device.images.redrawn(), 1, "it is there to be read");
         let frame = scene_of(picture(vec![draw_image(&snapshot, [0.0, 0.0, 16.0, 16.0])]));
-        assert!(target.render(&frame).unwrap().iter().all(|t| *t == 0));
+        is_both(&target.render(&frame).unwrap());
+
+        // The read after it refused too: an error, and the picture is kept.
+        let device = &mut target.device;
+        let snapshot = snapshot_with_both(&image);
+        device.images.refuse_next_read(true);
+        device.images.refuse_next_read(false);
+        assert!(device.read_back(&snapshot, format, true).is_err());
+        assert_eq!(device.images.redrawn(), 2, "once more, and no more");
+        is_both(&device.read_back(&snapshot, format, true).unwrap().0);
+        let frame = scene_of(picture(vec![draw_image(&snapshot, [0.0, 0.0, 16.0, 16.0])]));
+        is_both(&target.render(&frame).unwrap());
+
         // One that was drawn and waited for is only not read.
         let drawn = snapshot_with_both(&image);
         let frame = scene_of(picture(vec![draw_image(&drawn, [0.0, 0.0, 16.0, 16.0])]));
@@ -10999,6 +11081,64 @@ mod tests {
         device.images.refuse_next_read(false);
         assert!(device.read_back(&drawn, format, true).is_err());
         is_both(&device.read_back(&drawn, format, true).unwrap().0);
+        assert_eq!(device.images.redrawn(), 2);
+    }
+
+    /// Where it cannot be drawn again either, the snapshot is one that could
+    /// not be drawn: every read says so, a frame draws nothing for it and
+    /// goes on, and it is not tried a third time.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_snapshot_lost_twice_draws_nothing() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let image = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
+        let snapshot = snapshot_with_both(&image);
+        let device = &mut target.device;
+        device.images.refuse_next_read(true);
+        device.images.refuse_redraw();
+        let format = PixelFormat::Rgba8Unorm;
+        for _ in 0..2 {
+            assert!(device.read_back(&snapshot, format, true).is_err());
+        }
+        assert_eq!(device.images.redrawn(), 1);
+        let frame = scene_of(picture(vec![draw_image(&snapshot, [0.0, 0.0, 16.0, 16.0])]));
+        assert!(target.render(&frame).unwrap().iter().all(|t| *t == 0));
+        // What it drew is as it was.
+        let other = snapshot_with_both(&image);
+        let device = &mut target.device;
+        is_both(&device.read_back(&other, format, true).unwrap().0);
+    }
+
+    /// One with more glyphs than the atlas holds is not drawn again: the
+    /// rest would be uploaded again, and an upload lost ends the run, where
+    /// this is one picture that draws nothing.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver and FLUTTER_ROOT"]
+    fn a_lost_snapshot_that_would_upload_again_is_not_drawn_again() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let device = &mut target.device;
+        let format = PixelFormat::Rgba8Unorm;
+        let snapshot = Arc::new(ImageData::snapshot(
+            16,
+            16,
+            TexelFormat::Rgba8,
+            Snapshot::Scene(scene_of(picture(vec![Draw::Glyphs {
+                run: glyphs::tests::large_glyphs(1000),
+                origin: [0.0, 0.0],
+                paint: Paint::default(),
+            }]))),
+        ));
+        device.images.refuse_next_read(true);
+        assert!(device.read_back(&snapshot, format, true).is_err());
+        assert!(device.glyphs.overflow_pages() > 0, "or this tests nothing");
+        assert_eq!(device.images.redrawn(), 0);
+        assert!(!device.images.lost());
+        // The next is drawn, and drawn again.
+        let image = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
+        let other = snapshot_with_both(&image);
+        device.images.refuse_next_read(true);
+        is_both(&device.read_back(&other, format, true).unwrap().0);
+        assert_eq!(device.images.redrawn(), 1);
     }
 
     /// What an application or a producer can take back is waited for: a

@@ -171,12 +171,13 @@ naga = { version = "23", default-features = false }
 # The buffer a picture is read back through is kept for ten seconds (emblema
 # #645), also where an idle app has the upload buffers freed (emblema #647), and
 # too little memory for a swapchain has kept buffers freed first (emblema #646).
-# A picture can be drawn without waiting for it (emblema #648).
+# A picture can be drawn without waiting for it (emblema #648), and what one that
+# is lost had drawn can be drawn again as it is (emblema #650).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "5f89d684df40a1223ccd38c927c7b34ff3ed5545", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "5f89d684df40a1223ccd38c927c7b34ff3ed5545" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "5f89d684df40a1223ccd38c927c7b34ff3ed5545" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "eb020724c3e09b59c933c128d97e23b2fd397d52", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "eb020724c3e09b59c933c128d97e23b2fd397d52" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "eb020724c3e09b59c933c128d97e23b2fd397d52" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }

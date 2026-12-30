@@ -903,7 +903,7 @@ pub(crate) mod tests {
     }
 
     /// `n` distinct glyphs of Roboto at 250 device pixels, one run.
-    fn large_glyphs(n: u16) -> Arc<GlyphRun> {
+    pub(crate) fn large_glyphs(n: u16) -> Arc<GlyphRun> {
         let mut r = (*run("A", 250.0)).clone();
         r.glyphs = (1..=n).collect();
         r.positions = (0..n).map(|i| [f32::from(i) * 300.0, 0.0]).collect();
