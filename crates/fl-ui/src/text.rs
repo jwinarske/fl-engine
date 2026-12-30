@@ -405,24 +405,78 @@ pub(crate) extern "C" fn layout(p: *mut c_void, width: f64) {
     });
 }
 
-/// Says once per code point, on stderr, that it was drawn in a system
-/// fallback face: pixels that depend on the machine's fonts. The text
-/// golden fails on the line (brief M3 §15, fallback determinism).
+/// Says on stderr which code points were drawn in a system fallback face:
+/// pixels that depend on the machine's fonts. The text golden fails on the
+/// line (brief M3 §15, fallback determinism).
+///
+/// Each code point is said once per process, in one line per face per
+/// layout, so text in a script the bundle has no font for costs a line,
+/// not one per character: slow on a serial console. A face is always named
+/// the first time it draws; once [`FALLBACK_SAID`] code points have been
+/// named, faces already named are not named again, and one line says so.
 fn report_fallback(glyphs: &[(char, String)]) {
-    static SAID: Mutex<Option<std::collections::HashSet<char>>> = Mutex::new(None);
+    #[derive(Default)]
+    struct Said {
+        chars: std::collections::HashSet<char>,
+        faces: std::collections::HashSet<String>,
+        named: usize,
+    }
+    static SAID: Mutex<Option<Said>> = Mutex::new(None);
     if glyphs.is_empty() {
         return;
     }
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     let said = said.get_or_insert_with(Default::default);
+    // The new code points, by face, in the order the faces came.
+    let mut new: Vec<(&str, Vec<char>)> = Vec::new();
     for (c, family) in glyphs {
-        if said.insert(*c) {
+        if !said.chars.insert(*c) {
+            continue;
+        }
+        match new.iter_mut().find(|(f, _)| *f == family.as_str()) {
+            Some((_, cs)) => cs.push(*c),
+            None => new.push((family, vec![*c])),
+        }
+    }
+    for (family, cs) in &new {
+        let first = said.faces.insert((*family).to_owned());
+        if !first && said.named >= FALLBACK_SAID {
+            continue;
+        }
+        eprintln!("fl-ui: text: {}", fallback_line(family, cs));
+        let was = said.named;
+        said.named += cs.len().min(FALLBACK_NAMED);
+        if was < FALLBACK_SAID && said.named >= FALLBACK_SAID {
             eprintln!(
-                "fl-ui: text: U+{:04X} drawn in fallback font {family}",
-                u32::from(*c)
+                "fl-ui: text: {FALLBACK_SAID} fallback code points named; \
+                 from here on only a new fallback face is"
             );
         }
     }
+}
+
+/// How many fallback code points a process names before it names only
+/// new faces.
+const FALLBACK_SAID: usize = 64;
+
+/// How many of a line's code points it names.
+const FALLBACK_NAMED: usize = 8;
+
+/// `cs` drawn in fallback font `family`, naming the first
+/// [`FALLBACK_NAMED`].
+fn fallback_line(family: &str, cs: &[char]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    for c in cs.iter().take(FALLBACK_NAMED) {
+        if !s.is_empty() {
+            s.push(' ');
+        }
+        let _ = write!(s, "U+{:04X}", u32::from(*c));
+    }
+    if cs.len() > FALLBACK_NAMED {
+        let _ = write!(s, " and {} more", cs.len() - FALLBACK_NAMED);
+    }
+    format!("{s} drawn in fallback font {family}")
 }
 
 /// `Int32 Function(Pointer<Void>, Uint32 offset)`: the line, or -1.
@@ -942,6 +996,20 @@ mod tests {
             let fresh = draws_of(p.paint_ops(x, y), &paints);
             close(&moved(&at_origin, x, y), &fresh);
         }
+    }
+
+    #[test]
+    fn a_fallback_line_names_its_first_code_points() {
+        assert_eq!(
+            fallback_line("Noto Sans", &['\u{4E00}']),
+            "U+4E00 drawn in fallback font Noto Sans"
+        );
+        let many: Vec<char> = ('\u{4E00}'..='\u{4E09}').collect();
+        assert_eq!(
+            fallback_line("Yu Gothic", &many),
+            "U+4E00 U+4E01 U+4E02 U+4E03 U+4E04 U+4E05 U+4E06 U+4E07 and 2 more \
+             drawn in fallback font Yu Gothic"
+        );
     }
 
     /// Drawing in the paragraph's coordinates moves; drawing after a
