@@ -204,6 +204,20 @@ pub(crate) fn finish(ctx: &mut Context) -> Result<(), RasterError> {
     Ok(())
 }
 
+/// How many reads may be under way for the next picture to be drawn without
+/// waiting for them. emblema has up to eight, and bounds what the layers of
+/// one submission hold, not of all.
+pub(crate) const DRAWN_AHEAD: usize = 2;
+
+/// How many times `ctx` has sent something to the device.
+pub(crate) fn submissions(ctx: &Context) -> u64 {
+    match ctx {
+        Context::Vulkan(vk) => vk.submissions(),
+        #[allow(unreachable_patterns)]
+        _ => 0,
+    }
+}
+
 /// An image's texels, read back or on their way ([`GpuImages::read`]).
 pub(crate) struct Reading {
     texels: Coming,
@@ -226,6 +240,10 @@ struct Reads {
     /// demand.
     #[cfg(test)]
     lost: std::sync::atomic::AtomicBool,
+    /// Whether a test has the next one refused, and with it (`Some(true)`)
+    /// what is drawn in its image lost.
+    #[cfg(test)]
+    refused: std::sync::Mutex<Option<bool>>,
 }
 
 /// One of [`Reads`], until it is dropped.
@@ -669,6 +687,13 @@ impl GpuImages {
         self.reads.lost.load(Ordering::Acquire)
     }
 
+    /// Has the next read refused before it sends anything, or with `lost`
+    /// after, and other texels in its image.
+    #[cfg(test)]
+    pub(crate) fn refuse_next_read(&self, lost: bool) {
+        *self.reads.refused.lock().unwrap() = Some(lost);
+    }
+
     /// Counts as a read under way until it is dropped.
     #[cfg(test)]
     pub(crate) fn read_under_way(&self) -> UnderWay {
@@ -860,6 +885,13 @@ impl GpuImages {
         };
         let bytes =
             extent.width as usize * extent.height as usize * e.format.bytes_per_pixel() as usize;
+        #[cfg(test)]
+        if let Some(lost) = self.reads.refused.lock().unwrap().take() {
+            if lost {
+                ctx.write_image(&mut e.image, &vec![9; bytes])?;
+            }
+            return Err(RasterError::Unsupported("refused by a test".into()));
+        }
         let texels = match ctx.read_image_deferred(&mut e.image) {
             Ok(coming) => Coming::Device(coming, UnderWay::begin(&self.reads)),
             // As many as the device may have under way are, their bytes in
@@ -896,6 +928,23 @@ impl GpuImages {
             e.written = written;
         }
         Ok(())
+    }
+
+    /// What was drawn for the snapshot `data` is lost: held as one that could
+    /// not be drawn from now on. Its image is out of the cache first, so that
+    /// none is ever taken for a picture, and goes once the next frame has
+    /// finished, in case the device has the drawing after all.
+    pub(crate) fn lose(
+        &mut self,
+        ctx: &mut Context,
+        data: &Arc<ImageData>,
+    ) -> Result<(), RasterError> {
+        let (k, next) = (key(data), self.next());
+        if let Some(e) = self.map.get_mut(&k) {
+            e.written = next;
+        }
+        self.bury(k);
+        self.insert_failed(ctx, data)
     }
 
     /// The device image for `data`, and its size, if uploaded.
@@ -1275,6 +1324,21 @@ impl<'a> Slots<'a> {
             s.glyphs = GlyphPass::Draw { glyphs, first: 0 };
         }
         s
+    }
+
+    /// Whether anything uploaded is still to be sent: an image's texels, or
+    /// glyphs', where the atlas had been written `wrote` times before.
+    pub(crate) fn uploads(&self, wrote: u64) -> bool {
+        let glyphs = match &self.glyphs {
+            GlyphPass::Draw { glyphs, .. } => glyphs.uploads() > wrote,
+            _ => false,
+        };
+        self.gpu.recorded() || glyphs
+    }
+
+    /// Whether [`DRAWN_AHEAD`] reads are under way or more.
+    pub(crate) fn many_reads(&self) -> bool {
+        self.gpu.reads.under_way.load(Ordering::Acquire) >= DRAWN_AHEAD
     }
 
     /// The id `program` is drawn with for `use_` this frame, if it was

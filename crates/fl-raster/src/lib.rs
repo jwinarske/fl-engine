@@ -377,6 +377,11 @@ impl Device {
     /// texture's ([`images::Reading::finish`]). The caller waits for the target's frames first, so nothing here
     /// waits for one, and says whether that wait finished (`settled`): if it
     /// did not, nothing held for those frames is freed here.
+    ///
+    /// Nor is `image` waited for where it is a snapshot to be drawn, of
+    /// nothing but this device's own images ([`only_images`]): it goes to the
+    /// device with the read, which is waited for elsewhere. The snapshots it
+    /// draws, and uploads, are waited for, and with uploads the reads before.
     fn begin_reading(
         &mut self,
         image: &Arc<ImageData>,
@@ -399,26 +404,43 @@ impl Device {
                 .map_err(RasterError::Unsupported);
         }
         let finished = if settled { images.settled_through() } else { 0 };
-        draw_snapshots(
-            ctx,
-            images,
-            glyphs,
-            gpu,
-            format,
-            &[Arc::clone(image)],
-            finished,
-            &mut |_| {
-                if settled {
-                    Ok(())
-                } else {
-                    Err(RasterError::Unsupported(
-                        "frames still drawing hold too many images to read one back".into(),
-                    ))
-                }
-            },
+        let settle: &mut Settle<'_> = &mut |_| {
+            if settled {
+                Ok(())
+            } else {
+                Err(RasterError::Unsupported(
+                    "frames still drawing hold too many images to read one back".into(),
+                ))
+            }
+        };
+        let found = [Arc::clone(image)];
+        let unsent = draw_snapshots(
+            ctx, images, glyphs, gpu, format, &found, finished, false, settle,
         )?;
         images.upload(ctx, image)?;
-        images.read(ctx, image)
+        let before = images::submissions(ctx);
+        let read = images.read(ctx, image);
+        match &read {
+            Err(why)
+                if unsent && !matches!(why, RasterError::Emblema(emblema::Error::DeviceLost)) =>
+            {
+                // The drawing goes now, before a frame can take it along that
+                // nothing here waits for, or was lost with the read's own
+                // submission. emblema does not say which: a submission that
+                // the read made is one that took it.
+                let took = images::submissions(ctx) > before;
+                let sent = images::finish(ctx);
+                if took || sent.is_err() || images::submissions(ctx) == before {
+                    eprintln!(
+                        "fl-raster: a {}x{} snapshot may be lost with its read and draws as nothing: {why}",
+                        image.width, image.height
+                    );
+                    images.lose(ctx, image)?;
+                }
+            }
+            _ => {}
+        }
+        read
     }
 
     /// [`Self::begin_reading`], waited for.
@@ -1072,7 +1094,9 @@ fn canvas_of<'a>(
             _ => {}
         }
     }
-    draw_snapshots(ctx, images, glyphs, gpu, format, &found, finished, settle)?;
+    draw_snapshots(
+        ctx, images, glyphs, gpu, format, &found, finished, true, settle,
+    )?;
     lend_textures(ctx, images, gpu, &found)?;
     for image in &found {
         images.upload(ctx, image)?;
@@ -1655,6 +1679,10 @@ fn lend_textures(
 /// them, and a scene can only hold images made before it, so there is no
 /// cycle. A snapshot the device cannot draw is kept as nothing, and the
 /// frame goes on.
+///
+/// Each is waited for, but with `wait` false the last, which is the one found
+/// where that is one: it is left to go to the device with the read that has
+/// to follow. Whether one was.
 #[allow(clippy::too_many_arguments)]
 fn draw_snapshots(
     ctx: &mut Context,
@@ -1664,8 +1692,9 @@ fn draw_snapshots(
     format: PixelFormat,
     found: &[Arc<ImageData>],
     finished: u64,
+    wait: bool,
     settle: &mut Settle<'_>,
-) -> Result<(), RasterError> {
+) -> Result<bool, RasterError> {
     let mut stack: Vec<(Arc<ImageData>, Option<Snapshot>)> = found
         .iter()
         .filter(|d| images.needs_drawing(d))
@@ -1694,15 +1723,29 @@ fn draw_snapshots(
             }
         }
     }
-    for (data, what) in order {
+    let max = ctx.capabilities().max_texture_size;
+    let last = order.len().saturating_sub(1);
+    let mut unsent = false;
+    for (i, (data, what)) in order.into_iter().enumerate() {
+        let mut left = false;
         let drawn = match what {
-            Snapshot::Scene(scene) => draw_snapshot(
-                ctx, images, glyphs, gpu, format, &data, &scene, finished, settle,
-            ),
+            Snapshot::Scene(scene) => {
+                // One drawn smaller than it is is refused by the read.
+                let wait =
+                    wait || i < last || data.width.max(data.height) > max || !only_images(&scene);
+                let drawn = draw_snapshot(
+                    ctx, images, glyphs, gpu, format, &data, &scene, finished, wait, settle,
+                );
+                left = !wait;
+                drawn
+            }
             Snapshot::Failed(why) => Err(RasterError::Unsupported(why)),
         };
         match drawn {
-            Ok((image, format, bytes)) => images.insert_drawn(&data, image, format, bytes),
+            Ok((image, format, bytes)) => {
+                images.insert_drawn(&data, image, format, bytes);
+                unsent = left;
+            }
             // Not this snapshot's alone: the frame draws what was lost.
             Err(e) if images.lost() => return Err(e),
             Err(e) => {
@@ -1714,7 +1757,20 @@ fn draw_snapshots(
             }
         }
     }
-    Ok(())
+    Ok(unsent)
+}
+
+/// Whether `scene` draws only images of the renderer's own, which emblema
+/// keeps for the read that takes the drawing, whatever is done to them after
+/// it. A Flutter GPU texture is the application's to destroy, and an external
+/// texture's buffer goes back to its producer, both once the target's frames
+/// have finished; no frame, a snapshot that draws one is waited for.
+fn only_images(scene: &Scene) -> bool {
+    !scene
+        .ops
+        .iter()
+        .any(|op| matches!(op, LayerOp::AddTexture { .. }))
+        && textures_drawn(scene).is_empty()
 }
 
 /// The emblema format a snapshot of `format` is drawn in: the target's for
@@ -1733,7 +1789,8 @@ fn snapshot_format(format: TexelFormat, target: PixelFormat) -> PixelFormat {
 
 /// `scene` drawn into a surface `data`'s size, scaled down to the device's
 /// largest texture where it is larger, as Impeller's snapshot controller
-/// does: the image and its device memory.
+/// does: the image and its device memory. With `wait` false the device has
+/// not drawn it yet: it does with what is sent to it next.
 #[allow(clippy::too_many_arguments)]
 fn draw_snapshot(
     ctx: &mut Context,
@@ -1744,6 +1801,7 @@ fn draw_snapshot(
     data: &Arc<ImageData>,
     scene: &Arc<Scene>,
     finished: u64,
+    wait: bool,
     settle: &mut Settle<'_>,
 ) -> Result<(emblema::Image, PixelFormat, u64), RasterError> {
     let format = snapshot_format(data.format, target);
@@ -1779,15 +1837,24 @@ fn draw_snapshot(
     };
     let float = data.format != TexelFormat::Rgba8;
     let mut surface = ctx.create_surface(Extent2D::new(size.0, size.1), format)?;
+    let wrote = glyphs.uploads();
     let drawn = (|| {
         let (recording, slots) = record(
             ctx, images, glyphs, gpu, size, target, float, scene, finished, None, settle,
         )?;
-        // On their own first: a snapshot that cannot be drawn is drawn as
-        // nothing and the run goes on, which must not lose them.
-        let sent = images::finish(ctx);
+        // Uploads on their own first: a snapshot that cannot be drawn is
+        // drawn as nothing and the run goes on, which must not lose them.
+        // Not where there are none and the drawing is not waited for: every
+        // read under way would be. Past [`images::DRAWN_AHEAD`] of those they
+        // are, as each holds the layers its picture was drawn with.
+        let sent = if wait || slots.uploads(wrote) || slots.many_reads() {
+            images::finish(ctx)
+        } else {
+            Ok(())
+        };
         let drawn = match &sent {
-            Ok(()) => ctx.draw_with_images(&mut surface, &recording, &slots.table),
+            Ok(()) if wait => ctx.draw_with_images(&mut surface, &recording, &slots.table),
+            Ok(()) => ctx.draw_deferred(&mut surface, &recording, &slots.table),
             Err(_) => Ok(()),
         };
         drop(slots);
@@ -1796,6 +1863,9 @@ fn draw_snapshot(
         Ok::<_, RasterError>(drawn?)
     })();
     if let Err(e) = drawn {
+        // Layers drawn before it failed go now: a frame would take them along,
+        // and what they draw is not held for that one.
+        let _ = images.finish(ctx);
         ctx.destroy_surface(surface);
         return Err(e);
     }
@@ -10809,6 +10879,164 @@ mod tests {
         assert_eq!(images.len(), 1, "the image alone");
         let (texels, _) = images.read(ctx, &image).unwrap().finish().unwrap();
         assert!(texels.iter().all(|t| *t == 200));
+    }
+
+    /// A 16x16 snapshot of `image` on the left and a snapshot of
+    /// [`half_red`] on the right.
+    fn snapshot_with_both(image: &Arc<ImageData>) -> Arc<ImageData> {
+        let snapshot = |scene| {
+            Arc::new(ImageData::snapshot(
+                16,
+                16,
+                TexelFormat::Rgba8,
+                Snapshot::Scene(scene),
+            ))
+        };
+        let inner = snapshot(scene_of(half_red()));
+        snapshot(scene_of(picture(vec![
+            draw_image(image, [0.0, 0.0, 8.0, 16.0]),
+            draw_image(&inner, [8.0, 0.0, 16.0, 16.0]),
+        ])))
+    }
+
+    fn is_both(texels: &[u8]) {
+        assert_eq!(pixel(texels, 16, 4, 8), [200; 4], "the image");
+        assert_eq!(pixel(texels, 16, 9, 8), [255, 0, 0, 255], "the snapshot");
+        assert_eq!(pixel(texels, 16, 14, 8), [0; 4], "its clear half");
+    }
+
+    /// A snapshot read back is not waited for: it goes to the device with the
+    /// read, in one submission. What it draws may be let go of at once, by
+    /// the application and here, and the texels are its picture still.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_snapshot_goes_to_the_device_with_its_read() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let device = &mut target.device;
+        let format = PixelFormat::Rgba8Unorm;
+        // Up already, as is what the device makes once.
+        let image = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
+        let first = snapshot_with_both(&image);
+        is_both(&device.read_back(&first, format, true).unwrap().0);
+        let plain = || {
+            Arc::new(ImageData::snapshot(
+                16,
+                16,
+                TexelFormat::Rgba8,
+                Snapshot::Scene(scene_of(picture(vec![draw_image(
+                    &image,
+                    [0.0, 0.0, 16.0, 16.0],
+                )]))),
+            ))
+        };
+        let one = plain();
+        let before = images::submissions(&device.ctx);
+        let reading = device.begin_reading(&one, format, true).unwrap();
+        assert_eq!(images::submissions(&device.ctx) - before, 1);
+        assert!(reading.finish().unwrap().0.iter().all(|t| *t == 200));
+
+        let readings: Vec<_> = (0..12)
+            .map(|_| {
+                let image = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
+                let snapshot = snapshot_with_both(&image);
+                let reading = device.begin_reading(&snapshot, format, true).unwrap();
+                drop((image, snapshot));
+                device.images.retire(&mut device.ctx, 0);
+                reading
+            })
+            .collect();
+        drop((image, one, first));
+        device.images.retire(&mut device.ctx, 0);
+        assert_eq!(device.images.len(), 0, "each was let go of");
+        for reading in readings {
+            is_both(&reading.finish().unwrap().0);
+        }
+    }
+
+    /// A read refused before it sent anything leaves the drawing to go: it
+    /// does at once, and the snapshot is its picture to a frame and to the
+    /// next read.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_snapshot_whose_read_is_refused_is_drawn() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let image = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
+        let snapshot = snapshot_with_both(&image);
+        let device = &mut target.device;
+        device.images.refuse_next_read(false);
+        let format = PixelFormat::Rgba8Unorm;
+        assert!(device.read_back(&snapshot, format, true).is_err());
+        let sent = images::submissions(&device.ctx);
+        images::finish(&mut device.ctx).unwrap();
+        assert_eq!(images::submissions(&device.ctx), sent, "nothing is left");
+        is_both(&device.read_back(&snapshot, format, true).unwrap().0);
+        let frame = scene_of(picture(vec![draw_image(&snapshot, [0.0, 0.0, 16.0, 16.0])]));
+        is_both(&target.render(&frame).unwrap());
+    }
+
+    /// Where the drawing is lost with the read, the snapshot is one that
+    /// could not be drawn: every read says so, a frame draws nothing for it
+    /// and goes on, and what was in it is never shown.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_snapshot_lost_with_its_read_draws_nothing() {
+        let mut target = Offscreen::new(16, 16).unwrap();
+        let image = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
+        let snapshot = snapshot_with_both(&image);
+        let device = &mut target.device;
+        device.images.refuse_next_read(true);
+        let format = PixelFormat::Rgba8Unorm;
+        for _ in 0..2 {
+            assert!(device.read_back(&snapshot, format, true).is_err());
+        }
+        let frame = scene_of(picture(vec![draw_image(&snapshot, [0.0, 0.0, 16.0, 16.0])]));
+        assert!(target.render(&frame).unwrap().iter().all(|t| *t == 0));
+        // One that was drawn and waited for is only not read.
+        let drawn = snapshot_with_both(&image);
+        let frame = scene_of(picture(vec![draw_image(&drawn, [0.0, 0.0, 16.0, 16.0])]));
+        is_both(&target.render(&frame).unwrap());
+        let device = &mut target.device;
+        device.images.refuse_next_read(false);
+        assert!(device.read_back(&drawn, format, true).is_err());
+        is_both(&device.read_back(&drawn, format, true).unwrap().0);
+    }
+
+    /// What an application or a producer can take back is waited for: a
+    /// Flutter GPU texture, in a snapshot's own draws, and an external one.
+    #[test]
+    fn a_snapshot_of_a_texture_is_waited_for() {
+        use fl_ui::gpu::{TextureKind, TextureRef, TextureSpec, TextureStorage};
+        let image = |image| scene_of(picture(vec![draw_image(&image, [0.0, 0.0, 4.0, 4.0])]));
+        let own = Arc::new(ImageData::new(4, 4, vec![200; 4 * 4 * 4]));
+        assert!(only_images(&image(own)));
+        let spec = TextureSpec {
+            storage: TextureStorage::DevicePrivate,
+            // r8g8b8a8UNormInt
+            format: 4,
+            width: 4,
+            height: 4,
+            samples: 1,
+            kind: TextureKind::Texture2D,
+            render_target: true,
+            shader_read: true,
+            mip_levels: 1,
+            zeroed: false,
+        };
+        let texture = TextureRef::for_test(1, spec).unwrap();
+        assert!(!only_images(&image(Arc::new(ImageData::of_texture(
+            texture
+        )))));
+        assert!(!only_images(&Scene {
+            ops: vec![LayerOp::AddTexture {
+                dx: 0.0,
+                dy: 0.0,
+                width: 1.0,
+                height: 1.0,
+                id: 1,
+                freeze: false,
+                quality: 0,
+            }],
+        }));
     }
 
     /// A snapshot for a ten-bit display is drawn in eight bits, which
