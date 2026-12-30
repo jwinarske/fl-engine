@@ -103,6 +103,10 @@ struct Paragraph {
     paragraph: fl_text::Paragraph,
     /// The paints the styles name, by index.
     paints: Vec<Paint>,
+    /// What painting at (0, 0) draws, kept from the first paint after
+    /// each layout: a paragraph is often painted many times between
+    /// layouts, and building its glyph runs is the costly part.
+    drawn: Option<Vec<Draw>>,
 }
 
 /// Attaches `value` to `wrapper`, saying so on failure.
@@ -337,6 +341,7 @@ pub(crate) extern "C" fn build(builder: *mut c_void, out: sys::Dart_Handle) {
             b.builder.take().map(|pb| Paragraph {
                 paragraph: pb.build(),
                 paints: std::mem::take(&mut b.paints),
+                drawn: None,
             })
         })
         .flatten();
@@ -389,10 +394,14 @@ getter!(
 /// `Void Function(Pointer<Void>, Double width)`, a leaf call.
 pub(crate) extern "C" fn layout(p: *mut c_void, width: f64) {
     guard((), || {
-        with(p, (), |x| {
-            x.layout(width as f32);
-            report_fallback(x.fallback_glyphs());
-        })
+        // SAFETY: p is the receiver's native field.
+        unsafe {
+            peer::with::<Paragraph, _>(p, |x| {
+                x.drawn = None;
+                x.paragraph.layout(width as f32);
+                report_fallback(x.paragraph.fallback_glyphs());
+            })
+        };
     });
 }
 
@@ -627,17 +636,72 @@ pub(crate) extern "C" fn paint_paragraph(p: *mut c_void, canvas: *mut c_void, x:
         // SAFETY: p is the receiver's native field.
         let got = unsafe {
             peer::with::<Paragraph, _>(p, |q| {
-                (q.paragraph.paint_ops(x as f32, y as f32), q.paints.clone())
+                let drawn = q
+                    .drawn
+                    .get_or_insert_with(|| draws_of(q.paragraph.paint_ops(0.0, 0.0), &q.paints));
+                moved(drawn, x as f32, y as f32)
             })
         };
-        let Some((ops, paints)) = got else {
-            return;
-        };
-        for d in draws_of(ops, &paints) {
+        for d in got.unwrap_or_default() {
             // SAFETY: canvas is the canvas argument's native field.
             unsafe { crate::painting::push(canvas, d) };
         }
     });
+}
+
+/// `drawn`, painted at (0, 0), moved to (`x`, `y`). Only what is drawn in
+/// the paragraph's own coordinates moves: what follows a translation, up
+/// to its restore, is in the translation's.
+fn moved(drawn: &[Draw], x: f32, y: f32) -> Vec<Draw> {
+    let shift = |[l, t, r, b]: [f32; 4]| [l + x, t + y, r + x, b + y];
+    let mut out = Vec::with_capacity(drawn.len());
+    // Whether each open save, and the drawing now, is translated.
+    let mut saved = Vec::new();
+    let mut local = false;
+    for d in drawn {
+        let next = match d {
+            Draw::Save => {
+                saved.push(local);
+                Draw::Save
+            }
+            Draw::Restore => {
+                local = saved.pop().unwrap_or(false);
+                Draw::Restore
+            }
+            d if local => d.clone(),
+            Draw::Translate(dx, dy) => {
+                local = true;
+                Draw::Translate(dx + x, dy + y)
+            }
+            Draw::ClipRect {
+                ltrb,
+                op,
+                anti_alias,
+            } => Draw::ClipRect {
+                ltrb: shift(*ltrb),
+                op: *op,
+                anti_alias: *anti_alias,
+            },
+            Draw::Rect { ltrb, paint } => Draw::Rect {
+                ltrb: shift(*ltrb),
+                paint: paint.clone(),
+            },
+            Draw::Glyphs { run, origin, paint } => Draw::Glyphs {
+                run: Arc::clone(run),
+                origin: [origin[0] + x, origin[1] + y],
+                paint: paint.clone(),
+            },
+            // Anything else, under a translation of its own.
+            d => {
+                out.push(Draw::Save);
+                out.push(Draw::Translate(x, y));
+                out.push(d.clone());
+                Draw::Restore
+            }
+        };
+        out.push(next);
+    }
+    out
 }
 
 /// A dart:ui color, `0xAARRGGBB`, as straight sRGB.
@@ -796,4 +860,133 @@ pub(crate) extern "C" fn load_font_from_list(
         }
         queue_reply(callback, ReplyArg::Int(0));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use super::*;
+    use fl_text::font::FontCollection;
+    use fl_text::style::{decoration, DecorationStyle, ParagraphStyle, Shadow};
+
+    fn close(a: &[Draw], b: &[Draw]) {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let near4 = |a: &[f32; 4], b: &[f32; 4]| a.iter().zip(b).all(|(a, b)| near(*a, *b));
+        assert_eq!(a.len(), b.len(), "{a:?}\n{b:?}");
+        for (a, b) in a.iter().zip(b) {
+            let same = match (a, b) {
+                (Draw::Translate(ax, ay), Draw::Translate(bx, by)) => {
+                    near(*ax, *bx) && near(*ay, *by)
+                }
+                (Draw::ClipRect { ltrb: x, op: o, .. }, Draw::ClipRect { ltrb: y, op: p, .. }) => {
+                    near4(x, y) && o == p
+                }
+                (Draw::Rect { ltrb: x, paint: p }, Draw::Rect { ltrb: y, paint: q }) => {
+                    near4(x, y) && p == q
+                }
+                (
+                    Draw::Glyphs {
+                        run: r,
+                        origin: o,
+                        paint: p,
+                    },
+                    Draw::Glyphs {
+                        run: s,
+                        origin: q,
+                        paint: t,
+                    },
+                ) => r == s && near(o[0], q[0]) && near(o[1], q[1]) && p == t,
+                (a, b) => a == b,
+            };
+            assert!(same, "{a:?}\n!=\n{b:?}");
+        }
+    }
+
+    /// Kept draws moved to a paint's position are what painting there
+    /// draws: backgrounds, shadows, clipped and unclipped glyphs, and
+    /// decorations under their own translation.
+    #[test]
+    #[ignore = "app lane: needs FLUTTER_ROOT"]
+    fn moved_draws_are_what_painting_there_draws() {
+        let root = std::env::var("FLUTTER_ROOT").expect("FLUTTER_ROOT");
+        let face = std::fs::read(format!(
+            "{root}/bin/cache/artifacts/material_fonts/Roboto-Regular.ttf"
+        ))
+        .unwrap();
+        let fonts = FontCollection::without_system_fonts();
+        assert!(fonts.add_font(face, "Roboto"));
+        let mut ps = ParagraphStyle::default();
+        ps.text_style.font_families = vec!["Roboto".into()];
+        let mut b = fl_text::ParagraphBuilder::new(ps, Arc::new(fonts));
+        let mut ts = b.peek_style();
+        ts.font_size = 14.0;
+        b.push_style(ts.clone());
+        b.add_text("Plain words, ");
+        ts.background = Some(0);
+        ts.shadows = vec![Shadow {
+            color: 0x8000_0000,
+            offset: [1.0, 2.0],
+            blur_sigma: 1.5,
+        }];
+        ts.decoration = decoration::UNDERLINE | decoration::LINE_THROUGH;
+        ts.decoration_style = DecorationStyle::Wavy;
+        b.push_style(ts);
+        b.add_text("then dressed ones that wrap onto a second line");
+        let mut p = b.build();
+        p.layout(120.0);
+        let paints = vec![solid(0xFF33_6699)];
+        let at_origin = draws_of(p.paint_ops(0.0, 0.0), &paints);
+        assert!(at_origin.iter().any(|d| matches!(d, Draw::Path { .. })));
+        for (x, y) in [(0.0, 0.0), (10.0, 20.0), (-3.25, 417.5)] {
+            let fresh = draws_of(p.paint_ops(x, y), &paints);
+            close(&moved(&at_origin, x, y), &fresh);
+        }
+    }
+
+    /// Drawing in the paragraph's coordinates moves; drawing after a
+    /// translation, up to its restore, does not; anything else moves by a
+    /// translation of its own.
+    #[test]
+    fn only_the_paragraphs_own_coordinates_move() {
+        let path = Draw::Path {
+            path: Arc::new(Path::default()),
+            paint: Paint::default(),
+        };
+        let rect = |l: f32| Draw::Rect {
+            ltrb: [l, 0.0, l + 1.0, 1.0],
+            paint: Paint::default(),
+        };
+        let drawn = [
+            rect(0.0),
+            Draw::Save,
+            Draw::Translate(5.0, 6.0),
+            rect(1.0),
+            path.clone(),
+            Draw::Restore,
+            rect(2.0),
+            path.clone(),
+        ];
+        let got = moved(&drawn, 10.0, 20.0);
+        let moved_rect = |l: f32| Draw::Rect {
+            ltrb: [l + 10.0, 20.0, l + 11.0, 21.0],
+            paint: Paint::default(),
+        };
+        assert_eq!(
+            got,
+            [
+                moved_rect(0.0),
+                Draw::Save,
+                Draw::Translate(15.0, 26.0),
+                rect(1.0),
+                path.clone(),
+                Draw::Restore,
+                moved_rect(2.0),
+                Draw::Save,
+                Draw::Translate(10.0, 20.0),
+                path,
+                Draw::Restore,
+            ]
+        );
+    }
 }
