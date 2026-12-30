@@ -71,6 +71,19 @@ fn typed_data_is_read_and_given_back() {
             assert_eq!(args::with_bytes(empty, <[u8]>::len), Some(0));
             given_back("an empty ByteData");
 
+            let mut given = Vec::with_capacity(64);
+            given.extend([4u8, 5, 6]);
+            let at = given.as_ptr();
+            let given = args::give_u8s(given);
+            assert_eq!(
+                args::with_bytes(given, |b| (b.as_ptr(), b.to_vec())),
+                Some((at, vec![4, 5, 6])),
+                "the bytes given, where they were"
+            );
+            given_back("bytes given to the VM");
+            let none = args::give_u8s(Vec::new());
+            assert_eq!(args::with_bytes(none, <[u8]>::len), Some(0));
+
             assert_eq!(
                 args::f32s(args::new_f32s(&[0.5, -2.0])),
                 Some(vec![0.5, -2.0])
@@ -113,4 +126,37 @@ fn typed_data_is_read_and_given_back() {
             given_back("data whose reading panicked");
         }
     });
+
+    // Bytes given to the VM are let go of as it collects: 2 GiB of them, a
+    // scope for each, never hold half of that at once.
+    #[cfg(target_os = "linux")]
+    {
+        let before = resident_mib();
+        let mut most = before;
+        for i in 0..64u8 {
+            isolate.enter().unwrap().with(|_| {
+                // SAFETY: the isolate is entered with a scope open.
+                let given = unsafe { args::give_u8s(vec![i | 1; 32 << 20]) };
+                // SAFETY: as above; the handle was made in this scope.
+                let first = unsafe { args::with_bytes(given, |b| (b.len(), b[0])) };
+                assert_eq!(first, Some((32 << 20, i | 1)));
+            });
+            most = most.max(resident_mib());
+        }
+        assert!(
+            most - before < 1024,
+            "{before} MiB before, {most} at most: what was given is kept"
+        );
+    }
+}
+
+/// This process's resident memory.
+#[cfg(target_os = "linux")]
+fn resident_mib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let kb = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .unwrap();
+    kb.trim().trim_end_matches(" kB").parse::<u64>().unwrap() / 1024
 }
