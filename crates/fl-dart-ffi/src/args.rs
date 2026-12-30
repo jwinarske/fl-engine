@@ -249,13 +249,45 @@ pub unsafe fn new_f32s(values: &[f32]) -> sys::Dart_Handle {
     unsafe { new_typed(sys::Dart_TypedData_Type::Dart_TypedData_kFloat32, values) }
 }
 
-/// A new `Uint8List` holding `bytes`; as [`new_f32s`].
+/// A `Uint8List` over `bytes` themselves, which the VM lets go of when it
+/// collects the list, or when the last isolate of its group ends: there may
+/// be many, and a copy would be made on the thread the application runs on.
+/// The VM is told how much memory they hold, spare room among it, and counts
+/// that as its own when it decides to collect. Dart null, and `bytes` let go
+/// of here, if the VM cannot make it.
 ///
 /// # Safety
 /// As [`new_f32s`].
-pub unsafe fn new_u8s(bytes: &[u8]) -> sys::Dart_Handle {
-    // SAFETY: per this function's contract.
-    unsafe { new_typed(sys::Dart_TypedData_Type::Dart_TypedData_kUint8, bytes) }
+pub unsafe fn give_u8s(bytes: Vec<u8>) -> sys::Dart_Handle {
+    /// Lets go of what [`give_u8s`] gave the VM, on whichever thread it
+    /// collects on.
+    unsafe extern "C" fn release(_: *mut std::ffi::c_void, peer: *mut std::ffi::c_void) {
+        // SAFETY: the box give_u8s made of them, given to one list only,
+        // whose finalizer the VM calls once.
+        drop(unsafe { Box::from_raw(peer.cast::<Vec<u8>>()) });
+    }
+    let (len, held) = (bytes.len(), bytes.capacity());
+    let peer = Box::into_raw(Box::new(bytes));
+    // SAFETY: per this function's contract. The bytes stay where they are
+    // until `release`: nothing else has the box they are held by. The VM
+    // calls that only for a list it made, so the box is still ours if it
+    // made none.
+    unsafe {
+        let data = (*peer).as_mut_ptr().cast();
+        let h = sys::Dart_NewExternalTypedDataWithFinalizer(
+            sys::Dart_TypedData_Type::Dart_TypedData_kUint8,
+            data,
+            len as isize,
+            peer.cast(),
+            held as isize,
+            Some(release),
+        );
+        if sys::Dart_IsError(h) {
+            drop(Box::from_raw(peer));
+            return sys::Dart_Null();
+        }
+        h
+    }
 }
 
 /// A new `Float64List` holding `values`; as [`new_f32s`].

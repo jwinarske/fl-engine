@@ -269,7 +269,8 @@ pub(crate) enum ReplyArg {
     FrameError(String),
     /// A new `_Image`: what `toImage`'s callback is given.
     Image(Arc<ImageData>),
-    /// `toByteData`'s two: a new `Uint8List` and null, or null and why.
+    /// `toByteData`'s two: a `Uint8List` of the bytes, which are given to
+    /// it and not copied, and null; or null and why.
     BytesOrError(Result<Vec<u8>, String>),
 }
 
@@ -429,7 +430,7 @@ pub fn has_pending_replies() -> bool {
 pub unsafe fn deliver_replies(mut failed: impl FnMut(sys::Dart_Handle)) {
     crate::image::take_done();
     let replies = std::mem::take(&mut *REPLIES.lock().unwrap_or_else(|e| e.into_inner()));
-    for r in replies {
+    for mut r in replies {
         // SAFETY: per this function's contract; the handle was made by
         // Persistent::new in this isolate and is deleted only here.
         unsafe {
@@ -467,10 +468,10 @@ pub unsafe fn deliver_replies(mut failed: impl FnMut(sys::Dart_Handle)) {
                 }
                 ReplyArg::BytesOrError(_) => None,
             };
-            let result = match (&r.arg, one) {
+            let result = match (&mut r.arg, one) {
                 (ReplyArg::BytesOrError(read), _) => {
                     let mut two = match read {
-                        Ok(bytes) => [args::new_u8s(bytes), args::null()],
+                        Ok(bytes) => [args::give_u8s(std::mem::take(bytes)), args::null()],
                         Err(e) => [args::null(), error_string(e)],
                     };
                     sys::Dart_InvokeClosure(callback, 2, two.as_mut_ptr())

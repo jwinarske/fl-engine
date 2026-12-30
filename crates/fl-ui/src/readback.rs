@@ -241,16 +241,29 @@ fn sized(texels: &[u8], layout: Texels, width: u32, height: u32) -> Result<(), S
 }
 
 /// [`convert`], for texels no one else needs: those asked for as they are
-/// are not copied.
+/// are not copied, and those whose red and blue change places have it done
+/// where they are.
 fn converted(
-    texels: Vec<u8>,
+    mut texels: Vec<u8>,
     layout: Texels,
     width: u32,
     height: u32,
     format: ByteFormat,
 ) -> Result<Vec<u8>, String> {
-    if format == ByteFormat::RawUnmodified && layout != Texels::R32Float {
-        return sized(&texels, layout, width, height).map(|()| texels);
+    let as_they_are = match (format, layout) {
+        (_, Texels::R32Float) => false,
+        (ByteFormat::RawUnmodified, _) => true,
+        (ByteFormat::RawRgba, Texels::Rgba8 | Texels::Bgra8) => true,
+        _ => false,
+    };
+    if as_they_are {
+        sized(&texels, layout, width, height)?;
+        if format == ByteFormat::RawRgba && layout == Texels::Bgra8 {
+            for texel in texels.chunks_exact_mut(4) {
+                texel.swap(0, 2);
+            }
+        }
+        return Ok(texels);
     }
     convert(&texels, layout, width, height, format)
 }
@@ -356,6 +369,9 @@ fn png_of(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let mut w = enc.write_header().map_err(|e| format!("PNG: {e}"))?;
     w.write_image_data(rgba).map_err(|e| format!("PNG: {e}"))?;
     w.finish().map_err(|e| format!("PNG: {e}"))?;
+    // The app is given it and may keep it: without the room it grew into,
+    // as much again.
+    out.shrink_to_fit();
     Ok(out)
 }
 
@@ -461,7 +477,11 @@ mod tests {
             let unmodified = convert(texels, layout, 1, 1, ByteFormat::RawUnmodified).unwrap();
             assert_eq!(unmodified, texels, "{layout:?}");
             // Given the texels to keep, the same.
-            for format in [ByteFormat::RawUnmodified, ByteFormat::RawStraightRgba] {
+            for format in [
+                ByteFormat::RawUnmodified,
+                ByteFormat::RawRgba,
+                ByteFormat::RawStraightRgba,
+            ] {
                 assert_eq!(
                     converted(texels.to_vec(), layout, 1, 1, format),
                     convert(texels, layout, 1, 1, format),
@@ -604,5 +624,39 @@ mod tests {
         assert!(e.contains("8 bytes"), "{e}");
         let kept = converted(vec![0; 8], Texels::Rgba8, 1, 1, ByteFormat::RawUnmodified);
         assert_eq!(kept.unwrap_err(), e);
+        let swapped = converted(vec![0; 8], Texels::Bgra8, 1, 1, ByteFormat::RawRgba);
+        assert_eq!(swapped.unwrap_err(), e);
+    }
+
+    /// 8-bit texels asked for as RGBA stay where they are, those that are
+    /// BGRA too.
+    #[test]
+    fn rgba_is_made_where_the_texels_are() {
+        let rgba: Vec<u8> = (0..24).collect();
+        let bgra: Vec<u8> = rgba
+            .chunks_exact(4)
+            .flat_map(|t| [t[2], t[1], t[0], t[3]])
+            .collect();
+        for (texels, layout) in [(rgba.clone(), Texels::Rgba8), (bgra, Texels::Bgra8)] {
+            let at = texels.as_ptr();
+            let got = converted(texels, layout, 3, 2, ByteFormat::RawRgba).unwrap();
+            assert_eq!(got, rgba, "{layout:?}");
+            assert_eq!(got.as_ptr(), at, "{layout:?}: copied");
+        }
+    }
+
+    /// A PNG has no spare room, which would be held as long as the app keeps
+    /// it.
+    #[test]
+    fn a_png_holds_no_more_than_it_is() {
+        let noise: Vec<u8> = (0..64 * 64 * 4u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let png = png_of(&noise, 64, 64).unwrap();
+        assert!(
+            png.capacity() < png.len() + png.len() / 4,
+            "{}",
+            png.capacity()
+        );
     }
 }
