@@ -284,13 +284,28 @@ impl Device {
     /// for a picture still being read back ([`GpuImages::reading`]): nothing
     /// is given back until it is taken.
     fn release_upload_buffers(&mut self) -> u64 {
-        if self.images.reading() {
-            return 0;
-        }
-        #[allow(unreachable_patterns)]
-        match &mut self.ctx {
-            Context::Vulkan(_) => {}
-            _ => return 0,
+        self.release_kept(|vk| vk.release_upload_buffers()).0
+    }
+
+    /// [`Self::release_upload_buffers`], but for the one kept for the next
+    /// picture read back, which emblema keeps for ten seconds after the
+    /// last: an app that shows a still picture may export one every few
+    /// seconds, and each would make it again. And how long until this can
+    /// give that one back too, if it is still kept.
+    fn release_idle_buffers(&mut self) -> (u64, Option<Duration>) {
+        let (given, left) = self.release_kept(|vk| vk.release_idle_buffers());
+        (given, left.flatten())
+    }
+
+    /// Has `release` give back what it does of the kept buffers: their bytes,
+    /// and what it answered. Not asked while a picture is read back, or
+    /// where none are kept.
+    fn release_kept<R>(
+        &mut self,
+        release: impl FnOnce(&mut emblema::vulkan::VulkanContext) -> R,
+    ) -> (u64, Option<R>) {
+        if self.images.reading() || !matches!(self.ctx, Context::Vulkan(_)) {
+            return (0, None);
         }
         // Through the images' own count of what is recorded, which is none
         // by now, so that one lost is known of.
@@ -298,11 +313,14 @@ impl Device {
         #[allow(unreachable_patterns)]
         match &mut self.ctx {
             Context::Vulkan(vk) => {
-                let kept = vk.kept_upload_bytes() + vk.kept_readback_bytes();
-                vk.release_upload_buffers();
-                kept
+                let kept = |vk: &emblema::vulkan::VulkanContext| {
+                    vk.kept_upload_bytes() + vk.kept_readback_bytes()
+                };
+                let before = kept(vk);
+                let answer = release(vk);
+                (before.saturating_sub(kept(vk)), Some(answer))
             }
-            _ => 0,
+            _ => (0, None),
         }
     }
 
@@ -632,9 +650,11 @@ const SAME_FOR: Duration = Duration::from_secs(1);
 
 /// How long the raster thread has nothing to do before it gives back the
 /// upload buffers emblema keeps for the next upload, up to 32 MiB of host
-/// memory. emblema lets go of one that 16 submissions have finished
-/// without, which an app that loads a large image and then stays still
-/// never reaches (#352). Long enough that a page still loading its images
+/// memory; the one kept for the next picture read back goes later, by a time
+/// of emblema's ([`Device::release_idle_buffers`]). emblema lets go of an
+/// upload buffer that 16 submissions have finished without, which an app
+/// that loads a large image and then stays still never reaches (#352). Long
+/// enough that a page still loading its images
 /// keeps them, and no shorter than [`PIPELINES_SETTLE`], which comes first.
 const UPLOAD_BUFFERS_IDLE: Duration = Duration::from_secs(1);
 
@@ -2390,7 +2410,7 @@ pub struct Rastered {
     /// The bytes of upload buffers given back while there was nothing to
     /// do, or when memory was short, which emblema had kept for the next
     /// upload, and of the one it had kept for the next picture read back
-    /// (`Device::release_upload_buffers`).
+    /// (`Device::release_upload_buffers`, `Device::release_idle_buffers`).
     pub upload_buffers_released: u64,
     /// The times memory was short and what can be made again was let go
     /// of ([`RasterThread::trimmer`]).
@@ -3330,9 +3350,11 @@ fn raster_main<T: Target>(
     // The readbacks asked for while Flutter GPU's commands were held.
     let mut kept_back: Vec<fl_ui::Readback> = Vec::new();
     let mut idle_since = Instant::now();
-    // Whether anything was done since the kept upload buffers were last
-    // given back: once an idle spell, not once a second of it.
-    let mut upload_buffers_due = false;
+    // How long after `idle_since` the kept upload buffers are to be given
+    // back, if anything was done since they last were, or the one for
+    // reading back is still kept. Not once a second of an idle spell, but
+    // while a picture is being read back.
+    let mut upload_buffers_due: Option<Duration> = None;
     // Times in this idle spell that a frame was not finished when they
     // were: asked again a second later, [`UPLOAD_BUFFERS_TRIES`] at most.
     let mut upload_buffers_tries = 0;
@@ -3469,8 +3491,8 @@ fn raster_main<T: Target>(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        } else if upload_buffers_due {
-            match rx.recv_timeout(UPLOAD_BUFFERS_IDLE.saturating_sub(idle_since.elapsed())) {
+        } else if let Some(due) = upload_buffers_due {
+            match rx.recv_timeout(due.saturating_sub(idle_since.elapsed())) {
                 Ok(work) => work,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     // What the last frames hold first, so that it is
@@ -3480,11 +3502,19 @@ fn raster_main<T: Target>(
                     // has a buffer of its own until it is taken, behind those
                     // converted before it, and may find the device lost.
                     let reading = target.device().images.reading();
-                    r.upload_buffers_released += target.device().release_upload_buffers();
+                    let (given, left) = target.device().release_idle_buffers();
+                    r.upload_buffers_released += given;
                     upload_buffers_tries += u32::from(!reading);
-                    upload_buffers_due =
+                    let again =
                         reading || unfinished > 0 && upload_buffers_tries < UPLOAD_BUFFERS_TRIES;
-                    // The next try is a spell from this one. Nothing else
+                    // Else once more, for the one kept for reading back: a
+                    // spell late at most, and never in a hurry.
+                    upload_buffers_due = if again {
+                        Some(UPLOAD_BUFFERS_IDLE)
+                    } else {
+                        left.map(|left| left.max(UPLOAD_BUFFERS_IDLE))
+                    };
+                    // The next try is that long from this one. Nothing else
                     // reads the time here: every branch before this one
                     // was not due, and becomes due only with work, which
                     // sets it again.
@@ -3500,7 +3530,7 @@ fn raster_main<T: Target>(
             }
         };
         idle_since = Instant::now();
-        upload_buffers_due = true;
+        upload_buffers_due = Some(UPLOAD_BUFFERS_IDLE);
         upload_buffers_tries = 0;
         if let Some(ahead) = &mut ahead {
             ahead.interrupted();
@@ -3624,7 +3654,7 @@ fn raster_main<T: Target>(
                     r.upload_buffers_released += target.device().trim(settled);
                     r.trims += 1;
                     // What stayed is given back when next idle.
-                    upload_buffers_due = true;
+                    upload_buffers_due = Some(UPLOAD_BUFFERS_IDLE);
                     upload_buffers_tries = 0;
                     idle_since = Instant::now();
                 }
@@ -10258,6 +10288,57 @@ mod tests {
         assert!(pixels.iter().all(|&b| b == 7));
         assert_eq!(device.release_upload_buffers(), 512 * 256 * 4);
         assert_eq!(device.release_upload_buffers(), 0);
+    }
+
+    /// A picture read back while the thread has nothing to do, taken a while
+    /// after it was asked for: the upload buffers are given back, and the
+    /// one it was read through is kept some seconds more for the next, and
+    /// then given back too with nothing sent to the thread in between. How
+    /// long it is kept to the second is emblema's to test.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn an_idle_thread_keeps_the_readback_buffer_a_while() {
+        let _alone = waits_alone();
+        const READ: u64 = 512 * 256 * 4;
+        let begin = |rest: Duration| {
+            let (tx, rx) = mpsc::channel();
+            let (ready, made) = mpsc::channel();
+            let (begun, reads) = mpsc::channel();
+            let raster = std::thread::spawn(move || {
+                let make = move || {
+                    let mut target = Offscreen::new(4, 4)?;
+                    let format = target.format();
+                    let image = Arc::new(ImageData::new(512, 256, vec![7; READ as usize]));
+                    let reading = target.device.begin_reading(&image, format, true)?;
+                    begun.send(reading).unwrap();
+                    Ok(target)
+                };
+                raster_main(make, None, &rx, &ready, &InFlight::default())
+            });
+            assert!(made.recv().unwrap().is_ok());
+            let reading = reads.recv().unwrap();
+            // Something to be idle after.
+            tx.send(Work::IfLost(Box::new(|| {}))).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(UPLOAD_BUFFERS_IDLE * 3 / 2);
+                assert_eq!(reading.finish().unwrap().0.len() as u64, READ);
+                std::thread::sleep(rest);
+                tx.send(Work::Finish).unwrap();
+                let r = raster.join().unwrap();
+                assert_eq!(r.error, None);
+                r.upload_buffers_released
+            })
+        };
+        // Side by side, as the one takes emblema's ten seconds and more.
+        let kept = begin(Duration::from_secs(5));
+        let given = begin(Duration::from_secs(15));
+        let (kept, given) = (kept.join().unwrap(), given.join().unwrap());
+        assert!(kept > 0, "the upload's");
+        assert_eq!(
+            given - kept,
+            READ,
+            "kept for the next read, and not for ever"
+        );
     }
 
     /// Reads begun and not taken: more than emblema has under way at once,
