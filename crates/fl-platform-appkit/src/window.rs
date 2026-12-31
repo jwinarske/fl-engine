@@ -134,28 +134,43 @@ struct Ticks {
     /// When the last was, and how many there were.
     last: Option<f64>,
     count: u32,
+    /// How many in a row, to the last, were whole periods after the one before.
+    steady: u32,
 }
 
 impl Ticks {
     /// The last of so many is told whatever it is: a display whose blanks are
     /// on no grid has them told still.
-    const MOST: u32 = 8;
+    const MOST: u32 = 12;
+
+    /// So many in a row are whole periods after the one before when one is
+    /// told: three ticks that agree. A tick that follows some missed may be off
+    /// the grid, as a new link's first may, and so, at times, may a few after
+    /// it: on GitHub's Macs two that were off agreed, within 0.05, about once in
+    /// 4,000 asks.
+    const STEADY: u32 = 2;
 
     /// Ticks further apart, in periods, are not held against each other: a
     /// window hidden while asked has its next when it is shown again.
     const NEAR: f64 = 8.5;
 
+    /// How far from whole periods apart two ticks that agree may be, in
+    /// periods. Nearly all on the grid are within a hundredth. Two steps add
+    /// up: with 0.05 here, a tick 0.063 off the grid was told.
+    const OFF: f64 = 0.02;
+
     /// Takes the tick at `timestamp`, of a display whose blanks are `duration`
-    /// apart, and says whether to tell it: where it is whole periods after
-    /// the one before, and not many.
+    /// apart, and says whether to tell it: where it and the one before are
+    /// each whole periods after the one before them, and not many.
     fn tell(&mut self, timestamp: f64, duration: f64) -> bool {
         let steady = self.last.is_some_and(|last| {
             let periods = (timestamp - last) / duration;
-            (0.5..Ticks::NEAR).contains(&periods) && (periods - periods.round()).abs() < 0.05
+            (0.5..Ticks::NEAR).contains(&periods) && (periods - periods.round()).abs() < Ticks::OFF
         });
         self.last = Some(timestamp);
         self.count += 1;
-        let tell = steady || self.count >= Ticks::MOST;
+        self.steady = if steady { self.steady + 1 } else { 0 };
+        let tell = self.steady >= Ticks::STEADY || self.count >= Ticks::MOST;
         if tell {
             *self = Ticks::default();
         }
@@ -828,13 +843,13 @@ fn inner<'a>(this: Id) -> Option<&'a Inner> {
 /// The display link's message: a blank there was, told once, and the link
 /// stopped until the next is asked for.
 ///
-/// The first whole periods after the one before it ([`Ticks`]), so the second
-/// at the soonest: the first tick of a link just started is off the display's
-/// blanks, by up to half a period, and those after are on them to a
-/// thousandth. On GitHub's runners a blank told soon after a window opened was
-/// off now and then, which a second tick that is off too would explain. Each
-/// time, not once, as a link moved to another display may be
-/// as good as new.
+/// The first that agrees with the two before it ([`Ticks`]), so the third at
+/// the soonest: a link just started, or that missed some blanks, may tick off
+/// the display's blanks, by up to half a period, once and at times for a few
+/// ticks. Each time, not once, as a link moved to another display may be as
+/// good as new. A link on GitHub's Macs was also seen on another grid for nine
+/// periods and more, its ticks agreeing all the while, which nothing here
+/// can tell.
 extern "C" fn blanked(this: Id, _: Sel, link: Id) {
     let Some(inner) = inner(this) else { return };
     // SAFETY: the link AppKit hands its target, on the main thread; its
@@ -1078,31 +1093,41 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_is_told_once_it_is_whole_periods_after_the_one_before() {
+    fn a_tick_is_told_once_three_in_a_row_are_whole_periods_apart() {
         const P: f64 = 1.0 / 60.0;
-        // Which of the ticks, in periods, are told.
+        // Which of the ticks, in periods, is told first.
         let told = |at: &[f64]| {
             let mut ticks = Ticks::default();
-            let tell = |t: &f64| ticks.tell(1000.0 + t * P, P);
-            at.iter().map(tell).collect::<Vec<_>>()
+            at.iter().position(|t| ticks.tell(1000.0 + t * P, P))
         };
-        assert_eq!(told(&[0.0, 1.0]), [false, true]);
+        assert_eq!(told(&[0.0, 1.0, 2.0]), Some(2));
         // The first off, as a new link's is, then the second too.
-        assert_eq!(told(&[0.5, 1.0, 2.0]), [false, false, true]);
-        assert_eq!(told(&[0.3, 1.1, 2.0, 3.0]), [false, false, false, true]);
+        assert_eq!(told(&[0.5, 1.0, 2.0, 3.0]), Some(3));
+        assert_eq!(told(&[0.3, 1.1, 2.0, 3.0, 4.0]), Some(4));
+        // Two that are off and agree within 0.05, after some were missed: the second and
+        // third here, and the fourth and fifth below. So far as GitHub's Macs
+        // told them; those after are supposed.
+        let held = [0.0, 3.25, 8.213, 13.074, 14.0, 15.0, 16.0];
+        assert_eq!(told(&held), Some(6));
+        let held = [0.0, 1.195, 7.969, 8.909, 9.909, 11.195, 12.195, 13.195];
+        assert_eq!(told(&held), Some(7));
+        // Each near the one before, and the third not near the first.
+        assert_eq!(told(&[0.0, 1.03, 2.06, 3.06, 4.06]), Some(4));
         // Ticks missed between, and the same one twice.
-        assert_eq!(told(&[0.0, 4.0]), [false, true]);
-        assert_eq!(told(&[0.0, 0.0, 1.0]), [false, false, true]);
+        assert_eq!(told(&[0.0, 4.0, 6.0]), Some(2));
+        assert_eq!(told(&[0.0, 0.0, 1.0, 1.0, 2.0, 3.0]), Some(5));
         // Long after, as of a window hidden between.
-        assert_eq!(told(&[0.0, 600.0, 601.0]), [false, false, true]);
-        // Asked again, it starts over.
-        assert_eq!(told(&[0.0, 1.0, 2.5, 3.5]), [false, true, false, true]);
+        assert_eq!(told(&[0.0, 1.0, 600.0, 601.0, 602.0]), Some(4));
         // On no grid, or of no period: told in the end.
-        let uneven: Vec<f64> = (0..8).map(|i| f64::from(i) * 1.3).collect();
-        let last = [false, false, false, false, false, false, false, true];
-        assert_eq!(told(&uneven), last);
+        let uneven: Vec<f64> = (0..20).map(|i| f64::from(i) * 1.3).collect();
+        assert_eq!(told(&uneven), Some(11));
+        assert_eq!(told(&[f64::NAN; 20]), Some(11));
         let mut ticks = Ticks::default();
-        assert_eq!([0; 8].map(|_| ticks.tell(f64::NAN, 0.0)), last);
+        assert_eq!((0..20).position(|_| ticks.tell(1000.0, 0.0)), Some(11));
+        // Told, it starts over.
+        let mut ticks = Ticks::default();
+        let twice = [0.0, 1.0, 2.0, 3.0, 4.5, 5.5, 6.5].map(|t| ticks.tell(1000.0 + t * P, P));
+        assert_eq!(twice, [false, false, true, false, false, false, true]);
     }
 
     #[test]
