@@ -800,12 +800,12 @@ fn blends_ahead(mixed: bool) -> Vec<(MaterialVariant, BlendMode)> {
 /// draw a clip's mask. emblema's `prepare_pipelines`, which builds those,
 /// builds solid colors, text and gradients too, which are there by then.
 ///
-/// Then what the application's layers are drawn with, which are of a format
-/// of their own whatever the frame's is ([`PixelFormat::intermediate`]):
-/// most of the same where it is another, as it is in a window, and the
-/// gradients there, which are dithered by where they are on the frame
-/// wherever the layer starts. Last, as a frame has layers less often, and
-/// a second slow step ends it all.
+/// Then what layers are drawn with, the application's and the one a frame
+/// drawn in part is ([`repaint`]). They are of the frame's format, but for a
+/// frame of ten bits ([`PixelFormat::intermediate`]), and there it is most of
+/// the same again. And the gradients in them, which are dithered by where
+/// they are on the frame wherever the layer starts. Last, as a frame has
+/// layers less often, and a second slow step ends it all.
 ///
 /// Each at the sample count of a frame and, for layers, at one.
 fn ahead_steps(format: PixelFormat, samples: u32) -> impl Iterator<Item = (PixelFormat, Ahead)> {
@@ -1498,16 +1498,18 @@ impl Offscreen {
             }
         }
         // A gradient in a layer, which is dithered by where it is on the frame
-        // wherever the layer starts. Every one of these targets' layers is of
-        // the one format.
-        for material in [MaterialVariant::Core, MaterialVariant::Gradient] {
-            let variant = ShaderVariant {
-                material,
-                places_dither: true,
-                ..ShaderVariant::CORE
-            };
-            let format = PixelFormat::Rgba8Unorm.intermediate();
-            self.device.ctx.prepare_variant(format, samples, variant)?;
+        // wherever the layer starts. A layer is of its frame's format, or of
+        // the first of these for a frame of ten bits.
+        for format in [PixelFormat::Rgba8Unorm, PixelFormat::Bgra8Unorm] {
+            for material in [MaterialVariant::Core, MaterialVariant::Gradient] {
+                let variant = ShaderVariant {
+                    material,
+                    places_dither: true,
+                    ..ShaderVariant::CORE
+                };
+                let layers = format.intermediate();
+                self.device.ctx.prepare_variant(layers, samples, variant)?;
+            }
         }
         self.device.save_pipelines();
         Ok(())
@@ -10946,8 +10948,8 @@ mod tests {
 
     /// Frames of what first pages draw, with a clip and without: each builds
     /// pipelines of its own where none are built ahead, and none where they
-    /// are. In a frame of the layers' own format, and of a window's, whose
-    /// layers are of another.
+    /// are. In a frame of each format, that of ten bits with layers of
+    /// another. And those in layers build none after [`Offscreen::prepare`].
     #[test]
     #[ignore = "app lane: needs a Vulkan driver"]
     fn a_frame_after_its_pipelines_are_built_ahead_builds_none() {
@@ -11034,7 +11036,18 @@ mod tests {
             built
         };
 
-        for format in [PixelFormat::Rgba8Unorm, PixelFormat::Bgra8Unorm] {
+        let mut prepared = Offscreen::new(64, 64).unwrap();
+        prepared.prepare().unwrap();
+        for format in [
+            PixelFormat::Rgba8Unorm,
+            PixelFormat::Bgra8Unorm,
+            PixelFormat::Rgb10A2Unorm,
+        ] {
+            let built = drawn(&mut prepared, format);
+            for at in (0..16).filter(|at| at % 8 >= 5) {
+                assert_eq!(built[at], 0, "prepared: {format:?} {at}");
+            }
+
             let mut cold = Offscreen::new(64, 64).unwrap();
             let built = drawn(&mut cold, format);
             for (at, built) in built.into_iter().enumerate() {
