@@ -325,9 +325,12 @@ platform views yet, and this is to be looked at again when it does.
 `fl-dart prepare` builds the shader variants that blend the advanced modes
 in the shader, on a device whose blend unit has none of them (fl-engine#83,
 on emblema 0.4.1, which prepares the pipelines those draws use). On a Pi 4
-with Mesa's shader cache empty, prepare takes 8.6 s rather than 2.9 s, once:
+with Mesa's shader cache empty, prepare took 8.6 s rather than 2.9 s, once:
 about 630 ms for each variant and format, which the first advanced draw
-paid in a frame before. Kept, a prepare is about 150 ms either way.
+paid in a frame before. Kept, a prepare is about 150 ms either way. Since
+emblema #659 a mode has a pipeline of its own, and prepare builds a short list
+of modes and fills, with Wonderous' layers in `colorBurn` and `luminosity` and
+its gradient in `colorBurn` among them.
 
 CI draws the advanced modes the way the boards do. lavapipe's own advanced
 blend ops gave every fragment one vertex's inputs, so a shape, gradient or

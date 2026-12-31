@@ -745,6 +745,50 @@ enum Ahead {
     Masks,
 }
 
+/// What [`Offscreen::prepare`] builds for draws the shader blends, each a kind
+/// of fill and the one mode a pipeline has. Of 18 Rive files four draw so, by
+/// the first five modes, all with one color or a gradient. Wonderous' source
+/// has layers in `ColorBurn` and `Luminosity` and a gradient in the first.
+/// `Multiply` was in none of them and is there for being common in design
+/// tools. Where the blend unit gets factors that mix wrong (`mixed`,
+/// [`emblema::Capabilities::mixed_blend_factors`]) the shader blends by a few
+/// plain modes too, `SrcATop` among them, and those are built as well.
+///
+/// Every mode for each of six materials took a Raspberry Pi 5 8.1 s with
+/// nothing kept, and this list about 0.9.
+fn blends_ahead(mixed: bool) -> Vec<(MaterialVariant, BlendMode)> {
+    const FILLS: &[BlendMode] = &[
+        BlendMode::Screen,
+        BlendMode::Overlay,
+        BlendMode::Lighten,
+        BlendMode::HardLight,
+        BlendMode::SoftLight,
+        BlendMode::ColorBurn,
+        BlendMode::Multiply,
+    ];
+    const LAYERS: &[BlendMode] = &[
+        BlendMode::ColorBurn,
+        BlendMode::Luminosity,
+        BlendMode::Multiply,
+    ];
+    let plain = BlendMode::PORTER_DUFF
+        .iter()
+        .filter(|mode| !mixed && mode.mixes_factors());
+    [
+        (MaterialVariant::OneColor, FILLS),
+        (MaterialVariant::Gradient, FILLS),
+        (MaterialVariant::PlainImage, LAYERS),
+    ]
+    .into_iter()
+    .flat_map(|(material, modes)| {
+        modes
+            .iter()
+            .chain(plain.clone())
+            .map(move |m| (material, *m))
+    })
+    .collect()
+}
+
 /// What is built ahead for a target of `format`, in order, each with the
 /// format it is built for.
 ///
@@ -1394,16 +1438,11 @@ impl Offscreen {
     /// `pvr`, or what `FL_CANVAS_SAMPLES` sets), with and without a clip,
     /// for solid colors, gradients and glyphs, for rounded rectangles and
     /// shadows, and for images and layers; and a clip's mask.
-    /// On a device without advanced blending, those all again blending in
-    /// the shader, for the advanced modes: on a Pi 4 with Mesa's shader cache
-    /// empty about 630 ms each a format, which the first such draw paid,
-    /// taking `prepare` from 2.9 s to 8.6 s once and leaving it at 150 ms
-    /// once the pipelines are kept (timed before gradients and solid colors
-    /// had shaders of their own, which is two more of each). A fill in screen,
-    /// or in
-    /// multiply over what is known to be opaque, is left to the blend unit
-    /// there (not multiply with PanVK on a Mali-G52), and the first such draw
-    /// builds its pipeline. Otherwise the
+    /// On a device without advanced blending, those that blend in the shader
+    /// by the modes and with the fills of `blends_ahead`; another is built at
+    /// its first draw. A fill in screen, or in multiply over what is known to be opaque,
+    /// can be left to the blend unit there (not multiply with PanVK on a
+    /// Mali-G52), and the first such draw builds its pipeline. Otherwise the
     /// first frame builds them: on a Pi 5 with Mesa's shader
     /// cache empty 57 ms a sample count since emblema#247, which compiled
     /// the core variant of its shader alone, 1.8 s before (m3-status.md,
@@ -1415,11 +1454,12 @@ impl Offscreen {
     pub fn prepare(&mut self) -> Result<(), RasterError> {
         let ctx = &mut self.device.ctx;
         // Where the blend unit has no advanced modes, a `colorBurn` or a
-        // `luminosity` draws with the variant that reads its destination
-        // (see `record`), whatever the mode: one more each for what those
-        // draws are filled with. Where it has them, nothing draws with it.
+        // `luminosity` draws with a pipeline of its mode alone, which reads
+        // its destination (see `record`): those apps most draw with
+        // ([`blends_ahead`]). Where it has them, nothing draws with one.
         let in_shader = !ctx.capabilities().advanced_blend;
         let samples = canvas_samples(ctx);
+        let counts = if samples > 1 { 2 } else { 1 };
         // A pipeline is built for its target's format, and a driver's cache
         // may keep it by that: this target's and a display's.
         for format in [
@@ -1443,20 +1483,16 @@ impl Offscreen {
                 ctx.prepare_variant(format, samples, variant)?;
             }
             if in_shader {
-                for material in [
-                    MaterialVariant::OneColor,
-                    MaterialVariant::Core,
-                    MaterialVariant::Gradient,
-                    MaterialVariant::Shape,
-                    MaterialVariant::PlainImage,
-                    MaterialVariant::Image,
-                ] {
-                    let variant = ShaderVariant {
+                for (material, mode) in blends_ahead(ctx.capabilities().mixed_blend_factors) {
+                    let shader = ShaderVariant {
                         material,
-                        reads_destination: true,
                         ..ShaderVariant::CORE
                     };
-                    ctx.prepare_variant(format, samples, variant)?;
+                    for samples in [1, samples].into_iter().take(counts) {
+                        for clipped in [false, true] {
+                            ctx.prepare_blend(format, samples, clipped, shader, mode)?;
+                        }
+                    }
                 }
             }
         }
@@ -10798,6 +10834,113 @@ mod tests {
             assert_eq!((r.error, r.frames), (None, frames));
             assert_eq!(r.pipelines_ahead > 0, watched && frames > 0);
         }
+    }
+
+    /// What the shader blends by a mode of [`blends_ahead`], with the fill that
+    /// is listed with it, builds no pipeline once [`Offscreen::prepare`] has
+    /// run: with a clip and without, in each format it prepares.
+    #[test]
+    #[ignore = "app lane: needs a Vulkan driver"]
+    fn a_draw_the_shader_blends_builds_none_once_prepared() {
+        let count = |t: &Offscreen| match &t.device.ctx {
+            Context::Vulkan(vk) => vk.pipeline_count(),
+            #[allow(unreachable_patterns)]
+            _ => 0,
+        };
+        let size = Extent2D::new(64, 64);
+        let mut target = Offscreen::new(1, 1).unwrap();
+        let caps = target.device.ctx.capabilities();
+        if caps.advanced_blend {
+            println!("SKIPPED: this device's blend unit has the advanced modes");
+            return;
+        }
+        let mixed = caps.mixed_blend_factors;
+        let ahead = blends_ahead(mixed);
+        let has = |mode| ahead.iter().any(|(_, m)| *m == mode);
+        assert_eq!(has(BlendMode::SrcATop), !mixed);
+        target.prepare().unwrap();
+        // Whether the shader blended it, and how many pipelines it built.
+        let mut draw = |format, clipped, material, mode| {
+            let before = count(&target);
+            let mut canvas = Canvas::new(size)
+                .with_advanced_blends_in_shader(true)
+                .with_mixed_blend_factors(mixed)
+                .with_samples(canvas_samples(&target.device.ctx));
+            canvas.clear(Color::TRANSPARENT);
+            let mut triangle = PathBuilder::new();
+            triangle.move_to(Vec2::new(32.0, 2.0));
+            triangle.line_to(Vec2::new(62.0, 60.0));
+            triangle.line_to(Vec2::new(2.0, 50.0));
+            triangle.close();
+            let triangle = triangle.build();
+            let under = EPaint::fill(Color::srgb(0.2, 0.4, 0.6, 0.5));
+            canvas.draw_path(&triangle, &under).unwrap();
+            if clipped {
+                canvas.clip_path(&triangle).unwrap();
+            }
+            let stop = |at| emblema::GradientStop::new(Color::srgb(at, 0.5, 0.2, 0.7), at);
+            let stops = vec![stop(0.0), stop(1.0)];
+            let rect = Rect::new(4.0, 4.0, 60.0, 60.0);
+            match material {
+                MaterialVariant::PlainImage => {
+                    canvas.save_layer(Layer::opacity(0.5).with_blend(mode));
+                    canvas.draw_rect(rect, &under).unwrap();
+                    canvas.draw_path(&triangle, &under).unwrap();
+                    canvas.restore();
+                }
+                MaterialVariant::Gradient => {
+                    let end = Vec2::new(64.0, 0.0);
+                    let paint = EPaint::linear_gradient(Vec2::ZERO, end, stops);
+                    canvas
+                        .draw_path(&triangle, &paint.with_blend(mode))
+                        .unwrap();
+                }
+                _ => {
+                    canvas
+                        .draw_path(&triangle, &under.with_blend(mode))
+                        .unwrap();
+                }
+            }
+            let recording = canvas.finish();
+            let blended = recording.passes.iter().any(|pass| {
+                let mut draws = pass.batch.draws().iter();
+                draws.any(|d| {
+                    d.shader_blend() == Some(mode) && d.shader_variant().material == material
+                })
+            });
+            let ctx = &mut target.device.ctx;
+            let mut surface = ctx.create_surface(size, format).unwrap();
+            ctx.draw(&mut surface, &recording).unwrap();
+            ctx.destroy_surface(surface);
+            (blended, count(&target) - before)
+        };
+        let mut held = 0;
+        for format in [
+            PixelFormat::Rgba8Unorm,
+            PixelFormat::Bgra8Unorm,
+            PixelFormat::Rgb10A2Unorm,
+        ] {
+            for clipped in [false, true] {
+                // One not listed builds its own, and what copies the frame
+                // from under it, at the samples of its pass: every one draws
+                // with that, and it is not prepared.
+                for material in [MaterialVariant::OneColor, MaterialVariant::PlainImage] {
+                    let other = draw(format, clipped, material, BlendMode::Hue);
+                    assert!(other.0 && other.1 > 0, "{material:?} {other:?}");
+                }
+                for &(material, mode) in &ahead {
+                    // The blend unit has factors for `Screen` and is let.
+                    let (blended, built) = draw(format, clipped, material, mode);
+                    assert!(blended || mode == BlendMode::Screen, "{material:?} {mode}");
+                    if blended {
+                        let what = format!("{material:?} {mode} {format:?} {clipped}");
+                        assert_eq!(built, 0, "{what}");
+                        held += 1;
+                    }
+                }
+            }
+        }
+        assert!(held >= 6 * (ahead.len() - 2), "{held}");
     }
 
     /// Frames of what first pages draw, with a clip and without: each builds
