@@ -444,7 +444,7 @@ mod tests {
     }
 
     pub fn main() {
-        let tests: [(&str, fn()); 17] = [
+        let tests: [(&str, fn()); 18] = [
             (
                 "the_cursor_is_the_app_s_over_the_content_alone",
                 the_cursor_is_the_app_s_over_the_content_alone,
@@ -464,6 +464,10 @@ mod tests {
             (
                 "an_input_method_composes_into_the_field",
                 an_input_method_composes_into_the_field,
+            ),
+            (
+                "a_blank_off_alone_is_told_from_a_grid_that_changed",
+                a_blank_off_alone_is_told_from_a_grid_that_changed,
             ),
             (
                 "a_shown_window_s_blanks_are_whole_periods_apart",
@@ -769,9 +773,71 @@ mod tests {
         assert_eq!(next(&b), Event::CloseRequested);
     }
 
-    /// Asked a few times, each once: the display's rate, and blanks on one
-    /// grid. The window is put behind the others, as only one on a display
-    /// has blanks. A display that answers none, as a runner's may, is said.
+    /// The stretches of blanks, at these times in periods, that are whole
+    /// periods apart: how many blanks each has. A display link's blanks go
+    /// from one grid to another now and then, seen in 2 of 6,000 runs on
+    /// GitHub's Macs, and hold to it for nine periods and more: which is the
+    /// display's is not known. One blank alone is one that was told too soon.
+    /// The limit is over what the two steps before a blank told, each within
+    /// 0.02 of whole periods, add up to.
+    fn stretches(periods: &[f64]) -> Vec<usize> {
+        let mut grid = f64::NAN;
+        let mut lengths = Vec::new();
+        for at in periods {
+            let apart = at - grid;
+            // Not on it too where there is none yet.
+            if (apart - apart.round()).abs() < 0.05 {
+                *lengths.last_mut().unwrap() += 1;
+            } else {
+                grid = *at;
+                lengths.push(1);
+            }
+        }
+        lengths
+    }
+
+    /// As GitHub's Macs told them: three with a blank off alone, two that
+    /// went to another grid, one of them and back, and one more off alone.
+    fn a_blank_off_alone_is_told_from_a_grid_that_changed() {
+        for (periods, lengths) in [
+            (
+                [0.0, 7.314, 11.001, 13.001, 15.001, 17.001, 19.001, 21.001],
+                vec![1, 1, 6],
+            ),
+            (
+                [0.0, 4.643, 8.002, 10.002, 12.002, 14.002, 16.002, 18.002],
+                vec![1, 1, 6],
+            ),
+            (
+                [0.0, 39.597, 41.597, 43.597, 45.597, 47.597, 49.597, 51.597],
+                vec![1, 7],
+            ),
+            (
+                [0.0, 4.0, 7.0, 15.188, 18.188, 22.188, 26.188, 30.188],
+                vec![3, 5],
+            ),
+            (
+                [0.0, 26.262, 28.262, 31.262, 33.262, 37.262, 41.0, 43.0],
+                // Refused below, as the first is alone.
+                vec![1, 5, 2],
+            ),
+            (
+                [0.0, 3.0, 7.0, 11.0, 17.063, 20.0, 24.0, 28.0],
+                vec![4, 1, 3],
+            ),
+            // Supposed: a period that is wrong by a hundredth.
+            (
+                [0.0, 4.04, 8.08, 12.12, 16.16, 20.2, 24.24, 28.28],
+                vec![2; 4],
+            ),
+        ] {
+            assert_eq!(stretches(&periods), lengths, "{periods:?}");
+        }
+    }
+
+    /// Asked a few times, each once: the display's rate, and blanks none of
+    /// which is off alone. The window is put behind the others, as only one on a
+    /// display has blanks. A display that answers none, as a runner's may, is said.
     fn a_shown_window_s_blanks_are_whole_periods_apart() {
         let window = open(160, 100);
         tell(&window, c"orderBack:");
@@ -810,12 +876,23 @@ mod tests {
                 (at.as_secs_f64() / period, (v.host - first.host) / period)
             })
             .collect();
-        for (next, (at, _)) in told.iter().zip(&periods) {
+        for next in &told {
             assert!((next.hz - first.hz).abs() < 0.5, "{first:?} then {next:?}");
+        }
+        for (at, host) in &periods {
             assert!(
-                (at - at.round()).abs() < 0.1,
-                "off the grid, in periods (told, by the link): {periods:.3?}"
+                (at - host).abs() < 0.1,
+                "the clocks read apart, in periods (told, by the link): {periods:.3?}"
             );
+        }
+        let host: Vec<f64> = periods.iter().map(|(_, host)| *host).collect();
+        let lengths = stretches(&host);
+        assert!(
+            !lengths.contains(&1) && lengths.len() <= 3,
+            "off the grid, in periods (told, by the link): {periods:.3?}"
+        );
+        if lengths.len() > 1 {
+            eprintln!("the link changed its grid: {periods:.3?}");
         }
     }
 
