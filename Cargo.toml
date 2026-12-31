@@ -175,12 +175,13 @@ naga = { version = "23", default-features = false }
 # is lost had drawn can be drawn again as it is (emblema #650). What the reads
 # under way hold is bounded for all of them together (emblema #653, #655), and a
 # clip that changes nothing is not drawn (emblema #658). A mode the shader blends
-# by has a pipeline of its own (emblema #659).
+# by has a pipeline of its own (emblema #659), and so have gradients of two
+# colors (emblema #660).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "238a77a58fcb67493e287a35439eaebf522639f5", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "238a77a58fcb67493e287a35439eaebf522639f5" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "238a77a58fcb67493e287a35439eaebf522639f5" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "0d56610c259ce829a2d482cd29a176fa271d482d", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "0d56610c259ce829a2d482cd29a176fa271d482d" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "0d56610c259ce829a2d482cd29a176fa271d482d" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }

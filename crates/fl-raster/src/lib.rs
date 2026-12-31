@@ -658,8 +658,9 @@ impl Device {
         drawn.ok().map(|()| begun.elapsed())
     }
 
-    /// Builds one of the pipelines most apps' first pages draw with, for a
-    /// target of `format`: step `at` of [`ahead_steps`]. How long it took, or
+    /// Builds one of the pipelines most apps' first pages draw with, or for
+    /// gradients the two, for a target of `format`: step `at` of
+    /// [`ahead_steps`]. How long it took, or
     /// `None` where there is no such step or it failed, which is not an
     /// error: a frame builds what it needs.
     fn build_ahead(&mut self, format: PixelFormat, at: usize) -> Option<Duration> {
@@ -10962,9 +10963,10 @@ mod tests {
             (0..n).map(stop).collect()
         };
         // How many pipelines a frame of each builds: a solid color, a
-        // rounded rectangle, a gradient, a layer, one under a filter; and in
-        // a layer that starts off the dither's tile a gradient, one of more
-        // stops than its shader takes, and a rounded rectangle.
+        // rounded rectangle, gradients of two stops and of three, a layer, one
+        // under a filter; and in a layer that starts off the dither's tile
+        // those gradients, one of more stops than their shader takes, and a
+        // rounded rectangle.
         let drawn = |target: &mut Offscreen, format: PixelFormat| {
             let mut built = Vec::new();
             for (clipped, what) in (0..16).map(|n| (n >= 8, n % 8)) {
@@ -10989,17 +10991,21 @@ mod tests {
                 if what == 1 {
                     canvas.draw_rrect(rect, 9.0, &fill).unwrap();
                 } else if what == 2 {
-                    let paint = EPaint::linear_gradient(Vec2::ZERO, Vec2::new(64.0, 0.0), stops(2));
-                    canvas.draw_rect(rect, &paint).unwrap();
+                    for n in [2, 3] {
+                        let end = Vec2::new(64.0, 0.0);
+                        let paint = EPaint::linear_gradient(Vec2::ZERO, end, stops(n));
+                        canvas.draw_rect(rect, &paint).unwrap();
+                    }
                 } else if what >= 5 {
                     let rect = Rect::new(5.0, 5.0, 60.0, 60.0);
                     if what == 7 {
                         canvas.draw_rrect(rect, 9.0, &fill).unwrap();
                     } else {
-                        let stops = stops(if what == 5 { 2 } else { 9 });
-                        let end = Vec2::new(64.0, 0.0);
-                        let paint = EPaint::linear_gradient(Vec2::ZERO, end, stops);
-                        canvas.draw_rect(rect, &paint).unwrap();
+                        for n in if what == 5 { 2..=3 } else { 9..=9 } {
+                            let end = Vec2::new(64.0, 0.0);
+                            let paint = EPaint::linear_gradient(Vec2::ZERO, end, stops(n));
+                            canvas.draw_rect(rect, &paint).unwrap();
+                        }
                     }
                     // Beside it, so that a layer is drawn as one.
                     let corner = Rect::new(5.0, 5.0, 30.0, 30.0);
@@ -11044,7 +11050,14 @@ mod tests {
                 let had = count(&target);
                 assert!(target.device.build_ahead(format, at).is_some());
                 let built = count(&target) - had;
-                let most = if matches!(step, Ahead::Masks) { 4 } else { 1 };
+                // A frame asked for meanwhile waits for the step. Gradients
+                // have two, for two stops and for more: 9.8 ms at most on a
+                // Raspberry Pi 5 with nothing kept, of 195 for the slowest.
+                let most = match step {
+                    Ahead::Masks => 4,
+                    Ahead::One(shader, ..) if shader.material == MaterialVariant::Gradient => 2,
+                    Ahead::One(..) => 1,
+                };
                 assert!((1..=most).contains(&built), "step {at} built {built}");
             }
             assert!(target.device.build_ahead(format, steps.len()).is_none());
