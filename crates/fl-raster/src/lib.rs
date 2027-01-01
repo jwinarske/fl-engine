@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use emblema::{
     Affine2, BackendPreference, BlendMode, Canvas, Color, ColorFilter, Context, Extent2D, FillRule,
-    Layer, LineCap, LineJoin, MaskBlurStyle, MaterialVariant, MemoryBlocks, Paint as EPaint,
-    PathBuilder, PixelFormat, Rect, RoundingRadii, Sampling, ShaderVariant, SourceRect, Sprite,
-    StrokeStyle, Style as EStyle, Surface, TileMode, Vec2,
+    HeldBlocks, Layer, LineCap, LineJoin, MaskBlurStyle, MaterialVariant, MemoryBlocks,
+    Paint as EPaint, PathBuilder, PixelFormat, Rect, RoundingRadii, Sampling, ShaderVariant,
+    SourceRect, Sprite, StrokeStyle, Style as EStyle, Surface, TileMode, Vec2,
 };
 use emblema::{ImageFilter, Transform2D, VertexMode, Vertices};
 use fl_ui::{
@@ -99,6 +99,10 @@ struct Device {
     /// before kept what this app needed.
     block: u64,
     memory_remembered: bool,
+    /// The memory blocks held for what a run before needed, how long
+    /// making them took, and how many are to be ([`Device::hold_blocks`]).
+    held: (HeldBlocks, Duration),
+    to_hold: HeldBlocks,
     /// Whether a frame of this run has clipped to more than a rectangle:
     /// what the stencil buffer is made for.
     clipped: bool,
@@ -258,6 +262,10 @@ impl Device {
             compiled: None,
             block: blocks.device,
             memory_remembered: memory.as_ref().is_some_and(|m| m.remembered().is_some()),
+            to_hold: memory
+                .as_ref()
+                .map_or_else(HeldBlocks::default, memory::Record::blocks_to_hold),
+            held: Default::default(),
             memory,
             ctx,
             images,
@@ -268,6 +276,66 @@ impl Device {
             stages: Stages::default(),
             clipped: false,
         })
+    }
+
+    /// How many more memory blocks of each kind are to be held for there to
+    /// be as many as a run of this app before had at once. One with
+    /// something in it is there already, held or not.
+    fn blocks_due(&self) -> HeldBlocks {
+        let (held, to_hold) = (self.held.0, self.to_hold);
+        if held.device >= to_hold.device && held.host >= to_hold.host {
+            return HeldBlocks::default();
+        }
+        let now = self.ctx.memory_blocks().unwrap_or(to_hold);
+        // Never more held than there were, whatever is in use beside them.
+        let due =
+            |to: u32, now: u32, held: u32| to.saturating_sub(now).min(to.saturating_sub(held));
+        HeldBlocks {
+            device: due(to_hold.device, now.device, held.device),
+            host: due(to_hold.host, now.host, held.host),
+        }
+    }
+
+    /// Has one more of the memory blocks a run of this app before had at
+    /// once made now and kept, so that no later frame is the one that takes
+    /// it from the driver: 5 ms a block on a Raspberry Pi 5 and about 17 on
+    /// a Pi 4. One after each of the first frames, and once nothing is asked
+    /// for a while ([`PASS_BUFFERS_IDLE`]) the rest, one a turn of the loop,
+    /// so that a scene waits for no more than one. All of them before the
+    /// first frame showed it 50 ms later on the Pi 5 and 80 on the Pi 4.
+    ///
+    /// Not put off where a scene is waiting already: an app the device is
+    /// slow for always has one, and would never have them. Where a block
+    /// was given back before, emblema can make two to hold one, or hold one
+    /// that is in use and make none to keep.
+    ///
+    /// Where the driver has no memory for one no more are asked for, which
+    /// is no error: a frame makes the block it needs, as without this, and
+    /// a lost device is told of by what is drawn next.
+    fn hold_blocks(&mut self) {
+        let due = self.blocks_due();
+        if due == HeldBlocks::default() {
+            return;
+        }
+        let (held, took) = self.held;
+        let wanted = if due.device > 0 {
+            HeldBlocks {
+                device: held.device + 1,
+                ..held
+            }
+        } else {
+            HeldBlocks {
+                host: held.host + 1,
+                ..held
+            }
+        };
+        let begun = Instant::now();
+        let now = self.ctx.hold_memory_blocks(wanted).ok().flatten();
+        let now = now.unwrap_or(held);
+        self.held = (now, took + begun.elapsed());
+        if now != wanted {
+            self.to_hold = now;
+        }
     }
 
     fn upload(&mut self, image: &Arc<ImageData>) -> Result<(), RasterError> {
@@ -329,7 +397,8 @@ impl Device {
     /// kept across frames are forgotten, and the buffers emblema keeps for
     /// the next upload and readback are given back, their bytes returned, and
     /// those a frame is multisampled and clipped in, which the next whole
-    /// frame makes again. The
+    /// frame makes again. The memory blocks held for what a run before
+    /// needed ([`Device::hold_blocks`]) are held no longer. The
     /// images an application holds stay, being its own to let go of, as do
     /// the pipelines, which cost a stall to make again. Between frames.
     ///
@@ -341,6 +410,10 @@ impl Device {
     fn trim(&mut self, settled: bool) -> u64 {
         self.glyphs.trim(&mut self.ctx, settled);
         self.images.trim_fills();
+        // Each goes once nothing is in it, and no more are made.
+        self.to_hold = HeldBlocks::default();
+        self.held.0 = HeldBlocks::default();
+        let _ = self.ctx.hold_memory_blocks(HeldBlocks::default());
         let given = if self.gpu.pending() || self.images.recorded() {
             0
         } else {
@@ -534,16 +607,20 @@ impl Device {
     /// this app needs.
     fn memory_stale(&self) -> bool {
         self.memory.as_ref().is_some_and(|m| {
-            m.stale(
-                memory::need(&self.ctx, HOST_BLOCK),
-                self.clipped,
-                self.images.chains_learned(),
-            )
+            m.more_blocks(memory::blocks(&self.ctx))
+                || m.stale(
+                    memory::need(&self.ctx, HOST_BLOCK),
+                    self.clipped,
+                    self.images.chains_learned(),
+                )
         })
     }
 
-    fn save_memory(&mut self) {
+    /// Writes what this run has needed; `done` says it is over, and the
+    /// blocks it had may then be fewer than the file says.
+    fn save_memory(&mut self, done: bool) {
         if let Some(memory) = &mut self.memory {
+            memory.note_blocks(memory::blocks(&self.ctx), done);
             memory.save(
                 memory::need(&self.ctx, HOST_BLOCK),
                 self.clipped,
@@ -2575,6 +2652,13 @@ pub struct Rastered {
     /// a run before kept what this app needed ([`memory`]).
     pub memory_block: u64,
     pub memory_remembered: bool,
+    /// The memory blocks made early in the run and kept, for what only the
+    /// device reads and for what the host writes through, as a run before
+    /// had needed them, how long that took, and the most there were at once,
+    /// those among them. None held once memory was short.
+    pub blocks_held: (u32, u32),
+    pub blocks_held_in: Duration,
+    pub blocks_peak: (u32, u32),
     /// The bytes of upload buffers given back while there was nothing to
     /// do, or when memory was short, which emblema had kept for the next
     /// upload, and of the one it had kept for the next picture read back
@@ -3600,7 +3684,7 @@ fn raster_main<T: Target>(
                         && (target.device().pipelines_stale() || target.device().memory_stale())
                     {
                         target.device().save_pipelines();
-                        target.device().save_memory();
+                        target.device().save_memory(false);
                     }
                     continue;
                 }
@@ -3616,6 +3700,20 @@ fn raster_main<T: Target>(
                     // Not while Flutter GPU is waited on, above: this would
                     // wait for it too.
                     target.device().finish_uploads();
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if r.frames > 0
+            && r.error.is_none()
+            && target.device().blocks_due() != HeldBlocks::default()
+        {
+            // Once it has been idle that long, one a turn with no wait
+            // between them but to see that nothing has been asked.
+            match rx.recv_timeout(PASS_BUFFERS_IDLE.saturating_sub(idle_since.elapsed())) {
+                Ok(work) => work,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    target.device().hold_blocks();
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -3654,7 +3752,7 @@ fn raster_main<T: Target>(
                 Ok(work) => work,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     target.device().save_pipelines();
-                    target.device().save_memory();
+                    target.device().save_memory(false);
                     continue;
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -3685,7 +3783,8 @@ fn raster_main<T: Target>(
                     // The next try is that long from this one. Nothing else
                     // reads the time here: every branch before this one
                     // was not due, and becomes due only with work, which
-                    // sets it again.
+                    // sets it again; or, for the blocks held, by what was
+                    // just given back, and they can wait as long again.
                     idle_since = Instant::now();
                     continue;
                 }
@@ -4009,6 +4108,8 @@ fn raster_main<T: Target>(
                         r.error = Some(format!("frame {}: {e}", r.frames));
                     }
                 }
+                // This frame is shown, and does not wait for it.
+                target.device().hold_blocks();
             }
             // Interrupted in a wait: the frame is not shown, and the run
             // ends as it would have.
@@ -4139,7 +4240,10 @@ fn raster_main<T: Target>(
     r.stages = d.stages;
     d.save_pipelines();
     r.pipelines_loaded = d.compiled.as_ref().is_some_and(|c| c.loaded);
-    d.save_memory();
+    d.save_memory(true);
+    (r.blocks_held, r.blocks_held_in) = ((d.held.0.device, d.held.0.host), d.held.1);
+    let blocks = d.ctx.memory_blocks_peak().unwrap_or_default();
+    r.blocks_peak = (blocks.device, blocks.host);
     r.memory_block = d.block;
     r.memory_remembered = d.memory_remembered;
     if let Some(peak) = d.ctx.memory_peak() {
@@ -11380,6 +11484,113 @@ mod tests {
         ));
         let e = target.device.read_back(&failed, format, true).unwrap_err();
         assert!(e.to_string().contains("could not be drawn"), "{e}");
+    }
+
+    /// As many as its line says, one at a time, what is in use counted.
+    #[test]
+    #[ignore = "needs a Vulkan driver"]
+    fn the_blocks_a_run_before_had_are_made_early_and_kept() {
+        let dir = std::env::temp_dir().join(format!("fl-raster-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("memory");
+        let _ = std::fs::remove_file(&path);
+        let kept = || {
+            Some(memory::Kept {
+                path: path.clone(),
+                key: 7,
+            })
+        };
+        // Nothing known, nothing held.
+        let mut first = Device::new(64, 48, kept()).unwrap();
+        assert_eq!(first.blocks_due(), HeldBlocks::default());
+        first.hold_blocks();
+        assert_eq!(first.held, (HeldBlocks::default(), Duration::ZERO));
+        first.save_memory(true);
+        first.clear();
+        drop(first);
+        let samples = requested_samples().unwrap_or(CANVAS_SAMPLES);
+        let line = |blocks: &str| {
+            let key = memory::key_at_samples(7, samples);
+            std::fs::write(&path, format!("{key:016x} 64 48 9 0 0 {blocks}\n")).unwrap();
+        };
+        line("3 2");
+        let mut second = Device::new(64, 48, kept()).unwrap();
+        let three = HeldBlocks { device: 3, host: 2 };
+        // One with something in it counts, and is not made again.
+        let texture = Arc::new(ImageData::new(64, 64, vec![255; 64 * 64 * 4]));
+        second.upload(&texture).unwrap();
+        second.finish_uploads();
+        let used = second.ctx.memory_blocks().unwrap();
+        assert!(used.device + used.host > 0);
+        let due = second.blocks_due();
+        assert_eq!(due.device, 3 - used.device.min(3));
+        assert_eq!(due.host, 2 - used.host.min(2));
+        second.clear();
+        drop(second);
+        let mut second = Device::new(64, 48, kept()).unwrap();
+        // None before the first frame, then one at a time, then the rest.
+        assert_eq!(second.held.0, HeldBlocks::default());
+        for (device, host) in [(1, 0), (2, 0), (3, 0), (3, 1), (3, 2)] {
+            assert_ne!(second.blocks_due(), HeldBlocks::default());
+            second.hold_blocks();
+            assert_eq!(second.held.0, HeldBlocks { device, host });
+        }
+        second.hold_blocks();
+        assert_eq!(second.held.0, three);
+        assert_eq!(second.blocks_due(), HeldBlocks::default());
+        assert!(second.held.1 > Duration::ZERO);
+        assert_eq!(second.ctx.memory_blocks(), Some(three));
+        // Memory being short, they are let go of.
+        second.trim(true);
+        second.hold_blocks();
+        assert_eq!(second.ctx.memory_blocks(), Some(HeldBlocks::default()));
+        second.clear();
+        drop(second);
+        // At another size the app is not known.
+        let mut other = Device::new(65, 48, kept()).unwrap();
+        assert_eq!(other.blocks_due(), HeldBlocks::default());
+        other.clear();
+        drop(other);
+        // Nor is a line that does not read.
+        line("3 x");
+        let mut bad = Device::new(64, 48, kept()).unwrap();
+        assert_eq!(bad.blocks_due(), HeldBlocks::default());
+        bad.clear();
+        drop(bad);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The raster thread holds them with no scene to draw after the first,
+    /// and lets go of them when memory is short.
+    #[test]
+    #[ignore = "needs a Vulkan driver"]
+    fn the_raster_thread_holds_an_app_s_blocks_once_idle() {
+        let run = |trim: bool| {
+            let raster = RasterThread::spawn_with(
+                || {
+                    let mut target = Offscreen::new(64, 48)?;
+                    target.device.to_hold = HeldBlocks { device: 5, host: 1 };
+                    Ok(target)
+                },
+                None,
+            )
+            .unwrap();
+            assert!(raster.submit(Arc::new(Scene::default())));
+            raster.wait_drawn();
+            std::thread::sleep(PASS_BUFFERS_IDLE * 10);
+            if trim {
+                raster.trimmer()();
+            }
+            let done = raster.finish();
+            assert_eq!(done.error, None);
+            done
+        };
+        let done = run(false);
+        let (device, host) = done.blocks_peak;
+        assert!(device >= 5 && host >= 1, "{device}+{host} blocks");
+        let (held, _) = done.blocks_held;
+        assert!((1..=5).contains(&held), "{held} held");
+        assert_eq!(run(true).blocks_held, (0, 0));
     }
 
     /// The pass's buffers made while the app is idle are the ones its frames
