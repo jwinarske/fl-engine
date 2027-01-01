@@ -278,63 +278,51 @@ impl Device {
         })
     }
 
-    /// How many more memory blocks of each kind are to be held for there to
-    /// be as many as a run of this app before had at once. One with
-    /// something in it is there already, held or not.
-    fn blocks_due(&self) -> HeldBlocks {
-        let (held, to_hold) = (self.held.0, self.to_hold);
-        if held.device >= to_hold.device && held.host >= to_hold.host {
-            return HeldBlocks::default();
-        }
-        let now = self.ctx.memory_blocks().unwrap_or(to_hold);
-        // Never more held than there were, whatever is in use beside them.
-        let due =
-            |to: u32, now: u32, held: u32| to.saturating_sub(now).min(to.saturating_sub(held));
-        HeldBlocks {
-            device: due(to_hold.device, now.device, held.device),
-            host: due(to_hold.host, now.host, held.host),
-        }
+    /// Whether a run of this app before used more memory blocks at once than
+    /// there are sure to be yet.
+    fn blocks_due(&self) -> bool {
+        self.held.0.device < self.to_hold.device || self.held.0.host < self.to_hold.host
     }
 
-    /// Has one more of the memory blocks a run of this app before had at
+    /// Has one more of the memory blocks a run of this app before used at
     /// once made now and kept, so that no later frame is the one that takes
     /// it from the driver: 5 ms a block on a Raspberry Pi 5 and about 17 on
-    /// a Pi 4. One after each of the first frames, and once nothing is asked
-    /// for a while ([`PASS_BUFFERS_IDLE`]) the rest, one a turn of the loop,
-    /// so that a scene waits for no more than one. All of them before the
-    /// first frame showed it 50 ms later on the Pi 5 and 80 on the Pi 4.
+    /// a Pi 4. Those in use are among them and not made again. One after
+    /// each of the first frames, and once nothing is asked for a while
+    /// ([`PASS_BUFFERS_IDLE`]) the rest, one a turn of the loop, so that a
+    /// scene waits for no more than one. All of them before the first frame
+    /// showed it 50 ms later on the Pi 5 and 80 on the Pi 4.
     ///
     /// Not put off where a scene is waiting already: an app the device is
-    /// slow for always has one, and would never have them. Where a block
-    /// was given back before, emblema can make two to hold one, or hold one
-    /// that is in use and make none to keep.
+    /// slow for always has one, and would never have them.
     ///
     /// Where the driver has no memory for one no more are asked for, which
     /// is no error: a frame makes the block it needs, as without this, and
     /// a lost device is told of by what is drawn next.
     fn hold_blocks(&mut self) {
-        let due = self.blocks_due();
-        if due == HeldBlocks::default() {
-            return;
-        }
-        let (held, took) = self.held;
-        let wanted = if due.device > 0 {
-            HeldBlocks {
-                device: held.device + 1,
-                ..held
+        let before = self.ctx.memory_blocks();
+        while self.blocks_due() {
+            let (held, took) = self.held;
+            // One more than was asked for, not than there are: where the
+            // device has one kind of memory a block in use counts for both,
+            // and one more of a kind than there are can be several to make.
+            let mut wanted = held;
+            if held.device < self.to_hold.device {
+                wanted.device += 1;
+            } else {
+                wanted.host += 1;
             }
-        } else {
-            HeldBlocks {
-                host: held.host + 1,
-                ..held
+            let begun = Instant::now();
+            let now = self.ctx.hold_memory_blocks(wanted).ok().flatten();
+            let now = now.unwrap_or(held);
+            self.held = (now, took + begun.elapsed());
+            if now != wanted {
+                self.to_hold = now;
             }
-        };
-        let begun = Instant::now();
-        let now = self.ctx.hold_memory_blocks(wanted).ok().flatten();
-        let now = now.unwrap_or(held);
-        self.held = (now, took + begun.elapsed());
-        if now != wanted {
-            self.to_hold = now;
+            // That one was there already, and took no time, or it was made.
+            if self.ctx.memory_blocks() != before {
+                break;
+            }
         }
     }
 
@@ -2652,10 +2640,11 @@ pub struct Rastered {
     /// a run before kept what this app needed ([`memory`]).
     pub memory_block: u64,
     pub memory_remembered: bool,
-    /// The memory blocks made early in the run and kept, for what only the
-    /// device reads and for what the host writes through, as a run before
-    /// had needed them, how long that took, and the most there were at once,
-    /// those among them. None held once memory was short.
+    /// The memory blocks there were sure to be from early in the run, as a
+    /// run before used them, for what only the device reads and for what the
+    /// host writes through, those in use among them; how long making the ones
+    /// missing took; and the most this run had something in at once. None
+    /// held once memory was short.
     pub blocks_held: (u32, u32),
     pub blocks_held_in: Duration,
     pub blocks_peak: (u32, u32),
@@ -3704,10 +3693,7 @@ fn raster_main<T: Target>(
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        } else if r.frames > 0
-            && r.error.is_none()
-            && target.device().blocks_due() != HeldBlocks::default()
-        {
+        } else if r.frames > 0 && r.error.is_none() && target.device().blocks_due() {
             // Once it has been idle that long, one a turn with no wait
             // between them but to see that nothing has been asked.
             match rx.recv_timeout(PASS_BUFFERS_IDLE.saturating_sub(idle_since.elapsed())) {
@@ -3783,8 +3769,7 @@ fn raster_main<T: Target>(
                     // The next try is that long from this one. Nothing else
                     // reads the time here: every branch before this one
                     // was not due, and becomes due only with work, which
-                    // sets it again; or, for the blocks held, by what was
-                    // just given back, and they can wait as long again.
+                    // sets it again.
                     idle_since = Instant::now();
                     continue;
                 }
@@ -4242,7 +4227,7 @@ fn raster_main<T: Target>(
     r.pipelines_loaded = d.compiled.as_ref().is_some_and(|c| c.loaded);
     d.save_memory(true);
     (r.blocks_held, r.blocks_held_in) = ((d.held.0.device, d.held.0.host), d.held.1);
-    let blocks = d.ctx.memory_blocks_peak().unwrap_or_default();
+    let blocks = d.ctx.memory_blocks_used_peak().unwrap_or_default();
     r.blocks_peak = (blocks.device, blocks.host);
     r.memory_block = d.block;
     r.memory_remembered = d.memory_remembered;
@@ -11490,6 +11475,7 @@ mod tests {
     #[test]
     #[ignore = "needs a Vulkan driver"]
     fn the_blocks_a_run_before_had_are_made_early_and_kept() {
+        use emblema::vulkan::gpu::StorageMode;
         let dir = std::env::temp_dir().join(format!("fl-raster-held-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("memory");
@@ -11502,7 +11488,7 @@ mod tests {
         };
         // Nothing known, nothing held.
         let mut first = Device::new(64, 48, kept()).unwrap();
-        assert_eq!(first.blocks_due(), HeldBlocks::default());
+        assert!(!first.blocks_due());
         first.hold_blocks();
         assert_eq!(first.held, (HeldBlocks::default(), Duration::ZERO));
         first.save_memory(true);
@@ -11516,28 +11502,54 @@ mod tests {
         line("3 2");
         let mut second = Device::new(64, 48, kept()).unwrap();
         let three = HeldBlocks { device: 3, host: 2 };
-        // One with something in it counts, and is not made again.
+        // One with something in it counts, and is not made again. The host's
+        // first: where the device has one kind of memory the texture goes
+        // into that block too, and a step counts it for either kind.
+        let Context::Vulkan(vulkan) = &mut second.ctx;
+        let bytes = vulkan
+            .gpu_create_buffer(StorageMode::HostVisible, 1 << 16)
+            .unwrap();
         let texture = Arc::new(ImageData::new(64, 64, vec![255; 64 * 64 * 4]));
         second.upload(&texture).unwrap();
         second.finish_uploads();
-        let used = second.ctx.memory_blocks().unwrap();
-        assert!(used.device + used.host > 0);
-        let due = second.blocks_due();
-        assert_eq!(due.device, 3 - used.device.min(3));
-        assert_eq!(due.host, 2 - used.host.min(2));
+        let used = second.ctx.memory_blocks_used_peak().unwrap();
+        assert!(used.host > 0, "{used:?}");
+        let all = |blocks: Option<HeldBlocks>| blocks.map_or(0, |b| b.device + b.host);
+        // One at a time, where those in use are of either kind, or of both
+        // as where the device has one kind of memory, and none are missed.
+        let mut there = all(second.ctx.memory_blocks());
+        assert!(there < 5);
+        while second.blocks_due() {
+            second.hold_blocks();
+            let now = all(second.ctx.memory_blocks());
+            assert!(now <= there + 1, "{} made in one call", now - there);
+            there = now;
+        }
+        assert_eq!(there, 5);
+        // What was held and not used is not what it is said to have used:
+        // the line comes down by one, and stays at one more than was used.
+        assert_eq!(memory::blocks(&second.ctx), used);
+        let Context::Vulkan(vulkan) = &mut second.ctx;
+        vulkan.gpu_destroy_buffer(bytes);
+        second.save_memory(true);
+        let next = Device::new(64, 48, kept()).unwrap();
+        let fewer = HeldBlocks { device: 2, host: 2 };
+        assert_eq!(next.to_hold, fewer);
+        drop(next);
+        line("3 2");
         second.clear();
         drop(second);
         let mut second = Device::new(64, 48, kept()).unwrap();
         // None before the first frame, then one at a time, then the rest.
         assert_eq!(second.held.0, HeldBlocks::default());
         for (device, host) in [(1, 0), (2, 0), (3, 0), (3, 1), (3, 2)] {
-            assert_ne!(second.blocks_due(), HeldBlocks::default());
+            assert!(second.blocks_due());
             second.hold_blocks();
             assert_eq!(second.held.0, HeldBlocks { device, host });
         }
         second.hold_blocks();
         assert_eq!(second.held.0, three);
-        assert_eq!(second.blocks_due(), HeldBlocks::default());
+        assert!(!second.blocks_due());
         assert!(second.held.1 > Duration::ZERO);
         assert_eq!(second.ctx.memory_blocks(), Some(three));
         // Memory being short, they are let go of.
@@ -11548,13 +11560,13 @@ mod tests {
         drop(second);
         // At another size the app is not known.
         let mut other = Device::new(65, 48, kept()).unwrap();
-        assert_eq!(other.blocks_due(), HeldBlocks::default());
+        assert!(!other.blocks_due());
         other.clear();
         drop(other);
         // Nor is a line that does not read.
         line("3 x");
         let mut bad = Device::new(64, 48, kept()).unwrap();
-        assert_eq!(bad.blocks_due(), HeldBlocks::default());
+        assert!(!bad.blocks_due());
         bad.clear();
         drop(bad);
         let _ = std::fs::remove_dir_all(&dir);
@@ -11586,10 +11598,10 @@ mod tests {
             done
         };
         let done = run(false);
+        assert_eq!(done.blocks_held, (5, 1));
+        // The one frame used fewer, and that is what is kept of it.
         let (device, host) = done.blocks_peak;
-        assert!(device >= 5 && host >= 1, "{device}+{host} blocks");
-        let (held, _) = done.blocks_held;
-        assert!((1..=5).contains(&held), "{held} held");
+        assert!(device + host < 6, "{device}+{host} blocks");
         assert_eq!(run(true).blocks_held, (0, 0));
     }
 

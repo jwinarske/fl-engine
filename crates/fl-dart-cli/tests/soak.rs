@@ -344,7 +344,8 @@ fn assert_device_memory_flat(name: &str, r: &Report, compared: Compared) {
 /// one, and an image given memory of its own by its size. Read with the
 /// device settled, every app's ten readings are one number on lavapipe,
 /// 16,384 kB for an app that draws little and 49,643 for scenes, in each
-/// of three runs. So nothing is allowed. A block more that stays is a
+/// of three runs. That was before emblema kept a block that empties for
+/// the next frame (emblema #668), which is counted too. So nothing is allowed. A block more that stays is a
 /// leak, or something that outlives the cycles (the image cache, the
 /// glyph atlas) placed in a block of its own late in a run, which an
 /// allocator may do with nothing lost: either is to be looked at before
