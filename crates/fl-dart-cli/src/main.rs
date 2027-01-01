@@ -2610,10 +2610,10 @@ fn ends_a_part(i: u32, n: u32, parts: u32) -> bool {
 /// anonymous on an older kernel), `memfd` mappings (a software Vulkan
 /// driver's device memory) and mapped files.
 ///
-/// On Windows, whose mappings are not of these kinds, only `private`: the
-/// private commit, which is not RSS but beside it tells a step of the
-/// process's own allocations from the working set's trimming and from
-/// pages mapped in. Zero elsewhere.
+/// On Windows, whose mappings are not of these kinds, the bytes in the
+/// heap's blocks in use as the heap, what is committed outside it as
+/// anonymous, and `private`: the private commit, which beside the two tells
+/// how much more the heap holds free. Zero elsewhere.
 const RSS_KINDS: [&str; 6] = ["heap", "anon", "dart", "memfd", "file", "private"];
 
 /// RSS in kB by [`RSS_KINDS`] on macOS, as `usage_now` reads it: the bytes
@@ -2626,10 +2626,12 @@ fn rss_by_kind() -> [u64; 6] {
     [heap, total.saturating_sub(heap), 0, 0, 0, 0]
 }
 
-/// The private commit in kB by [`RSS_KINDS`] on Windows.
+/// The memory in use in kB by [`RSS_KINDS`] on Windows, as `usage_now` reads
+/// it, and the private commit. The Dart VM's pages are not told apart.
 #[cfg(windows)]
 fn rss_by_kind() -> [u64; 6] {
-    [0, 0, 0, 0, 0, process::private_kb()]
+    let (total, heap) = process::in_use_kb();
+    [heap, total - heap, 0, 0, 0, process::private_kb()]
 }
 
 /// RSS in kB by [`RSS_KINDS`], for telling which one a step in a soak is
@@ -2792,13 +2794,14 @@ fn joined(v: &[u64]) -> String {
     v.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
 }
 
-/// (The working set in kB, open handles): Windows's nearest to RSS and to
-/// open descriptors. The handles are of every kernel object the process
-/// holds, threads and events among them, not of files alone, and nothing is
-/// given back first: there is no `malloc_trim` there.
+/// (The private memory in use in kB, open handles): Windows's nearest to
+/// RSS after `malloc_trim`, which it has nothing like (see
+/// `process::in_use_kb`), and to open descriptors. The handles are of every
+/// kernel object the process holds, threads and events among them, not of
+/// files alone.
 #[cfg(windows)]
 fn usage_now() -> (u64, usize) {
-    (process::resident_kb(), process::handle_count())
+    (process::in_use_kb().0, process::handle_count())
 }
 
 /// (The resident size in kB with malloc's free pages taken out, open

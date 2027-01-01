@@ -181,7 +181,7 @@ fn growth_apart_from_dart(r: &Report) -> (u64, u64) {
             .iter()
             .any(|&kb| kb != 0)
     });
-    if !by_kind {
+    if cfg!(windows) || !by_kind {
         return (app_growth(r), 0);
     }
     let dart = r.list("rss_dart_tenths_kb");
