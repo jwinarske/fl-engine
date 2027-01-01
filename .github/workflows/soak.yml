@@ -14,8 +14,9 @@
 # Windows runs them too, AOT only (there is no Windows JIT archive), on
 # x86_64 and Arm64, apps drawn on lavapipe as in ci.yml's Windows job. Not
 # valgrind's, which has no Windows build, nor the sanitizer lanes': those
-# are JIT, and TSan has no Windows runtime. RSS there is the working set,
-# and handles stand for descriptors (fl-dart-cli/src/process.rs).
+# are JIT, and TSan has no Windows runtime. RSS there is the
+# private memory in use, and handles stand for descriptors
+# (fl-dart-cli/src/process.rs).
 name: soak
 
 on:
@@ -185,10 +186,8 @@ jobs:
           [[ "$head" == "$FLUTTER_COMMIT" ]] || { echo "Flutter is at $head, not $FLUTTER_COMMIT"; exit 1; }
           "$FLUTTER_ROOT/bin/flutter" --disable-analytics >/dev/null
           "$FLUTTER_ROOT/bin/flutter" precache --windows --no-android --no-ios --no-web --no-macos --no-linux --no-fuchsia
-      # One test at a time: the working set moves more with the others
-      # drawing at once, and fragment_wide's grew 584 kB of a 512 kB limit
-      # so, where six runs alone grew -220 to 360. The release gen_snapshot
-      # is chosen as ci.yml's Windows app step chooses it.
+      # One test at a time, as the limits were measured. The release
+      # gen_snapshot is chosen as ci.yml's Windows app step chooses it.
       - name: Soak
         env:
           FL_DART_SDK_BIN: ${{ github.workspace }}/dart-sdk/bin/dart.exe

@@ -586,11 +586,6 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     );
     let mut gpu_live = Vec::with_capacity(10);
     let mut reserved_kb = Vec::with_capacity(10);
-    // RSS and, on Windows, private commit at READINGS points, the tenths'
-    // ends among them: a trend over 40 readings is moved less by a swing
-    // that comes and goes than one over ten (#419).
-    let mut readings = Vec::with_capacity(READINGS as usize);
-    let mut private_readings = Vec::with_capacity(READINGS as usize);
     // Sampled with every frame drawn: one in flight holds its pixels and
     // the last frame's, a whole frame more (1,875 kB at 800x600). And with
     // what the app that ended let go of off the device: Flutter GPU's
@@ -603,15 +598,10 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     // the pages are one driver's way of backing them.
     let unsettled = std::cell::Cell::new(0u32);
     let reserved = std::cell::Cell::new(0u64);
-    // `counted`: whether a device that did not settle in time is counted.
-    // The readings between the tenths' are not, and none is reported: see
-    // `readings`. With whether it settled.
-    let usage_of = |counted: bool| {
-        let mut done = true;
+    let usage = || {
         if let Some(r) = raster.as_ref() {
             let settled = r.wait_settled();
-            done = settled.done;
-            if !done && counted {
+            if !settled.done {
                 unsettled.set(unsettled.get() + 1);
             }
             reserved.set(settled.reserved);
@@ -623,21 +613,22 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         // in CI, and scenes' two halves were 2.7 MB apart once with
         // nothing leaked.
         vm.notify_low_memory();
-        (usage_now(), done)
+        usage_now()
     };
-    let usage = || usage_of(true).0;
-    // A reading after `usage`'s, again without its settling, with the
+    // The memory `usage` read, with the descriptors read again and the
     // process's threads, counted just before and just after the handles
     // and taken only where the two agree, so that the count is of the
     // threads the handles were read with; 0 for the threads where they
     // never did or could not be counted. A thread is a handle on Windows
-    // while it runs, and a driver's come and go.
+    // while it runs, and a driver's come and go. The memory is not read
+    // again: on Windows that walks the heap, which would keep the two
+    // counts apart.
     let with_threads = |settled: (u64, usize)| {
         for _ in 0..20 {
             let before = thread_count();
-            let now = usage_now();
+            let now = descriptors_now();
             if before != 0 && thread_count() == before {
-                return (now, before);
+                return ((settled.0, now), before);
             }
         }
         (settled, 0)
@@ -692,23 +683,8 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         if i + 1 == tenth {
             mid = Some(usage());
         }
-        let at_tenth = ends_a_tenth(i, n);
-        let reading = ends_a_part(i, n, READINGS).then(|| {
-            let (u, done) = usage_of(at_tenth);
-            (u.0, rss_by_kind(), done)
-        });
-        if let Some((kb, by_kind, done)) = reading {
-            // One between the tenths' with the device not settled in time,
-            // 0: not read, for the soak's trend to leave out, as it would
-            // move it, high or low, with nothing to refuse it by.
-            let read = done || at_tenth;
-            readings.push(if read { kb } else { 0 });
-            private_readings.push(if read { by_kind[5] } else { 0 });
-        }
-        let reading = reading.map(|(kb, by_kind, _)| (kb, by_kind));
-        if at_tenth {
-            // Every tenth's end is a reading's.
-            let (kb, by_kind) = reading.unwrap_or_else(|| (usage().0, rss_by_kind()));
+        if ends_a_tenth(i, n) {
+            let (kb, by_kind) = (usage().0, rss_by_kind());
             tenths.push(kb);
             reserved_kb.push(reserved.get() / 1024);
             kinds.push(by_kind);
@@ -758,7 +734,7 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
     let mid = mid.unwrap_or(end);
     let gpu = finish_raster(raster, &app)?;
     println!(
-        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} threads_warm={} threads_end={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_pipelines={} gpu_unsubmitted={} gpu_queued_kb={} gpu_live={} gpu_live_tenths={} device_memory_low_tenths_kb={} device_memory_high_tenths_kb={} host_memory_high_tenths_kb={} device_memory_peak_kb={} host_memory_peak_kb={} device_memory_end_kb={} host_memory_end_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} atlas_upload_bytes={} unsettled={} device_reserved_tenths_kb={} rss_readings_kb={} rss_private_readings_kb={} {}",
+        "cycles={n} frames={frames} rss_warm_kb={} rss_tenth_kb={} rss_end_kb={} rss_tenths_kb={} {} threads_tenths={} threads_warm={} threads_end={} faces_tenths={} {} {} fds_warm={} fds_end={} persistent_handles={} gpu_images={} gpu_kb={} gpu_buffers={} gpu_buffer_kb={} gpu_textures={} gpu_texture_kb={} gpu_pipelines={} gpu_unsubmitted={} gpu_queued_kb={} gpu_live={} gpu_live_tenths={} device_memory_low_tenths_kb={} device_memory_high_tenths_kb={} host_memory_high_tenths_kb={} device_memory_peak_kb={} host_memory_peak_kb={} device_memory_end_kb={} host_memory_end_kb={} atlas_side={} atlas_glyphs={} atlas_placements={} atlas_uploads={} atlas_upload_bytes={} unsettled={} device_reserved_tenths_kb={} {}",
         warm.0,
         mid.0,
         end.0,
@@ -798,8 +774,6 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         gpu.atlas_upload_bytes,
         unsettled.get(),
         joined(&reserved_kb),
-        joined(&readings),
-        joined(&private_readings),
         input_report(&mut latency, input_frames, dropped, keys),
     );
     report_unresolved();
@@ -2586,22 +2560,8 @@ fn cycle(path: &str, n: u32) -> Result<(), Failure> {
 /// (k n / 10) for k of 1 to 10, so ten samples, the last at the end, or
 /// fewer if `n` is under ten.
 fn ends_a_tenth(i: u32, n: u32) -> bool {
-    ends_a_part(i, n, 10)
-}
-
-/// How many readings of memory `app-cycle` takes over a run, for a trend:
-/// a multiple of ten, so that each tenth's end is one of them. On Windows,
-/// whose soak holds a drawn run by the trend of 40 (#419); elsewhere the
-/// tenths alone, for no reading more to settle the device for or to empty
-/// the VM's page cache at.
-const READINGS: u32 = if cfg!(windows) { 40 } else { 10 };
-
-/// Whether cycle `i` of `n` is the last of one of `parts` parts of them:
-/// cycles (k n / parts) for k of 1 to `parts`, the last at the end, fewer
-/// if `n` is under `parts`.
-fn ends_a_part(i: u32, n: u32, parts: u32) -> bool {
-    let (c, n, parts) = (u64::from(i) + 1, u64::from(n), u64::from(parts));
-    (1..=parts).any(|k| (k * n / parts).max(1) == c)
+    let (c, n) = (u64::from(i) + 1, u64::from(n));
+    (1..=10).any(|k| (k * n / 10).max(1) == c)
 }
 
 /// Which kind of mapping RSS is in, from `/proc/self/smaps`: the malloc
@@ -2610,10 +2570,10 @@ fn ends_a_part(i: u32, n: u32, parts: u32) -> bool {
 /// anonymous on an older kernel), `memfd` mappings (a software Vulkan
 /// driver's device memory) and mapped files.
 ///
-/// On Windows, whose mappings are not of these kinds, only `private`: the
-/// private commit, which is not RSS but beside it tells a step of the
-/// process's own allocations from the working set's trimming and from
-/// pages mapped in. Zero elsewhere.
+/// On Windows, whose mappings are not of these kinds, the bytes in the
+/// heap's blocks in use as the heap, what is committed outside it as
+/// anonymous, and `private`: the private commit, which beside the two tells
+/// how much more the heap holds free. Zero elsewhere.
 const RSS_KINDS: [&str; 6] = ["heap", "anon", "dart", "memfd", "file", "private"];
 
 /// RSS in kB by [`RSS_KINDS`] on macOS, as `usage_now` reads it: the bytes
@@ -2626,10 +2586,12 @@ fn rss_by_kind() -> [u64; 6] {
     [heap, total.saturating_sub(heap), 0, 0, 0, 0]
 }
 
-/// The private commit in kB by [`RSS_KINDS`] on Windows.
+/// The memory in use in kB by [`RSS_KINDS`] on Windows, as `usage_now` reads
+/// it, and the private commit. The Dart VM's pages are not told apart.
 #[cfg(windows)]
 fn rss_by_kind() -> [u64; 6] {
-    [0, 0, 0, 0, 0, process::private_kb()]
+    let (total, heap) = process::in_use_kb();
+    [heap, total - heap, 0, 0, 0, process::private_kb()]
 }
 
 /// RSS in kB by [`RSS_KINDS`], for telling which one a step in a soak is
@@ -2792,13 +2754,20 @@ fn joined(v: &[u64]) -> String {
     v.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
 }
 
-/// (The working set in kB, open handles): Windows's nearest to RSS and to
-/// open descriptors. The handles are of every kernel object the process
-/// holds, threads and events among them, not of files alone, and nothing is
-/// given back first: there is no `malloc_trim` there.
+/// (The private memory in use in kB, open handles): Windows's nearest to
+/// RSS after `malloc_trim`, which it has nothing like (see
+/// `process::in_use_kb`), and to open descriptors. The handles are of every
+/// kernel object the process holds, threads and events among them, not of
+/// files alone.
 #[cfg(windows)]
 fn usage_now() -> (u64, usize) {
-    (process::resident_kb(), process::handle_count())
+    (process::in_use_kb().0, descriptors_now())
+}
+
+/// Open handles, as `usage_now` counts them.
+#[cfg(windows)]
+fn descriptors_now() -> usize {
+    process::handle_count()
 }
 
 /// (The resident size in kB with malloc's free pages taken out, open
@@ -2807,7 +2776,13 @@ fn usage_now() -> (u64, usize) {
 /// `process::in_use_kb`).
 #[cfg(target_os = "macos")]
 fn usage_now() -> (u64, usize) {
-    (process::in_use_kb().0, process::descriptor_count())
+    (process::in_use_kb().0, descriptors_now())
+}
+
+/// Open descriptors, as `usage_now` counts them.
+#[cfg(target_os = "macos")]
+fn descriptors_now() -> usize {
+    process::descriptor_count()
 }
 
 /// (VmRSS in kB, open descriptors), from procfs, with malloc's free pages
@@ -2832,10 +2807,15 @@ fn usage_now() -> (u64, usize) {
                 .and_then(|v| v.split_whitespace().next()?.parse().ok())
         })
         .unwrap_or(0);
-    let fds = std::fs::read_dir("/proc/self/fd")
+    (rss, descriptors_now())
+}
+
+/// Open descriptors, from procfs, as `usage_now` counts them.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn descriptors_now() -> usize {
+    std::fs::read_dir("/proc/self/fd")
         .map(|d| d.count())
-        .unwrap_or(0);
-    (rss, fds)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
