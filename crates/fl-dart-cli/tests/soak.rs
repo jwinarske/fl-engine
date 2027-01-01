@@ -175,8 +175,11 @@ fn growth_apart_from_dart(r: &Report) -> (u64, u64) {
 /// [`SCENES_CYCLES`], in kB, by [`scenes_growth`]: about 26 kB a cycle at
 /// 120. On a desktop ten runs grew 946 at most, and five with 35 kB leaked
 /// each cycle 1,730 at least.
+///
+/// On Windows twice that, past what lavapipe's threads can move: 108
+/// readings of the heap over twelve runs were 2,721 kB apart at the most.
 #[cfg(all(feature = "aot", not(target_os = "macos")))]
-const SCENES_RSS_GROWTH_LIMIT_KB: u64 = 1536;
+const SCENES_RSS_GROWTH_LIMIT_KB: u64 = if cfg!(windows) { 3072 } else { 1536 };
 
 /// On a Mac, over 360 cycles: about 17 kB a cycle over the 180 between the
 /// halves compared, so 35 kB a cycle leaked would grow twice as much. Three
@@ -224,9 +227,9 @@ const MEMFD_STEP_LIMIT_KB: u64 = 5 << 10;
 ///
 /// On Windows the heap alone, lavapipe's device memory mostly in it. What
 /// is outside is a megabyte for each thread there is, and lavapipe's come
-/// and go, 16 to 71 from one tenth to the next: 30 to 54 MB of swing in
-/// four runs of six with nothing leaked. The heap has about 43 kB for each
-/// of them, and grew 744 kB at the most in those six.
+/// and go, 16 to 71 of them from one tenth to another: 26 to 54 MB of swing
+/// in most runs with nothing leaked. The heap has about 44 kB for each, and
+/// grew 905 kB at the most in eleven runs.
 #[cfg(feature = "aot")]
 fn scenes_growth(r: &Report) -> (u64, u64) {
     let kind = |k: &str| {
