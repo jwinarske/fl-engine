@@ -180,12 +180,14 @@ naga = { version = "23", default-features = false }
 # (emblema #661), nor what a path clip refuses (#663). A window's layers have its
 # order of channels, and so its pipelines (#664). A pass after a blend or a
 # backdrop filter draws the part it changes alone (#665), and a write to a part
-# of a large texture leaves what is beside it on V3DV (#666).
+# of a large texture leaves what is beside it on V3DV (#666). A memory block that
+# empties is kept for the next frame (#668), and the blocks a run used are counted
+# apart from those it held (#669).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "da459e607f737623a817cdbe47e51b4ce604397e", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "da459e607f737623a817cdbe47e51b4ce604397e" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "da459e607f737623a817cdbe47e51b4ce604397e" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "31e51abaeca81abfa6543dd69e6784229fda54fe", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "31e51abaeca81abfa6543dd69e6784229fda54fe" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "31e51abaeca81abfa6543dd69e6784229fda54fe" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }

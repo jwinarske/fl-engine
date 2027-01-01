@@ -18,12 +18,12 @@
 //! (`GpuImages::chains_on_demand`). The first run cannot know, and uploads
 //! each with its chain, as the framework's default quality reads it.
 //!
-//! And how many memory blocks it had at once, which the next run has made
+//! And how many memory blocks it used at once, which the next run has made
 //! after its first frames (`Record::blocks_to_hold`): a block is otherwise taken
 //! from the driver in the frame that first needs it. Unlike the need, this
-//! comes down again, by one of each kind a run, so a run that loaded much
-//! does not have every later one hold as much, and one closed early does
-//! not take it all back.
+//! comes down again, by one of each kind a run to one more than was used, so
+//! a run that loaded much does not have every later one hold as much, and
+//! one closed early does not take it all back.
 //!
 //! A build from before the fifth field, the sixth or the last two, takes a line that
 //! has it for no line, and writes the file without it: going back to one
@@ -217,13 +217,11 @@ fn more(a: HeldBlocks, b: HeldBlocks) -> HeldBlocks {
     })
 }
 
-/// The most blocks of each kind this run has had at once: the one place
-/// that is asked.
-///
-/// emblema counts the held ones among them, so a run that holds some is
-/// not seen to need fewer, and the count does not come down yet.
+/// The most blocks of each kind this run has had something in at once: the
+/// one place that is asked. Those held and never used are not among them,
+/// so a run that needed fewer is seen to.
 pub(crate) fn blocks(ctx: &Context) -> HeldBlocks {
-    at_most(ctx.memory_blocks_peak().unwrap_or_default())
+    at_most(ctx.memory_blocks_used_peak().unwrap_or_default())
 }
 
 /// A run's line: what the file had for it at the start, and where it goes.
@@ -292,16 +290,26 @@ impl Record {
 
     /// Takes what this run has `found` into the line, for the next
     /// [`Self::save`]. While it goes on that only raises the line. Once it
-    /// is `done` the line is what it found, or one fewer of a kind than the
-    /// run before said, if that is more.
+    /// is `done` the line is what it found if that is more, and one fewer of
+    /// a kind than the run before said if that is still more than it found.
+    /// So one more than is used may stay: the same app uses one more in some
+    /// runs than in others, as its images fall into blocks, and a line that
+    /// followed it down would have the next run take one in a frame.
     pub(crate) fn note_blocks(&mut self, found: HeldBlocks, done: bool) {
         let found = at_most(found);
         let blocks = if done {
-            let fewer = HeldBlocks {
-                device: self.had.device.saturating_sub(1),
-                host: self.had.host.saturating_sub(1),
+            let line = |had: u32, found: u32| {
+                let fewer = had.saturating_sub(1);
+                if fewer > found {
+                    fewer
+                } else {
+                    had.max(found)
+                }
             };
-            more(found, fewer)
+            at_most(HeldBlocks {
+                device: line(self.had.device, found.device),
+                host: line(self.had.host, found.host),
+            })
         } else {
             more(found, self.line.blocks)
         };
@@ -477,10 +485,12 @@ mod tests {
         same.note_blocks(of(5, 2), true);
         assert!(!same.stale(1, false, None));
         assert_eq!(run(of(5, 4)), of(5, 4));
-        // Fewer brings each down by one, to what was found and no further.
-        assert_eq!(run(of(3, 3)), of(4, 3));
-        assert_eq!(run(of(3, 3)), of(3, 3));
-        assert_eq!(run(of(0, 0)), of(2, 2));
+        // Fewer brings each down by one a run, to one more than was found.
+        assert_eq!(run(of(2, 1)), of(4, 3));
+        assert_eq!(run(of(2, 1)), of(3, 2));
+        assert_eq!(run(of(2, 1)), of(3, 2));
+        assert_eq!(run(of(3, 2)), of(3, 2));
+        assert_eq!(run(of(0, 0)), of(2, 1));
         // Another app's are its own.
         let other = Record::load(kept(&path, 2), 1280, 720);
         assert_eq!(other.blocks_to_hold(), of(0, 0));

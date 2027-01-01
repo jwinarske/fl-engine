@@ -2108,9 +2108,10 @@ fn raster_line(r: &fl_raster::Rastered) -> String {
 /// memory of images given their own: no less than either peak, and what
 /// it is above what was allocated then is in blocks and unused (#341).
 /// Then the upload and readback buffers given back while the raster thread
-/// had nothing to do (#352) or memory was short, the blocks there were at
-/// once, the device's and the host's, how many of them were made
-/// early in the run for what a run before had and how long that took, and last how many times memory was
+/// had nothing to do (#352) or memory was short, the blocks with something
+/// in them at once, the device's and the host's, how many there were sure
+/// to be from early in the run as a run before used them, how long making
+/// the missing ones took, and last how many times memory was
 /// said to be short and what could be made again let go of (#343).
 fn memory_line(r: &fl_raster::Rastered) -> String {
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
