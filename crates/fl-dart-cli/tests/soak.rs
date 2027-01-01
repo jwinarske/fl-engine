@@ -30,45 +30,11 @@ const PROGRAMS: [&str; 4] = ["hello", "loop", "ffi", "burst"];
 /// (docs/m2-status.md); this limit is what would catch it coming back.
 const RSS_GROWTH_LIMIT_KB: u64 = 512;
 
-/// How far an app's RSS may grow by [`app_growth`], drawn or typed into:
-/// [`RSS_GROWTH_LIMIT_KB`], and on Windows twice that. Its working set moves
-/// with nothing leaked: gif's 20 cycles grew 112 to 608 kB over five runs,
-/// and private commit no less, -348 to 560; fragment_wide's 300 grew -220
-/// to 360 alone, and 584 with the other soaks drawing at once. 1 MB over six
-/// tenths is about 6 kB a cycle at 300, and at gif's 20 about 85 kB, a
-/// fifth of one of its 470 kB frames.
+/// How far an app's RSS may grow by [`app_growth`], drawn or typed into: as
+/// far as a program's. On Windows, whose reading is of the memory in use,
+/// six runs on each app but scenes grew 145 kB at the most, text_churn's.
 #[cfg(feature = "aot")]
-const APP_RSS_GROWTH_LIMIT_KB: u64 = if cfg!(windows) {
-    2 * RSS_GROWTH_LIMIT_KB
-} else {
-    RSS_GROWTH_LIMIT_KB
-};
-
-/// How far a drawn app's working set and private commit may each rise on
-/// Windows by [`trend_of`], over six tenths, in runs of at least
-/// [`TREND_MIN_CYCLES`]: 2 MB.
-///
-/// On the Arm64 runners text, text_churn's and fragment_wide's working set
-/// and private commit swing 2 to 4 MB from one tenth to the next, device
-/// memory flat, and [`app_growth`]'s medians of three land on either side of
-/// it by chance: failing at 1,140 to 4,188 kB on runs whose private commit's
-/// trend was 152 to 738, and passing at -216 to 720 on runs whose trend was
-/// -175 to 619. With nine tenths and a swing that large no measure both
-/// passes a run with nothing leaked and catches a small leak: against a
-/// swing of ±2 MB at random, this fails about 1 in 100 runs with nothing
-/// leaked, and catches a leak of 20 kB a cycle over 300 cycles in about 19
-/// of 20, of 12 kB in half, of 6 kB in one in six. The median check at 1 MB
-/// failed one in five with nothing leaked. In the 100 cycles text_churn's
-/// and ticker's runs are, 2 MB is about 34 kB a cycle, where it was 17. More
-/// tenths a run would catch more.
-#[cfg(all(feature = "aot", windows))]
-const DRAWN_TREND_LIMIT_KB: u64 = 4 * RSS_GROWTH_LIMIT_KB;
-
-/// The fewest cycles a drawn app's run is held by its trend in, on Windows:
-/// in a shorter one, 2 MB is too much a cycle (gif's 20 would let 170 kB a
-/// cycle through), and [`app_growth`] holds it as elsewhere.
-#[cfg(all(feature = "aot", windows))]
-const TREND_MIN_CYCLES: u32 = 100;
+const APP_RSS_GROWTH_LIMIT_KB: u64 = RSS_GROWTH_LIMIT_KB;
 
 /// text_churn's mean build time a frame, `_beginFrame` to `render` as the
 /// engine's `FrameTiming` counts it, over 10,000 frames of text never the
@@ -147,11 +113,18 @@ fn report(args: &[&std::ffi::OsStr]) -> Report {
         .split_whitespace()
         .filter_map(|kv| kv.split_once('='))
         // The lists, read from the line.
-        .filter(|(k, _)| {
-            !k.ends_with("_tenths_kb") && !k.ends_with("_tenths") && !k.ends_with("_readings_kb")
-        })
+        .filter(|(k, _)| !k.ends_with("_tenths_kb") && !k.ends_with("_tenths"))
         .map(|(k, v)| (k.to_owned(), v.parse().unwrap()))
         .collect();
+    // A reading that fails is zero, which would pass for no growth.
+    for (key, list) in line.split_whitespace().filter_map(|kv| kv.split_once('=')) {
+        if matches!(key, "rss_tenth_kb" | "rss_end_kb" | "rss_tenths_kb") {
+            assert!(
+                list.split(',').all(|kb| kb != "0"),
+                "{key}: memory not read: {line}"
+            );
+        }
+    }
     Report { line, values }
 }
 
@@ -171,7 +144,7 @@ const DART_HEAP_STEP_LIMIT_KB: u64 = 2048;
 /// cycles grows is everything else, held to the limit as before, with the
 /// heap held to a step of its own.
 ///
-/// Where RSS is not read by kind, as on Windows, the heap cannot be taken
+/// Where the Dart heap is not read apart, as on Windows, it cannot be taken
 /// out: the whole RSS by [`app_growth`], whose middle samples stand for the
 /// tenths where one alone may be off, and no step of the heap's.
 #[cfg(feature = "aot")]
@@ -283,61 +256,8 @@ fn scenes_growth(r: &Report) -> (u64, u64) {
 /// runs that ended within 200 kB of their first tenth.
 #[cfg(feature = "aot")]
 fn app_growth(r: &Report) -> u64 {
-    growth_of(r, "rss_tenths_kb")
-}
-
-/// How far the readings under `key` rose over a run, in kB: their trend
-/// over six tenths, after the first tenth's end, the median of the slopes
-/// between every two of them (Theil-Sen). A swing that comes and goes from
-/// one reading to the next moves it little, where it moves a median of
-/// three by all of it, and no one reading high or low moves it much, at
-/// either end or between, as one moves a least-squares fit; a leak moves
-/// every reading after it, and the slopes with them. The readings are a
-/// multiple of ten, tenths or `app-cycle`'s 40, one at the end of each
-/// tenth. Each tenth's is read; one between them that is 0 was taken with
-/// the device not settled in time and is left out, and most are read.
-#[cfg(all(feature = "aot", windows))]
-fn trend_of(r: &Report, key: &str) -> u64 {
-    let readings = r.list(key);
-    let n = readings.len();
-    assert!(n >= 10 && n.is_multiple_of(10), "{key}: {r:?}");
-    let per_tenth = n / 10;
-    assert!(
-        readings
-            .iter()
-            .skip(per_tenth - 1)
-            .step_by(per_tenth)
-            .all(|&kb| kb > 0),
-        "{key} not read: {r:?}"
-    );
-    // Those up to the first tenth's end are its warm-up, as RSS's is.
-    let kb: Vec<(usize, u64)> = readings
-        .iter()
-        .copied()
-        .enumerate()
-        .skip(per_tenth)
-        .filter(|&(_, kb)| kb > 0)
-        .collect();
-    assert!(2 * kb.len() > n - per_tenth, "{key}: most not read: {r:?}");
-    let mut slopes: Vec<f64> = (0..kb.len())
-        .flat_map(|i| (i + 1..kb.len()).map(move |j| (i, j)))
-        .map(|(i, j)| (kb[j].1 as f64 - kb[i].1 as f64) / (kb[j].0 - kb[i].0) as f64)
-        .collect();
-    slopes.sort_unstable_by(f64::total_cmp);
-    let mid = slopes.len() / 2;
-    let median = if slopes.len().is_multiple_of(2) {
-        (slopes[mid - 1] + slopes[mid]) / 2.0
-    } else {
-        slopes[mid]
-    };
-    (median * (6 * n / 10) as f64).max(0.0).round() as u64
-}
-
-/// [`app_growth`] of the tenths under `key`.
-#[cfg(feature = "aot")]
-fn growth_of(r: &Report, key: &str) -> u64 {
-    let tenths = r.list(key);
-    assert_eq!(tenths.len(), 10, "{key}: {r:?}");
+    let tenths = r.list("rss_tenths_kb");
+    assert_eq!(tenths.len(), 10, "{r:?}");
     let middle = |three: &[u64]| {
         let mut three = three.to_vec();
         three.sort_unstable();
@@ -616,35 +536,20 @@ fn assert_descriptors_level(name: &str, r: &Report) {
     }
 }
 
-/// The cycles a soak program runs, and how far its RSS may grow over the
-/// last nine tenths of them, in kB.
-///
-/// burst on Windows runs longer, to a wider limit. Its working set swings
-/// about 3 MB from one tenth to the next: 1,000 cycles grew 2.5 MB, and two
-/// runs of 10,000 grew 2.3 and 1.6 MB. That is not a leak. Private commit
-/// moves the same way, and 30,000 cycles of it ended where their tenth was,
-/// 13.8 MB to 13.7, with 16.3 MB the highest sample. 4 MB over 9,000 cycles
-/// catches about 450 bytes leaked a cycle, near what 512 kB over 900 does.
-fn cycles_and_limit(name: &str) -> (u32, u64) {
-    if cfg!(windows) && name == "burst" {
-        (10_000, 4096)
-    } else {
-        (1000, RSS_GROWTH_LIMIT_KB)
-    }
-}
+/// The cycles each soak program runs.
+const PROGRAM_CYCLES: u32 = 1000;
 
 #[test]
 #[ignore = "soak lane: cargo test --release -p fl-dart-cli --test soak -- --ignored"]
 fn isolate_cycles_stay_flat() {
     for name in PROGRAMS {
         let prog = compile(name, MODE.0);
-        let (cycles, limit) = cycles_and_limit(name);
-        let r = cycle_report(&prog, cycles);
+        let r = cycle_report(&prog, PROGRAM_CYCLES);
         let growth = r["rss_end_kb"].saturating_sub(r["rss_tenth_kb"]);
         assert!(
-            growth <= limit,
+            growth <= RSS_GROWTH_LIMIT_KB,
             "{name}: RSS grew {growth} kB over the last {} cycles: {r:?}",
-            cycles - cycles / 10
+            PROGRAM_CYCLES - PROGRAM_CYCLES / 10
         );
         assert_descriptors_level(name, &r);
         assert_eq!(r["persistent_handles"], 0, "{name}: {r:?}");
@@ -807,12 +712,11 @@ fn app_cycles_stay_flat() {
             Frames::AtLeastOne => assert!(r["frames"] >= u64::from(n), "{name}: {r:?}"),
         }
         if name == "scenes" && cfg!(windows) {
-            // Not by RSS on Windows. The driver's device memory is in the
-            // working set there, not apart from it, and moves with nothing
-            // leaked: on lavapipe 168 to 198 MB from one tenth to the next,
-            // ending 17 MB below its first, and on an Adreno X1-85 one step
-            // of 17 MB, with emblema's reserved and allocated memory flat
-            // through both. Those are held below, as everywhere.
+            // Not by RSS on Windows. The driver's device memory is in it
+            // there, not apart from it, and moves with nothing leaked: on
+            // lavapipe 137 to 185 MB from one tenth to the next, ending
+            // below its first, with emblema's reserved and allocated memory
+            // flat through it. Those are held below, as everywhere.
             println!("{name}: RSS not held on Windows, the device's memory in it");
         } else if name == "scenes" {
             // lavapipe's device memory is memfd pages, and flutter_scene's
@@ -830,42 +734,10 @@ fn app_cycles_stay_flat() {
             );
         } else {
             let growth = app_growth(&r);
-            // On Windows, a drawn app's run long enough is held by the
-            // trend of its working set and of its private commit, which a
-            // swing from tenth to tenth does not move as it moves a median
-            // of three.
-            #[cfg(windows)]
-            let by_trend = opts.iter().any(|o| o == "--png") && n >= TREND_MIN_CYCLES;
-            #[cfg(not(windows))]
-            let by_trend = false;
-            #[cfg(windows)]
-            if by_trend {
-                let working = trend_of(&r, "rss_readings_kb");
-                let private = trend_of(&r, "rss_private_readings_kb");
-                let list = |key: &str| {
-                    r.list(key)
-                        .iter()
-                        .map(u64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                };
-                println!(
-                    "{name}: working set grew {growth} kB; trends: working set {working} kB, private commit {private} kB; over tenths: {} kB, {} kB; private readings {}",
-                    trend_of(&r, "rss_tenths_kb"),
-                    trend_of(&r, "rss_private_tenths_kb"),
-                    list("rss_private_readings_kb")
-                );
-                assert!(
-                    working <= DRAWN_TREND_LIMIT_KB && private <= DRAWN_TREND_LIMIT_KB,
-                    "{name}: over six tenths of {n} cycles the working set's trend rose {working} kB and private commit's {private}: {r:?}"
-                );
-            }
-            if !by_trend {
-                assert!(
-                    growth <= APP_RSS_GROWTH_LIMIT_KB,
-                    "{name}: RSS grew {growth} kB over six tenths of {n} cycles: {r:?}"
-                );
-            }
+            assert!(
+                growth <= APP_RSS_GROWTH_LIMIT_KB,
+                "{name}: RSS grew {growth} kB over six tenths of {n} cycles: {r:?}"
+            );
         }
         // Every tenth's reading with the device settled, and no block more held at
         // the end than at the start, whatever the driver backs one with.
