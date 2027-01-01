@@ -2098,7 +2098,7 @@ fn raster_line(r: &fl_raster::Rastered) -> String {
 }
 
 /// `memory: block_mib=… peak_device_mib=… peak_host_mib=… need=… ahead_ms=…
-/// reserved_mib=… uploads_released_mib=… trims=…`: the block the device took its own memory in, the most
+/// reserved_mib=… uploads_released_mib=… blocks=… blocks_held=… blocks_held_ms=… trims=…`: the block the device took its own memory in, the most
 /// that was allocated at once from the blocks, of each kind, whether what a
 /// run of this app before needed was known: `kept` or `new`, how long
 /// making the pass's buffers took once the app was first idle, `-` where no
@@ -2108,12 +2108,14 @@ fn raster_line(r: &fl_raster::Rastered) -> String {
 /// memory of images given their own: no less than either peak, and what
 /// it is above what was allocated then is in blocks and unused (#341).
 /// Then the upload and readback buffers given back while the raster thread
-/// had nothing to do (#352) or memory was short, and last how many times memory was
+/// had nothing to do (#352) or memory was short, the blocks there were at
+/// once, the device's and the host's, how many of them were made
+/// early in the run for what a run before had and how long that took, and last how many times memory was
 /// said to be short and what could be made again let go of (#343).
 fn memory_line(r: &fl_raster::Rastered) -> String {
     let mib = |bytes: u64| bytes.div_ceil(1 << 20);
     format!(
-        "memory: block_mib={} peak_device_mib={} peak_host_mib={} need={} ahead_ms={} reserved_mib={} uploads_released_mib={} trims={}",
+        "memory: block_mib={} peak_device_mib={} peak_host_mib={} need={} ahead_ms={} reserved_mib={} uploads_released_mib={} blocks={}+{} blocks_held={}+{} blocks_held_ms={:.1} trims={}",
         mib(r.memory_block),
         mib(r.memory_peak.0),
         mib(r.memory_peak.1),
@@ -2124,6 +2126,11 @@ fn memory_line(r: &fl_raster::Rastered) -> String {
         ),
         mib(r.memory_reserved),
         mib(r.upload_buffers_released),
+        r.blocks_peak.0,
+        r.blocks_peak.1,
+        r.blocks_held.0,
+        r.blocks_held.1,
+        r.blocks_held_in.as_secs_f64() * 1e3,
         r.trims
     )
 }

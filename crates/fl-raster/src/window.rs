@@ -457,8 +457,10 @@ impl Window {
             // ([`crate::memory`]): what was needed at that size is kept at
             // the first resize, before anything is made at the new one, and
             // nothing after, which would be another size's.
-            device.save_memory();
+            device.save_memory(false);
             device.memory = None;
+            // Nor is more held for that size than is already.
+            device.to_hold = device.held.0;
             (device.width, device.height) = size;
         }
         Ok(())

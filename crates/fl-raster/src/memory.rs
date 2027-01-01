@@ -18,7 +18,14 @@
 //! (`GpuImages::chains_on_demand`). The first run cannot know, and uploads
 //! each with its chain, as the framework's default quality reads it.
 //!
-//! A build from before the fifth field, or the sixth, takes a line that
+//! And how many memory blocks it had at once, which the next run has made
+//! after its first frames (`Record::blocks_to_hold`): a block is otherwise taken
+//! from the driver in the frame that first needs it. Unlike the need, this
+//! comes down again, by one of each kind a run, so a run that loaded much
+//! does not have every later one hold as much, and one closed early does
+//! not take it all back.
+//!
+//! A build from before the fifth field, the sixth or the last two, takes a line that
 //! has it for no line, and writes the file without it: going back to one
 //! starts again.
 //!
@@ -39,13 +46,19 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use emblema::Context;
+use emblema::{Context, HeldBlocks};
 
 /// The lines kept: the apps a machine runs at the sizes it runs them, the
 /// oldest dropped past this.
 const LINES: usize = 64;
 /// The longest the file could be, and the most of it read.
 const LIMIT: usize = LINES * 96;
+
+/// The most blocks held for an app, of both kinds together and whatever its
+/// line says: at 16 MiB a block, 256 MiB. Together, as on a driver with one
+/// kind of memory a host block is that size too. The file may be damaged or of another device,
+/// and what is held is memory taken whether the app comes to need it or not.
+const MOST_BLOCKS: u32 = 16;
 
 /// Where a user's record is kept: `fl-engine/memory` beside the pipelines
 /// ([`crate::compiled::default_path`]).
@@ -119,6 +132,8 @@ struct Line {
     /// so that the next run uploads them with none
     /// (`GpuImages::chains_on_demand`).
     plain_images: bool,
+    /// The memory blocks of each kind it had at once.
+    blocks: HeldBlocks,
 }
 
 impl Line {
@@ -142,6 +157,14 @@ impl Line {
                 Some("0") => false,
                 Some("1") => true,
                 Some(_) => return None,
+            },
+            // Nor these, which are written together.
+            blocks: match fields.next() {
+                None => HeldBlocks::default(),
+                Some(device) => at_most(HeldBlocks {
+                    device: device.parse().ok()?,
+                    host: fields.next()?.parse().ok()?,
+                }),
             },
         };
         fields.next().is_none().then_some(line)
@@ -177,10 +200,40 @@ pub(crate) fn need(ctx: &Context, host_block: u64) -> u64 {
     })
 }
 
+/// `blocks`, held to [`MOST_BLOCKS`] in all, the device's first.
+fn at_most(blocks: HeldBlocks) -> HeldBlocks {
+    let device = blocks.device.min(MOST_BLOCKS);
+    HeldBlocks {
+        device,
+        host: blocks.host.min(MOST_BLOCKS - device),
+    }
+}
+
+/// The more of each kind, held to [`MOST_BLOCKS`].
+fn more(a: HeldBlocks, b: HeldBlocks) -> HeldBlocks {
+    at_most(HeldBlocks {
+        device: a.device.max(b.device),
+        host: a.host.max(b.host),
+    })
+}
+
+/// The most blocks of each kind this run has had at once: the one place
+/// that is asked.
+///
+/// emblema counts the held ones among them, so a run that holds some is
+/// not seen to need fewer, and the count does not come down yet.
+pub(crate) fn blocks(ctx: &Context) -> HeldBlocks {
+    at_most(ctx.memory_blocks_peak().unwrap_or_default())
+}
+
 /// A run's line: what the file had for it at the start, and where it goes.
 pub(crate) struct Record {
     path: PathBuf,
     line: Line,
+    /// The blocks the file said at the start.
+    had: HeldBlocks,
+    /// Whether the line's blocks are not what was last written.
+    blocks_changed: bool,
 }
 
 impl Record {
@@ -194,14 +247,18 @@ impl Record {
             need: 0,
             clipped: false,
             plain_images: false,
+            blocks: HeldBlocks::default(),
         };
         if let Some(had) = read(&kept.path).iter().find(|l| l.is_of(&line)) {
             line.need = had.need;
             line.clipped = had.clipped;
             line.plain_images = had.plain_images;
+            line.blocks = had.blocks;
         }
         Record {
             path: kept.path,
+            had: line.blocks,
+            blocks_changed: false,
             line,
         }
     }
@@ -222,12 +279,43 @@ impl Record {
         self.line.plain_images
     }
 
+    /// The blocks to have made early in the run: what the file said, none
+    /// without a line.
+    pub(crate) fn blocks_to_hold(&self) -> HeldBlocks {
+        self.had
+    }
+
+    /// Whether this run has had more blocks at once than the line says.
+    pub(crate) fn more_blocks(&self, found: HeldBlocks) -> bool {
+        more(self.line.blocks, found) != self.line.blocks
+    }
+
+    /// Takes what this run has `found` into the line, for the next
+    /// [`Self::save`]. While it goes on that only raises the line. Once it
+    /// is `done` the line is what it found, or one fewer of a kind than the
+    /// run before said, if that is more.
+    pub(crate) fn note_blocks(&mut self, found: HeldBlocks, done: bool) {
+        let found = at_most(found);
+        let blocks = if done {
+            let fewer = HeldBlocks {
+                device: self.had.device.saturating_sub(1),
+                host: self.had.host.saturating_sub(1),
+            };
+            more(found, fewer)
+        } else {
+            more(found, self.line.blocks)
+        };
+        self.blocks_changed |= blocks != self.line.blocks;
+        self.line.blocks = blocks;
+    }
+
     /// Whether this run has needed more than the file says, or has clipped
     /// where the file says it did not, or has found its images drawn
     /// otherwise than the file says: `plain_images` is what it found, if
     /// its draws have said (`GpuImages::chains_learned`).
     pub(crate) fn stale(&self, need: u64, clipped: bool, plain_images: Option<bool>) -> bool {
         need > self.line.need
+            || self.blocks_changed
             || (clipped && !self.line.clipped)
             || plain_images.is_some_and(|plain| plain != self.line.plain_images)
     }
@@ -242,6 +330,7 @@ impl Record {
         if !self.stale(need, clipped, plain_images) {
             return;
         }
+        self.blocks_changed = false;
         self.line.need = self.line.need.max(need);
         self.line.clipped |= clipped;
         self.line.plain_images = plain_images.unwrap_or(self.line.plain_images);
@@ -256,13 +345,15 @@ impl Record {
             .iter()
             .map(|l| {
                 format!(
-                    "{:016x} {} {} {} {} {}\n",
+                    "{:016x} {} {} {} {} {} {} {}\n",
                     l.key,
                     l.width,
                     l.height,
                     l.need,
                     u8::from(l.clipped),
-                    u8::from(l.plain_images)
+                    u8::from(l.plain_images),
+                    l.blocks.device,
+                    l.blocks.host
                 )
             })
             .collect();
@@ -362,6 +453,90 @@ mod tests {
         assert!(Record::load(kept(&path, 2), 4, 5).plain_images());
         assert_eq!(Line::parse("0000000000000002 4 5 6 0 2"), None);
         assert_eq!(Line::parse("0000000000000002 4 5 6 0 1 0"), None);
+    }
+
+    fn of(device: u32, host: u32) -> HeldBlocks {
+        HeldBlocks { device, host }
+    }
+
+    #[test]
+    fn the_blocks_a_run_had_are_kept_and_come_down_one_a_run() {
+        let path = file("blocks");
+        let run = |found: HeldBlocks| {
+            let mut r = Record::load(kept(&path, 1), 1280, 720);
+            r.note_blocks(found, true);
+            r.save(1, false, None);
+            Record::load(kept(&path, 1), 1280, 720).blocks_to_hold()
+        };
+        // None known, then all that were found.
+        let first = Record::load(kept(&path, 1), 1280, 720);
+        assert_eq!(first.blocks_to_hold(), of(0, 0));
+        assert_eq!(run(of(5, 2)), of(5, 2));
+        // The same again is no news; more is taken at once, of either kind.
+        let mut same = Record::load(kept(&path, 1), 1280, 720);
+        same.note_blocks(of(5, 2), true);
+        assert!(!same.stale(1, false, None));
+        assert_eq!(run(of(5, 4)), of(5, 4));
+        // Fewer brings each down by one, to what was found and no further.
+        assert_eq!(run(of(3, 3)), of(4, 3));
+        assert_eq!(run(of(3, 3)), of(3, 3));
+        assert_eq!(run(of(0, 0)), of(2, 2));
+        // Another app's are its own.
+        let other = Record::load(kept(&path, 2), 1280, 720);
+        assert_eq!(other.blocks_to_hold(), of(0, 0));
+    }
+
+    #[test]
+    fn a_run_that_goes_on_only_raises_its_blocks() {
+        let path = file("blocks-on");
+        let mut a = Record::load(kept(&path, 1), 4, 5);
+        a.note_blocks(of(4, 1), true);
+        a.save(1, false, None);
+        let mut b = Record::load(kept(&path, 1), 4, 5);
+        assert!(!b.more_blocks(of(1, 1)) && b.more_blocks(of(1, 2)));
+        b.note_blocks(of(1, 1), false);
+        assert!(!b.stale(1, false, None));
+        b.note_blocks(of(6, 1), false);
+        assert!(b.stale(1, false, None));
+        b.save(1, false, None);
+        assert!(!b.stale(1, false, None));
+        // What it was asked to hold is what the file said at its start.
+        assert_eq!(b.blocks_to_hold(), of(4, 1));
+        let c = Record::load(kept(&path, 1), 4, 5);
+        assert_eq!(c.blocks_to_hold(), of(6, 1));
+    }
+
+    #[test]
+    fn blocks_are_held_to_a_limit_whatever_the_file_says() {
+        let path = file("blocks-limit");
+        fs::write(
+            &path,
+            "0000000000000001 4 5 6 0 1 4294967295 3\n0000000000000003 4 5 6 0 1 14 9\n0000000000000002 4 5 6 0 1\n",
+        )
+        .unwrap();
+        let most = Record::load(kept(&path, 1), 4, 5).blocks_to_hold();
+        assert_eq!(most, of(MOST_BLOCKS, 0));
+        let both = Record::load(kept(&path, 3), 4, 5).blocks_to_hold();
+        assert_eq!(both, of(14, 2));
+        // A line from before they were kept reads, with none.
+        let old = Record::load(kept(&path, 2), 4, 5);
+        assert!(old.plain_images() && old.blocks_to_hold() == of(0, 0));
+        let mut r = Record::load(kept(&path, 2), 4, 5);
+        r.note_blocks(of(u32::MAX, u32::MAX), true);
+        r.save(1, false, None);
+        let most = Record::load(kept(&path, 2), 4, 5).blocks_to_hold();
+        assert_eq!(most, of(MOST_BLOCKS, 0));
+        // At the limit one kind's more is another's fewer, and that taken
+        // in is no news again.
+        let mut r = Record::load(kept(&path, 3), 4, 5);
+        assert!(r.more_blocks(of(15, 0)));
+        r.note_blocks(of(15, 0), false);
+        r.save(1, false, None);
+        assert!(!r.more_blocks(of(15, 0)) && !r.more_blocks(of(0, 9)));
+        assert!(!r.stale(1, false, None));
+        for bad in ["1 4 5 6 0 1 2", "1 4 5 6 0 1 2 -1", "1 4 5 6 0 1 2 3 4"] {
+            assert_eq!(Line::parse(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
