@@ -57,6 +57,30 @@ fn colored_box_draws_its_color_in_every_pixel() {
     assert_eq!(wrong, 0, "pixels other than Color(0xFF2196F3)");
 }
 
+/// A build that fails says what it was at, its exit code and what the tool
+/// said, whichever stream that went to.
+#[test]
+#[ignore = "app lane: needs FLUTTER_ROOT"]
+fn an_app_that_does_not_compile_says_why_its_build_stopped() {
+    let from = repo().join("apps/colored_box");
+    let app = common::out_dir().join("does_not_compile");
+    std::fs::create_dir_all(app.join("lib")).unwrap();
+    for file in ["pubspec.yaml", "pubspec.lock"] {
+        std::fs::copy(from.join(file), app.join(file)).unwrap();
+    }
+    std::fs::write(app.join("lib/main.dart"), "void main() => notThere();\n").unwrap();
+    let o = common::build_sh(&app, &common::out_dir().join("does_not_compile.out"));
+    assert!(!o.status.success(), "{o:?}");
+    let said = String::from_utf8_lossy(&o.stderr) + String::from_utf8_lossy(&o.stdout);
+    assert!(said.contains("notThere"), "{said}");
+    // The bundle build compiles the app first, for its build hooks.
+    assert!(
+        said.contains("build.sh: stopped with exit code ")
+            && said.contains(" while building the app's assets"),
+        "{said}"
+    );
+}
+
 /// A Dart-only plugin is bound before `main` by the registrant build.sh
 /// compiles in, as `flutter build` does, and `compute` runs its callback in
 /// a spawned isolate. dart:ui there is refused by name, as the engine

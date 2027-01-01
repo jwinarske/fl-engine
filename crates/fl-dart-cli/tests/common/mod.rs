@@ -72,7 +72,9 @@ pub fn compile(name: &str, kind: &str) -> PathBuf {
     let st = cmd.arg(&src).arg("-o").arg(&out).output().unwrap();
     assert!(
         st.status.success(),
-        "dart compile {kind} {name}: {}",
+        "dart compile {kind} {name}: {}\nstdout: {}\nstderr: {}",
+        st.status,
+        String::from_utf8_lossy(&st.stdout),
         String::from_utf8_lossy(&st.stderr)
     );
     cache
@@ -232,27 +234,43 @@ fn git_bash() -> PathBuf {
 }
 
 fn build_app_now(name: &str) -> PathBuf {
-    let flutter = std::env::var_os("FLUTTER_ROOT")
-        .expect("FLUTTER_ROOT must name the pinned Flutter release");
-    let repo = repo();
-    let out = out_dir().join("apps");
-    // What this build of fl-dart runs: AOT, libapp.so; JIT, kernel.
     // build.sh names it for the app's directory: an app in a pub workspace
     // (`gpu_hooked/gpu_hooked`) for its last part.
     let stem = Path::new(name)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(name);
-    let (kind, file) = if cfg!(feature = "jit") {
-        (Some("kernel"), format!("{stem}.dill"))
+    let file = if cfg!(feature = "jit") {
+        format!("{stem}.dill")
     } else {
-        (None, format!("{stem}.so"))
+        format!("{stem}.so")
     };
+    let out = out_dir().join("apps");
+    let st = build_sh(&repo().join("apps").join(name), &out);
+    assert!(
+        st.status.success(),
+        "building {name}: {}\nstdout: {}\nstderr: {}",
+        st.status,
+        String::from_utf8_lossy(&st.stdout),
+        String::from_utf8_lossy(&st.stderr)
+    );
+    out.join(file)
+}
+
+/// `tools/flutter-app/build.sh` run on the app at `app`, for what this build
+/// of fl-dart runs: AOT, libapp.so; JIT, kernel. One at a time in a test
+/// process: the builds share the SDK copy and pub's cache.
+pub fn build_sh(app: &Path, out: &Path) -> Output {
+    static BUILDING: Mutex<()> = Mutex::new(());
+    let _one = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+    let flutter = std::env::var_os("FLUTTER_ROOT")
+        .expect("FLUTTER_ROOT must name the pinned Flutter release");
+    let script = repo().join("tools/flutter-app/build.sh");
     // On Windows through Git Bash, for this fl-dart's architecture, which
     // may not be the machine's.
     let mut command = if cfg!(windows) {
         let mut bash = Command::new(git_bash());
-        bash.arg(repo.join("tools/flutter-app/build.sh"));
+        bash.arg(script);
         bash.env(
             "FL_APP_ARCH",
             if cfg!(target_arch = "aarch64") {
@@ -263,21 +281,13 @@ fn build_app_now(name: &str) -> PathBuf {
         );
         bash
     } else {
-        Command::new(repo.join("tools/flutter-app/build.sh"))
+        Command::new(script)
     };
-    let st = command
-        .arg(&flutter)
-        .arg(repo.join("apps").join(name))
-        .arg(&out)
-        .args(kind)
-        .output()
-        .unwrap();
-    assert!(
-        st.status.success(),
-        "building {name}: {}",
-        String::from_utf8_lossy(&st.stderr)
-    );
-    out.join(file)
+    command.arg(&flutter).arg(app).arg(out);
+    if cfg!(feature = "jit") {
+        command.arg("kernel");
+    }
+    command.output().unwrap()
 }
 
 /// Removes a file a test is about to write, so that the write makes a new

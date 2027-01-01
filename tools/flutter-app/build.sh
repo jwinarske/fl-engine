@@ -164,14 +164,31 @@ sdk_toucher=
 sdk_own=
 building=
 work=
-# However the build ends: its scratch directory and its part of an SDK
-# copy go. A build in a copy of its own leaves the app's package config
-# naming the given SDK, not the copy it removes.
+# What the build is at, and a file of what its tool says on stdout, shown
+# only where the build stops there: some tools say there what failed.
+step="starting"
+said=
+at() {
+  step="$1"
+  : 2>/dev/null >"$said" || true
+}
+# However the build ends. One that fails tells its exit code and what it was
+# at, since a tool that crashes says nothing itself; one ended by a signal
+# does not. Its scratch directory and its part of an SDK copy go. A build in
+# a copy of its own leaves the app's package config naming the given SDK, not
+# the copy it removes.
 leave() {
   # Each step best effort, and the build's own status kept: one file held
   # open, on Windows, does not fail a build that succeeded.
   local status=$?
   set +e
+  # Nobody reading what it tells does not stop the cleaning up.
+  trap '' PIPE
+  if ((status != 0)); then
+    if [[ -n "$said" && -s "$said" ]]; then cat "$said" >&2; fi
+    echo "build.sh: stopped with exit code $status while $step" >&2
+  fi
+  if [[ -n "$said" ]]; then rm -f "$said" 2>/dev/null; fi
   if [[ -n "$work" ]]; then rm -rf "$work" 2>/dev/null; fi
   if declare -F making_stop >/dev/null; then making_stop; fi
   if [[ -n "$building" ]]; then rm -f "$building" 2>/dev/null; fi
@@ -184,6 +201,9 @@ leave() {
   exit "$status"
 }
 trap leave EXIT
+said="$(mktemp)"
+# Written to from the app's directory too.
+[[ "$said" == /* ]] || said="$PWD/$said"
 # The key of the given SDK's state: its place, its revision and any local
 # changes to it, its engine's, its cache's stamps but the update check's,
 # which changes on its own, and its artifacts' files, their sizes and times
@@ -372,8 +392,9 @@ private_sdk() {
     # stamps naming them. A copy of one that is not would update them
     # itself, and some of those files are written in place, through the
     # links, into the given SDK. Which may change its key.
-    "$given_root/bin/flutter" --version >/dev/null 2>&1 \
+    "$given_root/bin/flutter" --version >"$said" 2>&1 \
       || { echo "build.sh: the Flutter tool at $given_root does not run; run 'flutter --version' there" >&2; exit 1; }
+    at "$step"
     check_stamps
     # Its key again, which bringing it up to date may have changed: the
     # copy made again under that one.
@@ -510,6 +531,7 @@ private_sdk() {
 }
 # Made again, up to three times, while the given SDK changes as it is
 # copied.
+at "making its copy of the Flutter SDK"
 for sdk_try in 1 2 3; do
   sdk_again=
   private_sdk
@@ -624,7 +646,9 @@ install_fl_shader_in() {
     mv -f "$dir/shader_lib/flutter/runtime_effect.glsl.part.$$" "$dir/shader_lib/flutter/runtime_effect.glsl"
   fi
 }
+at "building fl-shader and putting it in the SDK copy"
 install_fl_shader
+at "clearing the app's old build caches"
 
 dart="$cache/dart-sdk/bin/dartaotruntime$exe"
 fes="$cache/dart-sdk/bin/snapshots/frontend_server_aot.dart.snapshot"
@@ -701,7 +725,9 @@ else
     rm -rf "$app/.dart_tool/flutter_build" "$app/.dart_tool/hooks_runner" "$app/build/shaderbundles"
   fi
 fi
-(cd "$app" && "$flutter_root/bin/flutter" pub get >/dev/null)
+at "running flutter pub get"
+(cd "$app" && "$flutter_root/bin/flutter" pub get >"$said")
+at "reading the app's packages"
 # Marked only where its caches were looked at: kept ones, the next build
 # looks at again.
 [[ -n "$others" ]] || physical "$flutter_root" >"$sdk_mark"
@@ -799,9 +825,11 @@ flutter_bundle() {
 # (the kernel is run on the host). For a Mac the tool wraps each in a
 # framework, native_assets/<name>.framework, which the manifest names by
 # @rpath, and bundle.dart has them made for Apple silicon alone.
+at "building the app's assets"
 rm -rf "$out/$name.assets"
 (cd "$app" && flutter_bundle --release --no-pub \
-  --target-platform "$platform" --asset-dir "$out/$name.assets" >/dev/null)
+  --target-platform "$platform" --asset-dir "$out/$name.assets" >"$said")
+at "building the app's plugins and version.json"
 
 # The libraries of the app's classic Windows plugins, the ones a stock
 # `flutter build windows` builds from each plugin's windows/CMakeLists.txt
@@ -990,6 +1018,7 @@ if [[ "$target" == kernel ]]; then
   for f in "$dart" "$fes" "$sdk_root/platform_strong.dill"; do
     [[ -e "$f" ]] || { echo "build.sh: $f missing; run 'flutter precache $precache' at $given_root" >&2; exit 1; }
   done
+  at "compiling the app's Dart code"
   "$dart" "$fes" \
     --sdk-root "$sdk_root/" --target=flutter --no-print-incremental-dependencies \
     -Ddart.vm.profile=false -Ddart.vm.product=false \
@@ -997,12 +1026,14 @@ if [[ "$target" == kernel ]]; then
     --packages "$packages" \
     ${plugins[@]+"${plugins[@]}"} \
     --output-dill "$out/$name.dill" \
-    "$app/lib/main.dart" >/dev/null
+    "$app/lib/main.dart" >"$said"
+  at "putting the bundle together"
   bundle "$out/$name.dill" app.dill
   echo "wrote $out/$name.dill and the bundle $out/$name"
   exit 0
 fi
 
+at "getting gen_snapshot"
 work="$(native_path "$(mktemp -d)")"
 
 sdk_root="$cache/artifacts/engine/common/flutter_patched_sdk_product"
@@ -1028,7 +1059,7 @@ if [[ -n "${cross:-}" && ( "$(uname -m)" == x86_64 || -z "$engine" ) ]]; then
   if [[ ! -x "$gen_snapshot" ]]; then
     echo 'void main() {}' > "$work/stub.dart"
     "$sdk/bin/dart" compile aot-snapshot --target-os linux --target-arch "$cross" \
-      "$work/stub.dart" -o "$work/stub.aot" >/dev/null
+      "$work/stub.dart" -o "$work/stub.aot" >"$said"
   fi
   [[ -x "$gen_snapshot" ]] || { echo "build.sh: dartdev left no cross gen_snapshot at $gen_snapshot" >&2; exit 1; }
 fi
@@ -1038,6 +1069,7 @@ for f in "$dart" "$fes" "$sdk_root/platform_strong.dill"; do
   [[ -e "$f" ]] || { echo "build.sh: $f missing; run 'flutter precache $precache' at $given_root" >&2; exit 1; }
 done
 
+at "compiling the app's Dart code"
 "$dart" "$fes" \
   --sdk-root "$sdk_root/" --target=flutter --no-print-incremental-dependencies \
   -Ddart.vm.profile=false -Ddart.vm.product=true \
@@ -1046,6 +1078,7 @@ done
   ${plugins[@]+"${plugins[@]}"} \
   --output-dill "$work/app.dill" \
   "$app/lib/main.dart"
+at "making the snapshot"
 if [[ -n "$apple" ]]; then
   # A Mach-O dylib, which dyld opens, written as a new file: macOS keeps a
   # signed binary's signature with its file, and one rewritten in place can
@@ -1055,5 +1088,6 @@ if [[ -n "$apple" ]]; then
 else
   "$gen_snapshot" --deterministic --snapshot_kind=app-aot-elf --elf="$out/$name.so" --strip "$work/app.dill"
 fi
+at "putting the bundle together"
 bundle "$out/$name.so" libapp.so
 echo "wrote $out/$name.so and the bundle $out/$name"
