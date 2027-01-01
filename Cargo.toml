@@ -178,12 +178,14 @@ naga = { version = "23", default-features = false }
 # by has a pipeline of its own (emblema #659), and so have gradients of two
 # colors (emblema #660). What a blend over the whole target hides is not drawn
 # (emblema #661), nor what a path clip refuses (#663). A window's layers have its
-# order of channels, and so its pipelines (#664).
+# order of channels, and so its pipelines (#664). A pass after a blend or a
+# backdrop filter draws the part it changes alone (#665), and a write to a part
+# of a large texture leaves what is beside it on V3DV (#666).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "b5aa476d5fe494bd5463bc5d167cc066355b3d6b", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "b5aa476d5fe494bd5463bc5d167cc066355b3d6b" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "b5aa476d5fe494bd5463bc5d167cc066355b3d6b" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "da459e607f737623a817cdbe47e51b4ce604397e", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "da459e607f737623a817cdbe47e51b4ce604397e" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "da459e607f737623a817cdbe47e51b4ce604397e" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }

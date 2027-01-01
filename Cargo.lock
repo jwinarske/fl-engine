@@ -470,7 +470,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "emblema"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 dependencies = [
  "emblema-core",
  "emblema-hal",
@@ -484,7 +484,7 @@ dependencies = [
 [[package]]
 name = "emblema-core"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 dependencies = [
  "emblema-geometry",
  "emblema-hal",
@@ -497,7 +497,7 @@ dependencies = [
 [[package]]
 name = "emblema-geometry"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 dependencies = [
  "earcutr",
  "glam",
@@ -508,7 +508,7 @@ dependencies = [
 [[package]]
 name = "emblema-hal"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 dependencies = [
  "thiserror 1.0.69",
 ]
@@ -516,7 +516,7 @@ dependencies = [
 [[package]]
 name = "emblema-hal-vulkan"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 dependencies = [
  "ash",
  "emblema-hal",
@@ -527,7 +527,7 @@ dependencies = [
 [[package]]
 name = "emblema-present"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 dependencies = [
  "emblema-hal",
  "log",
@@ -536,7 +536,7 @@ dependencies = [
 [[package]]
 name = "emblema-present-drm"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 dependencies = [
  "drm",
  "drmkit-gbm",
@@ -550,7 +550,7 @@ dependencies = [
 [[package]]
 name = "emblema-present-vk"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 dependencies = [
  "ash",
  "ash-window",
@@ -564,7 +564,7 @@ dependencies = [
 [[package]]
 name = "emblema-renderer"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 dependencies = [
  "emblema-geometry",
  "emblema-hal",
@@ -574,7 +574,7 @@ dependencies = [
 [[package]]
 name = "emblema-shaders"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 dependencies = [
  "naga 23.1.0",
 ]
@@ -582,7 +582,7 @@ dependencies = [
 [[package]]
 name = "emblema-text"
 version = "0.10.0"
-source = "git+https://github.com/jwinarske/emblema?rev=b5aa476d5fe494bd5463bc5d167cc066355b3d6b#b5aa476d5fe494bd5463bc5d167cc066355b3d6b"
+source = "git+https://github.com/jwinarske/emblema?rev=da459e607f737623a817cdbe47e51b4ce604397e#da459e607f737623a817cdbe47e51b4ce604397e"
 
 [[package]]
 name = "equivalent"
