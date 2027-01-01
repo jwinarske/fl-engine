@@ -50,7 +50,8 @@ struct HeapEntry {
     union: [usize; 3],
 }
 
-/// `MEMORY_BASIC_INFORMATION` as 64-bit Windows has it, winnt.h.
+/// `MEMORY_BASIC_INFORMATION` as 64-bit Windows has it, winnt.h: no other
+/// builds this, by the sizes below.
 #[repr(C)]
 struct Pages {
     base: usize,
@@ -63,12 +64,12 @@ struct Pages {
     kind: u32,
 }
 
-#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<HeapEntry>() == 40 && std::mem::size_of::<Pages>() == 48);
 
 const TH32CS_SNAPTHREAD: u32 = 0x4;
 const PROCESS_HEAP_REGION: u16 = 0x1;
 const PROCESS_HEAP_ENTRY_BUSY: u16 = 0x4;
+const ERROR_NO_MORE_ITEMS: u32 = 259;
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_PRIVATE: u32 = 0x20000;
 
@@ -82,6 +83,7 @@ extern "system" {
     fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
     fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry) -> i32;
     fn CloseHandle(handle: Handle) -> i32;
+    fn GetLastError() -> u32;
     fn GetProcessHeap() -> Handle;
     fn HeapLock(heap: Handle) -> i32;
     fn HeapUnlock(heap: Handle) -> i32;
@@ -104,19 +106,19 @@ fn memory() -> Option<MemoryCounters> {
 /// in one of the heap's segments: on 64-bit Windows from just under 1 MiB.
 const LARGE_BLOCK: usize = 256 << 10;
 
-/// The most places of the heap [`heap`] keeps. gif's soak has 14. Past it a
-/// segment or a large block is counted outside the heap, free pages and all.
+/// The most places of the heap [`heap`] keeps, past which it gives up: about
+/// 1 GiB of large blocks. gif's soak has 14.
 const MAX_PLACES: usize = 4096;
 
 /// (The bytes in the process heap's blocks in use, an address in each
 /// allocation of address space the heap is in). Rust's allocator and the C
 /// runtime's `malloc`, the Dart VM's and a driver's with it, are all of that
-/// heap. `None` if it cannot be walked.
+/// heap. `None` if it cannot be walked to its end.
 fn heap() -> Option<(u64, Vec<usize>)> {
     // Made before the walk, and never grown in it: the heap walked is the
     // one it is in.
     let mut places = Vec::with_capacity(MAX_PLACES);
-    let mut in_use = 0u64;
+    let (mut in_use, mut full) = (0u64, false);
     // SAFETY: no arguments; the process heap is there for the process's life.
     let heap = unsafe { GetProcessHeap() };
     // SAFETY: a heap that stays, and is unlocked below, once.
@@ -135,20 +137,32 @@ fn heap() -> Option<(u64, Vec<usize>)> {
         }
         let place =
             entry.flags & PROCESS_HEAP_REGION != 0 || (busy && entry.len as usize >= LARGE_BLOCK);
-        if place && places.len() < places.capacity() {
+        if place {
+            if places.len() == MAX_PLACES {
+                full = true;
+                break;
+            }
             places.push(entry.data as usize);
         }
     }
+    // A walk ends as one that fails does, but for the error it leaves: read
+    // before anything else sets another.
+    // SAFETY: no arguments.
+    let ended = unsafe { GetLastError() } == ERROR_NO_MORE_ITEMS;
     // SAFETY: locked above by this thread.
     unsafe { HeapUnlock(heap) };
+    if full || !ended {
+        return None;
+    }
     places.sort_unstable();
     Some((in_use, places))
 }
 
 /// The private memory committed outside the heap, in bytes: that of every
 /// allocation of address space with none of `places`, sorted, in it. The
-/// Dart VM's pages, threads' stacks, and a software driver's device memory.
-fn committed_outside(places: &[usize]) -> u64 {
+/// Dart VM's pages and threads' stacks, mostly. `None` if the address space
+/// cannot be walked.
+fn committed_outside(places: &[usize]) -> Option<u64> {
     let mut total = 0u64;
     // The allocation the walk is in: its address, its end so far and what
     // it has committed.
@@ -168,13 +182,16 @@ fn committed_outside(places: &[usize]) -> u64 {
         // SAFETY: any address may be asked about, and pages is writable for
         // the size the call is told of.
         if unsafe { VirtualQuery(address as *const c_void, &mut pages, len) } == 0 {
+            // Past the last address, or refused from the first.
+            if address == 0 {
+                return None;
+            }
             break;
         }
         if pages.allocation != allocation {
             total += outside(allocation, end, committed);
             (allocation, committed) = (pages.allocation, 0);
         }
-        // Past the address space's end, or no further on: the last.
         let Some(next) = pages.base.checked_add(pages.size).filter(|&n| n > address) else {
             break;
         };
@@ -184,7 +201,7 @@ fn committed_outside(places: &[usize]) -> u64 {
         }
         address = next;
     }
-    total + outside(allocation, end, committed)
+    Some(total + outside(allocation, end, committed))
 }
 
 /// (The private memory in use in kB, the heap's share of it): the bytes in
@@ -199,13 +216,15 @@ fn committed_outside(places: &[usize]) -> u64 {
 /// from 68 to 24 MB in those 300, with as much in use as before, which
 /// would hide a leak.
 ///
-/// `(0, 0)` if the heap cannot be walked.
+/// `(0, 0)` if either cannot be read whole.
 pub fn in_use_kb() -> (u64, u64) {
-    let Some((in_use, places)) = heap() else {
-        return (0, 0);
+    let read = || {
+        let (in_use, places) = heap()?;
+        Some((in_use, committed_outside(&places)?))
     };
-    let outside = committed_outside(&places);
-    ((in_use + outside) / 1024, in_use / 1024)
+    read().map_or((0, 0), |(in_use, outside)| {
+        ((in_use + outside) / 1024, in_use / 1024)
+    })
 }
 
 /// The private commit in kB: the memory the process has allocated for

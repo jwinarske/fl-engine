@@ -118,7 +118,9 @@ fn report(args: &[&std::ffi::OsStr]) -> Report {
         .collect();
     // A reading that fails is zero, which would pass for no growth.
     for (key, list) in line.split_whitespace().filter_map(|kv| kv.split_once('=')) {
-        if matches!(key, "rss_tenth_kb" | "rss_end_kb" | "rss_tenths_kb") {
+        if matches!(key, "rss_tenth_kb" | "rss_end_kb" | "rss_tenths_kb")
+            || (cfg!(windows) && key == "rss_heap_tenths_kb")
+        {
             assert!(
                 list.split(',').all(|kb| kb != "0"),
                 "{key}: memory not read: {line}"
@@ -219,6 +221,12 @@ const MEMFD_STEP_LIMIT_KB: u64 = 5 << 10;
 ///
 /// One tenth alone may be off: RSS by 3.9 MB in CI, so the medians are
 /// compared, and memfd pages by 100 MB, always low, so the most are.
+///
+/// On Windows the heap alone, lavapipe's device memory mostly in it. What
+/// is outside is a megabyte for each thread there is, and lavapipe's come
+/// and go, 16 to 71 from one tenth to the next: 30 to 54 MB of swing in
+/// four runs of six with nothing leaked. The heap has about 43 kB for each
+/// of them, and grew 744 kB at the most in those six.
 #[cfg(feature = "aot")]
 fn scenes_growth(r: &Report) -> (u64, u64) {
     let kind = |k: &str| {
@@ -227,7 +235,12 @@ fn scenes_growth(r: &Report) -> (u64, u64) {
         tenths
     };
     let mut rest = [0; 10];
-    for k in ["heap", "anon", "dart", "file"] {
+    let kinds: &[&str] = if cfg!(windows) {
+        &["heap"]
+    } else {
+        &["heap", "anon", "dart", "file"]
+    };
+    for k in kinds {
         for (sum, kb) in rest.iter_mut().zip(kind(k)) {
             *sum += kb;
         }
@@ -711,14 +724,7 @@ fn app_cycles_stay_flat() {
             Frames::Exactly(f) => assert_eq!(r["frames"], u64::from(n) * f, "{name}: {r:?}"),
             Frames::AtLeastOne => assert!(r["frames"] >= u64::from(n), "{name}: {r:?}"),
         }
-        if name == "scenes" && cfg!(windows) {
-            // Not by RSS on Windows. The driver's device memory is in it
-            // there, not apart from it, and moves with nothing leaked: on
-            // lavapipe 137 to 185 MB from one tenth to the next, ending
-            // below its first, with emblema's reserved and allocated memory
-            // flat through it. Those are held below, as everywhere.
-            println!("{name}: RSS not held on Windows, the device's memory in it");
-        } else if name == "scenes" {
+        if name == "scenes" {
             // lavapipe's device memory is memfd pages, and flutter_scene's
             // passes take and give back whole blocks of it: held apart, to
             // a step of its own. emblema's count of what is allocated from
@@ -730,7 +736,7 @@ fn app_cycles_stay_flat() {
             );
             assert!(
                 rest <= SCENES_RSS_GROWTH_LIMIT_KB,
-                "{name}: RSS apart from memfd grew {rest} kB over half of {n} cycles: {r:?}"
+                "{name}: RSS apart from memfd, on Windows the heap alone, grew {rest} kB over half of {n} cycles: {r:?}"
             );
         } else {
             let growth = app_growth(&r);

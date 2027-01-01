@@ -615,18 +615,20 @@ fn app_cycle(path: &str, n: u32, mut app: AppArgs) -> Result<(), Failure> {
         vm.notify_low_memory();
         usage_now()
     };
-    // A reading after `usage`'s, again without its settling, with the
+    // The memory `usage` read, with the descriptors read again and the
     // process's threads, counted just before and just after the handles
     // and taken only where the two agree, so that the count is of the
     // threads the handles were read with; 0 for the threads where they
     // never did or could not be counted. A thread is a handle on Windows
-    // while it runs, and a driver's come and go.
+    // while it runs, and a driver's come and go. The memory is not read
+    // again: on Windows that walks the heap, which would keep the two
+    // counts apart.
     let with_threads = |settled: (u64, usize)| {
         for _ in 0..20 {
             let before = thread_count();
-            let now = usage_now();
+            let now = descriptors_now();
             if before != 0 && thread_count() == before {
-                return (now, before);
+                return ((settled.0, now), before);
             }
         }
         (settled, 0)
@@ -2759,7 +2761,13 @@ fn joined(v: &[u64]) -> String {
 /// files alone.
 #[cfg(windows)]
 fn usage_now() -> (u64, usize) {
-    (process::in_use_kb().0, process::handle_count())
+    (process::in_use_kb().0, descriptors_now())
+}
+
+/// Open handles, as `usage_now` counts them.
+#[cfg(windows)]
+fn descriptors_now() -> usize {
+    process::handle_count()
 }
 
 /// (The resident size in kB with malloc's free pages taken out, open
@@ -2768,7 +2776,13 @@ fn usage_now() -> (u64, usize) {
 /// `process::in_use_kb`).
 #[cfg(target_os = "macos")]
 fn usage_now() -> (u64, usize) {
-    (process::in_use_kb().0, process::descriptor_count())
+    (process::in_use_kb().0, descriptors_now())
+}
+
+/// Open descriptors, as `usage_now` counts them.
+#[cfg(target_os = "macos")]
+fn descriptors_now() -> usize {
+    process::descriptor_count()
 }
 
 /// (VmRSS in kB, open descriptors), from procfs, with malloc's free pages
@@ -2793,10 +2807,15 @@ fn usage_now() -> (u64, usize) {
                 .and_then(|v| v.split_whitespace().next()?.parse().ok())
         })
         .unwrap_or(0);
-    let fds = std::fs::read_dir("/proc/self/fd")
+    (rss, descriptors_now())
+}
+
+/// Open descriptors, from procfs, as `usage_now` counts them.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn descriptors_now() -> usize {
+    std::fs::read_dir("/proc/self/fd")
         .map(|d| d.count())
-        .unwrap_or(0);
-    (rss, fds)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
