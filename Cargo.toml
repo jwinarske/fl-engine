@@ -182,12 +182,13 @@ naga = { version = "23", default-features = false }
 # backdrop filter draws the part it changes alone (#665), and a write to a part
 # of a large texture leaves what is beside it on V3DV (#666). A memory block that
 # empties is kept for the next frame (#668), and the blocks a run used are counted
-# apart from those it held (#669).
+# apart from those it held (#669). What a frame draws with is kept for the next
+# past 32 MiB, to 96 (#672).
 # Back to a version before anything here is published: a
 # crate with a git dependency is not.
-emblema = { git = "https://github.com/jwinarske/emblema", rev = "31e51abaeca81abfa6543dd69e6784229fda54fe", default-features = false }
-emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "31e51abaeca81abfa6543dd69e6784229fda54fe" }
-emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "31e51abaeca81abfa6543dd69e6784229fda54fe" }
+emblema = { git = "https://github.com/jwinarske/emblema", rev = "d204830240debebe44a1725ae032d5db74532569", default-features = false }
+emblema-hal = { git = "https://github.com/jwinarske/emblema", rev = "d204830240debebe44a1725ae032d5db74532569" }
+emblema-present-drm = { git = "https://github.com/jwinarske/emblema", rev = "d204830240debebe44a1725ae032d5db74532569" }
 
 fl-platform-wayland = { path = "crates/fl-platform-wayland", version = "0.1.0" }
 fl-dart-sys = { path = "crates/fl-dart-sys", version = "0.1.0", default-features = false }
