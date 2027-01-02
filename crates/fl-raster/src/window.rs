@@ -29,7 +29,8 @@ use emblema::Error;
 use emblema::present::PresentTarget;
 use emblema::vulkan::{VulkanContext, VulkanTexture};
 use emblema::wsi::{
-    create_window_surface, destroy_surface, PresentMode, SwapchainOptions, SwapchainTarget,
+    create_window_surface, destroy_surface, swapchain_extent, PresentMode, SwapchainOptions,
+    SwapchainTarget,
 };
 use emblema::{BlendMode, Canvas, Color, Context, Extent2D, Image, Paint, PixelFormat, Rect};
 use fl_ui::Scene;
@@ -417,13 +418,13 @@ impl Window {
             .ok_or(Error::Unsupported("a destroyed target"))?;
         let behind = device.gpu.unfinished();
         // Not where the surface would give the same size again, as one whose
-        // limit the window has outgrown (#313): made again, the swapchain
-        // waits for every frame being drawn.
+        // limit the window has outgrown: made again, the swapchain waits for
+        // every frame being drawn.
         if target.extent() != client
             && self
                 .surface
                 .and_then(|on| capabilities(vk, on))
-                .is_none_or(|says| extent_on(&says, client) != target.extent())
+                .is_none_or(|says| swapchain_extent(vk, &says, client) != target.extent())
         {
             // Which it does for five seconds at a time, the application's
             // passes included: they share the queue.
@@ -700,22 +701,6 @@ fn capabilities(
         .ok()
 }
 
-/// The size of the swapchain emblema makes for a window of `client`'s size on
-/// a surface that says `says`: the surface's own, where it has one, else the
-/// window's, within what the surface allows. emblema's own rule, which it does
-/// not offer: `resolve_extent` in emblema-present-vk's `swapchain.rs`.
-fn extent_on(says: &ash::vk::SurfaceCapabilitiesKHR, client: Extent2D) -> Extent2D {
-    let own = says.current_extent;
-    if own.width != u32::MAX {
-        return Extent2D::new(own.width, own.height);
-    }
-    let (least, most) = (says.min_image_extent, says.max_image_extent);
-    Extent2D::new(
-        client.width.min(most.width).max(least.width),
-        client.height.min(most.height).max(least.height),
-    )
-}
-
 /// How a window's frames are shown: first in, first out, each at the
 /// display's next refresh and none dropped, as a display's ring shows them.
 ///
@@ -897,9 +882,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use super::{extent_on, late, vulkan, SwapchainTarget, Window};
+    use super::{late, vulkan, SwapchainTarget, Window};
     use crate::{waits_alone, Offscreen};
-    use ash::vk::{self, Extent2D as Size, SurfaceCapabilitiesKHR};
+    use ash::vk;
     use emblema::present::PresentTarget as _;
     use emblema::{Error, Extent2D};
     use fl_ui::gpu::{ColorTarget, Command, Pass, Step, TextureKind, TextureSpec, TextureStorage};
@@ -1251,37 +1236,6 @@ mod tests {
         let device = &mut window.offscreen.device;
         let vk = vulkan(&mut device.ctx).unwrap();
         assert!(!device.gpu.keeps_the_device(vk));
-    }
-
-    #[test]
-    fn a_swapchain_is_the_surface_s_size_or_the_window_s_within_its_limit() {
-        let size = |width, height| Size { width, height };
-        let says = |own, most| {
-            SurfaceCapabilitiesKHR::default()
-                .current_extent(own)
-                .min_image_extent(size(1, 1))
-                .max_image_extent(most)
-        };
-        let any = size(u32::MAX, u32::MAX);
-        let window = Extent2D::new(1600, 900);
-        assert_eq!(extent_on(&says(any, any), window), window);
-        // The i.MX 8M Plus's, after a first swapchain (#313).
-        let first = Extent2D::new(960, 480);
-        assert_eq!(extent_on(&says(any, size(960, 480)), window), first);
-        let wide = Extent2D::new(1600, 400);
-        let cut = Extent2D::new(960, 400);
-        assert_eq!(extent_on(&says(any, size(960, 480)), wide), cut);
-        // Smaller than the surface allows.
-        let least = says(any, any).min_image_extent(size(64, 48));
-        assert_eq!(
-            extent_on(&least, Extent2D::new(8, 200)),
-            Extent2D::new(64, 200)
-        );
-        // A surface of its own size, as on Windows.
-        assert_eq!(
-            extent_on(&says(size(800, 600), any), window),
-            Extent2D::new(800, 600)
-        );
     }
 
     /// Only a wait for the device is one that can end the run.
