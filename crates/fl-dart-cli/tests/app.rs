@@ -2872,13 +2872,18 @@ fn an_app_s_end_waits_for_a_write_and_not_for_a_thread_that_does_not_return() {
         move || {
             use std::io::Read;
             let mut from = std::fs::File::open(writing).unwrap();
-            let (mut part, mut length) = (vec![0; 1 << 16], 0);
+            let (mut part, mut length, mut slept) = (vec![0; 1 << 16], 0, 0);
             loop {
                 match from.read(&mut part).unwrap() {
                     0 => break length,
                     n => length += n,
                 }
-                std::thread::sleep(std::time::Duration::from_millis(8));
+                // By how much came, not by the read: a pipe holds 8 KiB and
+                // not 64 where the user has many open.
+                if length - slept >= 1 << 16 {
+                    slept = length;
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
             }
         }
     });

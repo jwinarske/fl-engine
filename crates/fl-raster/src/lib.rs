@@ -718,6 +718,7 @@ impl Device {
             .ok()?;
         let recording = canvas.finish();
         let mut surface = self.ctx.create_surface(extent, format).ok()?;
+        builds::missing(&mut self.ctx, format, &recording);
         let drawn = self.ctx.draw(&mut surface, &recording);
         self.ctx.destroy_surface(surface);
         drawn.ok().map(|()| begun.elapsed())
@@ -1072,9 +1073,9 @@ pub struct Stages {
     /// Waiting for a buffer to draw into: with a display, for the frame
     /// before to be shown. None offscreen.
     pub wait: Stage,
-    /// The recording handed to the GPU. Offscreen its drawing is waited
-    /// for here; a display's frame is drawn while the thread goes on, and
-    /// this is the handing over alone.
+    /// The pipelines the frame lacks built, and the recording handed to the
+    /// GPU. Offscreen its drawing is waited for here; a display's frame is
+    /// drawn while the thread goes on.
     pub draw: Stage,
     /// With a display, waiting for the frame before to reach the screen,
     /// between this one's drawing and its commit (#202): Flutter GPU's
@@ -1745,6 +1746,7 @@ impl Offscreen {
             .as_mut()
             .ok_or_else(|| RasterError::Unsupported("a destroyed target".into()))?;
         let begun = Instant::now();
+        builds::missing(ctx, PixelFormat::Rgba8Unorm, &recording);
         ctx.draw_with_images(surface, &recording, &slots.table)?;
         stages.draw.add(begun);
         let begun = Instant::now();
@@ -2016,6 +2018,9 @@ fn draw_snapshot(
         } else {
             Ok(())
         };
+        if sent.is_ok() {
+            builds::missing(ctx, format, &recording);
+        }
         let drawn = match &sent {
             Ok(()) if wait => ctx.draw_with_images(&mut surface, &recording, &slots.table),
             Ok(()) => ctx.draw_deferred(&mut surface, &recording, &slots.table),

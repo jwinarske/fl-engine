@@ -5,6 +5,9 @@
 //! Made on the raster thread, nothing else is drawn meanwhile. Here the
 //! work is handed to another thread and its result collected, and the
 //! raster thread waits for neither.
+//!
+//! The canvas's own are a part of a second each on some drivers, and a frame
+//! needs them: [`missing`] builds those it lacks at the same time, and waits.
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -12,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use emblema::vulkan::gpu::{BuiltPipeline, PipelineJob};
+use emblema::{Context, PixelFormat, Recording};
 use fl_ui::gpu::Building;
 
 /// How many are built at once. On a Pi 5's four cores, 35 pipelines of
@@ -19,6 +23,63 @@ use fl_ui::gpu::Building;
 /// four at a time: the few large ones slow each other down, and the board
 /// runs hot. Two leave the rest for drawing.
 pub(crate) const AT_ONCE: usize = 2;
+
+/// How many threads a frame's own pipelines are built on, the raster thread
+/// among them, which has nothing to do until they are there. On an i.MX 8M
+/// Plus's four cores one pipeline takes about 470 ms, and four at once 525.
+const FOR_A_FRAME: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's: how many [`missing`] built for this thread's frames.
+    pub(crate) static TOGETHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Builds the pipelines that drawing `recording` into a target of `format`
+/// would, at the same time, where drawing it builds one after another. Back
+/// when all are there.
+///
+/// Called before every frame and snapshot: a first page is not the only one
+/// that needs several. Nothing is done where one or none is missing, as the draw builds
+/// that as fast, nor where the context or the recording is refused, which the
+/// draw says better. One that cannot be built is left for the draw too.
+pub(crate) fn missing(ctx: &mut Context, format: PixelFormat, recording: &Recording) {
+    let Ok(jobs) = ctx.recording_jobs(format, recording) else {
+        return;
+    };
+    if jobs.len() < 2 {
+        return;
+    }
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = jobs.len().min(FOR_A_FRAME).min(cores);
+    let built = Mutex::new(Vec::with_capacity(jobs.len()));
+    let jobs = Mutex::new(jobs.into_iter());
+    let work = || loop {
+        let next = jobs.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some(job) = next else {
+            break;
+        };
+        let pipeline = job.run();
+        built
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pipeline);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // On a system that gives no thread this one builds them all.
+            let _ = std::thread::Builder::new()
+                .name("fl-pipelines".into())
+                .spawn_scoped(scope, work);
+        }
+        work();
+    });
+    for pipeline in built.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        let _ = ctx.keep_prepared(pipeline);
+        #[cfg(test)]
+        TOGETHER.set(TOGETHER.get() + 1);
+    }
+}
 
 /// What is to be built, by the name it is asked for under. `None` for its
 /// result when the thread building it ended without one.
