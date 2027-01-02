@@ -717,6 +717,9 @@ impl Scanout {
         Device::note_clip(clipped, &recording, crate::canvas_samples(ctx));
         // Without that wait, which is in the wait for a buffer below.
         stages.record.add(begun + waited_ahead);
+        let begun = Instant::now();
+        crate::builds::missing(ctx, format, &recording);
+        let building = begun.elapsed();
         let vk = match ctx {
             Context::Vulkan(vk) => vk,
             #[allow(unreachable_patterns)]
@@ -742,7 +745,9 @@ impl Scanout {
         stages
             .wait
             .add(begun.checked_sub(waited_ahead).unwrap_or(begun));
+        // With what its pipelines took above, before the buffer was waited for.
         let begun = Instant::now();
+        let begun = begun.checked_sub(building).unwrap_or(begun);
         target.submit_recording(vk, &recording, &textures)?;
         drop(textures);
         drop(slots);

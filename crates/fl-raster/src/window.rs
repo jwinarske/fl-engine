@@ -37,6 +37,7 @@ use fl_ui::Scene;
 
 pub use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
+use crate::builds;
 use crate::damage::Damage;
 use crate::repaint::Repaint;
 use crate::{canvas_of, patiently, Device, Offscreen, RasterError, Target};
@@ -524,6 +525,7 @@ impl Window {
             })
             .collect::<Result<Vec<&VulkanTexture>, RasterError>>()?;
         let begun = Instant::now();
+        builds::missing(ctx, self.format, &recording);
         target.submit_recording(vulkan(ctx)?, &recording, &textures)?;
         drop(textures);
         drop(slots);
@@ -620,6 +622,7 @@ impl Window {
             }
             let recording = canvas.finish();
             Device::note_clip(clipped, &recording, crate::canvas_samples(ctx));
+            builds::missing(ctx, format, &recording);
             ctx.draw_with_images(texture, &recording, &slots.table)?;
         }
         drop(slots);
@@ -886,9 +889,11 @@ mod tests {
     use crate::{waits_alone, Offscreen};
     use ash::vk;
     use emblema::present::PresentTarget as _;
-    use emblema::{Error, Extent2D};
+    use emblema::{Error, Extent2D, PixelFormat};
     use fl_ui::gpu::{ColorTarget, Command, Pass, Step, TextureKind, TextureSpec, TextureStorage};
-    use fl_ui::Scene;
+    use fl_ui::{
+        Clip, Draw, ImageData, LayerOp, Paint, Picture, RRect, Scene, Snapshot, TexelFormat,
+    };
 
     /// A pass of the application's that keeps the device for a time.
     struct Busy {
@@ -1071,6 +1076,96 @@ mod tests {
             },
         );
         Some((window, client))
+    }
+
+    /// A frame that needs several pipelines has them built together before it
+    /// is drawn, and the draw builds none: one read back and a window's, with
+    /// a layer and a clip, and the same drawn as a snapshot. The same frame
+    /// again builds nothing.
+    #[test]
+    #[ignore = "needs a Vulkan driver"]
+    fn a_frame_s_pipelines_are_built_together() {
+        use crate::builds::TOGETHER;
+        let count = |device: &mut crate::Device| vulkan(&mut device.ctx).unwrap().pipeline_count();
+        let corners = |ltrb| RRect {
+            ltrb,
+            radii: [[6.0, 6.0]; 4],
+        };
+        let paint = |color| Paint {
+            color,
+            ..Paint::default()
+        };
+        let picture = |draws| LayerOp::AddPicture {
+            dx: 0.0,
+            dy: 0.0,
+            picture: Arc::new(Picture::new(draws)),
+        };
+        let shapes = vec![
+            Draw::Rect {
+                ltrb: [0.0, 0.0, 64.0, 48.0],
+                paint: paint([0.2, 0.4, 0.6, 1.0]),
+            },
+            Draw::RRect {
+                rrect: corners([4.0, 4.0, 40.0, 40.0]),
+                paint: paint([1.0, 0.5, 0.0, 0.5]),
+            },
+        ];
+        let scene = Scene {
+            ops: vec![
+                picture(shapes.clone()),
+                LayerOp::PushOpacity {
+                    alpha: 128,
+                    dx: 0.0,
+                    dy: 0.0,
+                },
+                LayerOp::PushClipRRect {
+                    rrect: corners([2.0, 2.0, 60.0, 44.0]),
+                    clip: Clip::AntiAlias,
+                },
+                picture(shapes),
+                LayerOp::Pop,
+                LayerOp::Pop,
+            ],
+        };
+        let Some((mut window, _)) = unseen() else {
+            return;
+        };
+        for shown in [false, true] {
+            let before = count(&mut window.offscreen.device);
+            TOGETHER.set(0);
+            for again in [false, true] {
+                if shown {
+                    window.frame(&scene).unwrap();
+                } else {
+                    window.offscreen.render(&scene).unwrap();
+                }
+                let built = count(&mut window.offscreen.device) - before;
+                assert!(built >= 2, "{built}");
+                assert_eq!(TOGETHER.get(), built, "shown {shown}, again {again}");
+            }
+        }
+        assert_eq!(window.unshown_all, 0);
+        // And snapshots', each of its own format on a target of ten bits.
+        let scene = Arc::new(scene);
+        for format in [TexelFormat::Rgba8, TexelFormat::Rgba32Float] {
+            let mut target = Offscreen::new(64, 48).unwrap();
+            let device = &mut target.device;
+            let float = device.ctx.capabilities().rgba32_float;
+            if format == TexelFormat::Rgba32Float && !(float.render && float.blend) {
+                eprintln!("skipping {format:?}: the device does not blend it");
+                continue;
+            }
+            let what = Snapshot::Scene(Arc::clone(&scene));
+            let image = Arc::new(ImageData::snapshot(64, 48, format, what));
+            let before = count(device);
+            TOGETHER.set(0);
+            device
+                .read_back(&image, PixelFormat::Rgb10A2Unorm, true)
+                .unwrap();
+            let built = count(device) - before;
+            assert!(built >= 2, "{built}");
+            assert_eq!(TOGETHER.get(), built, "{format:?}");
+        }
     }
 
     /// A window resized while a pass of the application's keeps the device
