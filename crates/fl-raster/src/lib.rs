@@ -777,8 +777,9 @@ const SAME_FOR: Duration = Duration::from_secs(1);
 
 /// How long the raster thread has nothing to do before it gives back the
 /// upload buffers emblema keeps for the next upload, up to 32 MiB of host
-/// memory; the one kept for the next picture read back goes later, by a time
-/// of emblema's ([`Device::release_idle_buffers`]). emblema lets go of an
+/// memory, or 96 where frames draw with that much; the one kept for the next
+/// picture read back goes later, by a time of emblema's
+/// ([`Device::release_idle_buffers`]). emblema lets go of an
 /// upload buffer that 16 submissions have finished without, which an app
 /// that loads a large image and then stays still never reaches (#352). Long
 /// enough that a page still loading its images
@@ -10345,7 +10346,8 @@ mod tests {
         images.finish(ctx).unwrap();
         assert!(!images.recorded());
         // What emblema keeps of them for the next upload is not held for
-        // these: no more than its 32 MiB, and counted as host memory.
+        // these: no more than its 32 MiB for images, and counted as host
+        // memory.
         let kept = match &*ctx {
             Context::Vulkan(vk) => vk.kept_upload_bytes(),
             #[allow(unreachable_patterns)]
